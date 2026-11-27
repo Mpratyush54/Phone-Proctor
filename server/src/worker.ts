@@ -6,6 +6,7 @@ import { isMain } from "./entrypoint.js";
 import { clockDue, settleAssessments } from "./assessment.js";
 import { triageDue, triageTick } from "./triage.js";
 import { evidenceStorage, retentionDue, runRetention } from "./retention.js";
+import { checksDue, checksTick } from "./prechecks.js";
 import { grantsDue, liveKitRoomService, processRevocations, reconcileGrants, revocationsDue, type RoomService } from "./media-revoke.js";
 
 export interface WorkerOptions {
@@ -29,6 +30,8 @@ export const ALIVE_INTERVAL_MS = 5_000;
 export function tickDue(store: Store, now = Date.now(), spotCheckMs = 0): boolean {
   // Risk scores that decayed since their last refresh, and random spot checks (triage.ts).
   if (triageDue(store, now, spotCheckMs)) return true;
+  // Pre-exam checks the AI worker never answered go to staff review (prechecks.ts).
+  if (checksDue(store, now)) return true;
   // LiveKit grants whose holder lost access must be queued for removal (media-revoke.ts).
   if (grantsDue(store)) return true;
   for (const attempt of store.examAttempts.values()) {
@@ -78,6 +81,7 @@ export function startWorker(store = globalStore, opts?: WorkerOptions) {
     store.pruneSettledCommands();
     store.pruneStaffSessions();
     triageTick(store, Date.now(), spotCheckMs);
+    checksTick(store, Date.now());
     reconcileGrants(store);
     for (const m of store.media.values()) {
       if (m.status === "pending_verification") {

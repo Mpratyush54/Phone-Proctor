@@ -6,8 +6,10 @@ supervises each detector (a failed one closes its episodes and restarts with bou
 backoff), and on shutdown closes open episodes and flushes the outbox before leaving.
 
 Lifecycle: the control plane's /worker/state is authoritative. Only sessions it reports as
-in the exam are analysed (pre-exam checks are ignored), a session leaving the exam has its
-open episodes closed, and a closed exam stops the worker.
+in the exam are analysed for findings, a session leaving the exam has its open episodes closed,
+and a closed exam stops the worker. Before the exam, a track is sampled only while the state
+lists an open or just-closed pre-exam check window for it (prechecks.py): those observations
+feed check verdicts, never findings.
 
 Logging: aggregate counters at INFO; session ids appear only at DEBUG.
 """
@@ -29,6 +31,7 @@ from ai_worker.control import ControlError, ControlPlane, ExamClosed, Outbox, Wo
 from ai_worker.faces import FaceCounter, FacePresenceMonitor
 from ai_worker.findings import Finding, now_ms
 from ai_worker.placement import PlacementMonitor, ViewComparator
+from ai_worker.prechecks import CHECK_DETECTOR, CheckTracker, Observation, PanEstimator, evaluate
 from ai_worker.screen_code import Check, QrReader, ScreenCodeMonitor
 from ai_worker.vad import SpeechMonitor
 
@@ -80,6 +83,9 @@ class PhoneView:
     reader: QrReader = field(default_factory=QrReader)
     comparator: ViewComparator = field(default_factory=ViewComparator)
     checks: dict[str, tuple[int, Check]] = field(default_factory=dict)
+    #: Pre-exam checks only: camera panning and a face counter, created on first use.
+    pan: PanEstimator | None = None
+    faces: Any = None
 
 
 @dataclass
@@ -113,6 +119,10 @@ class AiWorker:
         self.halt: asyncio.Event | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self.counters: Counter[str] = Counter(samples=0, findings=0)
+        #: Pre-exam check windows and their observations (prechecks.py).
+        self.prechecks = CheckTracker()
+        #: Some session is still before its exam: poll the state more often.
+        self.pre_exam = False
 
     @property
     def rtc(self):
@@ -244,6 +254,28 @@ class AiWorker:
             log.debug("state poll failed", extra={"error": type(error).__name__})
             return
         self.apply_state(state)
+        await self.post_checks()
+
+    async def post_checks(self) -> None:
+        """Evaluate submitted check windows and post their verdicts. Refusals that retrying
+        cannot fix (already decided, redone, unknown) are dropped; other failures retry."""
+        for window, observations in self.prechecks.due(now_ms()):
+            verdict, reasons = evaluate(window.step, observations)
+            try:
+                await asyncio.to_thread(self.control.post_check_result, window.session_id, window.step, verdict, reasons, CHECK_DETECTOR)
+                self.counters[f"check.{window.step}.{verdict}"] += 1
+                self.prechecks.mark_posted(window)
+            except ExamClosed:
+                self._close_exam()
+                return
+            except ControlError as error:
+                if error.status in (400, 404, 409):
+                    self.prechecks.mark_posted(window)
+                self.counters["check_post_failures"] += 1
+                log.debug("check verdict refused", extra={"status": error.status, "step": window.step})
+            except Exception as error:
+                self.counters["check_post_failures"] += 1
+                log.debug("check verdict failed", extra={"error": type(error).__name__})
 
     def apply_state(self, state: dict[str, Any]) -> None:
         if state.get("status") != "OPEN":
@@ -262,6 +294,9 @@ class AiWorker:
                 in_exam = row.get("lifecycle") == "IN_EXAM" and row.get("desired", "IN_EXAM") == "IN_EXAM"
             if in_exam is True:
                 current.add(session_id)
+        sessions = [row for row in state.get("sessions", []) if isinstance(row, dict)]
+        self.prechecks.apply(sessions, state.get("server_time"), now_ms())
+        self.pre_exam = any(row.get("in_exam") is False for row in sessions)
         left = self.in_exam - current
         self.in_exam = current
         for work in list(self.tasks.values()):
@@ -273,7 +308,9 @@ class AiWorker:
         last_stats = time.monotonic()
         while not stop.is_set():
             try:
-                await asyncio.wait_for(stop.wait(), timeout=self.config.state_poll_s)
+                busy = self.pre_exam or self.prechecks.active
+                interval = min(self.config.state_poll_s, self.config.check_poll_s) if busy else self.config.state_poll_s
+                await asyncio.wait_for(stop.wait(), timeout=interval)
             except asyncio.TimeoutError:
                 pass
             if stop.is_set():
@@ -299,7 +336,9 @@ class AiWorker:
 
             def faces(frame: np.ndarray, at: int) -> list[Finding]:
                 count, score = counter.count(frame)
-                return monitor.observe(at, count, score)
+                if self.prechecks.watching(session_id, "laptop:camera"):
+                    self.prechecks.record(session_id, "laptop:camera", Observation(at, count))
+                return monitor.observe(at, count, score) if self.authorized(session_id) else []
             self._start(publication.sid, session_id, "laptop:camera", lambda work: self._video(work, track, faces),
                         lambda at: monitor.close(at))
         elif kind == "phone" and source == rtc.TrackSource.SOURCE_CAMERA:
@@ -307,7 +346,7 @@ class AiWorker:
             view.placement.baseline_at = self.placements.get(session_id, 0)
             log.debug("watching phone camera", extra={"session_id": session_id})
             self._start(publication.sid, session_id, "phone:camera",
-                        lambda work: self._video(work, track, lambda frame, at: self.phone_sample(view, frame, at)),
+                        lambda work: self._video(work, track, lambda frame, at: self.phone_frame(view, frame, at)),
                         lambda at: view.code.close(at) + view.placement.close(at))
         elif kind == "laptop" and source == rtc.TrackSource.SOURCE_MICROPHONE:
             monitor = SpeechMonitor(session_id, AUDIO_RATE, publication.sid)
@@ -317,6 +356,34 @@ class AiWorker:
         else:
             return
         self.counters[f"tracks.{kind}"] += 1
+
+    def phone_frame(self, view: PhoneView, frame: np.ndarray, at: int) -> list[Finding]:
+        """One phone frame: exam findings while in the exam, check observations while a window is open."""
+        out = self.phone_sample(view, frame, at) if self.authorized(view.session_id) else []
+        if self.prechecks.watching(view.session_id, "phone:camera"):
+            self.phone_check_sample(view, frame, at)
+        return out
+
+    def phone_check_sample(self, view: PhoneView, frame: np.ndarray, at: int) -> None:
+        """Pre-exam check observation: pan since the last frame, faces, and (placement) the screen code."""
+        if view.pan is None:
+            view.pan = PanEstimator()
+        if view.faces is None:
+            view.faces = FaceCounter(self.config.model_dir)
+        pan = view.pan.update(frame, at)
+        faces, _ = view.faces.count(frame)
+        code_valid = None
+        if "placement" in self.prechecks.steps(view.session_id, "phone:camera"):
+            code = view.reader.read(frame)
+            if code:
+                try:
+                    code_valid = bool(self.control.check_code(view.session_id, code, at).get("valid"))
+                except ExamClosed:
+                    self._close_exam()
+                except Exception as error:
+                    self.counters["verifier_unavailable"] += 1
+                    log.debug("screen code check failed", extra={"error": type(error).__name__})
+        self.prechecks.record(view.session_id, "phone:camera", Observation(at, faces, pan, code_valid))
 
     def phone_sample(self, view: PhoneView, frame: np.ndarray, at: int) -> list[Finding]:
         """One phone frame: screen code, then placement. Runs in a worker thread."""
@@ -432,16 +499,20 @@ class AiWorker:
         import cv2
         rtc = self.rtc
         pacer = Pacer(self.config.sample_fps, self.config.cpu_budget_ms)
+        fast = 1.0 / max(self.config.check_fps, 0.1)
+        last = 0.0
         stream = rtc.VideoStream(track, format=rtc.VideoBufferType.RGB24, capacity=2)
         try:
             async for event in stream:
                 started = time.monotonic()
-                if not pacer.due(started):
+                checking = self.prechecks.watching(work.session_id, work.kind)
+                if not (pacer.due(started) or (checking and started - last >= fast)):
                     continue
-                if not self.authorized(work.session_id):
-                    # Pre-exam checks, paused or ended: not analysed.
+                if not self.authorized(work.session_id) and not checking:
+                    # Before the exam without an open check window, paused or ended: not analysed.
                     pacer.done(started, 0.0)
                     continue
+                last = started
                 frame = event.frame
                 rgb = np.frombuffer(frame.data, dtype=np.uint8).reshape(frame.height, frame.width, 3)
                 bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)

@@ -115,10 +115,19 @@ test("gateway throttling tells the agent when to retry, and a reconnect does not
     await new Promise((r) => first.ws.once("close", r));
     const second = await connect();
     try {
-      send(second.ws);
-      const reply = await second.next("ack", "nack");
-      assert.equal(reply.type, "nack", "reconnecting immediately does not refill the byte budget");
+      // The budget keeps refilling at its normal rate during the reconnect, so a few events may be
+      // accepted under load; a refilled budget would accept about a full burst (~35 events of 15 KB).
+      const freshBurst = Math.floor(EVENT_BYTES_BURST / 15_000);
+      let accepted = 0;
+      let reply: Record<string, any> = {};
+      for (; accepted < freshBurst; accepted++) {
+        send(second.ws);
+        reply = await second.next("ack", "nack");
+        if (reply.type === "nack") break;
+      }
+      assert.equal(reply.type, "nack", "reconnecting does not refill the byte budget");
       assert.equal(reply.payload.code, "RATE_LIMITED");
+      assert.ok(accepted <= 5, `${accepted} events were accepted after reconnecting; a refilled budget would accept ~${freshBurst}`);
     } finally { second.ws.close(); }
   } finally {
     await new Promise<void>((r) => (server as http.Server).close(() => r()));

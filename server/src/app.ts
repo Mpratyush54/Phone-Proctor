@@ -15,6 +15,7 @@ import { installLiveDesk, LiveDesk } from "./live-desk.js";
 import { installMedia } from "./media.js";
 import { installTriage } from "./triage.js";
 import { installPrivacy } from "./privacy.js";
+import { installPrechecks } from "./prechecks.js";
 import { ping as pingPostgres, listSessionEvents } from "./db/persist.js";
 import { examCreateSchema, parseBody, policySchema } from "./validation.js";
 import { routeKey } from "./db/checkpoint.js";
@@ -64,6 +65,16 @@ const OPENAPI = {
     "/api/v1/appeals/{id}/decision": { post: { summary: "Record an appeal outcome" } },
     "/api/v1/staff": { get: { summary: "List organization staff with a role" } },
     "/api/v1/sessions/{id}/phone-unpair": { post: { summary: "Phone ends its own pairing" } },
+    "/api/v1/sessions/{id}/checks": { get: { summary: "Pre-exam checks (phone credential)" } },
+    "/api/v1/sessions/{id}/checks/{step}/start": { post: { summary: "Phone starts a pre-exam check step" } },
+    "/api/v1/sessions/{id}/checks/{step}/complete": { post: { summary: "Phone completes a pre-exam check step" } },
+    "/api/v1/desktop/{id}/checks": { get: { summary: "Pre-exam checks (laptop credential)" } },
+    "/api/v1/desktop/{id}/checks/{step}/start": { post: { summary: "Laptop starts a pre-exam check step" } },
+    "/api/v1/desktop/{id}/checks/{step}/complete": { post: { summary: "Laptop completes a pre-exam check step" } },
+    "/api/v1/exams/{id}/checks": { get: { summary: "Pre-exam checks per session, needing review first" } },
+    "/api/v1/sessions/{id}/checks/{step}/approve": { post: { summary: "Staff approve a pre-exam check step" } },
+    "/api/v1/sessions/{id}/checks/{step}/redo": { post: { summary: "Staff ask for a pre-exam check step to be redone" } },
+    "/api/v1/exams/{id}/worker/check-results": { post: { summary: "AI worker verdict on a pre-exam check" } },
     "/api/v1/models/{alias}": { put: { summary: "Model registry alias rollback" } },
     "/api/v1/media/inventory": { get: { summary: "Reconcile media inventory" } },
     "/api/v1/health/aggregate": { get: { summary: "Health aggregator" } },
@@ -360,6 +371,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   installMedia(app, store, cfg, staffFrom, { staffMedia: (identity, examId, joined) => live.staffMedia(identity, examId, joined) });
   installTriage(app, store, cfg, staffFrom);
   installPrivacy(app, store, cfg, staffFrom);
+  installPrechecks(app, store, cfg, staffFrom);
 
   // All remaining API routes default to staff authentication.
   app.use("/api", (req, _res, next) => {

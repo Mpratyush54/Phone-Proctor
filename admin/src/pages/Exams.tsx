@@ -24,7 +24,7 @@ export function Exams() {
   function closeForm() { setCreating(false); setCode(""); setTitle(""); setDiscard(false); setError(null); }
   async function create(event: React.FormEvent) {
     event.preventDefault(); if (busy) return; setBusy(true); setError(null);
-    try { await api("/api/v1/exams", { method: "POST", body: JSON.stringify({ code: code.trim(), title: title.trim(), policy: { camera: true, screen: true, phone_evidence: false } }) }); closeForm(); exams.retry(); shared.reload(); }
+    try { await api("/api/v1/exams", { method: "POST", body: JSON.stringify({ code: code.trim(), title: title.trim(), policy: { camera: true, screen: true, phone_evidence: false, prechecks: true } }) }); closeForm(); exams.retry(); shared.reload(); }
     catch (e) { setError(e); } finally { setBusy(false); }
   }
   const count = (status: string) => all.filter((e) => e.status.toLowerCase() === status).length;

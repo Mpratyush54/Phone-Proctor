@@ -204,7 +204,13 @@ export async function validateSnapshot(body: unknown): Promise<{ blob: Buffer; h
   return { blob, hash };
 }
 
-export function installPhoneEvidence(app: Express, cfg: AppConfig, store: Store): void {
+/** The evidence storage, quota and thumbnail cache of one store, shared by every route that stores stills. */
+export type EvidenceServices = { storage?: EvidenceStorage; quotas: EvidenceQuota; thumbnails: ThumbnailCache };
+const services = new WeakMap<Store, EvidenceServices>();
+
+export function evidenceServices(cfg: AppConfig, store: Store): EvidenceServices {
+  const existing = services.get(store);
+  if (existing) return existing;
   const directory = process.env.EVIDENCE_DIR;
   const storage = directory ? new EvidenceStorage(directory, store.keyring) : undefined;
   const quota = Number(process.env.EVIDENCE_QUOTA_BYTES || 2 * 1024 ** 3);
@@ -214,7 +220,24 @@ export function installPhoneEvidence(app: Express, cfg: AppConfig, store: Store)
   const log = createLogger("evidence", cfg.LOG_LEVEL);
   const quotas = new EvidenceQuota(store, Math.min(perOrgQuota, quota), quota, (detail) =>
     log.warn({ ...detail, metric: "phoneproctor_evidence_quota_warning" }, "organisation evidence storage above 80% of quota"));
-  const thumbnails = new ThumbnailCache();
+  const created = { storage, quotas, thumbnails: new ThumbnailCache() };
+  services.set(store, created);
+  return created;
+}
+
+/**
+ * A JPEG still sent as bare base64 (pre-exam checks): at most 300 KB, canonical base64, one
+ * decodable frame of at most 8 megapixels. Returns the bytes and their SHA-256 digest.
+ */
+export async function validateStill(data: string): Promise<{ blob: Buffer; hash: string }> {
+  const blob = Buffer.from(data, "base64");
+  return validateSnapshot({ content_type: "image/jpeg", data_base64: data, sha256: createHash("sha256").update(blob).digest("hex") });
+}
+
+export function installPhoneEvidence(app: Express, cfg: AppConfig, store: Store): void {
+  // A fresh app (tests, restarts) re-reads EVIDENCE_DIR and the quotas.
+  services.delete(store);
+  const { storage, quotas, thumbnails } = evidenceServices(cfg, store);
   const uploaded = new Map<string, number>();
   function phone(req: Request) {
     const secret = /^Bearer (\S+)$/.exec(String(req.headers.authorization))?.[1];

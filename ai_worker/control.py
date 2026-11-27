@@ -59,6 +59,10 @@ class WorkerConfig:
     credential: str | None = None
     #: Aggregate counters are logged this often (seconds).
     stats_interval_s: float = 60.0
+    #: Sampling rate while a pre-exam check window is open on a track (optical flow needs close frames).
+    check_fps: float = 4.0
+    #: State poll interval while candidates are still doing pre-exam checks.
+    check_poll_s: float = 2.0
 
 
 class ControlPlane:
@@ -148,6 +152,11 @@ class ControlPlane:
 
     def check_code(self, session_id: str, code: str, observed_at: int) -> dict[str, Any]:
         return self._call("POST", "/worker/screen-code-check", {"session_id": session_id, "code": code, "observed_at": observed_at}, timeout=5.0)
+
+    def post_check_result(self, session_id: str, step: str, verdict: str, reasons: list[str], detector_version: str) -> dict[str, Any]:
+        """Verdict on a submitted pre-exam check step (docs/prechecks-contract.md)."""
+        return self._call("POST", "/worker/check-results", {"session_id": session_id, "step": step, "verdict": verdict,
+                                                            "reasons": reasons, "detector_version": detector_version})
 
     def post_findings(self, findings: list[Finding]) -> dict[str, Any]:
         return self._call("POST", "/worker/findings", {"findings": [f.to_json() for f in findings]})

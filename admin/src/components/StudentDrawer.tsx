@@ -5,6 +5,8 @@ import { useAuth } from "../auth";
 import { ConfirmDialog, EmptyState, ErrorNotice, Icon, Loading, PageHeader, Status, useResource } from "./ui";
 import { plural, statusLabel } from "../labels";
 import { ObservationMedia } from "./ObservationMedia";
+import { ChecksPanel } from "./ChecksPanel";
+import { describeReasons, stepName } from "../checks";
 import { useUnsavedChanges } from "../unsaved";
 type ServerEvent = { id: number; at: number; event_type: string; details?: Record<string, unknown> };
 type SessionData = { candidate?: { display_name?: string; student_external_id?: string }; server_events?: ServerEvent[]; phone_evidence_enabled?: boolean; assessment_ready: boolean; legal_hold?: boolean; session: { id: string; examId: string; desired: string; observed: string; connectivity: string; attention: string; controlGen: number; claimOwner?: string; claimUntil?: number }; commands: Array<{ id: string; type: string; status: string; expectedObserved?: string; createdAt?: number; result?: { ok?: boolean; observed?: string; reason?: string } }>; events: Array<{ seq: number; payload: Record<string, unknown> }> };
@@ -17,6 +19,8 @@ const serverEventLabels: Record<string, string> = {
   EXAM_CLOCK_STOPPED: "Exam clock stopped", EXAM_CLOCK_ADJUSTED: "Exam time added back",
   STREAM_LOST: "Live stream stopped", STREAM_RESTORED: "Live stream restored",
   AI_FLAG: "Automatic check", PLACEMENT_ACCEPTED: "Phone placement accepted",
+  CHECK_STARTED: "Check started", CHECK_SUBMITTED: "Check sent", CHECK_PASSED: "Check passed", CHECK_NEEDS_REVIEW: "Check needs review",
+  CHECK_FAILED: "Check not passed", CHECK_APPROVED: "Check approved", CHECK_REDO: "Asked to redo a check",
 };
 const flagNames: Record<string, string> = {
   FACE_ABSENT: "Face not visible", MULTIPLE_FACES: "More than one face visible", SCREEN_CODE_MISSING: "Phone camera cannot see the screen code",
@@ -35,6 +39,10 @@ function describeServerEvent(event: ServerEvent) {
   if (event.event_type === "AI_FLAG") {
     const name = flagNames[String(d.type)] || "Flag";
     return d.phase === "end" ? `${name}: ended after ${plural(Math.round(Number(d.duration_ms || 0) / 1000), "second")}.` : d.phase === "instant" ? `${name}.` : `${name}: started.`;
+  }
+  if (event.event_type.startsWith("CHECK_")) {
+    const reasons = describeReasons(Array.isArray(d.reasons) ? d.reasons.map(String) : []);
+    return `${stepName(String(d.step))}, attempt ${Number(d.attempt || 1)}${reasons.length ? `: ${reasons.join(", ")}` : ""}.`;
   }
   if (event.event_type === "PHONE_LOST") return `No contact from the phone for ${plural(Math.round(Number(d.silent_ms || 0) / 1000), "second")}.`;
   return "";
@@ -112,6 +120,7 @@ export function StudentDrawer() {
       {auth.can("exam.end") && <button className="button-danger-quiet" disabled={!!busy || terminal} onClick={() => setCommand("EXAM_END")}>End exam</button>}
       {auth.can("evidence.hold") && (detail.data?.legal_hold ? <Status value="Legal hold"/> : <button disabled={!!busy} onClick={() => setHoldConfirm(true)}>Place legal hold</button>)}
     </div>{action && action !== "EXAM_PAUSE" && !detail.data?.assessment_ready && <p className="panel-caption">Waiting for the candidate to join in the installed app and allow the required permissions.</p>}{session.claimOwner && <p className="panel-caption">Handled by {session.claimOwner === auth.staff?.user_id ? "you" : "another invigilator"} · {(session.claimUntil || 0) > Date.now() ? "until " + new Date(session.claimUntil!).toLocaleTimeString() : "expired"}</p>}</section>
+    <ChecksPanel sessionId={id} examId={session.examId} terminal={terminal}/>
     <div className="page-tabs" role="tablist" aria-label="Candidate details" onKeyDown={(event) => {
       const index = tabs.findIndex((t) => t.id === tab);
       const next = event.key === "ArrowRight" ? (index + 1) % tabs.length : event.key === "ArrowLeft" ? (index - 1 + tabs.length) % tabs.length : event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : -1;

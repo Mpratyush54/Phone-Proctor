@@ -180,6 +180,7 @@ export function ProctorDesk({ examId, sessions, canWatch, onCoverage, mediaTrans
       observations,
       details: `/sessions/${row.session_id}`,
       risk: Number(row.risk || 0),
+      checks: row.checks as WallSeat["checks"],
     };
   });
   return <><ErrorNotice error={error}/>

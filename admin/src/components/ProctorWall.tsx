@@ -3,6 +3,8 @@ import { Link } from "react-router-dom";
 import { EmptyState, Icon } from "./ui";
 import { plural, statusLabel } from "../labels";
 import { flaggedFirst } from "../queue";
+import { tileChecks, type ChecksSummary } from "../checks";
+import "./checks.css";
 import "./proctor-desk.css";
 
 export type WallFeed = {
@@ -25,7 +27,16 @@ export type WallSeat = {
   details?: string;
   /** Server-side risk score (AI checks); flagged candidates sort to the front of the wall. */
   risk?: number;
+  /** Checks before the exam (x of y passed; needs review highlighted). */
+  checks?: ChecksSummary;
 };
+
+function ChecksBadge({ summary }: { summary?: ChecksSummary }) {
+  const shown = tileChecks(summary);
+  if (!shown) return null;
+  return <span className={`wall-checks ${shown.attention ? "is-attention" : summary!.ready ? "is-done" : ""}`} title={shown.label} aria-label={shown.label}>
+    {shown.attention && <Icon name="alert" size={12}/>}Checks {shown.text}</span>;
+}
 
 function Feed({ label, feed }: { label: string; feed: WallFeed }) {
   const [failedImage, setFailedImage] = React.useState<string>();
@@ -86,7 +97,7 @@ export function ProctorWall({ seats: rosterSeats, actions, status, description, 
       const hasObservations = !!seat.observations?.length;
       return <li key={seat.id} className={`wall-seat ${expanded ? "is-focused" : ""} ${hasObservations ? "has-observation" : ""}`}>
         <article ref={(node) => { if (node) seatRefs.current.set(seat.id, node); else seatRefs.current.delete(seat.id); }} tabIndex={-1} aria-label={seat.name}>
-          <header className="wall-seat-header"><span className="wall-seat-number">{String(index + 1).padStart(2, "0")}</span><h3 title={seat.name}>{seat.name}</h3>{seat.connection && seat.connection !== "online" && <span className="wall-seat-conn">{statusLabel(seat.connection)}</span>}</header>
+          <header className="wall-seat-header"><span className="wall-seat-number">{String(index + 1).padStart(2, "0")}</span><h3 title={seat.name}>{seat.name}</h3><ChecksBadge summary={seat.checks}/>{seat.connection && seat.connection !== "online" && <span className="wall-seat-conn">{statusLabel(seat.connection)}</span>}</header>
           <div className="wall-feeds"><Feed label="Screen" feed={seat.screen}/><Feed label="Webcam" feed={seat.webcam}/><Feed label="Phone" feed={seat.phone}/></div>
           <footer className="wall-seat-footer"><span className="wall-seat-state">{hasObservations ? seat.observations!.map(({ label }) => <span key={label} className="wall-observation"><Icon name="alert" size={14}/> {label}</span>) : seat.state}</span>
             {expanded && seat.details && <Link className="wall-details" to={seat.details}>Open candidate</Link>}

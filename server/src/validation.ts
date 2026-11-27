@@ -17,6 +17,23 @@ const capabilityShape = {
   max_clock_extension_minutes: z.number().finite().min(0).max(240).optional(),
 };
 
+/** Pre-exam check steps, in the order a candidate does them (docs/prechecks-contract.md). */
+export const CHECK_STEPS = ["pair_phone", "id_face", "room_scan", "desk_sweep", "ear_check", "placement", "gaze_calibration", "voice_sample", "beacon_sync"] as const;
+export type CheckStep = typeof CHECK_STEPS[number];
+
+/**
+ * Pre-exam checks (#101). `true` turns them on with the default steps; an object may list the
+ * required steps. Absent or `false`: no checks are required (exams created before #101).
+ */
+export const prechecksSchema = z.union([
+  z.boolean(),
+  z.strictObject({
+    enabled: z.boolean().optional(),
+    required: z.array(z.enum(CHECK_STEPS)).max(CHECK_STEPS.length)
+      .refine((steps) => new Set(steps).size === steps.length, "steps must not repeat").optional(),
+  }),
+]);
+
 /** Exam policy body. Capabilities may be given at the top level, under `capabilities`, or both (the console sends both). */
 export const policySchema = z.object({
   ...capabilityShape,
@@ -25,6 +42,8 @@ export const policySchema = z.object({
   media_transport: z.enum(["preview", "livekit"]).optional(),
   /** Days flagged evidence is kept after the exam closes; clamped to the organisation's override bounds (retention.ts). */
   retention_days: z.number().int().min(7).max(1095).optional(),
+  /** Pre-exam checks the candidate must pass before the exam can start (prechecks.ts). */
+  prechecks: prechecksSchema.optional(),
 }).strict();
 
 export const examCreateSchema = z.object({

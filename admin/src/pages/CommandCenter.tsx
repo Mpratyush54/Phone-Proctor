@@ -22,11 +22,16 @@ export function CommandCenter() {
   const warningKey = React.useRef<string | null>(null);
   const eligible = (snap?.sessions || []).filter((s) => s.lifecycle !== "ENDED" && s.desired !== "ENDED");
   const names = new Map((snap?.sessions || []).map((s) => [s.session_id, String(s.display_name || "Candidate")]));
-  const ready = rosterOrder(snap?.sessions ?? []).slice(0, LIVE_ROOM_LIMIT).filter((s) => s.connectivity === "online" && s.lifecycle === "READY" && (s.desired ?? s.lifecycle) === "READY" && s.desktop_ready === true);
+  const ready = rosterOrder(snap?.sessions ?? []).slice(0, LIVE_ROOM_LIMIT).filter((s) => s.connectivity === "online" && s.lifecycle === "READY" && (s.desired ?? s.lifecycle) === "READY" && s.desktop_ready === true
+    // The server refuses a start until every required check before the exam has passed.
+    && (s.checks as { ready?: boolean } | undefined)?.ready !== false);
   const interrupted = (snap?.sessions || []).filter((s) => s.desired === "IN_EXAM" && s.lifecycle === "DEGRADED" && s.connectivity === "online");
   const liveRequired = exam?.start_requires_live_viewing === true;
   /** Candidates whose AI risk score reached the queue threshold (server triage.ts). */
   const flagged = (snap?.sessions || []).filter((s) => Number(s.risk || 0) >= 4).length;
+  /** Candidates with a check before the exam waiting for a person. */
+  const checksReview = (snap?.sessions || []).filter((s) => Number((s.checks as { review?: number } | undefined)?.review || 0) > 0).length;
+  const checksUsed = (snap?.sessions || []).some((s) => Number((s.checks as { required?: number } | undefined)?.required || 0) > 0);
   const coveredSet = new Set(covered);
   const startable = liveRequired ? ready.filter((s) => coveredSet.has(s.session_id)) : ready;
   const recoverable = liveRequired ? interrupted.filter((s) => coveredSet.has(s.session_id)) : interrupted;
@@ -87,7 +92,7 @@ export function CommandCenter() {
     try { await bulk("RECOVER", recoverBatch.ids, recoverBatch.key, "Resume"); setRecoverBatch(undefined); }
     catch (err) { setError(err); } finally { setBusy(false); }
   }
-  return <main className="command-center"><PageHeader eyebrow={exam?.code} title={exam?.title || "Live desk"} actions={<><Status value={connection}/><button className="icon-button" aria-label="Refresh live desk" onClick={() => setRevision((n) => n + 1)}><Icon name="refresh"/></button>{auth.can("session.live_view") && <Link className="button" to={`/exams/${id}/queue`}>Queue{flagged ? <span className="count">{flagged}</span> : null}</Link>}<Link className="button" to={`/exams/${id}/setup`}>Exam setup</Link>{auth.can("exam.write") && <Link className="button" to={`/exams/${id}/assessment`}>Question paper</Link>}</>}/>
+  return <main className="command-center"><PageHeader eyebrow={exam?.code} title={exam?.title || "Live desk"} actions={<><Status value={connection}/><button className="icon-button" aria-label="Refresh live desk" onClick={() => setRevision((n) => n + 1)}><Icon name="refresh"/></button>{auth.can("session.live_view") && <Link className="button" to={`/exams/${id}/queue`}>Queue{flagged ? <span className="count">{flagged}</span> : null}</Link>}{checksUsed && <Link className="button" to={`/exams/${id}/checks`}>Checks{checksReview ? <span className="count">{checksReview}</span> : null}</Link>}<Link className="button" to={`/exams/${id}/setup`}>Exam setup</Link>{auth.can("exam.write") && <Link className="button" to={`/exams/${id}/assessment`}>Question paper</Link>}</>}/>
     <div className="exam-state-rail"><div><span>Enrollment</span><Status value={exam?.status}/></div><div><span>Readiness</span><Status value={snap?.readiness}/></div><div><span>Candidates</span><strong>{snap?.sessions.length ?? "—"}</strong></div><div><span>Need attention</span><strong>{snap ? snap.sessions.filter((s) => s.lifecycle === "DEGRADED" || s.lifecycle === "BLOCKED").length : "—"}</strong></div></div>
     <p className="rail-note">Changes apply once each candidate's laptop confirms them.</p>
     <div className="command-center-actions">
