@@ -5,12 +5,13 @@ import { ProctorWall, type WallFeed, type WallSeat } from "./ProctorWall";
 import { ErrorNotice, Icon } from "./ui";
 import { statusLabel } from "../labels";
 import { LiveTile, useLiveKitDesk, type LiveKitDesk } from "./LiveKitView";
+import { coveredSessions, mediaHeader, newlyReceiving, receivingNow, type MediaReport } from "../live-desk-media";
 import { healthBadge, streamKey, tileHealth, tileKey, type Slot } from "../livekit-view";
 
 export const LIVE_ROOM_LIMIT = 100;
 type Feed = { state: "unavailable" | "waiting" | "live"; at?: number; data?: string };
 type Phone = { state: "disabled" | "unavailable" | "not_paired" | "waiting" | "snapshot" | "stale"; url?: string; at?: number; stale_after_s?: number };
-type Feeds = { sessionId: string; screen: Feed; camera: Feed; phone?: Phone };
+type Feeds = { sessionId: string; covered?: boolean; screen: Feed; camera: Feed; phone?: Phone };
 type Candidate = Snapshot["sessions"][number];
 const observationLabels: Record<string, string> = {
   FACE_ABSENT: "Face not visible", MULTIPLE_FACES: "More than one face visible", OBSERVATION_UNAVAILABLE: "Observation interrupted",
@@ -67,7 +68,10 @@ export function ProctorDesk({ examId, sessions, canWatch, onCoverage, mediaTrans
   const ids = sorted.slice(0, LIVE_ROOM_LIMIT).map((row) => row.session_id).join(",");
   const serverTime = clock && clock.serverTime + (performance.now() - clock.receivedAt);
   const livekit = mediaTransport === "livekit" && !fallback;
-  const desk = useLiveKitDesk(examId, livekit && watching && canWatch && !!ids);
+  // What LiveKit actually delivers (connected, and whose video arrives). Sent with every lease
+  // heartbeat: the server counts coverage only from media that is really flowing (#111).
+  const media = React.useRef<MediaReport>();
+  const desk = useLiveKitDesk(examId, livekit && watching && canWatch && !!ids, (state) => { media.current = state; });
   React.useEffect(() => { desk?.configure(ids ? ids.split(",") : [], focused); });
   React.useEffect(() => { if (desk?.failed) setFallback(true); });
   React.useEffect(() => { if (!watching) setFallback(false); }, [watching]);
@@ -96,6 +100,8 @@ export function ProctorDesk({ examId, sessions, canWatch, onCoverage, mediaTrans
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     let after = 0;
+    let shown: Feeds[] = [];
+    const reported = new Set<string>();
     const failed = (err: unknown) => {
       if (controller.signal.aborted) return;
       setError(err);
@@ -105,9 +111,19 @@ export function ProctorDesk({ examId, sessions, canWatch, onCoverage, mediaTrans
 
     async function poll(lease: string) {
       try {
+        const report = receivingNow(livekit, media.current, shown);
+        const fresh = newlyReceiving(reported, report);
+        if (fresh.length) {
+          // Newly visible candidates: a write, so the server can open papers waiting for supervision.
+          await api(`${route}/media`, { method: "POST", headers: { "X-Live-Desk": lease }, body: mediaHeader(report),
+            signal: AbortSignal.any([controller.signal, AbortSignal.timeout(4800)]) });
+          for (const id of fresh) reported.add(id);
+        }
+        for (const id of [...reported]) if (!report.receiving.includes(id)) reported.delete(id);
         const next: { items: Feeds[]; serverTime: number } = await api(`${route}?after=${after}`, {
-          headers: { "X-Live-Desk": lease }, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(4800)]),
+          headers: { "X-Live-Desk": lease, "X-Live-Desk-Media": mediaHeader(report) }, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(4800)]),
         });
+        shown = next.items;
         if (controller.signal.aborted) return;
         // A short overlap allows frames decoded concurrently to arrive out of order.
         after = Math.max(0, next.serverTime - 2000);
@@ -118,7 +134,7 @@ export function ProctorDesk({ examId, sessions, canWatch, onCoverage, mediaTrans
           return [item.sessionId, { ...item, screen: merge(item.screen, old?.screen), camera: merge(item.camera, old?.camera) }];
         })));
         setStatus("Viewing on");
-        onCoverage?.(ids.split(","));
+        onCoverage?.(coveredSessions(next.items));
         timer = setTimeout(() => void poll(lease), 1250);
       } catch (err) { failed(err); }
     }

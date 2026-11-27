@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { actionsFor, ago, describeEvidence, flaggedFirst, severityChip } from "./queue";
+import { actionsFor, ago, canClaim, describeEvidence, flaggedFirst, severityChip } from "./queue";
+
+test("escalated items can be claimed only by a lead invigilator (#111)", () => {
+  const invigilator = (p: string) => ["session.warn", "queue.handle"].includes(p);
+  const lead = (p: string) => ["session.warn", "session.command", "queue.handle"].includes(p);
+  assert.equal(canClaim({ escalated: true, claimed_by: null }, invigilator), false);
+  assert.equal(canClaim({ escalated: true, claimed_by: null }, lead), true);
+  assert.equal(canClaim({ escalated: false, claimed_by: null }, invigilator), true);
+  assert.equal(canClaim({ escalated: false, claimed_by: "someone" }, lead), false);
+});
 
 test("the live wall puts flagged candidates first and keeps roster order otherwise", () => {
   const rows = [{ id: "a", risk: 0 }, { id: "b", risk: 3.9 }, { id: "c", risk: 5 }, { id: "d" }, { id: "e", risk: 9 }];
