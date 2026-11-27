@@ -12,6 +12,8 @@ type View = {
   total: number; completed: number[];
   question?: { number: number; type: "written" | "choice"; prompt: string; answer: string; options?: { id: string; text: string }[] };
   receipt?: { id: string; at: number; reason: "submitted" | "time_limit" | "session_ended"; digest?: string; chainHead?: string };
+  /** Present only after staff release results, and only for this candidate (#88). */
+  result?: { points: number; total: number };
   clockStopped?: boolean; creditedMinutes?: number;
   warnings?: { id: string; at: number; message: string }[];
 };
@@ -242,6 +244,7 @@ export function Candidate() {
           <p>{view.completed.length} of {plural(view.total, "answer")} saved. {view.receipt.reason === "time_limit" ? "Time ran out, so your saved answers were submitted for you." : view.receipt.reason === "session_ended" ? "Your invigilator ended the exam, so your saved answers were submitted." : "Your answers are now locked."}</p>
           <p className="candidate-reference">Reference <code title={view.receipt.id}>{shortReference(view.receipt.id)}</code> · {new Date(view.receipt.at).toLocaleString()}</p>
           {view.receipt.digest && <ReceiptDigest digest={view.receipt.digest}/>}
+          {view.result && <p><strong>Your result: {Math.round(view.result.points * 100) / 100} / {Math.round(view.result.total * 100) / 100}</strong></p>}
           <p className="field-help">You can close this page.</p></section>
           : message ? <section className="candidate-card"><h2>{message[0]}</h2><p>{message[1]}</p>
             <p>Time allowed: {plural(view.durationMinutes, "minute")}. During the exam, this page lets your invigilator know if it is hidden or leaves full screen.</p>

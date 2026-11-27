@@ -12,6 +12,8 @@ import {
   upsertOrganization,
   upsertSession,
   insertAnswerRevision,
+  insertAnswerMark,
+  insertResultRelease,
 } from "./db/persist.js";
 import { mutationContext } from "./db/context.js";
 import { Keyring } from "./keyring.js";
@@ -21,6 +23,7 @@ import { assertPrechecksPassed, checksSummary, noteBeaconPlayed } from "./preche
 import type { Assessment, CandidateAccess, ExamAttempt } from "./assessment.js";
 import type { SessionAi, SessionRisk, TriageItem } from "./triage.js";
 import { emptyPrivacyState, type PrivacyState } from "./privacy-state.js";
+import type { AnswerMarkRow, ResultMark, ResultRelease } from "./results.js";
 
 export type Role = "invigilator" | "lead_invigilator" | "exam_admin" | "reviewer" | "platform_ops";
 
@@ -28,12 +31,12 @@ export const ROLE_PERMS: Record<Role, string[]> = {
   invigilator: ["exam.read", "session.read", "session.live_view", "session.warn", "assignment.claim", "queue.handle", "checks.review"],
   lead_invigilator: ["exam.read", "exam.write", "session.read", "session.warn", "session.terminate", "session.live_view", "session.command", "assignment.claim", "queue.handle", "checks.review"],
   exam_admin: ["exam.read", "exam.write", "exam.end", "roster.import", "session.read", "session.command", "session.live_view", "paper.read", "evidence.hold", "submission.verify", "queue.handle", "checks.review",
-    "privacy.read", "privacy.manage", "audit.read"],
-  reviewer: ["exam.read", "session.read", "review.annotate", "media.read", "evidence.hold", "submission.verify"],
+    "privacy.read", "privacy.manage", "audit.read", "results.mark", "results.release", "results.export"],
+  reviewer: ["exam.read", "session.read", "review.annotate", "media.read", "evidence.hold", "submission.verify", "results.mark"],
   platform_ops: ["platform.ops"],
 };
 
-export const STEP_UP_ACTIONS = new Set(["exam.end", "session.terminate", "media.read", "policy.live_change", "evidence.delete", "paper.read", "evidence.hold", "privacy.manage"]);
+export const STEP_UP_ACTIONS = new Set(["exam.end", "session.terminate", "media.read", "policy.live_change", "evidence.delete", "paper.read", "evidence.hold", "privacy.manage", "results.release"]);
 
 /** Roles that can be assigned to an individual exam. */
 export const EXAM_ROLES = ["invigilator", "lead_invigilator", "exam_admin", "reviewer"] as const;
@@ -289,6 +292,10 @@ export class Store {
   assessments = new Map<string, Assessment>();
   candidateAccess = new Map<string, CandidateAccess>();
   examAttempts = new Map<string, ExamAttempt>();
+  /** Marks for written answers: enrollment id -> paper question index -> current mark (#88). */
+  resultMarks = new Map<string, Record<string, ResultMark>>();
+  /** Results released to candidates, by enrollment id (#88). */
+  resultReleases = new Map<string, ResultRelease>();
   legalHold = new Set<string>();
   /** Retention policies, retention runs and pending erasure confirmations (retention.ts, privacy.ts). */
   privacy: PrivacyState = emptyPrivacyState();
@@ -356,6 +363,15 @@ export class Store {
     const rows = this.answerRevisions.get(row.attemptId) ?? [];
     rows.push(row);
     this.answerRevisions.set(row.attemptId, rows);
+  }
+
+  /** Append a mark to the durable marking history (answer_mark). The current mark lives in resultMarks. */
+  recordAnswerMark(row: AnswerMarkRow) {
+    if (process.env.DATABASE_URL || mutationContext.getStore()) enqueuePersist(() => insertAnswerMark(row));
+  }
+
+  recordResultRelease(row: ResultRelease & { orgId: string; examId: string; enrollmentId: string }) {
+    if (process.env.DATABASE_URL || mutationContext.getStore()) enqueuePersist(() => insertResultRelease(row));
   }
 
   /** Stop or restart the exam clock at the moment the session's state changed. */

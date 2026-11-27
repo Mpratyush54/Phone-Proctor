@@ -1,0 +1,261 @@
+import assert from "node:assert/strict";
+import http from "node:http";
+import test from "node:test";
+import { createApp } from "../src/app.js";
+import { loadConfig } from "../src/config.js";
+import { LiveDesk } from "../src/live-desk.js";
+import { Store } from "../src/store.js";
+import { csvCell, csvRow } from "../src/results.js";
+import { startedCandidate } from "./helpers/candidate.js";
+
+delete process.env.DATABASE_URL;
+
+const PAPER = {
+  version: 1, durationMinutes: 30, instructions: "", restrictClipboard: false,
+  questions: [
+    { type: "choice" as const, prompt: "Two plus two?", options: ["3", "4", "5"], correct: 1, points: 2 },
+    { type: "written" as const, prompt: "Explain photosynthesis.", points: 5, rubric: "Light, water, CO2, glucose." },
+    { type: "written" as const, prompt: "Name a mammal." },
+  ],
+};
+
+async function serve(store: Store) {
+  const live = new LiveDesk(store);
+  const server = http.createServer(createApp(loadConfig({ NODE_ENV: "test" } as NodeJS.ProcessEnv), store, live));
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  return {
+    base: `http://127.0.0.1:${address.port}/api/v1`,
+    close: async () => { live.close(); server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve())); },
+  };
+}
+
+/** A staff member in `orgId`; non-admin roles are assigned to `assign` exams only. */
+function staffWith(store: Store, orgId: string, name: string, roles: string[], assign: string[] = [], stepUp = false) {
+  const user = store.upsertUser(`${name}@example.edu`, "https://idp.example.edu", name, name);
+  store.memberships.set(`${orgId}:${user.id}`, { orgId, userId: user.id });
+  for (const role of roles) store.roles.push({ orgId, userId: user.id, role: role as "reviewer" });
+  for (const examId of assign) for (const role of roles) if (role !== "exam_admin") store.staffAssignments.push({ examId, userId: user.id, role });
+  const session = store.createStaffSession(orgId, user.id);
+  if (stepUp) store.markStepUp(session.raw);
+  return { cookie: `pp_session=${session.raw}`, "x-csrf-token": session.csrf, "content-type": "application/json" };
+}
+
+async function call(url: string, headers: Record<string, string>, method = "GET", body?: unknown) {
+  const response = await fetch(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  const text = await response.text();
+  let json: any = null;
+  try { json = text ? JSON.parse(text) : null; } catch { json = text; }
+  return { status: response.status, json, text, headers: response.headers };
+}
+
+/** Answer every question through the candidate API (choice: the correct option when `right`). */
+async function answerAll(c: Awaited<ReturnType<typeof setup>>, right: boolean) {
+  const attempt = c.store.examAttempts.get(c.enrollment.id)!;
+  for (let number = 0; number < attempt.order.length; number++) {
+    const index = attempt.order[number];
+    const q = PAPER.questions[index];
+    if (q.type === "choice") {
+      const view = await c.candidate(`assessment?number=${number}`);
+      const want = q.options[right ? q.correct : 0];
+      await c.answer(number, view.json.question.options.find((o: { text: string }) => o.text === want).id);
+    } else await c.answer(number, index === 1 ? "Plants use light." : "Whale");
+  }
+  const submitted = await c.candidate("submit", "POST", { version: c.store.examAttempts.get(c.enrollment.id)!.version });
+  assert.equal(submitted.status, 200);
+}
+
+async function setup(store: Store, base: string) {
+  const c = await startedCandidate(store, base, structuredClone(PAPER));
+  return { ...c, store, url: `${base}/exams/${c.exam.id}/results` };
+}
+
+test("CSV cells are escaped and protected against formula injection", () => {
+  assert.equal(csvCell("plain"), "plain");
+  assert.equal(csvCell('say "hi", ok'), '"say ""hi"", ok"');
+  assert.equal(csvCell("line\nbreak"), '"line\nbreak"');
+  for (const bad of ["=1+1", "+SUM(A1)", "-2+3", "@cmd", "\tx", "\rx"]) assert.ok(csvCell(bad).replace(/^"/, "").startsWith("'"), bad);
+  assert.equal(csvCell('=HYPERLINK("http://x")'), `"'=HYPERLINK(""http://x"")"`);
+  assert.equal(csvCell(null), "");
+  assert.equal(csvCell(3.5), "3.5");
+  assert.equal(csvRow(["a", "b,c"]), 'a,"b,c"\r\n');
+});
+
+test("paper points and rubric are optional and backward compatible", async () => {
+  const store = new Store("results-pepper");
+  const server = await serve(store);
+  try {
+    const { orgId, userId } = store.seedDev();
+    const raw = store.createStaffSession(orgId, userId);
+    store.markStepUp(raw.raw);
+    const ctx = store.lookupStaff(raw.raw)!;
+    const exam = store.createExam(ctx, "PTS", "Points exam", { camera: true });
+    const headers = { cookie: `pp_session=${raw.raw}`, "x-csrf-token": raw.csrf, "content-type": "application/json" };
+    const url = `${server.base}/exams/${exam.id}/assessment`;
+    const legacy = { durationMinutes: 10, instructions: "", restrictClipboard: false, questions: [{ type: "written", prompt: "Old style" }] };
+    assert.equal((await fetch(url, { method: "PUT", headers: { ...headers, "if-match": "0" }, body: JSON.stringify(legacy) })).status, 200);
+    const withPoints = { ...legacy, questions: [{ type: "written", prompt: "New", points: 4, rubric: "Key idea" }, { type: "choice", prompt: "Pick", options: ["a", "b"], correct: 0, points: 3 }] };
+    assert.equal((await fetch(url, { method: "PUT", headers: { ...headers, "if-match": "1" }, body: JSON.stringify(withPoints) })).status, 200);
+    const bad = { ...legacy, questions: [{ type: "written", prompt: "x", points: 0 }] };
+    assert.equal((await fetch(url, { method: "PUT", headers: { ...headers, "if-match": "2" }, body: JSON.stringify(bad) })).status, 400);
+  } finally { await server.close(); }
+});
+
+test("results: permissions and per-exam scoping (unassigned staff get 404)", async () => {
+  const store = new Store("results-pepper");
+  const server = await serve(store);
+  try {
+    const c = await setup(store, server.base);
+    await answerAll(c, true);
+    const detail = `${c.url}/${c.enrollment.id}`;
+    const mark = `${detail}/marks/1`;
+    const reviewer = staffWith(store, c.orgId, "rev", ["reviewer"], [c.exam.id]);
+    const stranger = staffWith(store, c.orgId, "rev2", ["reviewer"]);
+    const invigilator = staffWith(store, c.orgId, "inv", ["invigilator"], [c.exam.id]);
+    const lead = staffWith(store, c.orgId, "lead", ["lead_invigilator"], [c.exam.id]);
+    store.orgs.set("00000000-0000-0000-0000-0000000000aa", { id: "00000000-0000-0000-0000-0000000000aa", name: "Other", slug: "other" });
+    const outsider = staffWith(store, "00000000-0000-0000-0000-0000000000aa", "out", ["exam_admin"], [], true);
+
+    assert.equal((await call(c.url, reviewer)).status, 200);
+    assert.equal((await call(detail, reviewer)).status, 200);
+    for (const who of [stranger, outsider]) {
+      assert.equal((await call(c.url, who)).status, 404);
+      assert.equal((await call(detail, who)).status, 404);
+      assert.equal((await call(mark, who, "PUT", { points: 1, version: 0 })).status, 404);
+      assert.equal((await call(`${c.url}.csv`, who)).status, 404);
+      assert.equal((await call(`${c.url}/release`, who, "POST", {})).status, 404);
+    }
+    for (const who of [invigilator, lead]) {
+      assert.equal((await call(c.url, who)).status, 403);
+      assert.equal((await call(mark, who, "PUT", { points: 1, version: 0 })).status, 403);
+    }
+    // Reviewers mark but cannot export or release.
+    assert.equal((await call(`${c.url}.csv`, reviewer)).status, 403);
+    assert.equal((await call(`${c.url}/release`, reviewer, "POST", {})).status, 403);
+    // Release needs a recent step-up.
+    const admin = staffWith(store, c.orgId, "adm", ["exam_admin"]);
+    const release = await call(`${c.url}/release`, admin, "POST", {});
+    assert.equal(release.status, 403);
+    assert.equal(release.json.code, "STEP_UP_REQUIRED");
+    // Writes need the CSRF token.
+    const { "x-csrf-token": _csrf, ...noCsrf } = reviewer;
+    assert.equal((await call(mark, noCsrf, "PUT", { points: 1, version: 0 })).status, 403);
+    // The detail never leaks the correct option.
+    const body = (await call(detail, reviewer)).json;
+    assert.equal(body.answers[0].correct, true);
+    assert.equal(body.answers[0].answer, "4");
+    assert.equal(body.answers[1].rubric, "Light, water, CO2, glucose.");
+    assert.equal(JSON.stringify(body).includes('"options"'), false);
+  } finally { await server.close(); }
+});
+
+test("results: mark bounds, auto MCQ score, and concurrent-marker version conflict", async () => {
+  const store = new Store("results-pepper");
+  const server = await serve(store);
+  try {
+    const c = await setup(store, server.base);
+    const a = staffWith(store, c.orgId, "marker-a", ["reviewer"], [c.exam.id]);
+    const b = staffWith(store, c.orgId, "marker-b", ["reviewer"], [c.exam.id]);
+    const markUrl = (q: number) => `${c.url}/${c.enrollment.id}/marks/${q}`;
+    assert.equal((await call(markUrl(1), a, "PUT", { points: 1, version: 0 })).status, 409, "not before submission");
+    await answerAll(c, false);
+
+    for (const points of [-1, 5.5, 0.333, "2", Number.NaN, null]) {
+      assert.equal((await call(markUrl(1), a, "PUT", { points, version: 0 })).status, 400, String(points));
+    }
+    assert.equal((await call(markUrl(2), a, "PUT", { points: 2, version: 0 })).status, 400, "default question is worth 1");
+    assert.equal((await call(markUrl(0), a, "PUT", { points: 1, version: 0 })).status, 400, "choice questions are automatic");
+    assert.equal((await call(markUrl(9), a, "PUT", { points: 1, version: 0 })).status, 404);
+    assert.equal((await call(markUrl(1), a, "PUT", { points: 1, comment: "x".repeat(2001), version: 0 })).status, 400);
+    assert.equal((await call(markUrl(1), a, "PUT", { points: 1 })).status, 400, "version is required");
+
+    const first = await call(markUrl(1), a, "PUT", { points: 4.5, comment: "Good", version: 0 });
+    assert.equal(first.status, 200, JSON.stringify(first.json));
+    assert.equal(first.json.mark.version, 1);
+    assert.equal(first.json.mark.markerName, "marker-a");
+    // Marker B loaded the same unmarked answer and saves later: refused, sees A's change.
+    const stale = await call(markUrl(1), b, "PUT", { points: 2, version: 0 });
+    assert.equal(stale.status, 409);
+    assert.equal(stale.json.current.points, 4.5);
+    assert.equal(stale.json.current.markerName, "marker-a");
+    const again = await call(markUrl(1), b, "PUT", { points: 3, comment: "Revised", version: 1 });
+    assert.equal(again.status, 200);
+    assert.equal(again.json.status, "submitted", "question 3 is still unmarked");
+    assert.ok(store.audit.some((row) => row.action === "result.marked"));
+
+    const list = (await call(c.url, a)).json;
+    assert.equal(list.items[0].status, "submitted");
+    assert.deepEqual(list.items[0].auto, { points: 0, max: 2 }, "wrong choice scores 0 of 2");
+    assert.equal(list.items[0].unmarked, 1);
+    assert.equal(list.max, 8);
+    const done = await call(markUrl(2), a, "PUT", { points: 1, version: 0 });
+    assert.equal(done.json.status, "marked");
+    assert.equal(done.json.points, 4);
+    const detail = (await call(`${c.url}/${c.enrollment.id}`, a)).json;
+    assert.equal(detail.answers[1].mark.points, 3);
+    assert.equal(detail.answers[1].mark.markerName, "marker-b");
+    assert.equal(detail.answers[0].correct, false);
+  } finally { await server.close(); }
+});
+
+test("results: release rules, candidate sees only their own result after release, CSV export", async () => {
+  const store = new Store("results-pepper");
+  const server = await serve(store);
+  try {
+    const c = await setup(store, server.base);
+    await answerAll(c, true);
+    // A second candidate in the same exam who submitted and is not marked yet.
+    store.importRoster(c.ctx, c.exam.id, [{ student_external_id: "=cmd|' /C calc'!A0", display_name: 'Smith, "Jo"' }]);
+    const other = [...store.enrollments.values()].at(-1)!;
+    store.examAttempts.set(other.id, { id: "00000000-0000-0000-0000-00000000beef", enrollmentId: other.id, sessionId: "none", startedAt: 1, deadline: 2,
+      version: 1, answers: { 1: "Something" }, order: [0, 1, 2], signals: { hidden: 0, fullscreen_left: 0, clipboard_blocked: 0 }, lastSignal: {},
+      receipt: { id: "r", at: 3, reason: "submitted", digest: "@digest" } });
+    const marker = staffWith(store, c.orgId, "marker", ["reviewer"], [c.exam.id]);
+    const admin = staffWith(store, c.orgId, "admin", ["exam_admin"], [], true);
+    const release = `${c.url}/release`;
+
+    assert.equal((await c.candidate("assessment")).json.result, undefined);
+    assert.equal((await call(release, admin, "POST", {})).status, 409, "nothing fully marked");
+    await call(`${c.url}/${c.enrollment.id}/marks/1`, marker, "PUT", { points: 5, version: 0 });
+    await call(`${c.url}/${c.enrollment.id}/marks/2`, marker, "PUT", { points: 0.5, version: 0 });
+
+    const blocked = await call(release, admin, "POST", {});
+    assert.equal(blocked.status, 409);
+    assert.deepEqual(blocked.json.held.map((row: { enrollmentId: string }) => row.enrollmentId), [other.id]);
+    assert.equal(store.resultReleases.size, 0);
+    assert.equal((await c.candidate("assessment")).json.result, undefined, "no result before release");
+
+    const partial = await call(release, admin, "POST", { partial: true });
+    assert.equal(partial.status, 200, JSON.stringify(partial.json));
+    assert.deepEqual(partial.json.released.map((row: { enrollmentId: string }) => row.enrollmentId), [c.enrollment.id]);
+    assert.deepEqual(partial.json.held.map((row: { enrollmentId: string }) => row.enrollmentId), [other.id]);
+    const seen = (await c.candidate("assessment")).json;
+    assert.equal(seen.state, "submitted");
+    assert.equal(seen.result.points, 7.5);
+    assert.equal(seen.result.total, 8);
+    assert.ok(store.audit.some((row) => row.action === "results.released"));
+    // A released result is frozen.
+    assert.equal((await call(`${c.url}/${c.enrollment.id}/marks/2`, marker, "PUT", { points: 1, version: 1 })).status, 409);
+    assert.equal(store.resultReleases.has(other.id), false, "the other candidate's result stays unreleased");
+
+    const list = (await call(`${c.url}?order=unmarked`, marker)).json;
+    assert.equal(list.items[0].enrollmentId, other.id, "unmarked first");
+    assert.equal(list.counts.released, 1);
+    assert.equal((await call(`${c.url}?status=released`, marker)).json.total, 1);
+    assert.equal((await call(`${c.url}?status=bogus`, marker)).status, 400);
+
+    const csv = await call(`${c.url}.csv`, admin);
+    assert.equal(csv.status, 200);
+    assert.match(csv.headers.get("content-type") || "", /text\/csv/);
+    assert.match(csv.headers.get("content-disposition") || "", /attachment; filename="INT\d+-results\.csv"/);
+    const lines = csv.text.trimEnd().split("\r\n");
+    assert.equal(lines[0], "student_external_id,display_name,q1_points,q2_points,q3_points,total,max,status,receipt_digest");
+    assert.equal(lines.length, 3);
+    const mine = lines.find((line) => line.startsWith(c.enrollment.studentExternalId))!;
+    assert.ok(mine.includes(",2,5,0.5,7.5,8,released,"), mine);
+    const theirs = lines.find((line) => line !== mine && line !== lines[0])!;
+    assert.equal(theirs, `'=cmd|' /C calc'!A0,"Smith, ""Jo""",0,,,0,8,submitted,'@digest`);
+    assert.ok(store.audit.some((row) => row.action === "results.exported"));
+  } finally { await server.close(); }
+});

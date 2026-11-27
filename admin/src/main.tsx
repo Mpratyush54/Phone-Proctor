@@ -21,6 +21,7 @@ import { AssessmentSetup } from "./pages/AssessmentSetup";
 import { Queue } from "./pages/Queue";
 import { Privacy } from "./pages/Privacy";
 import { Checks } from "./pages/Checks";
+import { Results } from "./pages/Results";
 import { StudentDrawer } from "./components/StudentDrawer";
 import { CommandPalette, type PaletteItem } from "./components/CommandPalette";
 import { EmptyState, ErrorNotice, Icon, Loading, ShellContext, SquareIcon, useMediaQuery, useResource } from "./components/ui";
@@ -32,7 +33,7 @@ import { UnsavedGuard, UnsavedProvider } from "./unsaved";
 type NavItem = { path: string; label: string; icon: string; permission?: string; match?: (path: string) => boolean };
 const navigation: NavItem[] = [
   { path: "/home", label: "Home", icon: "home" },
-  { path: "/exams", label: "Exams", icon: "exams", permission: "exam.read", match: (p) => p === "/exams" || /^\/exams\/[^/]+\/(setup|assessment)$/.test(p) },
+  { path: "/exams", label: "Exams", icon: "exams", permission: "exam.read", match: (p) => p === "/exams" || /^\/exams\/[^/]+\/(setup|assessment|results)$/.test(p) },
   { path: "/live", label: "Live desk", icon: "live", permission: "exam.read", match: (p) => p === "/live" || /^\/exams\/[^/]+$/.test(p) || p.startsWith("/sessions/") },
   { path: "/review", label: "Review", icon: "review", permission: "review.annotate" },
   { path: "/appeals", label: "Appeals", icon: "appeals", permission: "review.annotate" },
@@ -196,6 +197,7 @@ function Shell() {
             <Route path="/exams/:id/assessment" element={<Guard perm="exam.write"><AssessmentSetup/></Guard>}/>
             <Route path="/exams/:id/checks" element={<Guard perm="session.read"><Checks/></Guard>}/>
             <Route path="/exams/:id/queue" element={<Guard perm="session.live_view"><Queue/></Guard>}/>
+            <Route path="/exams/:id/results" element={<Guard perm="results.mark"><Results/></Guard>}/>
             <Route path="/exams/:id" element={<Guard perm="exam.read"><CommandCenter/></Guard>}/>
             <Route path="/sessions/:id" element={<Guard perm="session.read"><StudentDrawer/></Guard>}/>
             <Route path="/review" element={<Guard perm="review.annotate"><Review/></Guard>}/>

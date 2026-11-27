@@ -58,7 +58,7 @@ export function Exams() {
         <tbody>{items.map((e) => <tr key={e.id}>
           <td><Link className="record-title" to={e.status.toUpperCase() === "OPEN" ? `/exams/${e.id}` : `/exams/${e.id}/setup`}><SquareIcon seed={e.id} label={e.title}/>{e.title}</Link></td>
           <td className="mono">{e.code}</td><td><Status value={e.status}/></td><td className="muted">Version {e.version}</td>
-          <td><Link className="icon-link" aria-label={`Open ${e.title}`} to={`/exams/${e.id}`}><Icon name="arrow" size={16}/></Link></td>
+          <td><span style={{ display: "inline-flex", alignItems: "center", gap: "var(--space-2)" }}>{auth.can("results.mark") && e.status.toUpperCase() !== "DRAFT" && <Link className="button-small button" to={`/exams/${e.id}/results`}>Results</Link>}<Link className="icon-link" aria-label={`Open ${e.title}`} to={`/exams/${e.id}`}><Icon name="arrow" size={16}/></Link></span></td>
         </tr>)}</tbody></table></div>
         : <EmptyState large title={all.length ? "No matching exams" : "No exams yet"} description={all.length ? "Try a different search or filter." : "Create an exam, add your candidates and review the observation policy before you begin."}
           action={all.length ? <button onClick={() => { setQuery(""); setFilter("all"); }}>Clear filters</button> : auth.can("exam.write") && <button onClick={() => setCreating(true)}><Icon name="plus" size={16}/>New exam</button>}/>)}
