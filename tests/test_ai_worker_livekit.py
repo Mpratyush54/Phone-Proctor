@@ -172,3 +172,135 @@ def _server_events(api, info, staff):
     response = requests.get(f"{api}/api/v1/sessions/{info['session_id']}", headers=staff, timeout=5)
     response.raise_for_status()
     return response.json()["server_events"]
+
+
+
+def placement_frame(code: str) -> np.ndarray:
+    """The phone's placement view: the screen-code badge on the left, the candidate's face on the right."""
+    import cv2
+    from tests.synthetic_face import draw_face
+    qr = cv2.QRCodeEncoder.create().encode("PPSC1:" + code)
+    qr = cv2.resize(qr, None, fx=6, fy=6, interpolation=cv2.INTER_NEAREST)
+    qr = cv2.copyMakeBorder(qr, 24, 24, 24, 24, cv2.BORDER_CONSTANT, value=255)
+    frame = draw_face(np.full((480, 640, 3), 110, np.uint8), 480, 240, 80)  # first: drawing blurs the frame
+    y = (480 - qr.shape[0]) // 2
+    frame[y:y + qr.shape[0], 20:20 + qr.shape[1]] = cv2.cvtColor(qr, cv2.COLOR_GRAY2BGR)
+    return cv2.cvtColor(frame, cv2.COLOR_BGR2RGBA)
+
+
+def scan_frames(degrees: float, step_deg: float) -> list[np.ndarray]:
+    """A phone turning across a textured 360-degree scene, as 640x480 RGBA frames."""
+    import cv2
+    from tests.test_ai_worker_prechecks import pan_frames
+    out = []
+    for view in pan_frames(degrees, step_deg=step_deg):
+        scaled = cv2.resize(view, (640, int(view.shape[0] * 640 / view.shape[1])), interpolation=cv2.INTER_LINEAR)
+        frame = np.full((480, 640, 3), 60, np.uint8)
+        top = (480 - scaled.shape[0]) // 2
+        frame[top:top + scaled.shape[0]] = scaled
+        out.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGBA))
+    return out
+
+
+def test_worker_verifies_pre_exam_placement_and_flags_a_short_room_scan(stack):
+    """#101: one placement pass (code and face in the same frame) and one room scan with too little
+    coverage (half a turn) that comes back failed, both through a real LiveKit room."""
+    import requests
+    from livekit import rtc
+    from agent.live_publisher import fetch_media_token
+    from ai_worker.control import WorkerConfig
+    from ai_worker.service import AiWorker
+    info, log_path = stack
+    api, pre = info["api"], info["pre"]
+    session_id = pre["session_id"]
+    phone_headers = {"authorization": f"Bearer {pre['phone']['refresh_token']}", "x-device-credential-id": pre["phone"]["device_credential_id"]}
+    phase = {"name": "idle", "started": 0.0}
+    scan = scan_frames(180, 3.0)
+    current = {"code": None, "at": 0.0}
+
+    def check(step):
+        rows = requests.get(f"{api}/api/v1/sessions/{session_id}/checks", headers=phone_headers, timeout=5).json()["steps"]
+        return next(r for r in rows if r["step"] == step)
+
+    def post(step, action):
+        response = requests.post(f"{api}/api/v1/sessions/{session_id}/checks/{step}/{action}", headers=phone_headers, json={}, timeout=5)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    async def phone_view(_elapsed):
+        if phase["name"] == "placement":
+            if time.monotonic() - current["at"] > 1:
+                current["code"] = (await asyncio.to_thread(lambda: requests.get(f"{api}/harness/screen-code?session=pre", timeout=5).json()))["code"]
+                current["at"] = time.monotonic()
+            return placement_frame(current["code"])
+        if phase["name"] == "scan":
+            index = int((time.monotonic() - phase["started"]) * 8)
+            return scan[min(index, len(scan) - 1)]
+        frame = np.full((480, 640, 4), 255, np.uint8)
+        frame[:, :, :3] = 110
+        return frame
+
+    async def publish(stop):
+        grant = await asyncio.to_thread(lambda: fetch_media_token(api, pre["phone"], kind="phone"))
+        room = rtc.Room()
+        await room.connect(grant["url"], grant["token"], rtc.RoomOptions(auto_subscribe=False))
+        source = rtc.VideoSource(640, 480)
+        track = rtc.LocalVideoTrack.create_video_track("camera", source)
+        await room.local_participant.publish_track(track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_CAMERA))
+        while not stop.is_set():
+            rgba = await phone_view(0)
+            source.capture_frame(rtc.VideoFrame(640, 480, rtc.VideoBufferType.RGBA, rgba.tobytes()))
+            await asyncio.sleep(1 / 8)
+        await room.disconnect()
+
+    async def wait_for(predicate, seconds, what):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if await asyncio.to_thread(predicate):
+                return
+            await asyncio.sleep(0.25)
+        raise AssertionError(f"timed out waiting for {what}")
+
+    async def run_step(worker, step, name, seconds):
+        await asyncio.to_thread(post, step, "start")
+        # The worker learns of the open window from its state poll before the evidence is shown.
+        await wait_for(lambda: worker.prechecks.watching(session_id, "phone:camera"), 10, f"{step} window")
+        phase.update(name=name, started=time.monotonic())
+        await asyncio.sleep(seconds)
+        await asyncio.to_thread(post, step, "complete")
+        phase.update(name="idle")
+        await wait_for(lambda: check(step)["state"] not in ("in_progress", "submitted"), 20, f"{step} verdict")
+        return check(step)
+
+    async def scenario():
+        stop, published = asyncio.Event(), asyncio.Event()
+        worker = AiWorker(WorkerConfig(api=api, token=info["worker_token"], exam_id=info["exam_id"], sample_fps=1.0,
+                                       state_poll_s=2.0, check_poll_s=1.0))
+        worker_task = asyncio.create_task(worker.run(stop))
+        publisher = asyncio.create_task(publish(published))
+        await asyncio.sleep(3)
+        placement = await run_step(worker, "placement", "placement", 4)
+        room_scan = await run_step(worker, "room_scan", "scan", len(scan) / 8 + 0.5)
+        published.set()
+        await publisher
+        stop.set()
+        await asyncio.wait_for(worker_task, 15)
+        return worker, placement, room_scan
+
+    try:
+        worker, placement, room_scan = asyncio.run(scenario())
+    finally:
+        print("--- livekit-server log tail ---")
+        print("\n".join(log_path.read_text(errors="replace").splitlines()[-10:]))
+    staff = {"cookie": info["staff"]["cookie"]}
+    timeline = _server_events(api, {"session_id": session_id}, staff)
+    events = [e for e in timeline if e["event_type"].startswith("CHECK_")]
+    print("worker counters:", {k: v for k, v in worker.counters.items() if k.startswith("check")})
+    print("check events:", json.dumps([{"type": e["event_type"], **{k: e["details"].get(k) for k in ("step", "attempt", "via", "reasons")}} for e in events]))
+    assert placement["state"] == "passed", placement
+    assert room_scan["state"] in ("failed", "needs_review"), room_scan
+    verdict = next(e for e in events if e["details"].get("step") == "room_scan" and e["details"].get("via") == "worker")
+    assert "coverage_low" in verdict["details"]["reasons"]
+    covered = next(int(r.split(":")[1]) for r in verdict["details"]["reasons"] if r.startswith("coverage_deg:"))
+    assert 60 <= covered < 300, covered
+    assert not any(e["event_type"] == "AI_FLAG" for e in timeline), "no findings before the exam"

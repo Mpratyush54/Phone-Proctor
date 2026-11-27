@@ -247,3 +247,11 @@ def test_laptop_faces_feed_id_face_without_findings_before_the_exam():
     worker.prechecks.apply([{"session_id": SESSION, "checks": [{"step": "id_face", "state": "in_progress", "attempt": 1, "started_at": T0}]}], T0, T0)
     assert worker.prechecks.watching(SESSION, "laptop:camera")
     assert not worker.authorized(SESSION)
+
+
+def test_the_real_face_counter_counts_the_synthetic_face_once():
+    from ai_worker.faces import FaceCounter
+    from tests.synthetic_face import face_frame
+    count, _ = FaceCounter().count(face_frame())
+    assert count == 1
+    assert FaceCounter().count(np.full((480, 640, 3), 110, np.uint8))[0] == 0
