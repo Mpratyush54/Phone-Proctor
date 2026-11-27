@@ -11,7 +11,10 @@ type Draft = { assessment: (Paper & { version: number }) | null; locked: boolean
 type Candidate = { id: string; displayName: string };
 type Submission = { id: string; displayName: string; state: string; answered: number;
   signals?: { hidden: number; fullscreen_left: number; clipboard_blocked: number };
-  score?: { correct: number; total: number }; camera: { absence: number; multipleFaces: number; unavailable: number }; sessionId?: string };
+  score?: { correct: number; total: number }; camera: { absence: number; multipleFaces: number; unavailable: number }; sessionId?: string;
+  capabilities?: { camera: { absence: number; multipleFaces: number; unavailable: number }; screen: { unavailable: number }; workspace: { unavailable: number };
+    phone: { lost: number; unpaired: number }; connection: { disconnected: number; interrupted: number } };
+  clock?: { creditedMinutes: number; adjustments: number } };
 const blankPaper: Paper = { durationMinutes: 45, instructions: "", restrictClipboard: true, questions: [] };
 
 export function AssessmentSetup() {
@@ -116,7 +119,15 @@ export function AssessmentSetup() {
           results.data.items.map((row) => <details className="assessment-question" key={row.id}>
               <summary>{row.displayName} · {row.state} · {row.answered} answered{row.score?.total ? ` · ${row.score.correct}/${row.score.total} multiple choice` : ""}</summary>
               <p>{row.signals ? `Page hidden ${row.signals.hidden}, fullscreen left ${row.signals.fullscreen_left}, clipboard blocked ${row.signals.clipboard_blocked}.` : "No browser signals recorded."}</p>
-              <p>Camera signals include {row.camera.absence} sustained absences, {row.camera.multipleFaces} sustained multiple-face observations, and {row.camera.unavailable} camera interruptions. Scores use the submitted answers.</p>
+              {row.capabilities ? <ul className="capability-summary">
+                <li><strong>Camera:</strong> {row.capabilities.camera.absence} sustained absences, {row.capabilities.camera.multipleFaces} multiple-face observations, {row.capabilities.camera.unavailable} camera interruptions.</li>
+                <li><strong>Screen:</strong> {row.capabilities.screen.unavailable} screen-sharing interruptions.</li>
+                <li><strong>Workspace:</strong> {row.capabilities.workspace.unavailable} times the exam window left the foreground or full screen.</li>
+                <li><strong>Phone:</strong> {row.capabilities.phone.lost} times the phone stopped responding, {row.capabilities.phone.unpaired} unpairings.</li>
+                <li><strong>Connection:</strong> {row.capabilities.connection.disconnected} laptop disconnections, {row.capabilities.connection.interrupted} interruptions reported by the laptop.</li>
+                {row.clock && row.clock.adjustments > 0 && <li><strong>Exam clock:</strong> {row.clock.creditedMinutes} minutes added back across {row.clock.adjustments} interruptions.</li>}
+              </ul> : <p>Camera signals include {row.camera.absence} sustained absences, {row.camera.multipleFaces} sustained multiple-face observations, and {row.camera.unavailable} camera interruptions.</p>}
+              <p>Signals are reasons to review the timeline, not conclusions. Scores use the submitted answers.</p>
               {row.sessionId && <Link to={`/sessions/${row.sessionId}`}>Open monitoring timeline</Link>}
               {row.state === "Submitted" && <WrittenAnswers url={`${prefix}/submissions/${row.id}`}/>}
             </details>)}

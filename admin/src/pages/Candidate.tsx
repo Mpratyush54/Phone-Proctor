@@ -9,15 +9,17 @@ type View = {
   total: number; completed: number[];
   question?: { number: number; type: "written" | "choice"; prompt: string; answer: string; options?: { id: string; text: string }[] };
   receipt?: { id: string; at: number; reason: "submitted" | "time_limit" | "session_ended" };
+  clockStopped?: boolean; creditedMinutes?: number;
+  warnings?: { id: string; at: number; message: string }[];
 };
 const guidance: Record<string, [string, string]> = {
   setup: ["Connect the exam app", "Keep the installed Phone-Proctor app connected and review the required camera and screen permissions before observation can start."],
   waiting: ["Waiting for your invigilator", "Keep this page and the laptop agent open. The exam appears when your invigilator starts your session and the laptop confirms it."],
-  paused: ["Your exam is paused", "Saved answers are kept. The exam clock continues to run. Your invigilator can resume your session."],
-  awaiting_supervision: ["Waiting for live supervision", "Saved answers are kept. The clock continues to run. Ask your invigilator to reconnect their live desk."],
-  reconnecting: ["Waiting for your laptop", "Reconnect the laptop agent and ask your invigilator to authorize recovery. Saved answers are kept. The clock continues to run."],
-  blocked: ["Your session needs attention", "The laptop camera or its consent check is unavailable. Contact your invigilator for help."],
-  ended: ["Your session ended", "There was no started assessment to submit. Contact your invigilator for help."],
+  paused: ["Your exam is paused", "Saved answers are kept. The exam clock is stopped while your exam is paused. Your invigilator will resume your exam."],
+  awaiting_supervision: ["Waiting for your invigilator", "Saved answers are kept. The exam clock keeps running. Ask your invigilator to start watching your exam again."],
+  reconnecting: ["Waiting for your laptop", "Keep the Phone-Proctor app open and connected. Your invigilator will let you continue. Saved answers are kept, and the time you lose while disconnected is added back."],
+  blocked: ["Your exam needs attention", "The laptop camera or its consent check is unavailable. Contact your invigilator for help."],
+  ended: ["Your exam ended", "There was no started exam to submit. Contact your invigilator for help."],
   closing: ["Finalizing your answers", "Saved answers are being locked. Keep this page open for your receipt."],
 };
 
@@ -46,6 +48,7 @@ export function Candidate() {
   const [confirm, setConfirm] = React.useState(false);
   const [now, setNow] = React.useState(Date.now());
   const [clipboard, setClipboard] = React.useState(false);
+  const [dismissed, setDismissed] = React.useState<string[]>([]);
   const current = React.useRef({ number: 0, csrf: "", offset: 0 });
   const pending = React.useRef(false);
   const loaded = React.useRef(false);
@@ -174,7 +177,16 @@ export function Candidate() {
       setConfirm(false);
     });
   }
-  const remaining = view?.deadline === undefined ? undefined : Math.max(0, Math.ceil((view.deadline - now - current.current.offset) / 1000));
+  // While the clock is stopped, show the time left at the last server update instead of counting down.
+  const clockNow = view?.clockStopped ? view.serverTime - current.current.offset : now;
+  const remaining = view?.deadline === undefined ? undefined : Math.max(0, Math.ceil((view.deadline - clockNow - current.current.offset) / 1000));
+  // A draft waiting on autosave when time runs out is sent at once; the server accepts it for a few seconds.
+  React.useEffect(() => {
+    if (draft === undefined || busy || connectionLost || error || !view?.question || view.receipt) return;
+    if (view.state !== "closing" && remaining !== 0) return;
+    void act(async () => { await save(); });
+  }, [draft, busy, connectionLost, error, view?.state, view?.receipt, remaining === 0]);
+  const warnings = (view?.warnings || []).filter((w) => !dismissed.includes(w.id));
   const time = remaining === undefined ? "" : `${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, "0")}`;
   const q = view?.question;
   const writable = view?.state === "active" && !connectionLost && remaining !== 0;
@@ -193,11 +205,13 @@ export function Candidate() {
           <button className="button-primary" disabled={busy || !code.trim()}>{busy ? "Joining…" : "Join exam"}</button>
         </form>
       </> : <>
-        <section className="candidate-intro"><div className="eyebrow">Assessment</div><h1>{view.title}</h1>
+        {warnings.map((w) => <div key={w.id} className="notice notice-warning" role="alert"><strong>Message from your invigilator:</strong> {w.message} <span className="muted">({new Date(w.at).toLocaleTimeString()})</span> <button onClick={() => setDismissed((list) => [...list, w.id])}>I understand</button></div>)}
+        <section className="candidate-intro"><div className="eyebrow">Exam</div><h1>{view.title}</h1>
           {view.instructions && view.state !== "submitted" && <p className="candidate-instructions">{view.instructions}</p>}</section>
         {(time && !view.receipt) && <div className="candidate-meter"><span>{view.completed.length} of {view.total} answered</span>
           {writable && <span className="candidate-observation"><Icon name="shield"/> Laptop observation active</span>}
-          <span aria-label="Time remaining">{time} remaining</span></div>}
+          <span aria-label="Time remaining">{view.clockStopped ? `Clock stopped at ${time}` : `${time} remaining`}</span>
+          {!!view.creditedMinutes && <span>{view.creditedMinutes} minute{view.creditedMinutes === 1 ? "" : "s"} added back for interruptions</span>}</div>}
         {connectionLost && !view.receipt && <div className="notice notice-warning" role="status">Connection lost. Editing is paused; only acknowledged answers are saved. <button onClick={() => void load()}>Reconnect</button></div>}
         {view.receipt ? <section className="candidate-card"><Icon name="check"/><h2>Submission received</h2>
           <p>{view.completed.length} of {view.total} answers were saved. {view.receipt.reason === "time_limit" ? "The time limit submitted your saved answers." : view.receipt.reason === "session_ended" ? "Ending the session submitted your saved answers." : "Your answers are now locked."}</p>
@@ -221,11 +235,11 @@ export function Candidate() {
                 <button disabled={busy || q.number + 1 >= view.total} onClick={() => changeQuestion(q.number + 1)}>Next question</button></div>
               {clipboard && <p className="field-help" role="status">Copying question text is restricted for this exam.</p>}
             </section> : !connectionLost && <p role="status">Checking whether the exam has ended…</p>}
-        {!view.receipt && view.deadline && <div className="candidate-buttons"><button className="button-primary" disabled={busy || connectionLost || (!writable && draft !== undefined)} onClick={() => setConfirm(true)}>Submit assessment</button></div>}
+        {!view.receipt && view.deadline && <div className="candidate-buttons"><button className="button-primary" disabled={busy || connectionLost || (!writable && draft !== undefined)} onClick={() => setConfirm(true)}>Submit exam</button></div>}
       </>}
       {error && <div className="notice notice-warning" role="alert">{error} {view && <button onClick={() => { setError(""); void load(); }}>Check server state</button>}</div>}
       {!view && connectionLost && <div className="notice notice-warning" role="alert">The exam service is unreachable. <button onClick={() => void load()}>Try again</button></div>}
-      {confirm && <ConfirmDialog title="Submit your assessment?" description="Your saved answers will be locked and observation will end. You cannot change them after submitting." confirmLabel="Submit assessment" busy={busy} onCancel={() => setConfirm(false)} onConfirm={finish}/>}
+      {confirm && <ConfirmDialog title="Submit your exam?" description="Your saved answers will be locked and observation will end. You cannot change them after submitting." confirmLabel="Submit exam" busy={busy} onCancel={() => setConfirm(false)} onConfirm={finish}/>}
     </main>
   </div>;
 }
