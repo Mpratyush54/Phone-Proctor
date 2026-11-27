@@ -8,7 +8,7 @@ import { isLoopbackHost, mediaEnabled, type AppConfig } from "./config.js";
 import { createLogger, requestId } from "./log.js";
 import { OidcLogin } from "./oidc.js";
 import { installPhoneEvidence } from "./evidence.js";
-import { installAssessments } from "./assessment.js";
+import { finalizeForExamClose, installAssessments } from "./assessment.js";
 import { installDesktop, managedFingerprint, readDesktop, requireDesktop, safeEqual } from "./desktop.js";
 import { AttemptLimiter } from "./rate-limit.js";
 import { installLiveDesk, LiveDesk } from "./live-desk.js";
@@ -356,7 +356,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   installDesktop(app, store, cfg);
   installAssessments(app, store, cfg, staffFrom, (id) => !cfg.production || live.hasCoverage(id));
   installLiveDesk(app, store, live, staffFrom);
-  installMedia(app, store, cfg, staffFrom);
+  installMedia(app, store, cfg, staffFrom, { staffMedia: (identity, examId, joined) => live.staffMedia(identity, examId, joined) });
   installTriage(app, store, cfg, staffFrom);
 
   // All remaining API routes default to staff authentication.
@@ -484,7 +484,10 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   app.post("/api/v1/exams/:id/close", (req, res) => {
     const exam = examFrom(req, req.params.id, "exam.end");
     if (req.body.force !== undefined && typeof req.body.force !== "boolean") throw new ApiError("VALIDATION", "force must be true or false", 400);
-    res.json(store.closeExam(req.staff!, exam.id, req.body.force === true));
+    const closed = store.closeExam(req.staff!, exam.id, req.body.force === true);
+    // Same transaction: every started attempt has its receipt before the close is reported.
+    const receipts = finalizeForExamClose(store, exam.id);
+    res.json({ ...closed, finalized_attempts: receipts.length });
   });
 
   app.patch("/api/v1/exams/:id/policy", (req, res) => {

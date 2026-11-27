@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import test from "node:test";
 import express from "express";
+import sharp from "sharp";
 import { loadConfig } from "../src/config.js";
 import { installDesktop, requireDesktop } from "../src/desktop.js";
 import { Store, type StaffContext } from "../src/store.js";
@@ -110,10 +111,19 @@ test("production requires live supervision to start or serve questions", async (
     assert.equal(beforeViewing.question, undefined);
     const newDesk = await openDesk();
     assert.equal(newDesk.status, 201);
+    const lease = (await newDesk.clone().json()).lease as string;
+    // #111: a preview (JPEG) lease covers a candidate in the exam only once preview frames flow.
+    const stillWaiting = await read();
+    assert.equal(stillWaiting.state, "awaiting_supervision", "an opened desk is not supervision before frames flow");
+    const jpeg = (await sharp({ create: { width: 12, height: 12, channels: 3, background: "blue" } }).jpeg().toBuffer()).toString("base64");
+    await live.ingest(session.id, "camera", jpeg, async (work) => work());
+    const reported = await fetch(`${path}/media`, { method: "POST", headers: { ...staffHeaders, "x-live-desk": lease },
+      body: JSON.stringify({ connected: true, receiving: [session.id] }) });
+    assert.equal(reported.status, 204);
     const inExam = await read();
     assert.equal(inExam.question.prompt, "Sample question");
     assert.ok(inExam.deadline);
-    assert.equal((await closeDesk(newDesk)).status, 204);
+    assert.equal((await fetch(path, { method: "DELETE", headers: { ...staffHeaders, "x-live-desk": lease } })).status, 204);
     const waiting = await read();
     assert.equal(waiting.state, "awaiting_supervision");
     assert.equal(waiting.question, undefined);
