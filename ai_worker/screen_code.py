@@ -1,0 +1,122 @@
+"""Screen-code check on the phone's back camera (Tier 0).
+
+The exam page shows a rotating code with a QR copy (``PPSC1:<code>``). The worker decodes
+it from the phone's view and asks the control plane whether it is the session's current
+code. SCREEN_CODE_MISSING opens when no valid code was seen for 45 s while the phone track
+is live; SCREEN_CODE_MISMATCH opens when decoded codes are wrong (another screen, or a
+recording of this one).
+"""
+
+from __future__ import annotations
+
+from typing import NamedTuple
+
+from ai_worker.findings import SCREEN_CODE_MISMATCH, SCREEN_CODE_MISSING, Episode, Evidence, Finding
+
+PREFIX = "PPSC1:"
+DETECTOR = "screen_code"
+MISSING_AFTER_MS = 45_000
+# Two wrong decodes within this time open a mismatch; a valid code or this much quiet closes it.
+MISMATCH_PAIR_MS = 15_000
+MISMATCH_QUIET_MS = 20_000
+ALPHABET = set("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
+
+
+class QrReader:
+    """Decodes the screen-code QR from a BGR frame. Not thread-safe: use one per track."""
+
+    def __init__(self) -> None:
+        import cv2
+        self._cv2 = cv2
+        self._detector = cv2.QRCodeDetector()
+
+    def read(self, frame) -> str | None:
+        cv2 = self._cv2
+        gray = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        for image in (gray, cv2.equalizeHist(gray)):
+            try:
+                text, _points, _ = self._detector.detectAndDecode(image)
+            except cv2.error:
+                text = ""
+            code = parse_payload(text)
+            if code:
+                return code
+        return None
+
+
+def parse_payload(text: str | None) -> str | None:
+    """`PPSC1:ABC234` -> `ABC234`; anything else -> None."""
+    if not text or not text.startswith(PREFIX):
+        return None
+    code = text[len(PREFIX):].strip().upper()
+    return code if len(code) == 6 and set(code) <= ALPHABET else None
+
+
+class Check(NamedTuple):
+    valid: bool
+    stale: bool = False
+
+
+class ScreenCodeMonitor:
+    """State machine for one session's phone camera. Decoding and server checks are injected."""
+
+    def __init__(self, session_id: str, track_sid: str = "", stream: str = "phone:camera") -> None:
+        self.track_sid = track_sid
+        self.stream = stream
+        self.live_since: int | None = None
+        self.last_valid: int | None = None
+        self.mismatches: list[int] = []
+        self.missing = Episode(session_id, SCREEN_CODE_MISSING, DETECTOR)
+        self.mismatch = Episode(session_id, SCREEN_CODE_MISMATCH, DETECTOR)
+        self.stale_seen = False
+
+    def _evidence(self, start: int, end: int) -> list[Evidence]:
+        return [Evidence(self.track_sid, self.stream, start, end)] if self.track_sid else []
+
+    def track_live(self, at: int) -> None:
+        if self.live_since is None:
+            self.live_since = at
+
+    def observe(self, at: int, decoded: str | None, check: Check | None) -> list[Finding]:
+        """One sampled frame: `decoded` is the code read (or None), `check` the server's verdict for it."""
+        self.track_live(at)
+        out: list[Finding] = []
+        if decoded and check is not None:
+            if check.valid:
+                self.last_valid = at
+                self.mismatches.clear()
+                if self.missing.open:
+                    out.append(self.missing.end(at, self._evidence(self.missing.started_at, at)))
+                if self.mismatch.open:
+                    out.append(self.mismatch.end(at, self._evidence(self.mismatch.started_at, at)))
+            else:
+                self.stale_seen = self.stale_seen or check.stale
+                self.mismatches = [t for t in self.mismatches if at - t <= MISMATCH_PAIR_MS] + [at]
+                if not self.mismatch.open and len(self.mismatches) >= 2:
+                    # A code from minutes ago is a replayed recording: stronger evidence than a misread.
+                    confidence = 0.95 if check.stale else 0.85
+                    out.append(self.mismatch.start(self.mismatches[0], confidence, self._evidence(self.mismatches[0], at)))
+        if self.mismatch.open and self.mismatches and at - self.mismatches[-1] >= MISMATCH_QUIET_MS:
+            end = self.mismatches[-1]
+            out.append(self.mismatch.end(end, self._evidence(self.mismatch.started_at, end)))
+            self.mismatches.clear()
+        reference = max(v for v in (self.last_valid, self.live_since) if v is not None)
+        if not self.missing.open and at - reference >= MISSING_AFTER_MS:
+            out.append(self.missing.start(reference, 0.9, self._evidence(reference, at)))
+        return out
+
+    def rebaseline(self, at: int) -> None:
+        """Placement accepted by staff: give the reader a fresh 45 s."""
+        self.live_since = at
+        self.last_valid = None
+
+    def close(self, at: int) -> list[Finding]:
+        """Phone track gone or worker stopping."""
+        out = []
+        for episode in (self.missing, self.mismatch):
+            if episode.open:
+                out.append(episode.end(at, self._evidence(episode.started_at, at)))
+        self.live_since = None
+        self.last_valid = None
+        self.mismatches.clear()
+        return out
