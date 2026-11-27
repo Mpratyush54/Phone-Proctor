@@ -599,6 +599,40 @@ export class Store {
     return exam;
   }
 
+  /** Sessions still taking the exam (started or paused, not ended). */
+  activeExamSessions(examId: string) {
+    const taking = new Set(["IN_EXAM", "PAUSED"]);
+    return [...this.sessions.values()].filter((s) => s.examId === examId && s.desired !== "ENDED" && s.observed !== "ENDED"
+      && (taking.has(s.desired) || taking.has(s.observed)));
+  }
+
+  /**
+   * Close an open exam: no new enrollments, laptop tokens, phone pairing or starts. Results stay
+   * readable. Refuses while candidates are still taking it unless `force`, which ends their
+   * sessions through the normal EXAM_END path (each command is audited).
+   */
+  closeExam(ctx: StaffContext, examId: string, force = false) {
+    const exam = this.exams.get(examId);
+    if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
+    this.assertOrg(ctx, exam.orgId);
+    this.require(ctx, "exam.end");
+    if (exam.status !== "OPEN") throw new ApiError("CONFLICT", "Only an open exam can be closed.", 409);
+    const active = this.activeExamSessions(examId);
+    if (active.length && !force) {
+      throw new ApiError("CONFLICT", `${active.length} ${active.length === 1 ? "candidate is" : "candidates are"} still taking this exam. End their exams first, or close with force.`, 409);
+    }
+    const ended = active.map((s) => this.acceptCommand(ctx, s.id, "EXAM_END", `exam-close:${examId}:${s.id}`, { source: "exam_closed" }).id);
+    exam.status = "CLOSED";
+    exam.version += 1;
+    for (const token of this.tokens.values()) {
+      if (!token.redeemed && this.enrollments.get(token.enrollmentId)?.examId === examId) token.revoked = true;
+    }
+    this.audit.push({ orgId: exam.orgId, actorId: ctx.userId, action: "exam.close", payload: { examId, force, ended_sessions: active.length } });
+    const pol = [...this.policies.values()].find((p) => p.examId === examId);
+    this.persist(() => upsertExam(exam, pol));
+    return { ...exam, ended_sessions: active.length, end_commands: ended };
+  }
+
   updatePolicy(ctx: StaffContext, examId: string, body: unknown) {
     this.require(ctx, "exam.write");
     const exam = this.exams.get(examId);
@@ -619,6 +653,7 @@ export class Store {
     const exam = this.exams.get(examId);
     if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, exam.orgId);
+    if (exam.status === "CLOSED") throw new ApiError("CONFLICT", "This exam is closed.", 409);
     const results = [];
     for (const row of rows) {
       try {
@@ -644,6 +679,7 @@ export class Store {
     const en = this.enrollments.get(enrollmentId);
     if (!en) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, en.orgId);
+    if (this.exams.get(en.examId)?.status === "CLOSED") throw new ApiError("CONFLICT", "This exam is closed.", 409);
     const session = [...this.sessions.values()].find((s) => s.enrollmentId === en.id);
     if (session?.desired === "ENDED" || session?.observed === "ENDED") throw new ApiError("CONFLICT", "ended enrollment cannot issue new credentials", 409);
     for (const earlier of this.tokens.values()) {
@@ -744,6 +780,7 @@ export class Store {
     if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, session.orgId);
     if (session.desired === "ENDED" || session.observed === "ENDED") throw new ApiError("CONFLICT", "ended sessions cannot pair devices", 409);
+    if (this.exams.get(session.examId)?.status === "CLOSED") throw new ApiError("CONFLICT", "This exam is closed.", 409);
     for (const earlier of this.pairingTokens.values()) {
       if (earlier.sessionId === sessionId) earlier.redeemed = true;
     }
@@ -787,6 +824,7 @@ export class Store {
     const session = this.sessions.get(sessionId);
     if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
     if (session.desired === "ENDED" || session.observed === "ENDED") throw new ApiError("CONFLICT", "ended sessions cannot pair devices", 409);
+    if (this.exams.get(session.examId)?.status === "CLOSED") throw new ApiError("CONFLICT", "This exam is closed.", 409);
     tok.redeemed = true;
     // One active phone per session: pairing a new phone revokes the previous phone credential.
     for (const d of this.devices.values()) {
@@ -970,6 +1008,9 @@ export class Store {
     if (existing) {
       if (existing.type !== type || JSON.stringify(existing.body || {}) !== JSON.stringify(body || {})) throw new ApiError("CONFLICT", "idempotency key reused for another command", 409);
       return { ...existing, replay: true };
+    }
+    if (["EXAM_START", "START", "EXAM_RESUME", "RESUME"].includes(type) && this.exams.get(session.examId)?.status === "CLOSED") {
+      throw new ApiError("CONFLICT", "This exam is closed.", 409);
     }
     if (["EXAM_START", "START", "EXAM_RESUME", "RESUME"].includes(type) && !this.assessmentReady(sessionId)) {
       throw new ApiError("CONFLICT", "Verify that enrollment is open and the candidate has joined in the installed app with the required observation permissions.", 409);

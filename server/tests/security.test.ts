@@ -74,7 +74,7 @@ test("tenant checks cover console streams, readiness, commands, findings, media,
       `/api/v1/sessions/${f.device.session_id}/legal-hold`, `/api/v1/sessions/${f.device.session_id}/live/start`,
       `/api/v1/sessions/${f.device.session_id}/media/uploads`,
     ]) assert.equal((await fetch(running.base + path, { method: "POST", headers, body: "{}" })).status, 404, path);
-    assert.deepEqual(await (await fetch(running.base + "/api/v1/findings", { headers })).json(), { items: [] });
+    assert.deepEqual((await (await fetch(running.base + "/api/v1/findings", { headers })).json()).items, []);
     assert.equal(f.store.legalHold.size, 0);
   } finally { await running.close(); }
 });

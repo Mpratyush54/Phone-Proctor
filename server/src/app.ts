@@ -29,6 +29,7 @@ const OPENAPI = {
     "/api/v1/permissions": { get: { summary: "Staff permissions" } },
     "/api/v1/exams": { get: { summary: "List exams" }, post: { summary: "Create exam" } },
     "/api/v1/exams/{id}/open": { post: { summary: "Open exam" } },
+    "/api/v1/exams/{id}/close": { post: { summary: "Close exam (exam_admin, recent step-up; force ends active sessions)" } },
     "/api/v1/exams/{id}/policy": { patch: { summary: "Update policy" } },
     "/api/v1/exams/{id}/roster": { post: { summary: "Import roster" } },
     "/api/v1/exams/{id}/staff": { get: { summary: "List exam staff assignments" }, post: { summary: "Assign staff" } },
@@ -228,7 +229,10 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   });
   app.get("/api/v1/openapi.json", (_req, res) => res.json(OPENAPI));
 
-  app.get("/api/v1/auth/config", (req, res) => res.json({ developmentLogin: developmentLogin && localDevelopmentRequest(req), oidcEnabled: cfg.oidcEnabled }));
+  // idpOrigin lets the console check that an RP-initiated logout_url points at the identity provider.
+  const idpOrigin = (() => { try { return cfg.oidcEnabled ? new URL(cfg.OIDC_ISSUER).origin : undefined; } catch { return undefined; } })();
+  app.get("/api/v1/auth/config", (req, res) => res.json({ developmentLogin: developmentLogin && localDevelopmentRequest(req), oidcEnabled: cfg.oidcEnabled,
+    ...(idpOrigin ? { idpOrigin } : {}) }));
 
   app.get("/api/v1/auth/login", async (req, res, next) => {
     try {
@@ -458,6 +462,12 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     res.json(store.openExam(req.staff!, exam.id));
   });
 
+  app.post("/api/v1/exams/:id/close", (req, res) => {
+    const exam = examFrom(req, req.params.id, "exam.end");
+    if (req.body.force !== undefined && typeof req.body.force !== "boolean") throw new ApiError("VALIDATION", "force must be true or false", 400);
+    res.json(store.closeExam(req.staff!, exam.id, req.body.force === true));
+  });
+
   app.patch("/api/v1/exams/:id/policy", (req, res) => {
     const exam = examFrom(req, req.params.id, "exam.write");
     if (exam.status === "DRAFT") {
@@ -488,6 +498,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   app.post("/api/v1/sessions/:id/pairing-token", (req, res) => {
     const session = sessionFrom(req, req.params.id, "session.command");
     const policy = store.capturePolicy(session.examId);
+    if (store.exams.get(session.examId)?.status === "CLOSED") throw new ApiError("CONFLICT", "This exam is closed.", 409);
     if (!policy.open || !policy.camera || !policy.phoneEvidence) throw new ApiError("CONFLICT", "phone evidence is disabled by the exam policy", 409);
     res.json(store.issuePairingToken(req.staff!, req.params.id));
   });
@@ -642,14 +653,38 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     res.json(store.addFinding(staffFrom(req), req.params.id, req.body.label, req.body.event_seq));
   });
 
+  // Paged review queue: ?exam_id=&status=provisional,confirmed,cleared,appealed&cursor= (offset, 50 per page).
+  const FINDINGS_PAGE = 50;
+  const FINDING_FILTERS = new Set(["provisional", "confirmed", "cleared", "appealed"]);
   app.get("/api/v1/findings", (req, res) => {
-    store.require(req.staff!, "review.annotate");
-    res.json({ items: [...store.findings.values()].filter((f) => f.orgId === req.staff!.orgId && sessionInScope(req.staff!, f.sessionId)).map((f) => {
+    const ctx = req.staff!;
+    store.require(ctx, "review.annotate");
+    const examId = req.query.exam_id;
+    if (examId !== undefined) {
+      if (typeof examId !== "string" || !examId) throw new ApiError("VALIDATION", "invalid exam_id", 400);
+      const exam = store.exams.get(examId);
+      if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
+      store.assertOrg(ctx, exam.orgId);
+      store.assertExamScope(ctx, exam.id);
+    }
+    const rawStatus = req.query.status;
+    if (rawStatus !== undefined && typeof rawStatus !== "string") throw new ApiError("VALIDATION", "invalid status", 400);
+    const statuses = rawStatus ? rawStatus.split(",").map((value) => value.trim()).filter(Boolean) : [];
+    if (statuses.some((value) => !FINDING_FILTERS.has(value))) throw new ApiError("VALIDATION", "invalid status", 400);
+    const appealed = new Set([...store.appeals.values()].map((a) => a.findingId));
+    const matches = (f: { id: string; status: string }) => !statuses.length || statuses.some((value) =>
+      value === "appealed" ? appealed.has(f.id) || ["upheld", "overturned", "modified"].includes(f.status) : f.status === value);
+    const all = [...store.findings.values()].filter((f) => f.orgId === ctx.orgId && sessionInScope(ctx, f.sessionId)
+      && (examId === undefined || store.sessions.get(f.sessionId)?.examId === examId) && matches(f));
+    const cursor = Number(req.query.cursor || 0);
+    const page = all.slice(cursor, cursor + FINDINGS_PAGE);
+    const next = cursor + page.length;
+    res.json({ items: page.map((f) => {
       const session = store.sessions.get(f.sessionId);
       const { original, assigned } = store.findingReviewers(f.id);
-      return { ...f, original_reviewer_id: original, reviewer_ids: assigned,
+      return { ...f, original_reviewer_id: original, reviewer_ids: assigned, appealed: appealed.has(f.id),
         candidate_name: session ? store.enrollments.get(session.enrollmentId)?.displayName : undefined, exam_id: session?.examId };
-    }) });
+    }), total: all.length, next_cursor: next < all.length ? next : null });
   });
 
   app.post("/api/v1/findings/:id/decision", (req, res) => {
