@@ -55,6 +55,9 @@ test("PostgreSQL: answer revisions and the audit log are hash-chained, tamper-ev
     const keyring = Keyring.fromSecret(SECRET, "test-pepper");
     const store = new Store("test-pepper", keyring);
     const durable = new DurableStore(store, url, keyring);
+    let durableOpen = true;
+    // Always release the checkpoint connection, or a failed assertion leaves the test process hanging.
+    t.after(async () => { if (durableOpen) await durable.close().catch(() => undefined); });
     await durable.initialize();
     const sealed = (await admin.query("SELECT body FROM control_checkpoint WHERE id = 1")).rows[0].body as string;
     assert.equal(sealed.split(".")[0], "v2", "legacy checkpoint is re-sealed with a key id on the first write");
@@ -83,6 +86,8 @@ test("PostgreSQL: answer revisions and the audit log are hash-chained, tamper-ev
       const reviewer = store.upsertUser("db-reviewer@example.edu", "https://idp.example.edu", "dbr", "DB Reviewer");
       store.memberships.set(`${c.orgId}:${reviewer.id}`, { orgId: c.orgId, userId: reviewer.id });
       store.roles.push({ orgId: c.orgId, userId: reviewer.id, role: "reviewer" });
+      // Non-admin staff only see exams they are assigned to (per-exam scoping, #76).
+      store.staffAssignments.push({ examId: c.exam.id, userId: reviewer.id, role: "reviewer" });
       const staff = store.createStaffSession(c.orgId, reviewer.id);
       const verifyUrl = `${server.base}/exams/${c.exam.id}/submissions/${c.enrollment.id}/verify`;
       const ok = await (await fetch(verifyUrl, { headers: { cookie: `pp_session=${staff.raw}` } })).json();
@@ -148,6 +153,7 @@ test("PostgreSQL: answer revisions and the audit log are hash-chained, tamper-ev
     const beatAt = Date.now() - 1_000;
     await durable.beat(beatAt);
     await durable.close();
+    durableOpen = false;
     const restarted = new Store("test-pepper", keyring);
     const again = new DurableStore(restarted, url, keyring);
     try {
