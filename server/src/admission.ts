@@ -27,11 +27,12 @@ function tokenByHash<T extends { hash: string }>(map: Map<string, T>, hash: stri
   }
   return index.byHash.get(hash) as T | undefined;
 }
-const DEVICE_BEARER = /^\/api\/v1\/(?:desktop\/([^/]+)\/open|sessions\/([^/]+)\/(?:phone-snapshots|phone-unpair|media\/uploads|media\/token|beacon-schedule))$/;
+const DEVICE_BEARER = /^\/api\/v1\/(?:desktop\/([^/]+)\/(?:open|media\/token|beacon-schedule)|sessions\/([^/]+)\/(?:phone-snapshots|phone-unpair|media\/uploads|media\/token))$/;
 const MEDIA_WEBHOOK = "/api/v1/media/livekit-webhook"; // LiveKit server, signed with the API secret
 const CANDIDATE = /^\/api\/v1\/candidate\//;
 /** Server-side AI worker (service credential): its media token and finding reports. */
 const WORKER_SERVICE = /^\/api\/v1\/exams\/[^/]+\/(?:media\/worker-token|worker\/[^/]+)$/;
+const WORKER_MINT = /^\/api\/v1\/exams\/[^/]+\/worker\/credential$/;
 
 /** A path segment as the route parameter sees it (original case). */
 const rawSegment = (req: Request, index: number) => req.path.split("/")[index] ?? "";
@@ -75,13 +76,15 @@ export function candidateAdmission(store: Store, req: Request, desktop: { sessio
 
 export function admitMutation(store: Store, opts: {
   mediaWebhook?: (authorization: string | undefined) => boolean;
-  /** The AI worker's service credential (triage.ts). */
-  workerService?: (authorization: string | undefined) => boolean;
+  /** The AI worker's exam-scoped credential for `examId`; `mint` also admits the bootstrap secret (triage.ts). */
+  workerService?: (authorization: string | undefined, examId: string, mint: boolean) => boolean;
 } = {}) {
   return (req: Request): Admission => {
     const path = routeKey(req.path);
-    if (WORKER_SERVICE.test(path)) {
-      return opts.workerService?.(req.get("authorization")) ? { lane: "normal" } : denied(401, "AUTH_DENIED", "invalid worker credential");
+    // An exam admin mints worker credentials with a staff sign-in (handled below like any staff write).
+    const staffMint = WORKER_MINT.test(path) && !req.get("authorization");
+    if (WORKER_SERVICE.test(path) && !staffMint) {
+      return opts.workerService?.(req.get("authorization"), rawSegment(req, 4), WORKER_MINT.test(path)) ? { lane: "normal" } : denied(401, "AUTH_DENIED", "invalid worker credential");
     }
     if (path === MEDIA_WEBHOOK) {
       // The body digest is checked by the route; here only a validly signed, unexpired header is admitted.
