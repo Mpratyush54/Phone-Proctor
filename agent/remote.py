@@ -17,10 +17,12 @@ import threading
 import time
 import uuid
 from collections import deque
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, TYPE_CHECKING
 from urllib.parse import urlparse
 
+from agent.beacon import BeaconPlayer
 from agent.consent import Capability, Readiness
 from agent.credential_store import CredentialStore
 from agent.integrity import IntegrityProbe, unknown_snapshot
@@ -236,7 +238,11 @@ class RemoteAgent:
                  integrity_probe: IntegrityProbe | None = None,
                  media_token: Callable[[], dict[str, Any]] | None = None,
                  media_publisher_factory: Callable[..., Any] = LiveKitPublisher,
-                 microphone: Callable[[], bytes | None] | None = None) -> None:
+                 microphone: Callable[[], bytes | None] | None = None,
+                 microphone_available: Callable[[], bool] | None = None,
+                 microphone_consent: Callable[[], None] | None = None,
+                 beacon_fetch: Callable[[], dict[str, Any]] | None = None,
+                 beacon_sink: Any = None) -> None:
         self.runtime = runtime
         self.credentials = credentials
         self.sensor = sensor_factory()
@@ -274,9 +280,38 @@ class RemoteAgent:
         self.media_publisher_factory = media_publisher_factory
         self.microphone = microphone
         self.microphone_enabled = False
+        self.microphone_available = microphone_available or (lambda: True)
+        # Asks the candidate (GUI) for microphone consent when the policy requests audio;
+        # the answer arrives through set_microphone_consent on the agent's loop.
+        self.microphone_consent = microphone_consent
+        self.microphone_asked = False
+        self.media_transport: str | None = None
         self.media_publisher: Any = None
         self._media_task: asyncio.Task | None = None
         self._media_stop: asyncio.Event | None = None
+        # Audio beacon (#97): plays server-scheduled chirps while the exam is active.
+        self.beacon_fetch = beacon_fetch
+        self.beacon_sink = beacon_sink
+        self.beacon_player: BeaconPlayer | None = None
+        self._beacon_task: asyncio.Task | None = None
+        self._beacon_stop: asyncio.Event | None = None
+
+    def microphone_ready(self) -> bool:
+        """Live microphone: policy asks for it over LiveKit, the candidate consented and a device exists."""
+        return (self.microphone_enabled and self.media_transport == MEDIA_TRANSPORT_LIVEKIT and self.microphone is not None
+                and self.runtime.supervisor.consent.granted(Capability.MICROPHONE) and self.microphone_available())
+
+    def set_microphone_consent(self, granted: bool) -> None:
+        """The candidate's answer to the microphone consent prompt. Call on the agent's event loop."""
+        supervisor = self.runtime.supervisor
+        if supervisor.consent.granted(Capability.MICROPHONE) == granted:
+            return
+        supervisor.consent = replace(supervisor.consent, microphone=granted)
+        try:
+            self.runtime.wal.append("CONSENT_CHANGED", {"event_type": "CONSENT_CHANGED", "capability": "microphone",
+                                                       "granted": granted, "observed_at": time.time()}, priority="high")
+        except Exception:
+            log.warning("Could not journal the microphone consent change")
 
     def poll_integrity(self, now: float) -> None:
         """Schedule independently of sensors, screen policy, and readiness gates.
@@ -322,6 +357,8 @@ class RemoteAgent:
         allowed = ["camera"] if decision and decision.may_start(Capability.CAMERA) and supervisor.consent.granted(Capability.CAMERA) else []
         if decision and decision.may_start(Capability.SCREEN) and self.screen_ready:
             allowed.append("screen")
+        if allowed and self.microphone_ready():
+            allowed.append("microphone")
         if self.workspace and not (self.workspace.snapshot()[0] if workspace_present is None else workspace_present):
             allowed.clear()
         state = supervisor.observed_lifecycle_state.value
@@ -343,7 +380,7 @@ class RemoteAgent:
             sources.add(SOURCE_CAMERA)
         if "screen" in allowed and self.screen_capture is not None:
             sources.add(SOURCE_SCREEN)
-        if self.microphone is not None and self.microphone_enabled and self.runtime.supervisor.consent.granted(Capability.MICROPHONE):
+        if "microphone" in allowed:
             sources.add(SOURCE_MICROPHONE)
         return sources
 
@@ -364,6 +401,34 @@ class RemoteAgent:
             report_unavailable=self._media_unavailable, camera_frame=camera, screen_frame=screen, microphone=self.microphone)
         self._media_stop = asyncio.Event()
         self._media_task = asyncio.create_task(self.media_publisher.run(self._media_stop))
+
+    def beacon_active(self) -> bool:
+        supervisor = self.runtime.supervisor
+        return (self.connected and supervisor.desired_lifecycle_state is LifecycleState.IN_EXAM
+                and supervisor.may_start_ai() and self.workspace_ready())
+
+    def _beacon_report(self, event: dict[str, Any]) -> None:
+        self.runtime.wal.append(event["event_type"], event, priority="normal" if event["event_type"] == "BEACON_PLAYED" else "high")
+
+    def start_beacon(self, enabled: bool) -> None:
+        if not enabled or self.beacon_fetch is None or self._beacon_task is not None:
+            return
+        self.beacon_player = BeaconPlayer(fetch=self.beacon_fetch, sink=self.beacon_sink, active=self.beacon_active, report=self._beacon_report)
+        self._beacon_stop = asyncio.Event()
+        self._beacon_task = asyncio.create_task(self.beacon_player.run(self._beacon_stop))
+
+    async def stop_beacon(self) -> None:
+        task, self._beacon_task = self._beacon_task, None
+        if task is None:
+            return
+        if self._beacon_stop is not None:
+            self._beacon_stop.set()
+        try:
+            await asyncio.wait_for(task, 3)
+        except asyncio.TimeoutError:
+            pass
+        except Exception as error:
+            log.warning("Beacon stopped with %s", type(error).__name__)
 
     async def stop_media(self) -> None:
         task, self._media_task = self._media_task, None
@@ -420,6 +485,7 @@ class RemoteAgent:
                         self.workspace_updated()
                     self.connected = False
                     await self.stop_media()
+                    await self.stop_beacon()
                     self.sharing_changed(False)
                     await asyncio.to_thread(self.runtime.supervisor.suspend_observation)
                     self.runtime.shell.set_lifecycle(self.runtime.supervisor.observed_lifecycle_state)
@@ -459,7 +525,13 @@ class RemoteAgent:
         policy = [cap for cap in (Capability.CAMERA, Capability.SCREEN) if server_state.get(cap.value + "_enabled") is True]
         self.runtime.supervisor.apply_consent(policy)
         self.microphone_enabled = server_state.get("microphone_enabled") is True
-        self.start_media(server_state.get("media_transport"))
+        self.media_transport = server_state.get("media_transport")
+        if (self.microphone_enabled and self.media_transport == MEDIA_TRANSPORT_LIVEKIT and self.microphone_consent is not None
+                and not self.microphone_asked and not self.runtime.supervisor.consent.granted(Capability.MICROPHONE)):
+            self.microphone_asked = True
+            self.microphone_consent()
+        self.start_media(self.media_transport)
+        self.start_beacon(server_state.get("audio_beacon_enabled") is True)
         requires_screen = Capability.SCREEN in policy and self.desktop
         self.runtime.supervisor.display_ready = self.screen_operational if requires_screen else None
         self.screen_ready = self.screen_operational()
@@ -484,6 +556,7 @@ class RemoteAgent:
         sharing = False
         overloaded = 0
         resend_receipts = False
+        microphone_ready = self.microphone_ready()
         while not self.stopped.is_set():
             now = time.monotonic()
             supervisor = self.runtime.supervisor
@@ -504,6 +577,12 @@ class RemoteAgent:
                 if not screen_ready and supervisor.may_start_ai():
                     await asyncio.to_thread(supervisor.suspend_observation)
                     self.runtime.wal.append("OBSERVATION_UNAVAILABLE", {"capability": "screen", "observed_at": time.time()}, priority="high")
+                status = self.status()
+                if status["payload"]["observed_lifecycle_state"] in {"READY", "PAUSED", "DEGRADED", "BLOCKED"}:
+                    await send(status)
+            if self.microphone_ready() != microphone_ready:
+                # Consent given or withdrawn, or the device appeared or vanished: readiness changes.
+                microphone_ready = self.microphone_ready()
                 status = self.status()
                 if status["payload"]["observed_lifecycle_state"] in {"READY", "PAUSED", "DEGRADED", "BLOCKED"}:
                     await send(status)
