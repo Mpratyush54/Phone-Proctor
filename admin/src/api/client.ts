@@ -32,6 +32,10 @@ const friendly: Record<string, Record<string, string>> = {
     "claimed": "Another invigilator is handling this session.",
     "this finding has already been reviewed.": "This finding has already been decided.",
     "this appeal already has a decision.": "This appeal has already been decided.",
+    "only a confirmed or cleared finding can be appealed.": "This finding can't be appealed yet: only a confirmed or cleared finding can be appealed. The list now shows each finding's current status.",
+    "this finding decision already has an appeal.": "This decision already has an appeal. The list now shows the current appeals.",
+    "only an open exam can be closed.": "Only an open exam can be closed. Refresh to see its current status.",
+    "this exam is closed.": "This exam is closed. No one can join or start it.",
   },
   QUOTA: {
     "one watched student": "You can only watch one candidate at a time in this view.",
