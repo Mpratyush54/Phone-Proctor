@@ -297,3 +297,49 @@ export async function listAnswerRevisions(orgId: string, attemptId: string): Pro
     questionIndex: Number(r.question_index), version: Number(r.version), recordedAt: Number(r.recorded_ms),
     valueSha256: r.value_sha256, prevHash: r.prev_hash, entryHash: r.entry_hash }));
 }
+
+const toTimestamp = (ms: number | undefined) => (ms === undefined ? null : new Date(ms).toISOString());
+
+/** One AI worker finding report (append-only; a replayed report is ignored). */
+export async function insertAiFinding(row: {
+  id: string; orgId: string; examId: string; sessionId: string; findingKey: string; episodeId: string; type: string;
+  phase: string; confidence: number; startedAt: number; endedAt?: number; evidence: unknown; detector: string;
+  detectorVersion: string; receivedAt: number;
+}): Promise<void> {
+  await withOrg(row.orgId, async (c) => {
+    await c.query(
+      `INSERT INTO ai_finding (id, org_id, exam_id, session_id, finding_key, episode_id, finding_type, phase, confidence,
+         started_at, ended_at, evidence, detector, detector_version, received_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+       ON CONFLICT (session_id, finding_key) DO NOTHING`,
+      [row.id, row.orgId, row.examId, row.sessionId, row.findingKey, row.episodeId, row.type, row.phase, row.confidence,
+        toTimestamp(row.startedAt), toTimestamp(row.endedAt), JSON.stringify(row.evidence ?? []), row.detector,
+        row.detectorVersion, toTimestamp(row.receivedAt)],
+    );
+  });
+}
+
+/** Current state of one triage queue item. */
+export async function upsertTriageItem(row: {
+  id: string; orgId: string; examId: string; sessionId: string; kind: string; severity: string; reason: string;
+  types: string[]; episodeIds: string[]; evidence: unknown; riskAtCreation: number; status: string; escalated?: boolean;
+  createdAt: number; updatedAt: number; claimedBy?: string; claimUntil?: number; resolvedBy?: string; resolvedAt?: number;
+  action?: string; note?: string;
+}): Promise<void> {
+  await withOrg(row.orgId, async (c) => {
+    await c.query(
+      `INSERT INTO triage_item (id, org_id, exam_id, session_id, kind, severity, reason, finding_types, episode_ids, evidence,
+         risk_at_creation, status, escalated, created_at, updated_at, claimed_by, claim_until, resolved_by, resolved_at, action, note)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+       ON CONFLICT (id) DO UPDATE SET severity = EXCLUDED.severity, reason = EXCLUDED.reason,
+         finding_types = EXCLUDED.finding_types, episode_ids = EXCLUDED.episode_ids, evidence = EXCLUDED.evidence,
+         status = EXCLUDED.status, escalated = EXCLUDED.escalated, updated_at = EXCLUDED.updated_at,
+         claimed_by = EXCLUDED.claimed_by, claim_until = EXCLUDED.claim_until, resolved_by = EXCLUDED.resolved_by,
+         resolved_at = EXCLUDED.resolved_at, action = EXCLUDED.action, note = EXCLUDED.note`,
+      [row.id, row.orgId, row.examId, row.sessionId, row.kind, row.severity, row.reason, JSON.stringify(row.types),
+        JSON.stringify(row.episodeIds), JSON.stringify(row.evidence ?? []), row.riskAtCreation, row.status, !!row.escalated,
+        toTimestamp(row.createdAt), toTimestamp(row.updatedAt), row.claimedBy ?? null, toTimestamp(row.claimUntil),
+        row.resolvedBy ?? null, toTimestamp(row.resolvedAt), row.action ?? null, row.note ?? null],
+    );
+  });
+}

@@ -18,13 +18,14 @@ import { Keyring } from "./keyring.js";
 import type { AnswerRevision } from "./integrity.js";
 import { accrueClock } from "./assessment.js";
 import type { Assessment, CandidateAccess, ExamAttempt } from "./assessment.js";
+import type { SessionAi, SessionRisk, TriageItem } from "./triage.js";
 
 export type Role = "invigilator" | "lead_invigilator" | "exam_admin" | "reviewer" | "platform_ops";
 
 export const ROLE_PERMS: Record<Role, string[]> = {
-  invigilator: ["exam.read", "session.read", "session.live_view", "session.warn", "assignment.claim"],
-  lead_invigilator: ["exam.read", "exam.write", "session.read", "session.warn", "session.terminate", "session.live_view", "session.command", "assignment.claim"],
-  exam_admin: ["exam.read", "exam.write", "exam.end", "roster.import", "session.read", "session.command", "session.live_view", "paper.read", "evidence.hold", "submission.verify"],
+  invigilator: ["exam.read", "session.read", "session.live_view", "session.warn", "assignment.claim", "queue.handle"],
+  lead_invigilator: ["exam.read", "exam.write", "session.read", "session.warn", "session.terminate", "session.live_view", "session.command", "assignment.claim", "queue.handle"],
+  exam_admin: ["exam.read", "exam.write", "exam.end", "roster.import", "session.read", "session.command", "session.live_view", "paper.read", "evidence.hold", "submission.verify", "queue.handle"],
   reviewer: ["exam.read", "session.read", "review.annotate", "media.read", "evidence.hold", "submission.verify"],
   platform_ops: ["platform.ops"],
 };
@@ -180,7 +181,16 @@ export class Store {
     media?: SessionMedia;
     /** Audio beacon schedule issued to the laptop (media.ts). */
     beacon?: SessionBeacon;
+    /** AI worker findings and the derived risk score (triage.ts). */
+    ai?: SessionAi;
+    risk?: SessionRisk;
+    /** Staff accepted the phone's current view; the AI worker re-baselines its placement reference. */
+    placementAcceptedAt?: number;
   }>();
+  /** Invigilator triage queue (triage.ts). */
+  triageItems = new Map<string, TriageItem>();
+  /** Last random spot check per exam (triage.ts). */
+  triageSampledAt = new Map<string, number>();
   attempts = new Map<string, { enrollmentId: string; terminal: boolean }>();
   events: { sessionId: string; seq: number; batchId: string; hash: string; payload: unknown; orgId: string }[] = [];
   rejections: { sessionId: string; seq: number; code: string }[] = [];
@@ -1156,6 +1166,8 @@ export class Store {
         desktop_ready: this.assessmentReady(s.id),
         claim_owner: (s.claimUntil ?? 0) > Date.now() ? s.claimOwner ?? null : null,
         thumbnail_available: withThumbnail.has(s.id),
+        /** Server-side risk score from AI findings (triage.ts); 0 when nothing was flagged. */
+        risk: s.risk?.score ?? 0,
       };
     });
     sessions.sort((a, b) => Number(b.lifecycle === "BLOCKED") - Number(a.lifecycle === "BLOCKED"));
