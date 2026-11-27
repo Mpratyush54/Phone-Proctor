@@ -180,6 +180,58 @@ def test_player_without_an_audio_output_reports_once():
     assert [(e["event_type"], e["capability"], e["reason"]) for e in events] == [("OBSERVATION_UNAVAILABLE", "beacon", "no_audio_output")]
 
 
+def test_pending_chirps_survive_a_pause_and_play_after_resume():
+    # #111: only played or expired chirps are deduplicated; a pause must not drop issued chirps.
+    clock = FakeClock(1_000.0)
+    now = 1_000_000.0
+    issued = [(1, now + 3_000), (2, now + 20_000), (3, now + 60_000)]
+
+    def fetch():
+        # The server re-sends the issued chirps that are still upcoming.
+        return _schedule(clock() * 1000, [c for c in issued if c[1] > clock() * 1000 + 2000])
+    sink = FakeSink(clock)
+    events = []
+    player = BeaconPlayer(fetch=fetch, sink=sink, active=lambda: not (1_005 <= clock() < 1_015), report=events.append,
+                          clock=clock, sleep=clock.sleep)
+    _run_player(player, lambda event: event.get("beacon_id") == 2, clock)
+    assert [event["beacon_id"] for event in events] == [1, 2]
+    assert abs(events[1]["played_at"] - (now + 20_000)) <= 30
+
+
+def test_a_failing_refill_never_delays_a_due_chirp():
+    clock = FakeClock(2_000.0)
+    now = 2_000_000.0
+    calls = []
+
+    def fetch():
+        calls.append(clock())
+        if len(calls) == 1:
+            return _schedule(now, [(1, now + 8_000)])
+        raise ConnectionError("down")
+    sink = FakeSink(clock)
+    events = []
+    player = BeaconPlayer(fetch=fetch, sink=sink, active=lambda: True, report=events.append, clock=clock, sleep=clock.sleep)
+    _run_player(player, lambda event: True, clock)
+    assert [event["beacon_id"] for event in events] == [1]
+    assert len(calls) >= 2, "the refill failed before the chirp was due"
+    assert abs(events[0]["played_at"] - (now + 8_000)) <= 30
+
+
+def test_player_rechecks_active_after_the_fetch():
+    clock = FakeClock(3_000.0)
+    now = 3_000_000.0
+    state = {"active": True}
+
+    def fetch():
+        state["active"] = False  # the exam paused while the request was in flight
+        return _schedule(now, [(1, now), (2, now + 500)])
+    sink = FakeSink(clock)
+    events = []
+    player = BeaconPlayer(fetch=fetch, sink=sink, active=lambda: state["active"], report=events.append, clock=clock, sleep=clock.sleep)
+    _run_player(player, lambda event: True, clock, limit=300)
+    assert events == [] and sink.played == []
+
+
 def test_winsound_fallback_plays_an_in_memory_wav():
     played = []
     sink = WinsoundSink(player=lambda data, flags: played.append(data), clock=lambda: 12.5)
