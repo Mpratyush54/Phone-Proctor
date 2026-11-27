@@ -59,6 +59,12 @@ export async function startRuntime() {
   const gateway = startGateway(store, { listen: false, live, mutate, available, inspect });
   const worker = startWorker(store, { listen: false, mutate, inspect, available, pending: () => durable.auditPending,
     alive: (at) => durable.beat(at) });
+  // Same-origin console push without a reverse proxy (development, single host): a /console upgrade on
+  // the API port is handed to the gateway, which authenticates it exactly as on its own port.
+  api.on("upgrade", (req: http.IncomingMessage, socket: import("node:stream").Duplex, head: Buffer) => {
+    if ((req.url || "").split("?")[0] === "/console") gateway.emit("upgrade", req, socket, head);
+    else socket.destroy();
+  });
   api.requestTimeout = 30_000;
   api.headersTimeout = 15_000;
   const listen = (server: http.Server, port: number, host: string) => new Promise<void>((resolve, reject) => {

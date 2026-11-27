@@ -59,3 +59,25 @@ test("nginx example: laptop routes use the managed-desktop location; the phone's
   const mediaTokens = routes.filter((r) => r.path.endsWith("/media/token") && !r.path.startsWith("/api/v1/exams/"));
   assert.deepEqual(mediaTokens.map((r) => r.path).sort(), [...LAPTOP_MEDIA_ROUTES, ...PHONE_MEDIA_ROUTES].map(([, p]) => p).filter((p) => p.endsWith("/media/token")).sort());
 });
+
+test("nginx example: the console push socket upgrades, survives long idle periods and overwrites X-Forwarded-For", () => {
+  const block = /location = \/console \{([\s\S]*?)\r?\n {4}\}/.exec(example)?.[1];
+  assert.ok(block, "a /console location exists");
+  assert.match(block, /proxy_http_version 1\.1;/);
+  assert.match(block, /proxy_set_header Upgrade \$http_upgrade;/);
+  assert.match(block, /proxy_set_header Connection \$phone_proctor_connection;/);
+  assert.match(example, /map \$http_upgrade \$phone_proctor_connection \{\s*default upgrade;/);
+  // Overwritten, never appended ($proxy_add_x_forwarded_for would let a client choose its address).
+  assert.match(block, /proxy_set_header X-Forwarded-For \$remote_addr;/);
+  assert.doesNotMatch(block, /proxy_add_x_forwarded_for/);
+  // Gateway heartbeats are every 15 s: both directions must outlive them by far.
+  for (const name of ["proxy_read_timeout", "proxy_send_timeout"]) {
+    const value = new RegExp(`${name} (\\d+)([smh]);`).exec(block);
+    assert.ok(value, `${name} is set`);
+    const seconds = Number(value[1]) * ({ s: 1, m: 60, h: 3600 } as Record<string, number>)[value[2]];
+    assert.ok(seconds >= 60, `${name} outlives the 15 s heartbeat`);
+  }
+  assert.match(block, /proxy_buffering off;/);
+  assert.match(block, /X-Desktop-Client-Fingerprint "";/, "no desktop trust headers reach the console socket");
+  assert.match(block, /proxy_pass http:\/\/127\.0\.0\.1:8081;/);
+});
