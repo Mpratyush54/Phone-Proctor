@@ -295,6 +295,9 @@ test("unified API and gateway commit events and retain staff, credentials, comma
       assert.equal((await (await candidateRequest("assessment")).json()).question, undefined);
       await api(`/api/v1/sessions/${candidateId}/commands`, { type: "EXAM_RESUME", idempotency_key: "workspace-recovered", body: { expected_control_generation: candidate().controlGen } });
       await until("workspace recovery authorized by staff", () => candidate().observed === "IN_EXAM");
+      // Earlier interruptions in this test were already credited; measure only this outage.
+      const deadlineBeforeOutage = (await (await candidateRequest("assessment")).json()).deadline as number;
+      const outageStartedAt = Date.now();
       const terminated = once(agent, "exit");
       agent.kill();
       await terminated;
@@ -308,7 +311,13 @@ test("unified API and gateway commit events and retain staff, credentials, comma
       await until("recovery receipt", () => candidate().observed === "IN_EXAM");
       const recoveredPaper = await (await candidateRequest("assessment")).json();
       assert.equal(recoveredPaper.question.answer, correctChoice);
-      assert.equal(recoveredPaper.deadline, activePaper.deadline);
+      // Time lost while the laptop was away is credited back (#84, review finding 1): the deadline
+      // may move forward, but never backward and never by more than the outage itself.
+      const outageMs = Date.now() - outageStartedAt;
+      const deadlineShift = recoveredPaper.deadline - deadlineBeforeOutage;
+      assert.ok(deadlineShift >= 0, "the deadline never moves earlier after an interruption");
+      assert.ok(recoveredPaper.deadline >= activePaper.deadline);
+      assert.ok(deadlineShift <= outageMs + 1_000, `credit ${deadlineShift} ms exceeds the ${outageMs} ms outage`);
       if (process.env.PROCTOR_TEST_CAPTURE) {
         const browser = spawn(process.env.PROCTOR_TEST_PYTHON!, ["tests/fixtures/candidate_browser.py"], {
           cwd: root, stdio: "inherit", env: { ...process.env, PROCTOR_PREVIEW_ORIGIN: base, PROCTOR_PREVIEW_COOKIE: candidateCookie,
@@ -346,7 +355,8 @@ test("unified API and gateway commit events and retain staff, credentials, comma
     }
     socket?.terminate();
     await runtime.close();
-    await rm(files, { recursive: true, force: true });
+    // Windows can hold the agent journal lock briefly after the process exits.
+    await rm(files, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     delete process.env.DATABASE_URL;
   }
 });

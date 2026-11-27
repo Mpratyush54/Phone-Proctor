@@ -107,7 +107,8 @@ export function admitMutation(store: Store) {
       return { lane: "normal" };
     }
     if (CANDIDATE.test(path)) {
-      const desktop = readDesktop(store, req.get("X-Exam-Desktop"));
+      // A retried submit on an ended session may replay its stored receipt (the route enforces read-only).
+      const desktop = readDesktop(store, req.get("X-Exam-Desktop"), Date.now(), { allowClosed: path === "/api/v1/candidate/submit" });
       if (!desktop) {
         return denied(403, "DESKTOP_REQUIRED", "Open the installed Phone-Proctor app to enter your exam.");
       }

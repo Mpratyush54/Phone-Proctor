@@ -214,6 +214,13 @@ test("after the session ends the candidate can still read the receipt, but nothi
     assert.equal((await c.candidate("assessment?number=0")).json.question, undefined);
     assert.equal((await c.candidate("answer", "PATCH", { number: 0, version: attempt.version, value: "x" })).status, 403);
     assert.equal((await c.candidate("signal", "POST", { kind: "hidden" })).status, 403);
+    // A retried submit (first response lost) gets the same stored receipt back and changes nothing.
+    const retried = await c.candidate("submit", "POST", { version: attempt.version });
+    assert.equal(retried.status, 200);
+    assert.equal(retried.json.receipt.id, submitted.json.receipt.id);
+    assert.equal(retried.json.receipt.digest, submitted.json.receipt.digest);
+    assert.equal((await c.candidate("submit", "POST", { version: attempt.version + 7 })).json.receipt.id, submitted.json.receipt.id,
+      "a stale version cannot produce a new receipt after the end");
     // Another device's proof never reads this receipt.
     const forged = await fetch(`${server.base}/candidate/assessment`, { headers: { "x-exam-desktop": c.proof.replace(/.$/, (ch) => ch === "A" ? "B" : "A") } });
     assert.equal(forged.status, 403);

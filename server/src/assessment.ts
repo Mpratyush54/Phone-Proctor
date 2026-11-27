@@ -282,9 +282,10 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
     store.assertOrg(ctx, exam.orgId);
     return { ctx, exam };
   }
-  function candidate(req: Request, write = false) {
+  function candidate(req: Request, write = false, replayReceipt = false) {
     // A closed (ended/blocked) session can still read its own receipt, never write.
-    const desktop = requireDesktop(store, req, cfg, { allowClosed: !write });
+    // `replayReceipt` admits a closed session only so a retried submit can get its existing receipt back.
+    const desktop = requireDesktop(store, req, cfg, { allowClosed: !write || replayReceipt });
     const raw = req.cookies?.pp_candidate;
     if (typeof raw !== "string" || !/^(?:[a-f0-9-]{36}\.)?[a-f0-9]{64}$/.test(raw)) throw new ApiError("AUTH_DENIED", "Enter your candidate access code.", 401);
     const digest = hash(store, "candidate-browser", raw);
@@ -488,9 +489,16 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
     res.json({ ...assessmentView(enrollmentId, number).payload });
   }));
   app.post("/api/v1/candidate/submit", handle((req, res) => {
-    const { enrollmentId } = candidate(req, true);
+    const { enrollmentId, closed } = candidate(req, true, true);
     const { attempt } = assessmentView(enrollmentId);
     if (!attempt) throw assessmentError("This assessment has not started.");
+    if (closed) {
+      // The session already ended: a retried submit (e.g. the first response was lost) gets the
+      // stored receipt, and nothing else can change.
+      if (!attempt.receipt) throw new ApiError("DESKTOP_REQUIRED", "This exam has ended.", 403);
+      res.json({ receipt: attempt.receipt });
+      return;
+    }
     const now = Date.now();
     settle(store, attempt, now);
     if (!attempt.receipt && req.body?.version !== attempt.version) throw assessmentError("Refresh after the last answer saves before submitting.");
