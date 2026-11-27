@@ -19,12 +19,15 @@ export type Role = "invigilator" | "lead_invigilator" | "exam_admin" | "reviewer
 export const ROLE_PERMS: Record<Role, string[]> = {
   invigilator: ["exam.read", "session.read", "session.live_view", "session.warn", "assignment.claim"],
   lead_invigilator: ["exam.read", "exam.write", "session.read", "session.warn", "session.terminate", "session.live_view", "session.command", "assignment.claim"],
-  exam_admin: ["exam.read", "exam.write", "exam.end", "roster.import", "session.read", "session.command", "session.live_view"],
+  exam_admin: ["exam.read", "exam.write", "exam.end", "roster.import", "session.read", "session.command", "session.live_view", "paper.read"],
   reviewer: ["exam.read", "session.read", "review.annotate", "media.read"],
   platform_ops: ["platform.ops"],
 };
 
-export const STEP_UP_ACTIONS = new Set(["exam.end", "session.terminate", "media.read", "policy.live_change", "evidence.delete"]);
+export const STEP_UP_ACTIONS = new Set(["exam.end", "session.terminate", "media.read", "policy.live_change", "evidence.delete", "paper.read"]);
+
+/** Roles that can be assigned to an individual exam. */
+export const EXAM_ROLES = ["invigilator", "lead_invigilator", "exam_admin", "reviewer"] as const;
 
 function pepperHash(value: string, pepper: string) {
   return createHash("sha256").update(pepper + ":" + value).digest("hex");
@@ -1200,14 +1203,62 @@ export class Store {
     this.modelRegistry.set(alias, { version, body });
   }
 
-  assignStaff(ctx: StaffContext, examId: string, userId: string, role: string) {
+  /**
+   * Exam scope: exam_admin covers every exam in the organisation; lead_invigilator, invigilator and
+   * reviewer only see exams they are assigned to (staffAssignments).
+   */
+  hasExamScope(ctx: StaffContext, examId: string) {
+    const exam = this.exams.get(examId);
+    if (!exam || exam.orgId !== ctx.orgId) return false;
+    return ctx.roles.includes("exam_admin") || this.staffAssignments.some((row) => row.examId === examId && row.userId === ctx.userId);
+  }
+
+  /** Uniform 404 for exams outside the caller's organisation or assignments. */
+  assertExamScope(ctx: StaffContext, examId: string) {
+    if (this.hasExamScope(ctx, examId)) return;
+    this.audit.push({ orgId: ctx.orgId, actorId: ctx.userId, action: "deny:exam.scope", payload: { examId } });
+    throw new ApiError("NOT_FOUND", "not found", 404);
+  }
+
+  private assignmentTarget(ctx: StaffContext, examId: string, userId: unknown, role: unknown) {
     this.require(ctx, "exam.write");
     const exam = this.exams.get(examId);
     if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
-    this.assertOrg(ctx, exam.orgId);
-    if (!this.memberships.has(this.memKey(exam.orgId, userId))) throw new ApiError("TENANT_DENIED", "staff not in org", 403);
-    this.staffAssignments.push({ examId, userId, role });
-    return { examId, userId, role };
+    this.assertExamScope(ctx, examId);
+    if (typeof role !== "string" || !(EXAM_ROLES as readonly string[]).includes(role)) {
+      throw new ApiError("VALIDATION", `role must be one of ${EXAM_ROLES.join(", ")}`, 400);
+    }
+    if (typeof userId !== "string" || !this.memberships.has(this.memKey(exam.orgId, userId))) throw new ApiError("TENANT_DENIED", "staff not in org", 403);
+    return { exam, userId, role };
+  }
+
+  /** Idempotent: assigning the same user and role twice keeps one row. */
+  assignStaff(ctx: StaffContext, examId: string, userId: unknown, role: unknown) {
+    const target = this.assignmentTarget(ctx, examId, userId, role);
+    if (!this.roles.some((r) => r.orgId === target.exam.orgId && r.userId === target.userId && r.role === target.role && !r.examId)) {
+      throw new ApiError("VALIDATION", "staff member does not hold this role in the organization", 400);
+    }
+    if (!this.staffAssignments.some((row) => row.examId === examId && row.userId === target.userId && row.role === target.role)) {
+      this.staffAssignments.push({ examId, userId: target.userId, role: target.role });
+      this.audit.push({ orgId: target.exam.orgId, actorId: ctx.userId, action: "exam.staff_assigned", payload: { examId, userId: target.userId, role: target.role } });
+    }
+    return { examId, userId: target.userId, role: target.role };
+  }
+
+  unassignStaff(ctx: StaffContext, examId: string, userId: unknown, role: unknown) {
+    const target = this.assignmentTarget(ctx, examId, userId, role);
+    const before = this.staffAssignments.length;
+    this.staffAssignments = this.staffAssignments.filter((row) => !(row.examId === examId && row.userId === target.userId && row.role === target.role));
+    if (this.staffAssignments.length === before) throw new ApiError("NOT_FOUND", "assignment not found", 404);
+    this.audit.push({ orgId: target.exam.orgId, actorId: ctx.userId, action: "exam.staff_unassigned", payload: { examId, userId: target.userId, role: target.role } });
+    return { examId, userId: target.userId, role: target.role, removed: true };
+  }
+
+  examStaff(examId: string) {
+    return this.staffAssignments.filter((row) => row.examId === examId).map((row) => {
+      const user = this.users.get(row.userId);
+      return { user_id: row.userId, role: row.role, name: user?.name || user?.email };
+    });
   }
 
   bulkCommands(ctx: StaffContext, sessionIds: string[], type: string, idempotencyKey: string, body: Record<string, unknown> = {}) {

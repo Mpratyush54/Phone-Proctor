@@ -110,6 +110,7 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
           const exam = store.exams.get(console.examId);
           if (!exam) throw new Error("exam missing");
           store.assertOrg(ctx, exam.orgId);
+          store.assertExamScope(ctx, exam.id);
           for (const item of store.deltas(console.examId, console.seq)) {
             send(ws, { v: 1, type: "console-delta", payload: item });
             console.seq = item.stream_seq;
@@ -146,6 +147,7 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
           const exam = store.exams.get(examId);
           if (!exam) throw new Error("exam missing");
           store.assertOrg(ctx, exam.orgId);
+          store.assertExamScope(ctx, exam.id);
           const seq = Number(url.searchParams.get("after_seq") || 0);
           if (!Number.isSafeInteger(seq) || seq < 0) throw new Error("invalid cursor");
           consoles.set(ws, { examId, session: raw, seq });

@@ -23,9 +23,7 @@ type PhoneFeed = {
 };
 
 function canWatchExam(store: Store, ctx: StaffContext, examId: string) {
-  return store.exams.get(examId)?.orgId === ctx.orgId && ctx.permissions.has("session.live_view") &&
-    (ctx.roles.some((role) => role === "lead_invigilator" || role === "exam_admin") ||
-      store.staffAssignments.some((row) => row.examId === examId && row.userId === ctx.userId));
+  return ctx.permissions.has("session.live_view") && store.hasExamScope(ctx, examId);
 }
 
 export class LiveDesk {

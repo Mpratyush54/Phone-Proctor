@@ -98,7 +98,7 @@ test("phone HTTP flow rejects forged, laptop, cross-session and revoked credenti
     store.memberships.set(`${org.id}:${user.id}`, { orgId: org.id, userId: user.id });
     store.roles.push({ orgId: org.id, userId: user.id, role: "exam_admin" });
     const outsider = store.createStaffSession(org.id, user.id);
-    assert.equal((await fetch(content, { headers: { cookie: `pp_session=${outsider.raw}` } })).status, 403);
+    assert.equal((await fetch(content, { headers: { cookie: `pp_session=${outsider.raw}` } })).status, 404, "another organization reads as not found");
     const image = await fetch(content, { headers: { cookie: `pp_session=${staff.raw}` } });
     assert.equal(image.status, 403, "full evidence requires recent identity verification");
     store.markStepUp(staff.raw);

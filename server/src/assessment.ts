@@ -268,11 +268,21 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
   };
 
   app.get("/api/v1/exams/:id/assessment", handle((req, res) => {
-    const { exam } = adminExam(req);
-    res.json({ assessment: store.assessments.get(exam.id) || null, locked: exam.status !== "DRAFT" });
+    const { ctx, exam } = adminExam(req);
+    const paper = store.assessments.get(exam.id);
+    if (!ctx.permissions.has("paper.read")) {
+      // Operators without paper.read (lead invigilators) see the paper's shape, never prompts or answers.
+      res.json({ assessment: paper ? { durationMinutes: paper.durationMinutes, restrictClipboard: paper.restrictClipboard,
+        version: paper.version, questionCount: paper.questions.length, questions: [] } : null, locked: exam.status !== "DRAFT", redacted: true });
+      return;
+    }
+    store.require(ctx, "paper.read"); // full paper with correct answers: recent step-up required
+    store.audit.push({ orgId: exam.orgId, actorId: ctx.userId, action: "assessment.viewed", payload: { examId: exam.id } });
+    res.json({ assessment: paper || null, locked: exam.status !== "DRAFT" });
   }));
   app.put("/api/v1/exams/:id/assessment", handle((req, res) => {
     const { ctx, exam } = adminExam(req);
+    if (!ctx.permissions.has("paper.read")) store.require(ctx, "paper.read");
     if (exam.status !== "DRAFT") throw assessmentError("The paper locks when enrollment opens.");
     const version = store.assessments.get(exam.id)?.version ?? 0;
     if (req.get("If-Match") !== String(version)) throw assessmentError("The paper changed. Reload before saving.");
