@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { startAssessmentForSession, settleAssessments } from "../src/assessment.js";
+import { ANSWER_GRACE_MS, startAssessmentForSession, settleAssessments } from "../src/assessment.js";
 import { Store } from "../src/store.js";
 
 test("an acknowledged assessment expires once without a student page and retains its end command", () => {
@@ -40,11 +40,14 @@ test("an acknowledged assessment expires once without a student page and retains
   attempt.answers[0] = "Saved work";
   settleAssessments(store, attempt.deadline - 1);
   assert.equal(attempt.receipt, undefined);
+  // Saves already in flight at the deadline are accepted for a short server-time grace.
   settleAssessments(store, attempt.deadline);
+  assert.equal(attempt.receipt, undefined);
+  settleAssessments(store, attempt.deadline + ANSWER_GRACE_MS);
   const receipt = store.examAttempts.get(session.enrollmentId)?.receipt;
   assert.equal(receipt?.reason, "time_limit");
   assert.equal(session.desired, "ENDED");
-  settleAssessments(store, attempt.deadline + 1000);
+  settleAssessments(store, attempt.deadline + ANSWER_GRACE_MS + 1000);
   assert.equal(store.examAttempts.get(session.enrollmentId)?.receipt, receipt);
   assert.equal(attempt.answers[0], "Saved work");
   store.expireStaleCommands(attempt.deadline + 200_000);

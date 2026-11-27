@@ -50,6 +50,14 @@ export interface StaffContext {
   staffSessionId?: string;
 }
 
+export type ServerTimelineEvent = { id: number; at: number; event_type: string; source: "server"; details?: Record<string, unknown> };
+
+/** Connection and phone events shown to invigilators as alerts. */
+export const CONNECTION_EVENTS = new Set(["DISCONNECTED", "RECONNECTED"]);
+export const PHONE_EVENTS = new Set(["PHONE_LOST", "PHONE_RESTORED", "PHONE_UNPAIRED"]);
+export const PHONE_LOST_AFTER_MS = 20_000;
+const TIMELINE_LIMIT = 500;
+
 export class Store {
   pepper: string;
   orgs = new Map<string, { id: string; name: string; slug: string }>();
@@ -72,6 +80,12 @@ export class Store {
     desired: string; observed: string; controlGen: number; connGen: number;
     connectivity: string; attention: string; claimOwner?: string; claimUntil?: number;
     observationSignal?: { kind: string; at: number };
+    /** Server-recorded timeline (connection, phone, exam clock). Never client-reported. */
+    timeline?: ServerTimelineEvent[];
+    connectionSignal?: { kind: string; at: number };
+    phoneSignal?: { kind: string; at: number };
+    phoneSeenAt?: number;
+    phoneLost?: boolean;
   }>();
   attempts = new Map<string, { enrollmentId: string; terminal: boolean }>();
   events: { sessionId: string; seq: number; batchId: string; hash: string; payload: unknown; orgId: string }[] = [];
@@ -83,10 +97,12 @@ export class Store {
   media = new Map<string, { id: string; orgId: string; sessionId: string; key: string; type: string; bytes: number; sha256: string; status: string; attempts: number }>();
   deadLetter: { assetId: string; reason: string }[] = [];
   manifests = new Map<string, { id: string; sessionId: string; frozen: boolean; body: unknown }>();
-  findings = new Map<string, { id: string; sessionId: string; orgId: string; label: string; status: string; actorId?: string }>();
+  findings = new Map<string, { id: string; sessionId: string; orgId: string; label: string; status: string; actorId?: string;
+    createdAt?: number; decidedBy?: string; decidedAt?: number; decisionNote?: string }>();
   revisions: { findingId: string; actorId: string; label: string }[] = [];
-  reviewAssign: { findingId: string; reviewerId: string }[] = [];
-  appeals = new Map<string, { id: string; findingId: string; original: string; appealReviewer?: string; outcome?: string }>();
+  reviewAssign: { findingId: string; reviewerId: string; role?: "original" | "reviewer" }[] = [];
+  appeals = new Map<string, { id: string; findingId: string; original: string; appealReviewer?: string; outcome?: string;
+    rationale?: string; decidedBy?: string; decidedAt?: number; requestedAt?: number }>();
   modelRegistry = new Map<string, { version: string; body: unknown }>();
   rawOutbox: { eventId: number; offset: number; payload: unknown }[] = [];
   redisDown = false;
@@ -571,6 +587,10 @@ export class Store {
     if (["EXAM_PAUSE", "PAUSE"].includes(type) && session.desired !== "IN_EXAM" && !pauseRetry) throw new ApiError("CONFLICT", "only an active session can pause", 409);
     if (["EXAM_RESUME", "RESUME"].includes(type) && session.desired !== "PAUSED" && !resumeRetry && !recovery) throw new ApiError("CONFLICT", "resume requires a paused session or the current control generation for explicit recovery", 409);
     if (type === "UPDATE_POLICY") throw new ApiError("CONFLICT", "exam policy cannot be changed by session command", 409);
+    if (type === "WARN") {
+      const message = body && typeof body === "object" ? (body as { message?: unknown }).message : undefined;
+      if (message !== undefined && (typeof message !== "string" || message.length > 500)) throw new ApiError("VALIDATION", "The warning message must be text of at most 500 characters.", 400);
+    }
     return this.enqueueControl(session, type, idempotencyKey, body, lifecycleCommand, ctx.userId);
   }
 
@@ -609,7 +629,7 @@ export class Store {
     return cmd;
   }
 
-  commandResult(sessionId: string, commandId: string, ok: boolean, observed: string) {
+  commandResult(sessionId: string, commandId: string, ok: boolean, observed: string, detail?: { displayed_at?: unknown }) {
     const cmd = this.commands.get(commandId);
     if (!cmd || cmd.sessionId !== sessionId) throw new ApiError("NOT_FOUND", "command", 404);
     if (typeof ok !== "boolean") throw new ApiError("VALIDATION", "command result must be boolean", 400);
@@ -627,6 +647,11 @@ export class Store {
     if (session.observed === "ENDED" && observed !== "ENDED") throw new ApiError("CONFLICT", "ended session is terminal", 409);
     cmd.status = ok ? "acked" : "failed";
     cmd.result = { ok, observed };
+    if (cmd.type === "WARN" && ok) {
+      // The device reports when the candidate was shown the warning; the server records when it heard.
+      const displayedAt = typeof detail?.displayed_at === "number" && Number.isFinite(detail.displayed_at) ? detail.displayed_at : undefined;
+      cmd.result = { ok, observed, displayed_at: displayedAt, received_at: Date.now() };
+    }
     if (ok && lifecycleCommand && (cmd.controlGen === undefined || cmd.controlGen === session.controlGen)) session.observed = observed;
     this.appendStream(session.examId, { op: "upsert", session_id: sessionId, patch: { last_command_status: cmd.status, lifecycle: session.observed } });
     this.persist(async () => { await upsertSession(session); await upsertCommand(cmd); });
@@ -653,6 +678,8 @@ export class Store {
         connectivity: s.connectivity,
         attention: s.attention,
         observation_signal: s.observationSignal,
+        connection_signal: s.connectionSignal,
+        phone_signal: s.phoneSignal,
         desktop_ready: this.assessmentReady(s.id),
         claim_owner: (s.claimUntil ?? 0) > Date.now() ? s.claimOwner ?? null : null,
         thumbnail_available: [...this.media.values()].some((m) => m.sessionId === s.id && m.status === "verified"),
@@ -697,7 +724,7 @@ export class Store {
     const sess = [...this.sessions.values()].filter((s) => s.examId === examId);
     if (!sess.length) return "Blocked";
     if (sess.some((s) => s.observed === "BLOCKED")) return "Blocked";
-    if (this.findings.size && [...this.findings.values()].some((f) => sess.some((s) => s.id === f.sessionId))) return "Incident";
+    if (this.findings.size && [...this.findings.values()].some((f) => f.status !== "cleared" && sess.some((s) => s.id === f.sessionId))) return "Incident";
     if (sess.some((s) => s.desired !== "ENDED" && s.observed !== "ENDED" &&
         (s.connectivity !== "online" || s.observed === "DEGRADED" || !this.assessmentReady(s.id)))) return "Degraded";
     return "Ready";
@@ -783,14 +810,75 @@ export class Store {
     this.assertOrg(ctx, session.orgId);
     if (typeof label !== "string" || !label.trim() || label.length > 2000) throw new ApiError("VALIDATION", "finding note is required", 400);
     const id = uuid();
-    this.findings.set(id, { id, sessionId, orgId: session.orgId, label, status: "provisional", actorId: ctx.userId });
+    this.findings.set(id, { id, sessionId, orgId: session.orgId, label, status: "provisional", actorId: ctx.userId, createdAt: Date.now() });
     this.revisions.push({ findingId: id, actorId: ctx.userId, label });
+    // The author is the original reviewer of record, so an appeal can name them.
+    this.reviewAssign.push({ findingId: id, reviewerId: ctx.userId, role: "original" });
     return this.findings.get(id)!;
   }
 
   assignReviewers(findingId: string, a: string, b: string) {
     if (a === b) throw new ApiError("VALIDATION", "two reviewers cannot be the same actor", 400);
-    this.reviewAssign.push({ findingId, reviewerId: a }, { findingId, reviewerId: b });
+    this.reviewAssign = this.reviewAssign.filter((row) => row.findingId !== findingId || row.role === "original");
+    this.reviewAssign.push({ findingId, reviewerId: a, role: "reviewer" }, { findingId, reviewerId: b, role: "reviewer" });
+  }
+
+  findingReviewers(findingId: string) {
+    const original = this.reviewAssign.find((row) => row.findingId === findingId && row.role === "original")?.reviewerId
+      ?? this.findings.get(findingId)?.actorId;
+    const assigned = [...new Set(this.reviewAssign.filter((row) => row.findingId === findingId && row.role !== "original").map((row) => row.reviewerId))];
+    return { original, assigned };
+  }
+
+  /** A reviewer confirms or clears a provisional finding. */
+  decideFinding(ctx: StaffContext, findingId: string, decision: unknown, note: unknown) {
+    this.require(ctx, "review.annotate");
+    const finding = this.findings.get(findingId);
+    if (!finding) throw new ApiError("NOT_FOUND", "finding", 404);
+    this.assertOrg(ctx, finding.orgId);
+    if (decision !== "confirmed" && decision !== "cleared") throw new ApiError("VALIDATION", "Choose confirm or clear.", 400);
+    if (note !== undefined && (typeof note !== "string" || note.length > 2000)) throw new ApiError("VALIDATION", "The review note must be at most 2000 characters.", 400);
+    if (finding.status !== "provisional") throw new ApiError("CONFLICT", "This finding has already been reviewed.", 409);
+    const { assigned } = this.findingReviewers(findingId);
+    if (assigned.length && !assigned.includes(ctx.userId)) throw new ApiError("TENANT_DENIED", "Only an assigned reviewer can decide this finding.", 403);
+    finding.status = decision;
+    finding.decidedBy = ctx.userId;
+    finding.decidedAt = Date.now();
+    finding.decisionNote = typeof note === "string" && note.trim() ? note.trim() : undefined;
+    this.revisions.push({ findingId, actorId: ctx.userId, label: "decision:" + decision });
+    this.audit.push({ orgId: ctx.orgId, actorId: ctx.userId, action: "finding." + decision, payload: { findingId } });
+    return finding;
+  }
+
+  /** Only the assigned appeal reviewer, who is never the original reviewer, records the outcome. */
+  decideAppeal(ctx: StaffContext, appealId: string, outcome: unknown, rationale: unknown) {
+    this.require(ctx, "review.annotate");
+    const appeal = this.appeals.get(appealId);
+    const finding = appeal && this.findings.get(appeal.findingId);
+    if (!appeal || !finding) throw new ApiError("NOT_FOUND", "appeal", 404);
+    this.assertOrg(ctx, finding.orgId);
+    if (outcome !== "upheld" && outcome !== "overturned" && outcome !== "modified") throw new ApiError("VALIDATION", "Choose upheld, overturned or modified.", 400);
+    if (typeof rationale !== "string" || !rationale.trim() || rationale.length > 4000) throw new ApiError("VALIDATION", "Explain the decision in at most 4000 characters.", 400);
+    if (!appeal.appealReviewer || appeal.appealReviewer !== ctx.userId) throw new ApiError("TENANT_DENIED", "Only the assigned appeal reviewer can record this decision.", 403);
+    if (appeal.appealReviewer === appeal.original) throw new ApiError("TENANT_DENIED", "The original reviewer cannot decide the appeal.", 403);
+    if (appeal.outcome) throw new ApiError("CONFLICT", "This appeal already has a decision.", 409);
+    appeal.outcome = outcome;
+    appeal.rationale = rationale.trim();
+    appeal.decidedBy = ctx.userId;
+    appeal.decidedAt = Date.now();
+    finding.status = outcome;
+    this.revisions.push({ findingId: finding.id, actorId: ctx.userId, label: "appeal:" + outcome });
+    this.audit.push({ orgId: ctx.orgId, actorId: ctx.userId, action: "appeal." + outcome, payload: { appealId, findingId: finding.id } });
+    return appeal;
+  }
+
+  /** Staff in the organization holding a role, for people pickers. */
+  staffWithRole(orgId: string, role: Role) {
+    const ids = [...new Set(this.roles.filter((r) => r.orgId === orgId && r.role === role && !r.examId).map((r) => r.userId))];
+    return ids.flatMap((id) => {
+      const user = this.users.get(id);
+      return user ? [{ user_id: id, name: user.name || user.email, email: user.email }] : [];
+    }).sort((a, b) => a.name.localeCompare(b.name));
   }
 
   appeal(findingId: string, original: string, appealReviewer: string) {
@@ -800,7 +888,7 @@ export class Store {
     const man = [...this.manifests.values()].find((m) => m.sessionId === f.sessionId);
     if (man) man.frozen = true;
     const id = uuid();
-    this.appeals.set(id, { id, findingId, original, appealReviewer });
+    this.appeals.set(id, { id, findingId, original, appealReviewer, requestedAt: Date.now() });
     return this.appeals.get(id)!;
   }
 
@@ -818,10 +906,18 @@ export class Store {
     return { examId, userId, role };
   }
 
-  bulkCommands(ctx: StaffContext, sessionIds: string[], type: string, idempotencyKey: string) {
+  bulkCommands(ctx: StaffContext, sessionIds: string[], type: string, idempotencyKey: string, body: Record<string, unknown> = {}) {
+    // Bulk recovery is still an explicit staff action. The server supplies each
+    // session's current control generation so stale authorizations stay unusable.
+    const recover = type === "RECOVER";
     const results = sessionIds.map((id, i) => {
       try {
-        const cmd = this.acceptCommand(ctx, id, type, `${idempotencyKey}:${i}`, {});
+        const session = this.sessions.get(id);
+        if (recover && session && !(session.desired === "IN_EXAM" && ["IN_EXAM", "DEGRADED"].includes(session.observed))) {
+          throw new ApiError("CONFLICT", "session is not interrupted", 409);
+        }
+        const commandBody = recover ? { expected_control_generation: session?.controlGen } : body;
+        const cmd = this.acceptCommand(ctx, id, recover ? "EXAM_RESUME" : type, `${idempotencyKey}:${i}`, commandBody);
         return { session_id: id, ok: true, status: cmd.status, replay: !!(cmd as { replay?: boolean }).replay, command_id: cmd.id };
       } catch (err) {
         const e = err as ApiError;
@@ -860,6 +956,70 @@ export class Store {
       out.push({ start, features });
     }
     return out;
+  }
+
+  /** Append a server-generated, timestamped event to the session timeline. */
+  recordServerEvent(sessionId: string, eventType: string, details?: Record<string, unknown>, at = Date.now()) {
+    const session = this.sessions.get(sessionId);
+    if (!session) return undefined;
+    const timeline = session.timeline ??= [];
+    const event: ServerTimelineEvent = { id: (timeline.at(-1)?.id ?? 0) + 1, at, event_type: eventType, source: "server", ...(details ? { details } : {}) };
+    timeline.push(event);
+    if (timeline.length > TIMELINE_LIMIT) timeline.splice(0, timeline.length - TIMELINE_LIMIT);
+    const patch: Record<string, unknown> = {};
+    if (CONNECTION_EVENTS.has(eventType)) patch.connection_signal = session.connectionSignal = { kind: eventType, at };
+    if (PHONE_EVENTS.has(eventType)) patch.phone_signal = session.phoneSignal = { kind: eventType, at };
+    if (Object.keys(patch).length) this.appendStream(session.examId, { op: "upsert", session_id: sessionId, patch });
+    return event;
+  }
+
+  /** Laptop connection opened or dropped, as seen by the gateway. */
+  noteConnection(sessionId: string, online: boolean, reason?: string) {
+    const session = this.sessions.get(sessionId);
+    if (!session || session.desired === "ENDED" || session.observed === "ENDED") return;
+    const last = session.connectionSignal?.kind;
+    if (online) {
+      if (session.connGen > 1 || last === "DISCONNECTED") this.recordServerEvent(sessionId, "RECONNECTED", { connection_generation: session.connGen });
+    } else if (last !== "DISCONNECTED") {
+      this.recordServerEvent(sessionId, "DISCONNECTED", reason ? { reason } : undefined);
+    }
+  }
+
+  /** A phone polled phone-status. */
+  notePhoneSeen(sessionId: string, deviceId: string, now = Date.now()) {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    session.phoneSeenAt = now;
+    if (session.phoneLost) {
+      session.phoneLost = false;
+      this.recordServerEvent(sessionId, "PHONE_RESTORED", { device_credential_id: deviceId }, now);
+    }
+  }
+
+  /** Emit PHONE_LOST for active exams whose paired phone stopped polling. */
+  sweepPhones(now = Date.now()) {
+    for (const session of this.sessions.values()) {
+      if (session.phoneSeenAt === undefined || session.phoneLost) continue;
+      if (session.desired !== "IN_EXAM" || session.observed !== "IN_EXAM") continue;
+      if (now - session.phoneSeenAt < PHONE_LOST_AFTER_MS) continue;
+      const paired = [...this.devices.values()].some((d) => d.kind === "phone" && !d.revoked && d.enrollmentId === session.enrollmentId);
+      if (!paired) continue;
+      session.phoneLost = true;
+      this.recordServerEvent(session.id, "PHONE_LOST", { last_seen_at: session.phoneSeenAt, silent_ms: now - session.phoneSeenAt }, now);
+    }
+  }
+
+  /** The phone itself ends its pairing. Its credential stops working immediately. */
+  unpairPhone(sessionId: string, deviceId: string) {
+    const device = this.devices.get(deviceId);
+    if (!device || device.kind !== "phone") throw new ApiError("AUTH_DENIED", "invalid phone credential", 401);
+    device.revoked = true;
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    session.phoneSeenAt = undefined;
+    session.phoneLost = false;
+    this.recordServerEvent(sessionId, "PHONE_UNPAIRED", { device_credential_id: deviceId, by: "phone" });
+    this.audit.push({ orgId: session.orgId, action: "phone.unpaired", payload: { sessionId, deviceId } });
   }
 
   freezeLegalHold(sessionId: string) {

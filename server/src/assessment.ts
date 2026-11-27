@@ -30,7 +30,35 @@ export type ExamAttempt = {
   receipt?: { id: string; at: number; reason: "submitted" | "time_limit" | "session_ended" };
   signals: { hidden: number; fullscreen_left: number; clipboard_blocked: number };
   lastSignal: Partial<Record<"hidden" | "fullscreen_left" | "clipboard_blocked", number>>;
+  /** Time not charged to the candidate (staff pause, device or server unavailable). Included in deadline. */
+  creditedMs?: number;
+  /** An interruption in progress; its time is credited when it ends. */
+  hold?: { since: number; reason: ClockStopReason };
+  lastAccruedAt?: number;
+  adjustments?: { from: number; to: number; creditedMs: number; reason: ClockStopReason; capReached: boolean }[];
 };
+export type ClockStopReason = "paused_by_staff" | "device_offline" | "device_interrupted" | "server_unavailable";
+
+/** Saves received this long after the deadline (server time) still count. */
+export const ANSWER_GRACE_MS = 5_000;
+/** Default limit on time added back for pauses and outages. Policy: max_clock_extension_minutes. */
+export const DEFAULT_CLOCK_EXTENSION_MINUTES = 30;
+/** A gap this long between clock checks across a restart means the server was unavailable. */
+const OUTAGE_GAP_MS = 10_000;
+const seenAttempts = new WeakSet<ExamAttempt>();
+const DEFAULT_WARNING = "Your invigilator has sent you a warning. Please follow the exam rules.";
+
+type CapabilityFlags = {
+  camera: { absence: number; multipleFaces: number; unavailable: number };
+  screen: { unavailable: number };
+  workspace: { unavailable: number };
+  phone: { lost: number; unpaired: number };
+  connection: { disconnected: number; interrupted: number };
+};
+const emptyFlags = (): CapabilityFlags => ({
+  camera: { absence: 0, multipleFaces: 0, unavailable: 0 }, screen: { unavailable: 0 }, workspace: { unavailable: 0 },
+  phone: { lost: 0, unpaired: 0 }, connection: { disconnected: 0, interrupted: 0 },
+});
 
 const assessmentError = (message: string, status = 409) =>
   new ApiError(status === 400 ? "VALIDATION" : "CONFLICT", message, status);
@@ -49,6 +77,74 @@ function choiceId(store: Store, enrollmentId: string, questionIndex: number, opt
   return hash(store, "assessment-choice", `${enrollmentId}:${questionIndex}:${optionIndex}`).slice(0, 32);
 }
 
+function extensionCapMs(store: Store, examId: string) {
+  const exam = store.exams.get(examId);
+  const body = store.policies.get(exam?.policyId || "")?.body as Record<string, unknown> | undefined;
+  const nested = body?.capabilities as Record<string, unknown> | undefined;
+  const value = body?.max_clock_extension_minutes ?? nested?.max_clock_extension_minutes;
+  const minutes = typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 240 ? value : DEFAULT_CLOCK_EXTENSION_MINUTES;
+  return minutes * 60_000;
+}
+
+function interruption(store: Store, attempt: ExamAttempt): ClockStopReason | undefined {
+  const session = store.sessions.get(attempt.sessionId);
+  if (!session || session.desired === "ENDED" || session.observed === "ENDED") return undefined;
+  if (session.desired === "PAUSED" || session.observed === "PAUSED") return "paused_by_staff";
+  if (session.connectivity !== "online") return "device_offline";
+  if (session.observed === "DEGRADED") return "device_interrupted";
+  return undefined;
+}
+
+function openCredit(store: Store, attempt: ExamAttempt, now: number) {
+  if (!attempt.hold) return 0;
+  const session = store.sessions.get(attempt.sessionId);
+  const room = Math.max(0, extensionCapMs(store, session?.examId || "") - (attempt.creditedMs || 0));
+  return Math.min(Math.max(0, now - attempt.hold.since), room);
+}
+
+/** Deadline including credited time and any interruption still in progress. */
+export function effectiveDeadline(store: Store, attempt: ExamAttempt, now = Date.now()) {
+  return attempt.deadline + openCredit(store, attempt, now);
+}
+
+function closeHold(store: Store, attempt: ExamAttempt, now: number) {
+  const hold = attempt.hold;
+  if (!hold) return;
+  const credit = openCredit(store, attempt, now);
+  const session = store.sessions.get(attempt.sessionId);
+  const capReached = credit < Math.max(0, now - hold.since);
+  attempt.hold = undefined;
+  attempt.creditedMs = (attempt.creditedMs || 0) + credit;
+  attempt.deadline += credit;
+  (attempt.adjustments ??= []).push({ from: hold.since, to: now, creditedMs: credit, reason: hold.reason, capReached });
+  if (session) {
+    store.recordServerEvent(session.id, "EXAM_CLOCK_ADJUSTED", {
+      reason: hold.reason, stopped_at: hold.since, resumed_at: now, credited_ms: credit,
+      total_credited_ms: attempt.creditedMs, cap_reached: capReached, deadline: attempt.deadline,
+    }, now);
+  }
+}
+
+/** Stop and restart the exam clock as the session is paused, interrupted or restored. */
+export function accrueClock(store: Store, attempt: ExamAttempt, now = Date.now()) {
+  if (attempt.receipt) return;
+  if (!seenAttempts.has(attempt)) {
+    seenAttempts.add(attempt);
+    // First check after a restart: the gap since the last durable check was server downtime.
+    if (!attempt.hold && attempt.lastAccruedAt !== undefined && now - attempt.lastAccruedAt > OUTAGE_GAP_MS) {
+      attempt.hold = { since: attempt.lastAccruedAt, reason: "server_unavailable" };
+      store.recordServerEvent(attempt.sessionId, "EXAM_CLOCK_STOPPED", { reason: "server_unavailable", stopped_at: attempt.lastAccruedAt }, now);
+    }
+  }
+  const reason = interruption(store, attempt);
+  if (attempt.hold && attempt.hold.reason !== reason) closeHold(store, attempt, now);
+  if (reason && !attempt.hold) {
+    attempt.hold = { since: now, reason };
+    store.recordServerEvent(attempt.sessionId, "EXAM_CLOCK_STOPPED", { reason, stopped_at: now }, now);
+  }
+  attempt.lastAccruedAt = now;
+}
+
 function finalize(store: Store, attempt: ExamAttempt, reason: NonNullable<ExamAttempt["receipt"]>["reason"]) {
   if (attempt.receipt) return attempt.receipt;
   attempt.receipt = { id: randomUUID(), at: Date.now(), reason };
@@ -59,12 +155,16 @@ function finalize(store: Store, attempt: ExamAttempt, reason: NonNullable<ExamAt
 function settle(store: Store, attempt: ExamAttempt, now: number) {
   const session = store.sessions.get(attempt.sessionId);
   if (attempt.receipt) return;
-  if (now >= attempt.deadline) finalize(store, attempt, "time_limit");
+  accrueClock(store, attempt, now);
+  // Answers already in flight at the deadline are accepted during a short server-time grace.
+  if (now >= effectiveDeadline(store, attempt, now) + ANSWER_GRACE_MS) finalize(store, attempt, "time_limit");
   else if (session?.desired === "ENDED" || session?.observed === "ENDED") finalize(store, attempt, "session_ended");
 }
 
+/** Worker tick: exam clocks, auto-submit and server-side phone supervision. */
 export function settleAssessments(store: Store, now = Date.now()) {
   for (const attempt of store.examAttempts.values()) settle(store, attempt, now);
+  store.sweepPhones(now);
 }
 
 export function startAssessmentForSession(store: Store, sessionId: string, covered: boolean) {
@@ -93,8 +193,9 @@ function viewAttempt(store: Store, enrollmentId: string, requested: number | und
   const readyToOpen = session?.desired === "IN_EXAM" && session?.observed === "IN_EXAM" &&
     store.assessmentReady(session.id) && store.capturePolicy(exam.id).camera;
   const ended = session?.desired === "ENDED" || session?.observed === "ENDED";
+  const deadline = attempt ? effectiveDeadline(store, attempt, now) : undefined;
   const state = attempt?.receipt ? "submitted"
-    : attempt && (ended || now >= attempt.deadline) ? "closing"
+    : attempt && (ended || now >= deadline!) ? "closing"
     : ended ? "ended"
     : session?.desired === "BLOCKED" || session?.observed === "BLOCKED" ? "blocked"
     : session?.desired === "PAUSED" || session?.observed === "PAUSED" ? "paused"
@@ -111,11 +212,21 @@ function viewAttempt(store: Store, enrollmentId: string, requested: number | und
       id: choiceId(store, enrollmentId, questionIndex!, index), text: question.options[index],
     }))
     : undefined;
+  const warnings = session ? [...store.commands.values()]
+    .filter((c) => c.sessionId === session.id && c.type === "WARN" && !["failed", "expired"].includes(c.status) && now - c.createdAt < 15 * 60_000)
+    .slice(-3).map((c) => {
+      const message = (c.body as { message?: unknown } | undefined)?.message;
+      return { id: c.id, at: c.createdAt, message: typeof message === "string" && message.trim() ? message.trim() : DEFAULT_WARNING };
+    }) : [];
+  const graceOpen = !!attempt && !attempt.receipt && !ended && deadline !== undefined && now >= deadline && now < deadline + ANSWER_GRACE_MS;
   return {
-    enrollment, exam, paper, attempt, state, number,
+    enrollment, exam, paper, attempt, state, number, graceOpen,
     payload: {
       state, title: exam.title, instructions: paper.instructions, durationMinutes: paper.durationMinutes,
-      sessionId: session?.id, serverTime: now, deadline: attempt?.deadline, version: attempt?.version,
+      sessionId: session?.id, serverTime: now, deadline, version: attempt?.version,
+      clockStopped: !!attempt && !attempt.receipt && (!!attempt.hold || !!interruption(store, attempt)),
+      creditedMinutes: attempt ? Math.floor(((attempt.creditedMs || 0) + (deadline! - attempt.deadline)) / 60_000) : 0,
+      warnings,
       total: paper.questions.length, completed: attempt?.order.flatMap((id, index) => attempt.answers[id] ? [index] : []) || [],
       receipt: attempt?.receipt, restrictClipboard: paper.restrictClipboard,
       question: state === "active" && question && attempt
@@ -191,16 +302,33 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
     const paper = store.assessments.get(exam.id);
     const offset = req.query.offset === undefined ? 0 : Number(req.query.offset);
     if (!Number.isSafeInteger(offset) || offset < 0) throw assessmentError("Invalid submission offset.", 400);
-    const cameraFlags = new Map<string, { absence: number; multipleFaces: number; unavailable: number }>();
+    const flagsBySession = new Map<string, CapabilityFlags>();
+    const flagsFor = (sessionId: string) => {
+      let row = flagsBySession.get(sessionId);
+      if (!row) flagsBySession.set(sessionId, row = emptyFlags());
+      return row;
+    };
     for (const entry of store.events) {
       if (entry.orgId !== exam.orgId || store.sessions.get(entry.sessionId)?.examId !== exam.id) continue;
-      const event = (entry.payload as { event_type?: string } | null)?.event_type;
-      const kind = event === "FACE_ABSENT" ? "absence" : event === "MULTIPLE_FACES" ? "multipleFaces" :
-        event === "OBSERVATION_UNAVAILABLE" ? "unavailable" : undefined;
-      if (!kind) continue;
-      const count = cameraFlags.get(entry.sessionId) || { absence: 0, multipleFaces: 0, unavailable: 0 };
-      count[kind]++;
-      cameraFlags.set(entry.sessionId, count);
+      const payload = (entry.payload || {}) as { event_type?: string; capability?: string };
+      const event = payload.event_type;
+      if (event === "FACE_ABSENT") flagsFor(entry.sessionId).camera.absence++;
+      else if (event === "MULTIPLE_FACES") flagsFor(entry.sessionId).camera.multipleFaces++;
+      else if (event === "OBSERVATION_UNAVAILABLE") {
+        const flags = flagsFor(entry.sessionId);
+        if (payload.capability === "screen") flags.screen.unavailable++;
+        else if (payload.capability === "workspace") flags.workspace.unavailable++;
+        else if (payload.capability === "connection") flags.connection.interrupted++;
+        else flags.camera.unavailable++;
+      }
+    }
+    for (const session of store.sessions.values()) {
+      if (session.examId !== exam.id) continue;
+      for (const event of session.timeline || []) {
+        if (event.event_type === "DISCONNECTED") flagsFor(session.id).connection.disconnected++;
+        else if (event.event_type === "PHONE_LOST") flagsFor(session.id).phone.lost++;
+        else if (event.event_type === "PHONE_UNPAIRED") flagsFor(session.id).phone.unpaired++;
+      }
     }
     const items = [...store.enrollments.values()].filter((row) => row.examId === exam.id).map((row) => {
       const attempt = store.examAttempts.get(row.id);
@@ -210,10 +338,12 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
       return { id: row.id, displayName: row.displayName, sessionId: attempt?.sessionId,
         state: attempt?.receipt ? "Submitted" : attempt ? "In progress" : "Waiting",
         answered: Object.keys(attempt?.answers || {}).length, receipt: attempt?.receipt, signals: attempt?.signals,
-        camera: (attempt && cameraFlags.get(attempt.sessionId)) || { absence: 0, multipleFaces: 0, unavailable: 0 },
+        camera: ((attempt && flagsBySession.get(attempt.sessionId)) || emptyFlags()).camera,
+        capabilities: (attempt && flagsBySession.get(attempt.sessionId)) || emptyFlags(),
+        clock: attempt ? { creditedMinutes: Math.floor((attempt.creditedMs || 0) / 60_000), adjustments: attempt.adjustments?.length || 0 } : undefined,
         score: attempt?.receipt ? { correct: marked.reduce((a, b) => a + b, 0), total: marked.length } : undefined };
     });
-    const flags = (row: typeof items[number]) => [...Object.values(row.camera), ...Object.values(row.signals || {})].reduce((a, b) => a + b, 0);
+    const flags = (row: typeof items[number]) => [...Object.values(row.capabilities).flatMap((group) => Object.values(group) as number[]), ...Object.values(row.signals || {})].reduce((a, b) => a + b, 0);
     items.sort((a, b) => (req.query.order === "review" ? flags(b) - flags(a) : 0) || a.displayName.localeCompare(b.displayName) || a.id.localeCompare(b.id));
     res.json({ items: items.slice(offset, offset + 50), total: items.length });
   }));
@@ -261,8 +391,8 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
   app.patch("/api/v1/candidate/answer", handle((req, res) => {
     const { enrollmentId } = candidate(req, true);
     const number = position(req.body?.number);
-    const { attempt, state, paper } = assessmentView(enrollmentId, number);
-    if (!attempt || state !== "active") throw assessmentError("Answer editing is paused. Check your session status.");
+    const { attempt, state, paper, graceOpen } = assessmentView(enrollmentId, number);
+    if (!attempt || (state !== "active" && !(state === "closing" && graceOpen))) throw assessmentError("Answer editing is paused. Check your session status.");
     if (req.body?.version !== attempt.version) throw assessmentError("Answers changed in another view. Refresh before editing.");
     const index = attempt.order[number];
     const question = paper.questions[index];
@@ -285,9 +415,10 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
     const { enrollmentId } = candidate(req, true);
     const { attempt } = assessmentView(enrollmentId);
     if (!attempt) throw assessmentError("This assessment has not started.");
-    settle(store, attempt, Date.now());
+    const now = Date.now();
+    settle(store, attempt, now);
     if (!attempt.receipt && req.body?.version !== attempt.version) throw assessmentError("Refresh after the last answer saves before submitting.");
-    res.json({ receipt: finalize(store, attempt, "submitted") });
+    res.json({ receipt: finalize(store, attempt, now >= effectiveDeadline(store, attempt, now) ? "time_limit" : "submitted") });
   }));
   app.post("/api/v1/candidate/signal", handle((req, res) => {
     const { enrollmentId } = candidate(req, true);
