@@ -68,3 +68,22 @@ def test_signed_distribution_rejects_unreadable_or_malformed_entitlements(tmp_pa
     path.write_text("not a plist", encoding="utf-8")
     with pytest.raises(ValueError):
         desktop_build.validate_macos_entitlements(path)
+
+
+def test_livekit_native_library_and_protobuf_modules_are_packaged():
+    options = desktop_build.LIVEKIT_PACKAGING
+    pairs = list(zip(options[::2], options[1::2]))
+    assert ("--hidden-import", "livekit.rtc") in pairs
+    assert ("--collect-binaries", "livekit") in pairs and ("--collect-data", "livekit") in pairs, "livekit_ffi is a package resource"
+    assert ("--collect-submodules", "livekit") in pairs and ("--collect-submodules", "google.protobuf") in pairs
+    pytest.importorskip("livekit.rtc")
+    library = desktop_build.livekit_native_library()
+    assert library.is_file() and library.parent.name == "resources"
+    assert desktop_build.packaging_options() == options
+
+
+def test_build_refuses_to_ship_without_the_livekit_native_library(monkeypatch):
+    import importlib.util
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+    with pytest.raises(FileNotFoundError, match="livekit"):
+        desktop_build.packaging_options()

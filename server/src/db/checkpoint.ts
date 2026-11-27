@@ -348,6 +348,7 @@ const MUTATING_GETS = [
   /^\/api\/v1\/exams\/[^/]+\/submissions$/, // settles expired attempts
   /^\/api\/v1\/media\/[^/]+\/content$/, // full evidence views are audited immediately
   /^\/api\/v1\/candidate\/beacon-schedule$/, // issued chirps are stored for later matching
+  /^\/api\/v1\/sessions\/[^/]+\/beacon-schedule$/, // the laptop's own schedule: the same chirp store
 ];
 
 /**

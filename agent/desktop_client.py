@@ -16,13 +16,14 @@ from urllib.parse import urlsplit
 
 import requests
 from PySide6.QtCore import QByteArray, QBuffer, QEvent, QIODevice, QObject, QSettings, Qt, QTimer, QUrl, Signal, Slot
-from PySide6.QtWidgets import (QApplication, QCheckBox, QLabel, QLineEdit, QMainWindow,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
                                QMessageBox, QPushButton, QVBoxLayout, QWidget)
 from PySide6.QtWebEngineCore import (QWebEnginePage, QWebEngineProfile, QWebEngineSettings,
                                     QWebEngineScript, QWebEngineUrlRequestInterceptor)
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtNetwork import QSsl, QSslCertificate, QSslKey
 
+from agent.beacon import default_sink, fetch_beacon_schedule
 from agent.bootstrap import build_runtime, parse_args
 from agent.credential_store import CredentialStore
 from agent.live_publisher import fetch_media_token
@@ -53,6 +54,17 @@ PROOF_REFRESH_S = 17 * 60
 # A page that saw DESKTOP_REQUIRED asks for a new proof at most this often.
 PROOF_RETRY_MIN_S = 5.0
 DESKTOP_REQUIRED_PREFIX = "__PHONE_PROCTOR_DESKTOP_REQUIRED__"
+# The rotating screen code turns over every 12 s; poll a little faster than that.
+SCREEN_CODE_POLL_S = 4.0
+
+MICROPHONE_CONSENT_TITLE = "This exam uses your microphone"
+MICROPHONE_CONSENT_TEXT = (
+    "Your exam asks to hear the room through this laptop's microphone while the exam is running.\n\n"
+    "Who hears it: only the invigilators assigned to this exam, live, while they watch your exam.\n"
+    "What is kept: nothing is recorded, except short clips around a moment the system flags for review.\n"
+    "When it stops: as soon as your exam ends, is paused or you close this app.")
+MICROPHONE_CONSENT_DECLINED = ("Without the microphone your invigilator cannot start this exam for you. "
+                               "Select Review microphone to change your answer.")
 
 CLIPBOARD_BLOCKED_SCRIPT = "document.dispatchEvent(new Event('phone-proctor-clipboard-blocked'));"
 PASTE_GUARD_SCRIPT = """
@@ -102,6 +114,58 @@ def set_capture_protection(hwnd: int, enabled: bool) -> bool:
         return bool(setter(hwnd, 0x11) or setter(hwnd, 0x1))
     except Exception:
         return False
+
+
+def fetch_screen_code(origin: str, credentials: dict, cert=None) -> dict:
+    """The session's current rotating screen code, authenticated with the device credential."""
+    response = requests.get(origin + f"/api/v1/sessions/{credentials['session_id']}/screen-code", headers={
+        "Authorization": "Bearer " + credentials["refresh_token"],
+        "X-Device-Credential-Id": credentials["device_credential_id"],
+    }, timeout=(5, 10), allow_redirects=False, cert=cert)
+    if response.status_code != 200:
+        raise PermissionError("screen code unavailable")
+    body = response.json()
+    if not isinstance(body.get("code"), str):
+        raise ValueError("screen code is malformed")
+    return body
+
+
+class ScreenCodeOverlay(QWidget):
+    """The rotating screen code in its own small window (#96/#98).
+
+    When the exam policy protects the screen, the exam window is excluded from capture
+    (WDA_EXCLUDEFROMCAPTURE) and therefore blank in the screen stream, taking the in-page code
+    badge with it. This window is a separate top-level window that is never capture-protected,
+    so the code stays visible in the stream. It sits exactly over the in-page badge's corner,
+    takes no focus and no input, and is shown only while the exam window is protected.
+    """
+
+    MARGIN = 12
+
+    def __init__(self, owner: QWidget):
+        super().__init__(owner, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
+                         | Qt.WindowType.WindowDoesNotAcceptFocus | Qt.WindowType.WindowTransparentForInput)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setAccessibleName("Screen code")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.label = QLabel("")
+        self.label.setStyleSheet("background: #000; color: #fff; border: 2px solid #fff; outline: 2px solid #000;"
+                                 "padding: 6px 10px; font: 700 20px 'Consolas', 'Menlo', monospace; letter-spacing: 3px;")
+        layout.addWidget(self.label)
+        self.code = ""
+
+    def set_code(self, code: str) -> None:
+        self.code = code
+        self.label.setText(code)
+        self.label.setAccessibleName("Screen code " + " ".join(code))
+        self.adjustSize()
+
+    def place(self, frame) -> None:
+        """Bottom-right corner of the owner's client area (global coordinates)."""
+        size = self.sizeHint()
+        self.move(frame.right() - size.width() - self.MARGIN, frame.bottom() - size.height() - self.MARGIN)
 
 
 class PasteBlocker(QObject):
@@ -227,6 +291,8 @@ class DesktopWindow(QMainWindow):
     capture_requested = Signal(object)
     warning_requested = Signal(object)
     proof_refreshed = Signal(str)
+    microphone_consent_requested = Signal()
+    screen_code_changed = Signal(str)
 
     def __init__(self, config: argparse.Namespace):
         super().__init__()
@@ -267,6 +333,21 @@ class DesktopWindow(QMainWindow):
         self._reload_after_proof = False
         self._last_proof_at = 0.0
         self.warning_boxes: list[QMessageBox] = []
+        # Laptop audio (#95/#97): Qt Multimedia on the GUI thread; optional at runtime.
+        self.microphone_capture = self.tone_sink = None
+        try:
+            from agent.qt_audio import MicrophoneCapture, QtToneSink
+            self.microphone_capture = MicrophoneCapture(self)
+            self.tone_sink = QtToneSink(self)
+        except Exception:  # Qt Multimedia missing: no live microphone; beacon falls back to winsound.
+            pass
+        self.microphone_box: QMessageBox | None = None
+        self.microphone_answer: bool | None = None
+        self.microphone_consent_requested.connect(self.ask_microphone_consent)
+        # Screen code window for capture-protected exams (#98).
+        self.screen_code_overlay: ScreenCodeOverlay | None = None
+        self.screen_code_wanted = threading.Event()
+        self.screen_code_changed.connect(self.show_screen_code)
         self.show_enrollment()
 
     def show_enrollment(self):
@@ -347,16 +428,23 @@ class DesktopWindow(QMainWindow):
             proof = open_desktop(self.origin, credentials, cert)
             if self.cancel.is_set():
                 return
+            microphone = self.microphone_capture
             self.agent = RemoteAgent(runtime, credentials, desktop=True, screen_capture=self.request_screen if screen else None,
                                      single_display=self.single_display.is_set,
                                      workspace=self.workspace, workspace_updated=self.workspace_updated.emit,
                                      connector=partial(websocket_connector, cert=cert),
                                      sharing_changed=self.sharing.emit,
                                      warning_display=self.request_warning,
-                                     media_token=partial(fetch_media_token, self.origin, credentials, cert=cert))
+                                     media_token=partial(fetch_media_token, self.origin, credentials, cert=cert),
+                                     microphone=microphone.read if microphone else None,
+                                     microphone_available=microphone.available if microphone else None,
+                                     microphone_consent=self.microphone_consent_requested.emit,
+                                     beacon_fetch=partial(fetch_beacon_schedule, self.origin, credentials, cert=cert),
+                                     beacon_sink=default_sink(self.tone_sink))
             self.connected.emit(proof, enrollment)
             stop_refresh = threading.Event()
             threading.Thread(target=self.refresh_proof, args=(credentials, cert, stop_refresh), daemon=True).start()
+            threading.Thread(target=self.poll_screen_code, args=(credentials, cert, stop_refresh), daemon=True).start()
 
             async def run():
                 self.loop = asyncio.get_running_loop()
@@ -391,6 +479,79 @@ class DesktopWindow(QMainWindow):
                 delay = PROOF_REFRESH_S
             except (OSError, requests.RequestException, PermissionError, ValueError, KeyError):
                 delay = 60  # retry soon; the current proof is still valid for a while
+
+    def poll_screen_code(self, credentials: dict, cert, stop: threading.Event, fetch=None):
+        """Keep the code window current while the exam window is capture-protected."""
+        fetch = fetch or (lambda: fetch_screen_code(self.origin, credentials, cert))
+        while not stop.is_set() and not self.cancel.is_set():
+            if not self.screen_code_wanted.wait(0.5):
+                continue
+            try:
+                self.screen_code_changed.emit(fetch()["code"])
+            except (OSError, requests.RequestException, PermissionError, ValueError, KeyError, TypeError):
+                self.screen_code_changed.emit("")
+            stop.wait(SCREEN_CODE_POLL_S)
+
+    @Slot(str)
+    def show_screen_code(self, code: str):
+        if not code or not self.screen_code_wanted.is_set() or self.cancel.is_set():
+            if self.screen_code_overlay is not None:
+                self.screen_code_overlay.hide()
+            return
+        if self.screen_code_overlay is None:
+            self.screen_code_overlay = ScreenCodeOverlay(self)
+        self.screen_code_overlay.set_code(code)
+        self.place_screen_code()
+        if not self.screen_code_overlay.isVisible():
+            self.screen_code_overlay.show()
+            set_capture_protection(int(self.screen_code_overlay.winId()), False)
+
+    def place_screen_code(self):
+        if self.screen_code_overlay is not None:
+            self.screen_code_overlay.place(self.geometry())
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        self.place_screen_code()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.place_screen_code()
+
+    @Slot()
+    def ask_microphone_consent(self):
+        """Policy asks for audio: explain who hears it and ask before the microphone is ever opened."""
+        if self.microphone_box is not None:
+            self.microphone_box.raise_()
+            return
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Microphone")
+        box.setText(MICROPHONE_CONSENT_TITLE)
+        box.setInformativeText(MICROPHONE_CONSENT_TEXT)
+        allow = box.addButton("Allow microphone", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Don't allow", QMessageBox.ButtonRole.RejectRole)
+        box.setWindowModality(Qt.WindowModality.WindowModal)
+        box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        def answered(_result, shown=box):
+            self.microphone_box = None
+            self.answer_microphone(shown.clickedButton() is allow)
+        box.finished.connect(answered)
+        self.microphone_box = box
+        box.open()
+
+    def answer_microphone(self, granted: bool):
+        self.microphone_answer = granted
+        agent, loop = self.agent, self.loop
+        if agent is not None and loop is not None:
+            try:
+                loop.call_soon_threadsafe(agent.set_microphone_consent, granted)
+            except RuntimeError:
+                pass
+        if hasattr(self, "microphone_review"):
+            self.microphone_review.setVisible(not granted)
+        if hasattr(self, "banner") and not granted:
+            self.banner.setText(MICROPHONE_CONSENT_DECLINED)
 
     def _wait_for_refresh(self, stop: threading.Event, delay: float) -> bool:
         """Sleep until the next scheduled renewal or a page request; False once stopped."""
@@ -520,6 +681,10 @@ class DesktopWindow(QMainWindow):
         self.return_fullscreen.clicked.connect(self.showFullScreen)
         self.return_fullscreen.hide()
         layout.addWidget(self.return_fullscreen)
+        self.microphone_review = QPushButton("Review microphone")
+        self.microphone_review.clicked.connect(self.ask_microphone_consent)
+        self.microphone_review.setVisible(self.microphone_answer is False)
+        layout.addWidget(self.microphone_review)
         self.view = QWebEngineView(body)
         self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         self.paste_blocker = PasteBlocker(self.view, self.report_blocked_paste)
@@ -604,6 +769,13 @@ class DesktopWindow(QMainWindow):
         if enabled != self._capture_protection:
             set_capture_protection(int(self.winId()), enabled)
             self._capture_protection = enabled
+            # A protected exam window is blank in the screen stream: show the code in its own window.
+            if enabled:
+                self.screen_code_wanted.set()
+            else:
+                self.screen_code_wanted.clear()
+                if self.screen_code_overlay is not None:
+                    self.screen_code_overlay.hide()
 
     def page_loaded(self, page: CandidatePage, revision: int, ok: bool):
         if page is not self.exam_page or revision != self.workspace.snapshot()[1]:
@@ -645,6 +817,11 @@ class DesktopWindow(QMainWindow):
                 event.ignore()
                 return
         self.cancel.set()
+        self.screen_code_wanted.clear()
+        if self.screen_code_overlay is not None:
+            self.screen_code_overlay.close()
+        if self.microphone_capture is not None:
+            self.microphone_capture.stop()
         if self.agent and self.loop:
             try:
                 self.loop.call_soon_threadsafe(self.agent.stopped.set)

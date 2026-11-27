@@ -4,6 +4,8 @@ import type { Snapshot } from "../stream";
 import { ProctorWall, type WallFeed, type WallSeat } from "./ProctorWall";
 import { ErrorNotice, Icon } from "./ui";
 import { statusLabel } from "../labels";
+import { LiveTile, useLiveKitDesk, type LiveKitDesk } from "./LiveKitView";
+import { healthBadge, streamKey, tileHealth, tileKey, type Slot } from "../livekit-view";
 
 export const LIVE_ROOM_LIMIT = 100;
 type Feed = { state: "unavailable" | "waiting" | "live"; at?: number; data?: string };
@@ -40,8 +42,22 @@ function phoneSnapshot(feed: Phone | undefined, now?: number): WallFeed {
   return { message: feed ? messages[feed.state] : "Waiting for snapshot" };
 }
 
-export function ProctorDesk({ examId, sessions, canWatch, onCoverage }: { examId: string; sessions: Candidate[]; canWatch: boolean; onCoverage?: (sessionIds: string[]) => void }) {
+/** A wall tile filled from LiveKit, with its stream health as the badge. */
+function liveFeed(desk: LiveKitDesk, row: Candidate, slot: Slot, label: string): WallFeed {
+  const tile = desk.tile(row.session_id, slot);
+  const signal = row.stream_signal as { kind: string; stream?: string } | undefined;
+  const health = tileHealth({ room: desk.state, published: tile.published, layer: tile.layer, hasTrack: !!tile.track, muted: tile.muted,
+    lostSignal: signal?.kind === "STREAM_LOST" && signal.stream === streamKey(slot) });
+  const shown = healthBadge[health];
+  return { message: shown.message, badge: shown.badge, tone: shown.tone,
+    preview: <LiveTile desk={desk} tileId={tileKey(row.session_id, slot)} track={health === "live" ? tile.track : undefined} label={label} message={shown.message}/> };
+}
+
+export function ProctorDesk({ examId, sessions, canWatch, onCoverage, mediaTransport }: { examId: string; sessions: Candidate[]; canWatch: boolean; onCoverage?: (sessionIds: string[]) => void; mediaTransport?: string }) {
   const [watching, setWatching] = React.useState(false);
+  const [focused, setFocused] = React.useState<string>();
+  // LiveKit falls back to JPEG previews for this viewing after repeated connection failures.
+  const [fallback, setFallback] = React.useState(false);
   const [feeds, setFeeds] = React.useState<Record<string, Feeds>>({});
   const [clock, setClock] = React.useState<{ serverTime: number; receivedAt: number }>();
   const [status, setStatus] = React.useState("Viewing off");
@@ -50,6 +66,11 @@ export function ProctorDesk({ examId, sessions, canWatch, onCoverage }: { examId
   const sorted = rosterOrder(sessions);
   const ids = sorted.slice(0, LIVE_ROOM_LIMIT).map((row) => row.session_id).join(",");
   const serverTime = clock && clock.serverTime + (performance.now() - clock.receivedAt);
+  const livekit = mediaTransport === "livekit" && !fallback;
+  const desk = useLiveKitDesk(examId, livekit && watching && canWatch && !!ids);
+  React.useEffect(() => { desk?.configure(ids ? ids.split(",") : [], focused); });
+  React.useEffect(() => { if (desk?.failed) setFallback(true); });
+  React.useEffect(() => { if (!watching) setFallback(false); }, [watching]);
 
   function stopActiveLease() {
     const lease = activeLease.current;
@@ -104,7 +125,7 @@ export function ProctorDesk({ examId, sessions, canWatch, onCoverage }: { examId
 
     setError(undefined);
     setStatus(activeLease.current ? "Updating roster…" : "Connecting previews…");
-    void api(route, { method: "POST", body: JSON.stringify({ sessionIds: ids.split(","), mode: "room" }), signal: AbortSignal.timeout(5000) })
+    void api(route, { method: "POST", body: JSON.stringify({ sessionIds: ids.split(","), mode: "room", frames: !livekit }), signal: AbortSignal.timeout(5000) })
       .then((row: { lease: string }) => {
         if (controller.signal.aborted) {
           void api(route, { method: "DELETE", headers: { "X-Live-Desk": row.lease }, keepalive: true }).catch(() => undefined);
@@ -114,7 +135,7 @@ export function ProctorDesk({ examId, sessions, canWatch, onCoverage }: { examId
         void poll(row.lease);
       }).catch(failed);
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [examId, ids, canWatch, watching]);
+  }, [examId, ids, canWatch, watching, livekit]);
 
   const seats: WallSeat[] = sorted.map((row, index) => {
     const observation = row.observation_signal as { kind: string; at: number } | undefined;
@@ -136,8 +157,10 @@ export function ProctorDesk({ examId, sessions, canWatch, onCoverage }: { examId
     return {
       id: row.session_id, name: String(row.display_name || "Candidate"), connection: String(row.connectivity || "unknown"),
       state: statusLabel(row.lifecycle || "waiting"),
-      screen: isActive ? frame(item?.screen) : placeholder, webcam: isActive ? frame(item?.camera) : placeholder,
-      phone: isActive ? phoneSnapshot(phone, serverTime) : placeholder,
+      screen: !isActive ? placeholder : desk ? liveFeed(desk, row, "screen", "Screen") : frame(item?.screen),
+      webcam: !isActive ? placeholder : desk ? liveFeed(desk, row, "webcam", "Webcam") : frame(item?.camera),
+      // A phone that publishes over LiveKit is shown live; otherwise its latest snapshot.
+      phone: !isActive ? placeholder : desk && desk.tile(row.session_id, "phone").published ? liveFeed(desk, row, "phone", "Phone") : phoneSnapshot(phone, serverTime),
       observations,
       details: `/sessions/${row.session_id}`,
       risk: Number(row.risk || 0),
@@ -145,8 +168,10 @@ export function ProctorDesk({ examId, sessions, canWatch, onCoverage }: { examId
   });
   return <><ErrorNotice error={error}/>
     {sorted.length > LIVE_ROOM_LIMIT && <div className="notice notice-warning" role="status"><Icon name="alert"/><span>Live previews cover the first {LIVE_ROOM_LIMIT} candidates in roster order.</span></div>}
-    <ProctorWall seats={seats} status={canWatch ? status : "Invigilator access required"} referenceTime={serverTime}
-      description="Screen, webcam and the latest phone snapshot for each candidate."
+    {mediaTransport === "livekit" && fallback && watching && <div className="notice notice-warning" role="status"><Icon name="alert"/><span>The live video server is unreachable. Showing still previews instead.</span></div>}
+    <ProctorWall seats={seats} status={canWatch ? desk && desk.state !== "connected" && watching ? "Connecting live video…" : status : "Invigilator access required"} referenceTime={serverTime}
+      onFocusChange={setFocused}
+      description={livekit ? "Live screen, webcam and phone video for each candidate." : "Screen, webcam and the latest phone snapshot for each candidate."}
       actions={canWatch && !!ids && <button className={watching ? "button-danger-quiet" : "button-primary"} onClick={() => setWatching(!watching)}>{watching ? "Stop live viewing" : "Start live viewing"}</button>}/>
   </>;
 }

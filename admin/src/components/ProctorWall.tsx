@@ -39,9 +39,11 @@ function Feed({ label, feed }: { label: string; feed: WallFeed }) {
   </div>;
 }
 
-export function ProctorWall({ seats: rosterSeats, actions, status, description, referenceTime }: { seats: WallSeat[]; actions?: React.ReactNode; status: string; description: string; referenceTime?: number }) {
+export function ProctorWall({ seats: rosterSeats, actions, status, description, referenceTime, onFocusChange }: { seats: WallSeat[]; actions?: React.ReactNode; status: string; description: string; referenceTime?: number; onFocusChange?: (id?: string) => void }) {
   const seats = React.useMemo(() => flaggedFirst(rosterSeats), [rosterSeats]);
   const [focused, setFocused] = React.useState<string>();
+  // The live view subscribes the opened candidate at the top simulcast layer.
+  React.useEffect(() => { onFocusChange?.(focused); }, [focused]);
   const [showAlerts, setShowAlerts] = React.useState(false);
   const [dismissed, setDismissed] = React.useState<Record<string, number>>({});
   const seatRefs = React.useRef(new Map<string, HTMLElement>());

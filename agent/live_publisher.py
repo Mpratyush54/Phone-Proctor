@@ -29,6 +29,24 @@ SOURCE_MICROPHONE = "microphone"
 CAPABILITY = {SOURCE_CAMERA: "camera", SOURCE_SCREEN: "screen", SOURCE_MICROPHONE: "microphone"}
 # Consecutive missing frames before a source counts as unavailable.
 MISSED_FRAMES = 12
+# Top simulcast layer per video source (#94): the console's opened candidate subscribes to it,
+# grid tiles to the lowest layer. The Python SDK (livekit 1.2.x) accepts only the top layer's
+# encoding plus ``simulcast=True``; libwebrtc derives the lower layers from the source size
+# (for 640x480 roughly 320x240 and 160x120, each a quarter of the pixels).
+VIDEO_ENCODING = {SOURCE_CAMERA: (700_000, 15.0), SOURCE_SCREEN: (900_000, 5.0)}
+
+
+def publish_options(rtc, source_kind, name: str):
+    """Track publish options asking for simulcast layers, when the SDK supports them."""
+    bitrate, framerate = VIDEO_ENCODING[name]
+    encoding = getattr(rtc, "VideoEncoding", None)
+    try:
+        if encoding is None:
+            raise TypeError("no VideoEncoding")
+        return rtc.TrackPublishOptions(source=source_kind, simulcast=True,
+                                       video_encoding=encoding(max_bitrate=bitrate, max_framerate=framerate))
+    except TypeError:
+        return rtc.TrackPublishOptions(source=source_kind)
 
 
 class LivePublisher:
@@ -166,7 +184,7 @@ class LiveKitPublisher:
                 log.warning("Live media unavailable (%s); the exam continues", type(error).__name__)
             finally:
                 await self._disconnect()
-            for source in (SOURCE_CAMERA, SOURCE_SCREEN):
+            for source in (SOURCE_CAMERA, SOURCE_SCREEN, SOURCE_MICROPHONE):
                 if source in self.allowed():
                     self._unavailable(source, reason)
             await _wait(stop, reconnect_delay(self.failures, cap=self.cap_s, rng=self.rng))
@@ -228,7 +246,7 @@ class LiveKitPublisher:
         rtc = self.rtc
         source = rtc.VideoSource(width, height, is_screencast=screencast) if screencast else rtc.VideoSource(width, height)
         track = rtc.LocalVideoTrack.create_video_track(name, source)
-        await room.local_participant.publish_track(track, rtc.TrackPublishOptions(source=kind))
+        await room.local_participant.publish_track(track, publish_options(rtc, kind, SOURCE_SCREEN if screencast else SOURCE_CAMERA))
         self.published.add(SOURCE_SCREEN if screencast else SOURCE_CAMERA)
         return source
 

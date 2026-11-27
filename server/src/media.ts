@@ -99,10 +99,7 @@ export function webhookClaims(cfg: Pick<AppConfig, "LIVEKIT_API_KEY" | "LIVEKIT_
 /** Media-relevant policy, read from the stored exam policy body. */
 export function mediaPolicy(store: Store, examId: string) {
   const base = store.capturePolicy(examId);
-  const exam = store.exams.get(examId);
-  const body = store.policies.get(exam?.policyId || "")?.body as Record<string, unknown> | undefined;
-  const nested = body?.capabilities && typeof body.capabilities === "object" ? body.capabilities as Record<string, unknown> : body;
-  return { ...base, microphone: nested?.microphone === true, transport: body?.media_transport === "livekit" ? "livekit" as const : "preview" as const };
+  return { ...base, transport: base.livekit ? "livekit" as const : "preview" as const };
 }
 
 /** Track sources a device may publish under the current policy. */
@@ -315,6 +312,42 @@ export function installMedia(app: Express, store: Store, cfg: AppConfig, staffFr
     const issued = accessToken(cfg, { identity, room, canPublish: true, canSubscribe: false, sources,
       metadata: JSON.stringify({ session_id: session.id, kind }) });
     res.json({ url, room, identity, sources, ...issued });
+  }));
+
+  /** A laptop's own session, authenticated by its device credential (not the candidate browser). */
+  const laptopSession = (req: Request) => {
+    const sessionId = String(req.params.id);
+    const credential = req.get("X-Device-Credential-Id");
+    const secret = /^Bearer ([^\s]{1,256})$/.exec(req.get("Authorization") || "")?.[1];
+    if (!credential || !secret || !store.authenticateDevice(sessionId, credential, secret, "laptop")) {
+      throw new ApiError("AUTH_DENIED", "invalid device credential", 401);
+    }
+    const fingerprint = managedFingerprint(cfg, req);
+    if (fingerprint && fingerprint !== store.devices.get(credential)?.managedFingerprint) {
+      throw new ApiError("DESKTOP_REQUIRED", "This enrollment belongs to a different managed computer.", 403);
+    }
+    return store.sessions.get(sessionId)!;
+  };
+
+  // Laptop beacon schedule (#97): the desktop app plays the chirps itself, only in an active exam whose policy asks for it.
+  app.get("/api/v1/sessions/:id/beacon-schedule", handle((req, res) => {
+    const session = laptopSession(req);
+    const policy = mediaPolicy(store, session.examId);
+    if (!policy.open || !policy.audioBeacon) throw new ApiError("CONFLICT", "The exam policy does not use the audio beacon.", 409);
+    if (session.desired !== "IN_EXAM" || session.observed !== "IN_EXAM") throw new ApiError("CONFLICT", "The audio beacon only plays during the exam.", 409);
+    const raw = req.query.count === undefined ? 5 : Number(req.query.count);
+    if (!Number.isInteger(raw) || raw < 1 || raw > 20) throw new ApiError("VALIDATION", "count must be 1 to 20", 400);
+    res.json(beaconSchedule(store, session.id, raw, req.query.fallback === "audible"));
+  }));
+
+  // Laptop screen code: drawn by the desktop app in a small window that stays visible in the
+  // screen stream while the exam window itself is excluded from capture.
+  app.get("/api/v1/sessions/:id/screen-code", handle((req, res) => {
+    const session = laptopSession(req);
+    if (!mayPublish(session)) throw new ApiError("CONFLICT", "The screen code is only shown during the exam and its pre-exam checks.", 409);
+    const now = Date.now();
+    const current = screenCode(store, session.id, now);
+    res.json({ code: current.code, valid_until: current.valid_until, server_time: now, window_ms: SCREEN_CODE_WINDOW_MS });
   }));
 
   // Staff subscribe token for one exam's room.

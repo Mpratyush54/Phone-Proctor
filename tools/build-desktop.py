@@ -48,6 +48,37 @@ def validate_macos_entitlements(path):
     return entitlements
 
 
+# LiveKit's Python SDK is a thin client over a native library (livekit_ffi) that it loads from
+# the package directory through importlib.resources, plus generated protobuf modules. PyInstaller
+# finds neither by itself: the library is a package resource, not an imported extension.
+LIVEKIT_PACKAGING = [
+    "--hidden-import", "livekit.rtc",
+    "--collect-submodules", "livekit",
+    "--collect-binaries", "livekit",
+    "--collect-data", "livekit",
+    "--collect-submodules", "google.protobuf",
+]
+
+
+def livekit_native_library():
+    """Path of the installed SDK's native library; the build refuses to ship without it."""
+    import importlib.util
+    spec = importlib.util.find_spec("livekit.rtc")
+    if spec is None or not spec.submodule_search_locations:
+        raise FileNotFoundError("Install requirements-desktop.txt: the livekit SDK is missing.")
+    names = {"win32": "livekit_ffi.dll", "darwin": "liblivekit_ffi.dylib"}
+    library = Path(list(spec.submodule_search_locations)[0]) / "resources" / names.get(sys.platform, "liblivekit_ffi.so")
+    if not library.is_file():
+        raise FileNotFoundError(f"The livekit SDK's native library is missing: {library}")
+    return library
+
+
+def packaging_options():
+    """Extra PyInstaller options for the desktop app's native parts (LiveKit media)."""
+    livekit_native_library()
+    return list(LIVEKIT_PACKAGING)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--api", required=True)
@@ -90,7 +121,8 @@ def main():
         licenses = work / "third-party-licenses"
         licenses.mkdir()
         from importlib.metadata import distribution
-        for package in ("PySide6", "PySide6_Addons", "PySide6_Essentials", "shiboken6", "PyInstaller", "opencv-python-headless", "requests", "websockets", "PyYAML"):
+        for package in ("PySide6", "PySide6_Addons", "PySide6_Essentials", "shiboken6", "PyInstaller", "opencv-python-headless", "requests", "websockets", "PyYAML",
+                        "livekit", "protobuf", "numpy"):
             dist = distribution(package)
             for item in dist.files or []:
                 if ".dist-info/licenses/" not in item.as_posix():
@@ -103,6 +135,10 @@ def main():
                    "--paths", str(ROOT), "--add-data", f"{config}:.", "--add-data", f"{licenses}:third-party-licenses"]
         for legacy in ("main", "PyQt5", "sklearn", "scipy", "torch", "ultralytics", "matplotlib"):
             options += ["--exclude-module", legacy]
+        try:
+            options += packaging_options()
+        except FileNotFoundError as error:
+            parser.error(str(error))
         if sys.platform == "darwin":
             options += ["--osx-bundle-identifier", "org.phoneproctor.preview" if args.development else "org.phoneproctor.exam"]
             if args.codesign_identity:
@@ -118,6 +154,7 @@ def main():
         with plist.open("rb") as stream:
             info = plistlib.load(stream)
         info["NSCameraUsageDescription"] = "Phone-Proctor uses the camera with your consent while your exam is active."
+        info["NSMicrophoneUsageDescription"] = "Phone-Proctor uses the microphone only when your exam asks for it and you agree."
         with plist.open("wb") as stream:
             plistlib.dump(info, stream)
         signing = ["--options", "runtime", "--timestamp", "--entitlements", str(args.osx_entitlements.resolve())] if args.codesign_identity else ["--timestamp=none"]

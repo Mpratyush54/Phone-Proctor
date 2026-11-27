@@ -15,7 +15,7 @@ const store = new Store();
 const { orgId, userId } = store.seedDev();
 const staff = store.createStaffSession(orgId, userId);
 const ctx = store.lookupStaff(staff.raw)!;
-const exam = store.createExam(ctx, "LIVEKIT", "LiveKit integration", { camera: true, screen: true, media_transport: "livekit" });
+const exam = store.createExam(ctx, "LIVEKIT", "LiveKit integration", { camera: true, screen: true, microphone: true, media_transport: "livekit" });
 store.importRoster(ctx, exam.id, [{ student_external_id: "lk-1", display_name: "Candidate" }]);
 store.openExam(ctx, exam.id);
 const enrollment = [...store.enrollments.values()][0];

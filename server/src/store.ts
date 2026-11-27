@@ -722,6 +722,9 @@ export class Store {
       camera: capabilities?.camera === true,
       screen: capabilities?.screen === true,
       phoneEvidence: capabilities?.phone_evidence === true,
+      microphone: capabilities?.microphone === true,
+      audioBeacon: capabilities?.audio_beacon === true,
+      livekit: body?.media_transport === "livekit",
     };
   }
 
@@ -734,6 +737,8 @@ export class Store {
     const access = this.candidateAccess.get(session.enrollmentId);
     if (!policy.open || !policy.camera || session.connectivity !== "online" || capabilities?.observationMode !== "desktop-v1" ||
         !capabilities.allowed.includes("camera") || (policy.screen && !capabilities.allowed.includes("screen")) ||
+        // Live microphone travels only over LiveKit; when the policy asks for it, the candidate's consent is required.
+        (policy.microphone && policy.livekit && !capabilities.allowed.includes("microphone")) ||
         !access?.deviceId || access.deviceId !== capabilities.deviceId || !access.browserHash || (access.browserExpires ?? 0) <= Date.now()) return false;
     const device = this.devices.get(access.deviceId);
     return device?.kind === "laptop" && !device.revoked && device.enrollmentId === session.enrollmentId;

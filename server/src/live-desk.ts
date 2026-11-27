@@ -15,7 +15,8 @@ const PHONE_STALE_S = 20;
 type Kind = "screen" | "camera";
 type Mode = "detail" | "room";
 type Frame = { at: number; sequence: number; generation: number; data: string; mode: Mode };
-type Lease = { id: string; examId: string; staffSessionId?: string; ids: Set<string>; until: number; mode: Mode; focus?: string; afterSequence: number };
+/** `frames: false`: the console watches over LiveKit; the lease still proves coverage and serves phone snapshots, but asks no JPEG previews. */
+type Lease = { id: string; examId: string; staffSessionId?: string; ids: Set<string>; until: number; mode: Mode; focus?: string; afterSequence: number; frames: boolean };
 type PhoneFeed = {
   state: "disabled" | "unavailable" | "not_paired" | "waiting" | "snapshot" | "stale";
   cadence_s: number; stale_after_s: number; reason?: string;
@@ -67,7 +68,7 @@ export class LiveDesk {
     const now = Date.now();
     let room = false;
     for (const row of this.leases.values()) {
-      if (row.until <= now || !row.ids.has(sessionId) || !this.authorized(row)) continue;
+      if (row.until <= now || !row.ids.has(sessionId) || !row.frames || !this.authorized(row)) continue;
       if (row.mode === "detail" || row.focus === sessionId) {
         return { mode: "detail", kinds: (["screen", "camera"] as const).filter((kind) => this.allowed(sessionId, kind)) };
       }
@@ -105,25 +106,25 @@ export class LiveDesk {
     for (const kind of ["screen", "camera"]) this.frames.delete(`${sessionId}:${kind}`);
   }
 
-  start(ctx: StaffContext, examId: string, ids: unknown, mode: unknown = "detail", focus?: unknown) {
+  start(ctx: StaffContext, examId: string, ids: unknown, mode: unknown = "detail", focus?: unknown, frames: unknown = true) {
     this.sweep();
     const limit = mode === "room" ? LIVE_ROOM_SIZE : LIVE_DESK_SIZE;
     if (mode !== "room" && mode !== "detail" || !Array.isArray(ids) || ids.length < 1 || ids.length > limit || new Set(ids).size !== ids.length ||
         ids.some((id) => typeof id !== "string" || this.store.sessions.get(id)?.examId !== examId) ||
-        focus !== undefined && (typeof focus !== "string" || !ids.includes(focus))) {
+        focus !== undefined && (typeof focus !== "string" || !ids.includes(focus)) || typeof frames !== "boolean") {
       throw new ApiError("VALIDATION", `Select up to ${limit} distinct sessions from this exam.`, 400);
     }
     const key = `${ctx.userId}:${examId}`;
     if (!this.leases.has(key) && this.leases.size >= 64) throw new ApiError("QUOTA", "The live desk is at capacity.", 429);
     const lease: Lease = { id: randomUUID(), examId, staffSessionId: ctx.staffSessionId, ids: new Set<string>(ids), mode,
-      focus: typeof focus === "string" ? focus : undefined, until: Date.now() + LEASE_MS, afterSequence: this.frameSequence };
+      focus: typeof focus === "string" ? focus : undefined, until: Date.now() + LEASE_MS, afterSequence: this.frameSequence, frames };
     const previous = this.leases.get(key);
     mutationContext.getStore()?.rollback.push(async () => {
       if (previous) this.leases.set(key, previous);
       else this.leases.delete(key);
     });
     this.leases.set(key, lease);
-    this.store.audit.push({ orgId: ctx.orgId, actorId: ctx.userId, action: "live_desk.opened", payload: { examId, sessions: ids } });
+    this.store.audit.push({ orgId: ctx.orgId, actorId: ctx.userId, action: "live_desk.opened", payload: { examId, sessions: ids, ...(frames ? {} : { transport: "livekit" }) } });
     return lease;
   }
 
@@ -202,7 +203,7 @@ export function installLiveDesk(app: Express, store: Store, live: LiveDesk, staf
   const path = "/api/v1/exams/:id/live-desk";
   app.post(path, (req, res) => {
     const { ctx, examId } = authorize(req);
-    const lease = live.start(ctx, examId, req.body?.sessionIds, req.body?.mode, req.body?.focus);
+    const lease = live.start(ctx, examId, req.body?.sessionIds, req.body?.mode, req.body?.focus, req.body?.frames ?? true);
     // An acknowledgment received after the coverage expired leaves the paper unopened.
     // Renewed coverage completes that first start without sending another device command.
     for (const sessionId of lease.ids) startAssessmentForSession(store, sessionId, live.hasCoverage(sessionId));
