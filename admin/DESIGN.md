@@ -1,51 +1,73 @@
 # Phone-Proctor console design language
 
-The supplied Attio references establish the visual direction: white workspace surfaces, a pale gray navigation rail, quiet dividers, restrained blue actions, generous whitespace, and a compact mobile navigation drawer. Phone-Proctor keeps its own identity and exam vocabulary.
+This file is the source of truth for the console's look. Tokens live in `src/styles.css` (`:root`, plus a dark theme under `prefers-color-scheme: dark` and `[data-theme="dark"]`). Component and page CSS must use tokens, never hex literals.
 
-## Foundations
+## Direction
 
-| Role | Token | Use |
-| --- | --- | --- |
-| Workspace | #FFFFFF | Main surface and forms |
-| Navigation | #FAFAFA | Fixed desktop sidebar and mobile drawer |
-| Primary text | #25272B | Headings and actions |
-| Secondary text | #727986 | Descriptions, labels, service metadata |
-| Divider | #EBECED | Sections and table structure |
-| Action | #2868E8 | One principal action per context |
-| Success | #367453 on #F0F8F4 | Verified or acknowledged states |
-| Attention | #896A30 on #FDF9F0 | Pending, degraded, unconfigured |
-| Failure | #9D4D4D on #FCF2F2 | Expired, rejected, offline |
+Calm, quiet, and dense where it matters. The visual references are modern CRM workspaces (Attio screens captured from Mobbin): white surfaces, a pale grey sidebar, hairline borders instead of shadows, an Inter-like sans, one restrained blue for primary actions, quiet greys and generous whitespace. Phone-Proctor keeps its own name, mark, wording and icons; nothing is copied from the reference product.
 
-Typography uses native Segoe UI/system sans for interface text and Cascadia Code/Consolas for IDs and evidence metadata. Main headings use a restrained 27–29px scale; headings, primary actions, and record names carry the strongest contrast. Icons use one consistent 24-unit, 1.65-stroke SVG system.
+- **Hairlines, not shadows.** Panels, tables and cards use `--border`. Shadows (`--shadow-popover`, `--shadow-dialog`) are only for menus, the command palette and dialogs.
+- **One accent.** `--accent` marks the single primary action in a view, links (`--accent-text`) and focus (`--focus-ring`). Everything else is grey.
+- **Colour means attention.** Status colours (success/warning/danger/info) appear only in status pills, notices and candidate tiles that need attention. The live desk wall is neutral until a candidate has an alert.
+- **Small, medium-weight section headings** (`--text-md`, 500, muted) with a count pill and a "View all" link on the right, like the Home sections.
+- **Empty states** are centred: one short title, one line of help, and at most one outlined button.
 
-Spacing follows 4/8/12/16/24/32px intervals. Panels use 7–9px corners and fine borders. The desktop rail is 238px; it becomes a modal navigation drawer below 650px. No remote font or asset dependency is required.
+## Tokens
 
-The signature is the session state rail: **requested state** and **device state** are separate, because an accepted command does not prove that a device applied it.
+| Group | Tokens |
+| --- | --- |
+| Surfaces | `--surface`, `--surface-subtle`, `--surface-hover`, `--surface-active`, `--sidebar`, `--overlay` |
+| Lines | `--border`, `--border-strong` |
+| Text | `--text`, `--text-muted`, `--text-subtle`, `--text-on-accent` |
+| Accent | `--accent`, `--accent-hover`, `--accent-soft`, `--accent-text`, `--focus-ring`, `--focus-halo` |
+| Status | `--success`, `--warning`, `--danger`, `--info`, each with `-soft` and `-border` |
+| Record icons | `--tag-blue/green/orange/purple/teal/pink` (white initial on a coloured square) |
+| Live tiles | `--feed-bg`, `--feed-divider`, `--feed-text`, `--feed-muted`, `--feed-good`, `--feed-attention` (dark in both themes so camera frames read clearly) |
+| QR | `--qr-light`, `--qr-dark`, `--qr-caption` (always dark-on-light so codes scan) |
+| Radius | `--radius-sm` 6, `--radius-md` 8, `--radius-lg` 12, `--radius-xl` 16, `--radius-full` |
+| Spacing | `--space-1..7` = 4, 8, 12, 16, 24, 32, 48 px |
+| Type | `--font-sans` (Inter, then system UI), `--font-mono`; sizes `--text-xs` 12, `--text-sm` 13, `--text-base` 14, `--text-md` 15, `--text-lg` 18, `--text-xl` 22, `--text-2xl` 26; weights 400/500/600 |
+| Elevation | `--shadow-popover`, `--shadow-dialog` |
+
+No interface text is smaller than 12px. The candidate exam page uses a 16px base. The decorative sample room on the product page may go to 10px and drops detail on small screens.
+
+**Contrast.** `node scripts/contrast.mjs` checks every text/background token pair in both themes against WCAG AA (4.5:1). All pairs pass; `--text-muted` is 5.3–6.2:1 in light and 5.8–7.8:1 in dark.
+
+**Font loading.** `index.html` loads Inter from Google Fonts. The server's Content-Security-Policy currently allows only `'self'` styles and fonts, so the deployed console falls back to the system UI font until `fonts.googleapis.com` (style-src) and `fonts.gstatic.com` (font-src) are allowed, or Inter is self-hosted.
+
+## Shell
+
+- **Sidebar** (`--sidebar`, 248px): workspace switcher (name + menu with sign out), a search button with the ⌘K / Ctrl+K hint that opens the command palette, plain nav (Home, Exams, Live desk, Review, Appeals, Platform health), a collapsible "Active exams" group with coloured square icons, and Help plus the signed-in person (initials avatar from name, else email) at the bottom.
+- **Top bar**: breadcrumb `Workspace / Section / Page` on the left; page actions (rendered by `PageHeader` through a portal) on the right.
+- **Mobile (< 650px)**: the sidebar becomes a modal drawer with a focus trap, Esc to close and focus returned to the menu button. Page actions render under the heading.
+- **Command palette**: dialog with a combobox and listbox; arrows move, Enter opens, Esc closes.
+
+## Wording
+
+One term per concept in UI text:
+
+| Concept | Term |
+| --- | --- |
+| Staff who supervise | invigilator |
+| What students take | exam ("Question paper" for the paper editor) |
+| Browser join code | candidate code |
+| Desktop enrollment token | laptop token ("Issue laptop token") |
+
+Raw server statuses never reach the screen: `statusLabel()` in `src/labels.ts` maps them (IN_EXAM → In progress, DEGRADED → Interrupted, acked → Confirmed by device, provisional → Awaiting review, …). Counts use `plural(n, one, many)`, never "(s)". Busy labels name the action ("Starting…", "Saving…"). Server error codes are mapped to friendly sentences in `api/client.ts`, falling back to the server's own text; candidate-facing errors are mapped in `candidate-errors.ts`.
 
 ## State contract
 
 | Surface | Explicit states and behavior |
 | --- | --- |
-| Authentication | Checking access, authenticated, signed out, expired, service error, retry, restricted role. Institutional sign-in and local development login are named separately. |
-| Lists | Loading, empty, search has no results, loaded, failed/retry. Counts come from authorized server data. |
-| Connectivity | Network unavailable is visible globally. The exam stream separately reports connecting, connected, and reconnecting; last received data is labeled during reconnect. |
-| Draft forms | Unsaved, saving, saved, conflict, validation failure. Leaving or reloading requires an explicit discard. |
-| Policy | Every known capability has enabled/disabled text. Saves carry the version in If-Match. Enrollment cannot open while policy edits are unsaved. An opened policy is locked. |
-| Roster | Header/field/duplicate/import-size validation occurs before sending. Partial server rejections are reported. Enrollment tokens are single use and appear only in the current view. |
-| Commands | Confirmation precedes session changes. Accepted/dispatched/acknowledged/failed/expired/superseded receipts are distinct from device lifecycle. Retry keeps the request key until the server responds. |
-| Recovery | A restarted active device requires an explicit recovery authorization tied to the current control generation. |
-| Claims | Active owner and expiration are visible. Renewal is explicit. |
-| Findings | Observations are provisional, with a human-review explanation. Empty and failed finding lists are distinct. |
-| Appeals | Reviewer independence is validated; preservation and appeal requests require confirmation. Recent verification is exposed for sensitive preservation actions. |
-| Phone pairing | Issue, single-use code, five-minute expiration countdown, hidden code, revoke pending/success/failure, ended-session disabled. The server address is editable for a reachable HTTPS deployment. |
-| Evidence | Checking media, no verified snapshot, verified snapshot with received time, request failure, image decode failure, manual refresh. No fabricated live thumbnails are displayed. |
-| System health | Service-provided status is visible. Temporary memory, unconfigured, degraded, and unavailable statuses are never rendered as healthy. |
-| Navigation | Unknown URL, forbidden workspace, mobile drawer open/closed. Closed mobile navigation is inert; focus is restored after close/Escape. |
+| Authentication | Checking access, signed in, signed out, expired, service error, restricted role. Institution sign-in appears only when OIDC is enabled; development sign-in only when the server offers it. |
+| Lists | Loading, empty, no search results, loaded, failed with retry — via `Loading`, `EmptyState`, `ErrorNotice` in `components/ui.tsx`. |
+| Background refresh | `useResource().refresh()` is coalesced while a request is outstanding; the current request always clears loading. |
+| Connectivity | Offline is shown in the top bar and as a notice. The live desk shows Live / Reconnecting. |
+| Draft forms | Unsaved, saving, saved, conflict, validation failure. Leaving requires an explicit discard (`ConfirmDialog`, never `window.confirm`). |
+| Commands | Confirmation precedes session changes. Request status (Sent, Delivered to device, Confirmed by device, Rejected, Expired) is separate from what the laptop reports. |
+| Phone pairing | Single-use code with a five-minute countdown, a locally rendered QR code and copyable fallback fields. QR contract: `phoneproctor://pair?v=1&o=<urlencoded https origin>&s=<session uuid lowercase>&c=<pairing code>`. The origin is `VITE_PUBLIC_API_ORIGIN` or the page origin. |
+| Candidate page | Join, waiting, paused, reconnecting, active question, closing, submitted. Network loss shows "Connection lost — your answers are saved; reconnecting…" and recovers on its own; a pending draft is flushed during the closing grace window even when the response omits the question. |
 
-Frontend permission checks guide the interface. The server remains authoritative for membership, CSRF, step-up, tenant boundaries, immutable policies, and lifecycle transitions.
+## Accessibility
 
-## Validation
-
-The console build includes TypeScript checking. Unit coverage exercises CSV parsing, malformed/duplicate/oversized imports, foreign-exam stream deltas, cursor gaps, new-session resnapshot, and immutable snapshot updates.
-
-Browser validation against the real local API covered institutional/local login presentation, draft creation, unsaved navigation protection, policy save/lock, quoted CSV roster import, enrollment, authenticated session deep links, pairing issue/revoke, and mobile navigation/focus. Screenshots were inspected at 1440px and 390px. The QA exam is clearly labeled **UI QA — No real exam**; it contains no real candidate data.
+Visible focus rings from `--focus-ring`; inputs add a `--focus-halo`. Session detail tabs are a proper tablist (role, aria-selected, arrow/Home/End keys). Long finding labels used as link text are truncated with the full text in `title`. `prefers-reduced-motion` disables transitions and animation.
