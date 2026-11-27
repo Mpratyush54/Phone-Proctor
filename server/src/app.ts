@@ -13,6 +13,7 @@ import { installDesktop, managedFingerprint, readDesktop, requireDesktop, safeEq
 import { AttemptLimiter } from "./rate-limit.js";
 import { installLiveDesk, LiveDesk } from "./live-desk.js";
 import { ping as pingPostgres, listSessionEvents } from "./db/persist.js";
+import { examCreateSchema, parseBody, policySchema } from "./validation.js";
 
 const OPENAPI = {
   openapi: "3.1.0",
@@ -390,7 +391,9 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
 
   app.post("/api/v1/exams", (req, res) => {
     const ctx = staffFrom(req);
-    const exam = store.createExam(ctx, req.body.code, req.body.title, req.body.policy || { camera: true });
+    store.require(ctx, "exam.write");
+    const body = parseBody(examCreateSchema, req.body, "exam");
+    const exam = store.createExam(ctx, body.code, body.title, body.policy || { camera: true });
     // A non-admin creator (lead invigilator) is assigned to the exam so it stays within their scope.
     if (!ctx.roles.includes("exam_admin")) {
       const role = ctx.roles.find((r) => r === "lead_invigilator") || ctx.roles[0];
@@ -443,7 +446,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
       const policy = [...store.policies.values()].find((p) => p.examId === exam.id);
       if (!policy || version.replace(/^"|"$/g, "") !== String(policy.version)) throw new ApiError("CONFLICT", "policy has changed; reload before saving", 409);
     }
-    res.json(store.updatePolicy(staffFrom(req), req.params.id, req.body));
+    res.json(store.updatePolicy(staffFrom(req), req.params.id, parseBody(policySchema, req.body, "policy")));
   });
 
   app.post("/api/v1/exams/:id/roster", (req, res) => {

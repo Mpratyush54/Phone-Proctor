@@ -4,6 +4,7 @@ import { z } from "zod";
 import type { AppConfig } from "./config.js";
 import { ApiError, type Store } from "./store.js";
 import { requireDesktop } from "./desktop.js";
+import { describeIssues } from "./validation.js";
 
 const questionSchema = z.discriminatedUnion("type", [
   z.object({
@@ -287,7 +288,7 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
     const version = store.assessments.get(exam.id)?.version ?? 0;
     if (req.get("If-Match") !== String(version)) throw assessmentError("The paper changed. Reload before saving.");
     const parsed = paperSchema.safeParse(req.body);
-    if (!parsed.success) throw assessmentError("Check duration, prompts, distinct choices and each correct answer.", 400);
+    if (!parsed.success) throw assessmentError(`Check duration, prompts, distinct choices and each correct answer. ${describeIssues(parsed.error)}`, 400);
     const assessment = { ...parsed.data, version: version + 1 };
     store.assessments.set(exam.id, assessment);
     store.audit.push({ orgId: exam.orgId, actorId: ctx.userId, action: "assessment.saved", payload: { examId: exam.id, version: assessment.version } });
