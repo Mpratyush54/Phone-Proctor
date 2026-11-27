@@ -1,0 +1,261 @@
+import React from "react";
+import { Link, useParams, useSearchParams } from "react-router-dom";
+import { api, ApiError } from "../api/client";
+import { useAuth } from "../auth";
+import { useUnsavedChanges } from "../unsaved";
+import { plural } from "../labels";
+import { ConfirmDialog, EmptyState, ErrorNotice, Icon, Loading, PageHeader, useResource } from "../components/ui";
+import {
+  arrangeResults, formatPoints, neighbour, parsePoints, releasePlan, resultStatusLabel, resultStatusTone, scoreText,
+  markable, type ResultCounts, type ResultFilter, type ResultRow, type ResultStatus,
+} from "../results";
+import "./results.css";
+
+type ResultsPage = { items: ResultRow[]; total: number; counts: ResultCounts; max: number;
+  questions: { index: number; type: "choice" | "written"; max: number }[]; exam: { id: string; code: string; title: string; status: string } };
+type Mark = { points: number; comment: string; markerId: string; markerName?: string; markedAt: number; version: number };
+type Answer =
+  | { index: number; type: "choice"; prompt: string; max: number; answer: string | null; correct: boolean; points: number | null }
+  | { index: number; type: "written"; prompt: string; rubric: string; max: number; answer: string; mark: Mark | null };
+type Detail = { enrollmentId: string; studentExternalId: string; displayName: string; status: ResultStatus; points: number; max: number;
+  unmarked: number; submittedAt: number; receiptDigest?: string; released?: { at: number }; answers: Answer[] };
+type Draft = { points: string; comment: string; dirty: boolean };
+
+/** Every page of results; the console filters and sorts locally so next/previous works across the whole exam. */
+async function loadResults(examId: string): Promise<ResultsPage> {
+  const first: ResultsPage = await api(`/api/v1/exams/${examId}/results?offset=0`);
+  while (first.items.length < first.total) {
+    const page: ResultsPage = await api(`/api/v1/exams/${examId}/results?offset=${first.items.length}`);
+    if (!page.items.length) break;
+    first.items.push(...page.items);
+  }
+  return first;
+}
+
+function ResultStatusPill({ status }: { status: ResultStatus }) {
+  const tone = resultStatusTone(status);
+  return <span className={`status ${tone === "neutral" ? "" : `status-${tone}`}`}><span aria-hidden="true"/>{resultStatusLabel(status)}</span>;
+}
+
+const filters: [ResultFilter, string][] = [["all", "All"], ["to_mark", "To mark"], ["marked", "Marked"], ["released", "Released"], ["not_submitted", "Not submitted"]];
+
+export function Results() {
+  const { id = "" } = useParams(); const auth = useAuth();
+  const [params, setParams] = useSearchParams();
+  const selected = params.get("candidate");
+  const results = useResource<ResultsPage>(() => loadResults(id), [id]);
+  const [filter, setFilter] = React.useState<ResultFilter>("all");
+  const [query, setQuery] = React.useState("");
+  const [unmarkedFirst, setUnmarkedFirst] = React.useState(true);
+  const [confirm, setConfirm] = React.useState<"release" | "export" | null>(null);
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState<unknown>(null);
+  const [notice, setNotice] = React.useState("");
+  const rows = React.useMemo(() => arrangeResults(results.data?.items ?? [], filter, query, unmarkedFirst), [results.data, filter, query, unmarkedFirst]);
+  const counts = results.data?.counts ?? {};
+  const plan = releasePlan(counts);
+  const exam = results.data?.exam;
+
+  function open(enrollmentId: string | null) {
+    const next = new URLSearchParams(params);
+    if (enrollmentId) next.set("candidate", enrollmentId); else next.delete("candidate");
+    setParams(next);
+  }
+  async function stepUp() {
+    setBusy(true); setError(null);
+    try { const result = await api("/api/v1/auth/step-up", { method: "POST", body: "{}" }); if (result.url) window.location.assign(result.url); else setNotice("Identity verified. You can now release results."); }
+    catch (e) { setError(e); } finally { setBusy(false); }
+  }
+  async function release() {
+    setBusy(true); setError(null);
+    try {
+      const outcome = await api(`/api/v1/exams/${id}/results/release`, { method: "POST", body: JSON.stringify({ partial: plan.partial }) });
+      setNotice(`Released ${plural(outcome.released.length, "result")}. Candidates see their score the next time they open the candidate page.`
+        + (outcome.held.length ? ` ${plural(outcome.held.length, "candidate")} still ${outcome.held.length === 1 ? "has" : "have"} answers to mark.` : ""));
+      setConfirm(null); results.refresh();
+    } catch (e) { setError(e); setConfirm(null); } finally { setBusy(false); }
+  }
+  function exportCsv() {
+    setConfirm(null);
+    // Same-origin download: the session cookie authenticates it and the server sends it as an attachment.
+    window.location.assign(`/api/v1/exams/${id}/results.csv`);
+  }
+
+  const stepUpNeeded = error instanceof ApiError && error.code === "STEP_UP_REQUIRED";
+  return <main className="results-page">
+    <PageHeader eyebrow={exam?.code} title={exam ? `Results · ${exam.title}` : "Results"}
+      description="Mark written answers, check scores and release results to candidates."
+      actions={<>
+        <Link className="button" to={`/exams/${id}`}>Live desk</Link>
+        {auth.can("results.export") && <button disabled={!results.data} onClick={() => setConfirm("export")}>Export CSV</button>}
+        {auth.can("results.release") && <button className="button-primary" disabled={!results.data || !plan.possible || busy} onClick={() => setConfirm("release")}>Release results</button>}
+      </>}/>
+    <ErrorNotice error={error}/>
+    {stepUpNeeded && <div className="notice notice-warning" role="status"><Icon name="lock"/><span>Releasing results needs a recent identity check.</span><button className="button-small" disabled={busy} onClick={() => void stepUp()}>{busy ? "Verifying…" : "Verify identity"}</button></div>}
+    {notice && <div className="notice notice-success" role="status"><Icon name="check"/><span>{notice}</span></div>}
+    <div className="overview-strip">
+      <div><span className="overview-label">To mark</span><strong>{results.loading ? "—" : counts.submitted ?? 0}</strong></div>
+      <div><span className="overview-label">Marked</span><strong>{results.loading ? "—" : counts.marked ?? 0}</strong></div>
+      <div><span className="overview-label">Released</span><strong>{results.loading ? "—" : counts.released ?? 0}</strong></div>
+      <div><span className="overview-label">Not submitted</span><strong>{results.loading ? "—" : (counts.in_progress ?? 0) + (counts.not_started ?? 0)}</strong></div>
+    </div>
+    {selected && results.data
+      ? <Marking key={selected} examId={id} enrollmentId={selected} rows={rows} onOpen={open} onSaved={results.refresh}/>
+      : <section className="panel">
+        <div className="list-toolbar">
+          <div className="tabs" role="group" aria-label="Filter candidates">{filters.map(([value, label]) =>
+            <button key={value} className={filter === value ? "tab active" : "tab"} aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</button>)}</div>
+          <div className="list-search"><Icon name="search" size={15}/><input aria-label="Search candidates" value={query} placeholder="Search candidates" onChange={(e) => setQuery(e.target.value)}/></div>
+          <label className="results-toggle"><input type="checkbox" checked={unmarkedFirst} onChange={(e) => setUnmarkedFirst(e.target.checked)}/>Unmarked first</label>
+          <button className="icon-button" aria-label="Refresh results" disabled={results.loading} onClick={results.retry}><Icon name="refresh" size={16}/></button>
+        </div>
+        <ErrorNotice error={results.error} retry={results.retry}/>
+        {results.loading ? <Loading label="Loading results…"/> : !results.error && (rows.length ? <div className="table-scroll"><table>
+          <thead><tr><th>Candidate</th><th>Status</th><th>Multiple choice</th><th>Written</th><th>Total</th><th><span className="sr-only">Actions</span></th></tr></thead>
+          <tbody>{rows.map((row) => <tr key={row.enrollmentId}>
+            <td><div className="results-name">{markable(row) ? <button className="link-button" onClick={() => open(row.enrollmentId)}>{row.displayName}</button> : row.displayName}<small className="mono">{row.studentExternalId}</small></div></td>
+            <td><ResultStatusPill status={row.status}/></td>
+            <td className="results-num">{markable(row) ? scoreText(row.auto.points, row.auto.max) : "—"}</td>
+            <td className="results-num">{!markable(row) ? "—" : row.written.length === 0 ? "None" : row.unmarked ? `${row.unmarked} unmarked` : scoreText(row.points - row.auto.points, row.max - row.auto.max)}</td>
+            <td className="results-num"><strong>{markable(row) ? scoreText(row.points, row.max) : "—"}</strong>{row.unmarked > 0 && <small> so far</small>}</td>
+            <td>{markable(row) && <button className="button-small" onClick={() => open(row.enrollmentId)}>{row.status === "submitted" ? "Mark" : "View"}</button>}</td>
+          </tr>)}</tbody></table></div>
+          : <EmptyState large title={results.data?.items.length ? "No matching candidates" : "No candidates yet"}
+            description={results.data?.items.length ? "Try a different search or filter." : "Candidates appear here once they are added to this exam."}
+            action={results.data?.items.length ? <button onClick={() => { setQuery(""); setFilter("all"); }}>Clear filters</button> : undefined}/>)}
+        <div className="panel-footer"><span>{results.loading ? "Loading…" : plural(rows.length, "candidate")}</span><span>Total available: {results.data ? formatPoints(results.data.max) : "—"} points</span></div>
+      </section>}
+    {confirm === "release" && <ConfirmDialog title={plan.partial ? "Release marked results only?" : "Release results?"}
+      description={plan.partial
+        ? `${plural(plan.ready, "candidate")} will see their score. ${plural(plan.toMark, "candidate")} still ${plan.toMark === 1 ? "has" : "have"} answers to mark and will not be released yet.`
+        : `${plural(plan.ready, "candidate")} will see their score on the candidate page. Released marks can no longer be changed.`}
+      confirmLabel={plan.partial ? "Release marked results" : "Release results"} busyLabel="Releasing…" busy={busy}
+      onConfirm={() => void release()} onCancel={() => setConfirm(null)}/>}
+    {confirm === "export" && <ConfirmDialog title="Export results?" description="The CSV file contains candidate IDs, names, points for each question, totals and receipt references. Store it securely."
+      confirmLabel="Download CSV" onConfirm={exportCsv} onCancel={() => setConfirm(null)}/>}
+  </main>;
+}
+
+function Marking({ examId, enrollmentId, rows, onOpen, onSaved }: { examId: string; enrollmentId: string; rows: ResultRow[];
+  onOpen: (id: string | null) => void; onSaved: () => void }) {
+  const detail = useResource<Detail>(() => api(`/api/v1/exams/${examId}/results/${enrollmentId}`), [examId, enrollmentId]);
+  const [drafts, setDrafts] = React.useState<Record<number, Draft>>({});
+  const [saving, setSaving] = React.useState<number | null>(null);
+  const [errors, setErrors] = React.useState<Record<number, unknown>>({});
+  const [leave, setLeave] = React.useState<string | null | undefined>(undefined);
+  const dirty = Object.values(drafts).some((d) => d.dirty);
+  useUnsavedChanges(dirty);
+  const previous = neighbour(rows, enrollmentId, -1);
+  const next = neighbour(rows, enrollmentId, 1);
+  const position = rows.filter(markable).findIndex((row) => row.enrollmentId === enrollmentId);
+  const total = rows.filter(markable).length;
+
+  // Fresh server marks replace drafts the marker has not touched; edited drafts are kept.
+  React.useEffect(() => {
+    if (!detail.data) return;
+    setDrafts((current) => {
+      const nextDrafts: Record<number, Draft> = {};
+      for (const answer of detail.data!.answers) {
+        if (answer.type !== "written") continue;
+        nextDrafts[answer.index] = current[answer.index]?.dirty ? current[answer.index]
+          : { points: answer.mark ? formatPoints(answer.mark.points) : "", comment: answer.mark?.comment ?? "", dirty: false };
+      }
+      return nextDrafts;
+    });
+  }, [detail.data]);
+
+  const go = React.useCallback((target: string | null | undefined) => {
+    if (target === undefined) return;
+    if (dirty) setLeave(target); else onOpen(target);
+  }, [dirty, onOpen]);
+
+  React.useEffect(() => {
+    function onKey(event: KeyboardEvent) {
+      const target = event.target as HTMLElement | null;
+      if (event.altKey || event.ctrlKey || event.metaKey || target?.closest("input, textarea, select, [contenteditable]") || document.querySelector("dialog[open]")) return;
+      if (event.key === "[" && previous) { event.preventDefault(); go(previous); }
+      else if (event.key === "]" && next) { event.preventDefault(); go(next); }
+      else if (event.key === "Escape") { event.preventDefault(); go(null); }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [previous, next, go]);
+
+  async function save(answer: Extract<Answer, { type: "written" }>) {
+    const draft = drafts[answer.index];
+    const parsed = parsePoints(draft?.points ?? "", answer.max);
+    if (!parsed.ok) { setErrors((e) => ({ ...e, [answer.index]: new Error(parsed.message) })); return; }
+    setSaving(answer.index); setErrors((e) => ({ ...e, [answer.index]: null }));
+    try {
+      await api(`/api/v1/exams/${examId}/results/${enrollmentId}/marks/${answer.index}`, { method: "PUT",
+        body: JSON.stringify({ points: parsed.value, comment: draft.comment, version: answer.mark?.version ?? 0 }) });
+      setDrafts((d) => ({ ...d, [answer.index]: { ...d[answer.index], dirty: false } }));
+      detail.refresh(); onSaved();
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409 && /another marker/i.test(e.message)) {
+        setErrors((x) => ({ ...x, [answer.index]: new Error("Another marker saved a mark for this answer while you were working. Their mark is shown below; your entry is kept. Save again to replace it.") }));
+        detail.refresh();
+      } else setErrors((x) => ({ ...x, [answer.index]: e }));
+    } finally { setSaving(null); }
+  }
+
+  const data = detail.data;
+  const released = data?.status === "released";
+  return <section className="panel results-marking" aria-labelledby="marking-title">
+    <div className="panel-heading results-marking-heading">
+      <div><h2 id="marking-title">{data?.displayName ?? "Candidate"}</h2>
+        <p>{data ? <>Candidate ID <span className="mono">{data.studentExternalId}</span> · Submitted {new Date(data.submittedAt).toLocaleString()}</> : "Loading answers…"}</p></div>
+      <div className="heading-actions">
+        <button onClick={() => go(null)}><Icon name="back" size={15}/>All candidates</button>
+        <button aria-label="Previous candidate" title="Previous candidate ( [ )" disabled={!previous} onClick={() => go(previous)}>Previous</button>
+        <span className="muted results-position">{position >= 0 ? `${position + 1} of ${total}` : ""}</span>
+        <button aria-label="Next candidate" title="Next candidate ( ] )" disabled={!next} onClick={() => go(next)}>Next</button>
+      </div>
+    </div>
+    <ErrorNotice error={detail.error} retry={detail.retry}/>
+    {detail.loading && !data ? <Loading label="Loading answers…"/> : data && <div className="panel-body">
+      <div className="results-summary">
+        <span>Total <strong>{scoreText(data.points, data.max)}</strong>{data.unmarked > 0 && " so far"}</span>
+        <span className={`status ${resultStatusTone(data.status) === "neutral" ? "" : `status-${resultStatusTone(data.status)}`}`}><span aria-hidden="true"/>{resultStatusLabel(data.status)}</span>
+        <span className="muted">{data.unmarked ? `${plural(data.unmarked, "answer")} to mark` : "All answers marked"}</span>
+      </div>
+      {released && <div className="notice" role="status"><Icon name="lock"/><span>This result was released to the candidate, so marks can no longer be changed.</span></div>}
+      <ol className="results-answers">{data.answers.map((answer) => <li key={answer.index} className="results-answer">
+        <div className="results-question"><span className="results-qnum">Question {answer.index + 1}</span>
+          <span className="muted">{answer.type === "choice" ? "Multiple choice" : "Written"} · {plural(answer.max, "point")}</span></div>
+        <p className="results-prompt">{answer.prompt}</p>
+        {answer.type === "choice"
+          ? <div className="results-choice"><span>Answer: {answer.answer ?? <em className="muted">No answer</em>}</span>
+            <span className={`status ${answer.correct ? "status-good" : "status-bad"}`}><span aria-hidden="true"/>{answer.correct ? "Correct" : "Incorrect"}</span>
+            <strong>{scoreText(answer.points ?? 0, answer.max)}</strong><span className="muted">Marked automatically</span></div>
+          : <WrittenAnswer answer={answer} draft={drafts[answer.index]} disabled={released || saving !== null} saving={saving === answer.index}
+            error={errors[answer.index]} onChange={(change) => setDrafts((d) => ({ ...d, [answer.index]: { ...(d[answer.index] ?? { points: "", comment: "" }), ...change, dirty: true } }))}
+            onSave={() => void save(answer)}/>}
+      </li>)}</ol>
+      <p className="field-help">Keyboard: <span className="kbd">[</span> previous candidate, <span className="kbd">]</span> next candidate, <span className="kbd">Esc</span> back to the list. Press Enter in a points box to save.</p>
+    </div>}
+    {leave !== undefined && <ConfirmDialog title="Discard unsaved marks?" description="You entered marks for this candidate that haven't been saved." confirmLabel="Discard" danger
+      onConfirm={() => { const target = leave; setLeave(undefined); setDrafts({}); onOpen(target); }} onCancel={() => setLeave(undefined)}/>}
+  </section>;
+}
+
+function WrittenAnswer({ answer, draft, disabled, saving, error, onChange, onSave }: {
+  answer: Extract<Answer, { type: "written" }>; draft?: Draft; disabled: boolean; saving: boolean; error: unknown;
+  onChange: (change: Partial<Draft>) => void; onSave: () => void }) {
+  const id = React.useId();
+  return <div className="results-written">
+    <div className="results-response">{answer.answer ? answer.answer : <em className="muted">No answer</em>}</div>
+    {answer.rubric && <div className="results-rubric"><strong>Marking guide</strong><p>{answer.rubric}</p></div>}
+    <form className="results-mark-form" onSubmit={(e) => { e.preventDefault(); onSave(); }}>
+      <label htmlFor={`${id}-points`}>Points <span className="muted">(0 to {formatPoints(answer.max)})</span>{draft?.dirty && <span className="unsaved-label"> Unsaved</span>}</label>
+      <input id={`${id}-points`} inputMode="decimal" autoComplete="off" disabled={disabled} value={draft?.points ?? ""} onChange={(e) => onChange({ points: e.target.value })}/>
+      <label htmlFor={`${id}-comment`}>Comment (optional)</label>
+      <textarea id={`${id}-comment`} rows={2} maxLength={2000} disabled={disabled} value={draft?.comment ?? ""} onChange={(e) => onChange({ comment: e.target.value })}/>
+      <div className="form-footer"><span className="field-help">{answer.mark
+        ? `Marked ${formatPoints(answer.mark.points)} by ${answer.mark.markerName ?? "a marker"} on ${new Date(answer.mark.markedAt).toLocaleString()}`
+        : "Not marked yet"}</span>
+        <button className="button-primary" disabled={disabled || !draft?.dirty}>{saving ? "Saving…" : "Save mark"}</button></div>
+      <ErrorNotice error={error}/>
+    </form>
+  </div>;
+}
