@@ -34,7 +34,11 @@ The server implements the OIDC authorization code flow itself (with `jose` for J
 
 ### Gateway connections
 
-The gateway authenticates every WebSocket upgrade before opening a socket. `/console` needs the staff session cookie, an allowed `Origin`, and an exam in the caller's assignments. An agent can present `X-Session-Id`, `X-Device-Credential-Id` and `Authorization: Bearer <refresh token>` at the upgrade. Agents that send credentials in the first `resume` message, as the current Python agent does, must authenticate within 3 seconds. No more than 8 such pending sockets are allowed per client address (128 in total). The reverse proxy must overwrite `X-Forwarded-For` on `/agent` and `/console` as in `infra/managed-desktop.nginx.conf.example`.
+The gateway authenticates every WebSocket upgrade before opening a socket. `/console` needs the staff session cookie and an allowed `Origin` (plus, for the legacy `?exam_id=` delta feed, an exam in the caller's assignments).
+
+The console uses `/console` for server push (#92, #93): it subscribes to `exam.deltas`, `exam.queue`, `exam.checks`, `session.<id>` and `livedesk` topics, each authorized on subscribe and re-checked when assignments change (a revoked topic is closed with `access_revoked`). Changes are coalesced per topic every 250 ms; each socket has a bounded send queue with `bufferedAmount` backpressure, and a slow socket is told to `resync`. While push is connected the console stops polling apart from a 30 s safety poll and the live desk lease heartbeat; when push fails, the old polling resumes automatically. Fan-out runs in the single writer process behind the `PushPublisher` interface (`server/src/push.ts`), which a Redis or NATS implementation can replace for several gateway processes. Without a reverse proxy, the API port forwards `/console` upgrades to the gateway. `server/tools/console-push-load.ts` measures delivery latency and server cost.
+
+An agent can present `X-Session-Id`, `X-Device-Credential-Id` and `Authorization: Bearer <refresh token>` at the upgrade. Agents that send credentials in the first `resume` message, as the current Python agent does, must authenticate within 3 seconds. No more than 8 such pending sockets are allowed per client address (128 in total). The reverse proxy must overwrite `X-Forwarded-For` on `/agent` and `/console` as in `infra/managed-desktop.nginx.conf.example`.
 
 ## Key rotation
 
