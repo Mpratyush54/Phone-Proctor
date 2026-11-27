@@ -8,6 +8,7 @@ import { Login } from "./pages/Login";
 import { Home } from "./pages/Home";
 import { Exams } from "./pages/Exams";
 import { ExamSetup } from "./pages/ExamSetup";
+import { safeLogoutUrl } from "./logout";
 import { CommandCenter } from "./pages/CommandCenter";
 import { LiveDesk } from "./pages/LiveDesk";
 import { Review } from "./pages/Review";
@@ -104,7 +105,16 @@ function Shell() {
 
   async function logout() {
     setLoggingOut(true); setLogoutError(null);
-    try { await api("/api/v1/auth/logout", { method: "POST", body: "{}" }); await auth.refresh(); navigate("/login"); }
+    try {
+      const result = await api("/api/v1/auth/logout", { method: "POST", body: "{}" });
+      if (result.logout_url) {
+        // RP-initiated logout ends the identity provider session too, but only at the provider itself.
+        const config = await api("/api/v1/auth/config").catch(() => ({}));
+        const target = safeLogoutUrl(result.logout_url, config.idpOrigin);
+        if (target) { window.location.assign(target); return; }
+      }
+      await auth.refresh(); navigate("/login");
+    }
     catch (e) { setLogoutError(e); } finally { setLoggingOut(false); }
   }
   function closeDrawer() { setMenuOpen(false); document.querySelector<HTMLButtonElement>(".mobile-menu")?.focus(); }

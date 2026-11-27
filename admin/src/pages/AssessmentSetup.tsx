@@ -2,13 +2,16 @@ import React from "react";
 import { Link, useParams } from "react-router-dom";
 import { api } from "../api/client";
 import { EmptyState, ErrorNotice, Icon, Loading, PageHeader, useResource } from "../components/ui";
+import { QuestionEditor } from "../components/QuestionEditor";
+import "../components/exam-tools.css";
+import { useAuth } from "../auth";
 import { plural } from "../labels";
+import { blankChoice, blankWritten, duplicateQuestion, MAX_QUESTIONS, moveQuestion, paperReady, questionIssues, removeQuestion, type Question } from "../paper-editor";
+import { needsStepUp, verifyIdentity } from "../step-up";
 import { useUnsavedChanges } from "../unsaved";
 
-type Question = { type: "choice"; prompt: string; options: string[]; correct: number }
-  | { type: "written"; prompt: string };
 type Paper = { durationMinutes: number; instructions: string; restrictClipboard: boolean; questions: Question[] };
-type Draft = { assessment: (Paper & { version: number }) | null; locked: boolean };
+type Draft = { assessment: (Paper & { version: number; questionCount?: number }) | null; locked: boolean; redacted?: boolean };
 type Candidate = { id: string; displayName: string };
 type Submission = { id: string; displayName: string; state: string; answered: number;
   signals?: { hidden: number; fullscreen_left: number; clipboard_blocked: number };
@@ -19,7 +22,7 @@ type Submission = { id: string; displayName: string; state: string; answered: nu
 const blankPaper: Paper = { durationMinutes: 45, instructions: "", restrictClipboard: true, questions: [] };
 
 export function AssessmentSetup() {
-  const { id = "" } = useParams();
+  const { id = "" } = useParams(); const auth = useAuth();
   const prefix = "/api/v1/exams/" + id;
   const paper = useResource<Draft>(() => api(prefix + "/assessment"), [id]);
   const roster = useResource<{ items: Candidate[] }>(() => api(prefix + "/enrollments"), [id]);
@@ -34,18 +37,40 @@ export function AssessmentSetup() {
   const [selected, setSelected] = React.useState("");
   const [code, setCode] = React.useState<{ code: string; expires: number; candidate: string }>();
   const [now, setNow] = React.useState(Date.now());
+  const [showIssues, setShowIssues] = React.useState(false);
+  const [moved, setMoved] = React.useState("");
+  const [verifying, setVerifying] = React.useState(false);
+  const focusAfterMove = React.useRef<string | null>(null);
   useUnsavedChanges(draft !== undefined);
+  React.useEffect(() => {
+    if (!focusAfterMove.current) return;
+    document.getElementById(focusAfterMove.current)?.focus(); focusAfterMove.current = null;
+  });
   React.useEffect(() => {
     const interval = window.setInterval(() => setNow(Date.now()), 10_000);
     return () => clearInterval(interval);
   }, []);
   const current = draft ?? paper.data?.assessment ?? blankPaper;
   const locked = paper.data?.locked !== false;
-  const readyToSave = current.questions.length > 0 && current.questions.every((q) => q.prompt.trim() &&
-    (q.type === "written" || (q.options.every((a) => a.trim()) && new Set(q.options.map((a) => a.trim())).size === q.options.length)));
+  const readyToSave = paperReady(current.questions);
+  /** The paper is hidden for this role, or exam admins must verify their identity first. */
+  const hidden = !!paper.data?.redacted || needsStepUp(paper.error);
+  const page = paper.data ?? (needsStepUp(paper.error) ? { assessment: null, locked: true, redacted: true } as Draft : null);
 
   function revise(index: number, question: Question) {
     setDraft({ ...current, questions: current.questions.map((q, i) => i === index ? question : q) });
+  }
+  function move(index: number, direction: -1 | 1) {
+    const to = index + direction;
+    setDraft({ ...current, questions: moveQuestion(current.questions, index, direction) });
+    // Keep focus on the moved question's control; at the first or last place, use the other direction.
+    const edge = to === 0 ? "down" : to === current.questions.length - 1 ? "up" : direction === -1 ? "up" : "down";
+    focusAfterMove.current = `question-${to}-${edge}`;
+    setMoved(`Question ${index + 1} moved to position ${to + 1}.`);
+  }
+  async function verify() {
+    setVerifying(true); setError(undefined);
+    try { if (await verifyIdentity() === "verified") paper.retry(); } catch (err) { setError(err); } finally { setVerifying(false); }
   }
   async function run(action: () => Promise<void>) {
     setBusy(true); setError(undefined); setNotice("");
@@ -53,24 +78,37 @@ export function AssessmentSetup() {
   }
   async function save(event: React.FormEvent) {
     event.preventDefault();
+    if (!readyToSave) {
+      setShowIssues(true);
+      const first = current.questions.findIndex((q) => questionIssues(q).length > 0);
+      if (first >= 0) document.getElementById(`question-${first}`)?.scrollIntoView({ block: "center" });
+      return;
+    }
     await run(async () => {
       const { durationMinutes, instructions, restrictClipboard, questions } = current;
       await api(prefix + "/assessment", { method: "PUT", headers: { "If-Match": String(paper.data?.assessment?.version || 0) },
         body: JSON.stringify({ durationMinutes, instructions, restrictClipboard, questions }) });
-      setDraft(undefined); paper.retry(); setNotice("Question paper saved. It locks when enrollment opens.");
+      setDraft(undefined); setShowIssues(false); paper.retry(); setNotice("Question paper saved. It locks when enrollment opens.");
     });
   }
 
   return <main>
     <Link className="back-link" to={`/exams/${id}/setup`}><Icon name="back" size={15}/>Exam setup</Link>
     <PageHeader title="Question paper" description="Write the questions, issue candidate codes and review submissions."/>
-    <ErrorNotice error={paper.error} retry={paper.retry}/><ErrorNotice error={error}/>
+    {!needsStepUp(paper.error) && <ErrorNotice error={paper.error} retry={paper.retry}/>}<ErrorNotice error={error}/>
     {notice && <div className="notice notice-success" role="status"><Icon name="check"/><span>{notice}</span></div>}
-    {paper.loading && !paper.data ? <Loading label="Loading question paper…"/> : paper.data && <>
-      <section className="panel">
+    {paper.loading && !page ? <Loading label="Loading question paper…"/> : page && <>
+      {hidden ? <section className="panel"><div className="panel-heading"><div><h2>Questions</h2></div></div>
+        <div className="panel-body paper-hidden"><Icon name="lock"/><div>
+          <p>The question paper is hidden for your role. Exam admins can view it after verifying their identity.</p>
+          {page.assessment && <p>{plural(page.assessment.questionCount ?? 0, "question")} · {plural(page.assessment.durationMinutes, "minute")} time limit.</p>}
+          {auth.can("paper.read") && <div className="heading-actions"><button disabled={verifying} onClick={() => void verify()}><Icon name="lock" size={15}/>{verifying ? "Verifying…" : "Verify identity"}</button></div>}
+        </div></div></section>
+      : <section className="panel">
         <div className="panel-heading"><div><h2>Questions</h2>
-        <p>{locked ? "Enrollment is open, so the questions and time limit are locked." : "Candidates see one question at a time, in a shuffled order that stays the same for them."}</p></div></div>
-        {locked && !paper.data.assessment ? <EmptyState title="No question paper" description="This exam opened without a question paper. To add one, create a new draft exam."/>
+        <p>{locked ? "Enrollment is open, so the questions and time limit are locked." : "Candidates see one question at a time, in a shuffled order that stays the same for them."}</p></div>
+        {draft && !locked && <span className="unsaved-label">Unsaved</span>}</div>
+        {locked && !page.assessment ? <EmptyState title="No question paper" description="This exam opened without a question paper. To add one, create a new draft exam."/>
           : <form className="panel-body" onSubmit={save}><fieldset disabled={locked || busy} className="assessment-editor">
             <label>Time limit in minutes<input type="number" required min={1} max={480} value={current.durationMinutes}
               onChange={(e) => setDraft({ ...current, durationMinutes: e.target.valueAsNumber || 0 })}/></label>
@@ -78,25 +116,21 @@ export function AssessmentSetup() {
             <label className="assessment-check"><input type="checkbox" checked={current.restrictClipboard}
               onChange={(e) => setDraft({ ...current, restrictClipboard: e.target.checked })}/> Stop candidates copying question text</label>
             <p className="field-help">This only applies inside the exam page. Use managed laptops when the exam needs system-wide restrictions.</p>
-            {current.questions.map((q, index) => <section className="assessment-question" key={index}>
-              <h3>Question {index + 1} · {q.type === "choice" ? "Multiple choice" : "Written response"}</h3>
-              <label>Question text<textarea value={q.prompt} rows={2} required maxLength={3000} onChange={(e) => revise(index, { ...q, prompt: e.target.value })}/></label>
-              {q.type === "choice" && <>
-                {q.options.map((option, i) => <label key={i}>Choice {i + 1}<input value={option} required maxLength={600}
-                  onChange={(e) => revise(index, { ...q, options: q.options.map((old, n) => n === i ? e.target.value : old) })}/></label>)}
-                <label>Correct choice<select value={q.correct} onChange={(e) => revise(index, { ...q, correct: Number(e.target.value) })}>
-                  {q.options.map((_, i) => <option key={i} value={i}>Choice {i + 1}</option>)}</select></label>
-              </>}
-              {!locked && <button type="button" onClick={() => setDraft({ ...current, questions: current.questions.filter((_, i) => i !== index) })}>Remove question {index + 1}</button>}
-            </section>)}
+            {current.questions.map((q, index) => <QuestionEditor key={index} question={q} index={index} total={current.questions.length}
+              editable={!locked} showIssues={showIssues} canDuplicate={current.questions.length < MAX_QUESTIONS}
+              onChange={(next) => revise(index, next)} onMove={(direction) => move(index, direction)}
+              onDuplicate={() => { setDraft({ ...current, questions: duplicateQuestion(current.questions, index) }); setMoved(`Question ${index + 1} duplicated as question ${index + 2}.`); }}
+              onRemove={() => setDraft({ ...current, questions: removeQuestion(current.questions, index) })}/>)}
+            <p className="sr-only" role="status" aria-live="polite">{moved}</p>
+            {!locked && showIssues && !readyToSave && <div className="notice notice-error" role="alert"><Icon name="alert"/><span>{current.questions.length ? `Fix ${plural(current.questions.filter((q) => questionIssues(q).length).length, "question")} before saving. The problems are listed under each one.` : "Add at least one question before saving."}</span></div>}
             {!locked && <div className="candidate-buttons">
-              <button type="button" disabled={current.questions.length >= 60} onClick={() => setDraft({ ...current, questions: [...current.questions, { type: "choice", prompt: "", options: ["", "", "", ""], correct: 0 }] })}>Add multiple choice</button>
-              <button type="button" disabled={current.questions.length >= 60} onClick={() => setDraft({ ...current, questions: [...current.questions, { type: "written", prompt: "" }] })}>Add written question</button>
-              <button className="button-primary" disabled={!draft || !readyToSave}>{busy ? "Saving…" : "Save question paper"}</button>
+              <button type="button" disabled={current.questions.length >= MAX_QUESTIONS} onClick={() => setDraft({ ...current, questions: [...current.questions, blankChoice()] })}>Add multiple choice</button>
+              <button type="button" disabled={current.questions.length >= MAX_QUESTIONS} onClick={() => setDraft({ ...current, questions: [...current.questions, blankWritten()] })}>Add written question</button>
+              <button className="button-primary" disabled={!draft || busy}>{busy ? "Saving…" : "Save question paper"}</button>
             </div>}
           </fieldset></form>}
-      </section>
-      {locked && paper.data.assessment && <section className="panel"><div className="panel-heading"><div><h2>Candidate codes</h2>
+      </section>}
+      {locked && page.assessment && auth.can("roster.import") && <section className="panel"><div className="panel-heading"><div><h2>Candidate codes</h2>
         <p>Give each candidate their candidate code and laptop token. A candidate code works once and expires after 30 minutes. Issuing a new one signs the candidate out of their current exam page; saved answers are kept.</p></div></div>
         <div className="panel-body">
           <ErrorNotice error={roster.error} retry={roster.retry}/>

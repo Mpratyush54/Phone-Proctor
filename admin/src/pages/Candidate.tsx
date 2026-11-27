@@ -2,7 +2,7 @@ import React from "react";
 import { ConfirmDialog, Icon } from "../components/ui";
 import { CandidateStatusReads, shouldFlushDraft, type DraftTarget } from "../candidate-status";
 import { candidateMessage, CONNECTION_LOST } from "../candidate-errors";
-import { plural, shortReference } from "../labels";
+import { plural, shortDigest, shortReference } from "../labels";
 import "./candidate.css";
 
 type View = {
@@ -10,7 +10,7 @@ type View = {
   serverTime: number; deadline?: number; version?: number; csrf?: string; restrictClipboard: boolean;
   total: number; completed: number[];
   question?: { number: number; type: "written" | "choice"; prompt: string; answer: string; options?: { id: string; text: string }[] };
-  receipt?: { id: string; at: number; reason: "submitted" | "time_limit" | "session_ended" };
+  receipt?: { id: string; at: number; reason: "submitted" | "time_limit" | "session_ended"; digest?: string; chainHead?: string };
   clockStopped?: boolean; creditedMinutes?: number;
   warnings?: { id: string; at: number; message: string }[];
 };
@@ -238,7 +238,9 @@ export function Candidate() {
         {connectionLost && !view.receipt && <div className="notice notice-warning" role="status"><span>{CONNECTION_LOST}</span><button onClick={() => void load()}>Reconnect now</button></div>}
         {view.receipt ? <section className="candidate-card candidate-done"><span className="candidate-done-icon"><Icon name="check" size={22}/></span><h2>Your exam has been submitted</h2>
           <p>{view.completed.length} of {plural(view.total, "answer")} saved. {view.receipt.reason === "time_limit" ? "Time ran out, so your saved answers were submitted for you." : view.receipt.reason === "session_ended" ? "Your invigilator ended the exam, so your saved answers were submitted." : "Your answers are now locked."}</p>
-          <p className="candidate-reference">Receipt <code title={view.receipt.id}>{shortReference(view.receipt.id)}</code> · {new Date(view.receipt.at).toLocaleString()}</p><p className="field-help">You can close this page.</p></section>
+          <p className="candidate-reference">Reference <code title={view.receipt.id}>{shortReference(view.receipt.id)}</code> · {new Date(view.receipt.at).toLocaleString()}</p>
+          {view.receipt.digest && <ReceiptDigest digest={view.receipt.digest}/>}
+          <p className="field-help">You can close this page.</p></section>
           : message ? <section className="candidate-card"><h2>{message[0]}</h2><p>{message[1]}</p>
             <p>Time allowed: {plural(view.durationMinutes, "minute")}. During the exam, this page lets your invigilator know if it is hidden or leaves full screen.</p>
             {view.sessionId && <p className="candidate-reference">Reference for your invigilator: <code title={view.sessionId}>{shortReference(view.sessionId)}</code></p>}
@@ -264,5 +266,20 @@ export function Candidate() {
       {!view && connectionLost && <div className="notice notice-warning" role="alert"><span>Can't reach the exam service. Check your internet connection.</span><button onClick={() => void load()}>Try again</button></div>}
       {confirm && <ConfirmDialog title="Submit your exam?" description={`You have answered ${view?.completed.length ?? 0} of ${plural(view?.total ?? 0, "question")}. After submitting you can't change your answers.`} confirmLabel="Submit exam" busyLabel="Submitting…" busy={busy} onCancel={() => setConfirm(false)} onConfirm={finish}/>}
     </main>
+  </div>;
+}
+
+/** The signed receipt: a short, readable form of the digest plus a copy of the full value. */
+function ReceiptDigest({ digest }: { digest: string }) {
+  const [copied, setCopied] = React.useState<"" | "done" | "failed">("");
+  async function copy() {
+    try { await navigator.clipboard.writeText(digest); setCopied("done"); } catch { setCopied("failed"); }
+  }
+  return <div className="candidate-receipt">
+    <p className="candidate-receipt-title">Receipt</p>
+    <div className="receipt-digest"><code aria-label={`Receipt ${shortDigest(digest).split(" ").join(", ")}`} title={digest}>{shortDigest(digest)}</code>
+      <button className="button-small" onClick={() => void copy()}>{copied === "done" ? "Copied" : "Copy receipt"}</button></div>
+    <p className="field-help">This receipt proves exactly which answers were submitted. Keep a copy in case you need to ask about your result.</p>
+    {copied === "failed" && <p className="field-help" role="status">Copying isn't available here. Write down the receipt shown above.</p>}
   </div>;
 }

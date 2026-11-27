@@ -91,6 +91,11 @@
   background: var(--success-soft);
   color: var(--success);
 }
+/* Signed submission receipt */
+.candidate-receipt { max-width: 420px; margin: var(--space-4) auto 0; padding: var(--space-4); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-subtle); }
+.candidate-receipt-title { color: var(--text-muted); font-size: var(--text-sm); font-weight: var(--weight-medium); }
+.receipt-digest { display: flex; align-items: center; justify-content: center; gap: var(--space-3); flex-wrap: wrap; margin: var(--space-2) 0; }
+.candidate-card .receipt-digest code { font-family: var(--font-mono); font-size: var(--text-lg); letter-spacing: 0.06em; }
 .candidate-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .candidate-shell .notice { font-size: var(--text-base); }
 

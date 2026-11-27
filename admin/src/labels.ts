@@ -102,6 +102,11 @@ export function shortReference(id: string): string {
   return id.replace(/-/g, "").slice(0, 8).toUpperCase();
 }
 
+/** First 12 characters of a receipt digest in groups of four: "AbCd EfGh IjKl". */
+export function shortDigest(digest: string): string {
+  return (digest.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 12).match(/.{1,4}/g) || []).join(" ");
+}
+
 /** Initials from a display name, falling back to the local part of an email. */
 export function initials(name?: string | null, email?: string | null): string {
   const source = (name || "").trim() || (email || "").split("@")[0].replace(/[._-]+/g, " ").trim();

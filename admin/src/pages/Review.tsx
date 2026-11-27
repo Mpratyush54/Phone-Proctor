@@ -1,10 +1,15 @@
 import React from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { api } from "../api/client";
 import { useAuth } from "../auth";
+import { statusLabel } from "../labels";
 import { ConfirmDialog, EmptyState, ErrorNotice, Icon, Loading, PageHeader, Status, Truncated, useResource } from "../components/ui";
+import "../components/exam-tools.css";
+import { ExamsContext } from "../exams";
+import { FINDING_STATUSES, FINDINGS_PAGE_SIZE, findingsPath, pageRange } from "../findings";
 export type Finding = { id: string; sessionId: string; label: string; status: string; actorId?: string; candidate_name?: string;
-  original_reviewer_id?: string; reviewer_ids?: string[]; decidedBy?: string; decidedAt?: number; decisionNote?: string };
+  original_reviewer_id?: string; reviewer_ids?: string[]; decidedBy?: string; decidedAt?: number; decisionNote?: string;
+  appealed?: boolean; exam_id?: string };
 export type Staff = { user_id: string; name: string; email: string };
 
 export function staffName(staff: Staff[] | undefined, id?: string) {
@@ -30,7 +35,23 @@ function AssignReviewers({ finding, staff, onDone }: { finding: Finding; staff: 
 
 export function Review() {
   const auth = useAuth();
-  const findings = useResource<{ items: Finding[] }>(() => api("/api/v1/findings"));
+  const [params, setParams] = useSearchParams();
+  const examId = params.get("exam") || "";
+  const status = (FINDING_STATUSES as readonly string[]).includes(params.get("status") || "") ? params.get("status")! : "";
+  const cursor = Math.max(0, Number(params.get("from")) || 0);
+  const { exams } = React.useContext(ExamsContext);
+  const findings = useResource<{ items: Finding[]; total?: number; next_cursor?: number | null }>(
+    () => api(findingsPath({ examId, statuses: status ? [status] : [], cursor })), [examId, status, cursor]);
+  function filter(next: { exam?: string; status?: string; from?: number }) {
+    const merged = { exam: examId, status, from: 0, ...next };
+    const search = new URLSearchParams();
+    if (merged.exam) search.set("exam", merged.exam);
+    if (merged.status) search.set("status", merged.status);
+    if (merged.from) search.set("from", String(merged.from));
+    setParams(search, { replace: true });
+  }
+  const filtered = !!(examId || status);
+  const total = findings.data?.total ?? findings.data?.items.length ?? 0;
   const staff = useResource<{ items: Staff[] }>(() => api("/api/v1/staff?role=reviewer"));
   const [query, setQuery] = React.useState(""); const [open, setOpen] = React.useState<string | null>(null);
   const [decision, setDecision] = React.useState<{ finding: Finding; value: "confirmed" | "cleared" } | null>(null);
@@ -50,7 +71,14 @@ export function Review() {
   return <main><PageHeader title="Review" description="Read each finding in context. A signal is a reason to look closer, never a verdict." actions={<button disabled={findings.loading} onClick={findings.retry}><Icon name="refresh" size={16}/>Refresh</button>}/>
     <div className="review-principle"><Icon name="shield" size={18}/><div><strong>Every finding starts as awaiting review.</strong><p>Assign two independent reviewers. They read the session timeline and evidence, then confirm or clear the finding. Candidates can appeal.</p></div></div>
     <ErrorNotice error={error}/>{notice && <div className="notice notice-success" role="status"><Icon name="check"/><span>{notice}</span></div>}
-    <section className="panel"><div className="list-toolbar"><h2>Findings <span className="count">{findings.data?.items.length ?? "—"}</span></h2><div className="list-search"><Icon name="search" size={16}/><input aria-label="Search findings" placeholder="Search findings" value={query} onChange={(e) => setQuery(e.target.value)}/></div></div><ErrorNotice error={findings.error} retry={findings.retry}/><ErrorNotice error={staff.error} retry={staff.retry}/>
+    <section className="panel"><div className="list-toolbar"><h2>Findings <span className="count">{findings.data ? total : "—"}</span></h2><div className="list-search"><Icon name="search" size={16}/><input aria-label="Search findings on this page" placeholder="Search this page" value={query} onChange={(e) => setQuery(e.target.value)}/></div></div>
+      <div className="review-filters">
+        <label>Exam<select value={examId} onChange={(e) => filter({ exam: e.target.value })}><option value="">All exams</option>
+          {exams.map((exam) => <option key={exam.id} value={exam.id}>{exam.title} ({exam.code})</option>)}</select></label>
+        <label>Status<select value={status} onChange={(e) => filter({ status: e.target.value })}><option value="">All statuses</option>
+          {FINDING_STATUSES.map((value) => <option key={value} value={value}>{value === "appealed" ? "Appealed" : statusLabel(value)}</option>)}</select></label>
+        {filtered && <button className="button-ghost" onClick={() => filter({ exam: "", status: "" })}>Clear filters</button>}
+      </div><ErrorNotice error={findings.error} retry={findings.retry}/><ErrorNotice error={staff.error} retry={staff.retry}/>
       {findings.loading ? <Loading label="Loading findings…"/> : items.length ? <div className="finding-list">{items.map((f) => {
         const assigned = f.reviewer_ids || [];
         const mayDecide = f.status === "provisional" && auth.can("review.annotate") && (!assigned.length || (!!me && assigned.includes(me)));
@@ -65,7 +93,12 @@ export function Review() {
           </div>
           {open === f.id && staff.data && <AssignReviewers finding={f} staff={staff.data.items} onDone={(message) => { setNotice(message); setOpen(null); findings.refresh(); }}/>}
         </div><Status value={f.status}/><Link className="icon-link" aria-label={`Open session for ${f.candidate_name || "candidate"}`} to={`/sessions/${f.sessionId}`}><Icon name="arrow"/></Link></article>;
-      })}</div> : !findings.error && <EmptyState large title={query ? "No matching findings" : "No findings to review"} description={query ? "Try a different search." : "Findings that invigilators record on a session appear here."}/>}
+      })}</div> : !findings.error && <EmptyState large title={query || filtered ? "No matching findings" : "No findings to review"} description={query ? "Try a different search." : filtered ? "No findings match these filters. Try another exam or status." : "Findings that invigilators record on a session appear here."}/>}
+      {!!findings.data && total > FINDINGS_PAGE_SIZE && <nav className="review-pager" aria-label="Findings pages">
+        <button disabled={cursor === 0 || findings.loading} onClick={() => filter({ from: Math.max(0, cursor - FINDINGS_PAGE_SIZE) })}>Previous</button>
+        <span aria-live="polite">{pageRange(cursor, findings.data.items.length, total)}</span>
+        <button disabled={typeof findings.data.next_cursor !== "number" || findings.loading} onClick={() => filter({ from: findings.data!.next_cursor! })}>Next</button>
+      </nav>}
     </section>
     {decision && <ConfirmDialog title={decision.value === "confirmed" ? "Confirm this finding?" : "Clear this finding?"} description={decision.value === "confirmed" ? "Confirming records that the evidence supports this finding. Your name and the time are recorded." : "Clearing records that the evidence does not support this finding. Your name and the time are recorded."}
       confirmLabel={decision.value === "confirmed" ? "Confirm finding" : "Clear finding"} busyLabel="Recording…" busy={busy} onConfirm={() => void decide()} onCancel={() => setDecision(null)}>
