@@ -29,7 +29,7 @@ export const ROLE_PERMS: Record<Role, string[]> = {
   platform_ops: ["platform.ops"],
 };
 
-export const STEP_UP_ACTIONS = new Set(["exam.end", "session.terminate", "media.read", "policy.live_change", "evidence.delete"]);
+export const STEP_UP_ACTIONS = new Set(["exam.end", "session.terminate", "media.read", "policy.live_change", "evidence.delete", "evidence.hold"]);
 
 function pepperHash(value: string, pepper: string) {
   return createHash("sha256").update(pepper + ":" + value).digest("hex");
@@ -1414,7 +1414,11 @@ export class Store {
     this.audit.push({ orgId: session.orgId, action: "phone.unpaired", payload: { sessionId, deviceId } });
   }
 
-  freezeLegalHold(sessionId: string) {
+  freezeLegalHold(sessionId: string, actorId?: string) {
+    const session = this.sessions.get(sessionId);
+    if (session && !this.legalHold.has(sessionId)) {
+      this.audit.push({ orgId: session.orgId, actorId, action: "legal_hold.placed", payload: { sessionId } });
+    }
     this.legalHold.add(sessionId);
     const man = [...this.manifests.values()].find((m) => m.sessionId === sessionId);
     if (man) man.frozen = true;
