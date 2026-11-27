@@ -33,7 +33,11 @@ const stateLabels: Record<CheckState, { label: string; tone: Tone }> = {
 };
 
 export function stepName(step: string) { return stepNames[step] || step.replaceAll("_", " "); }
-export function checkState(state: string) { return stateLabels[state as CheckState] || { label: state.replaceAll("_", " "), tone: "neutral" as Tone }; }
+/** A passed step reads "Approved" when an invigilator decided it, "Passed" when the automatic check did. */
+export function checkState(state: string, decidedVia?: string | null) {
+  if (state === "passed" && decidedVia !== "staff") return { label: "Passed", tone: "good" as Tone };
+  return stateLabels[state as CheckState] || { label: state.replaceAll("_", " "), tone: "neutral" as Tone };
+}
 
 /** Plain reasons from the automatic checks. */
 const reasonLabels: Record<string, string> = {

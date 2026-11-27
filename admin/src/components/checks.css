@@ -27,7 +27,17 @@
 .checks-table .check-steps { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-2); }
 .checks-table tr.needs-person td { background: var(--warning-soft); }
 .checks-count { font-variant-numeric: tabular-nums; }
-.checks-filter { display: inline-flex; align-items: center; gap: var(--space-2); font-size: var(--text-sm); color: var(--text-muted); white-space: nowrap; }
+.checks-filter { flex-direction: row; align-items: center; gap: var(--space-2); font-weight: var(--weight-regular); color: var(--text-muted); white-space: nowrap; }
+.checks-table .check-steps span {
+  padding: 1px 8px;
+  border: 1px solid var(--warning-border);
+  border-radius: var(--radius-full);
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+.checks-table .check-steps .muted { padding: 0; border: 0; background: none; color: var(--text-muted); font-size: var(--text-sm); }
 
 .wall-checks {
   display: inline-flex;
@@ -48,4 +58,8 @@
   .check-row { grid-template-columns: minmax(0, 1fr); }
   .check-actions { flex-direction: row; }
   .check-still { width: 100%; max-width: 240px; }
+}
+
+@media (max-width: 650px) {
+  .checks-heading { flex-direction: column; align-items: flex-start; }
 }

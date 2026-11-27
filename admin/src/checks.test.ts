@@ -24,7 +24,8 @@ test("checks page: sessions needing review come first", () => {
 
 test("wording is plain and server reasons are translated", () => {
   assert.equal(stepName("id_face"), "ID card and face");
-  assert.equal(checkState("passed").label, "Approved");
+  assert.equal(checkState("passed", "staff").label, "Approved");
+  assert.equal(checkState("passed", "worker").label, "Passed");
   assert.equal(checkState("needs_review").tone, "warning");
   assert.deepEqual(describeReasons(["coverage_deg:212", "coverage_low", "screen_code_and_face", "weird_new"]),
     ["About 212° of the room covered", "The room scan did not cover the whole room", "Screen code and face seen together", "weird new"]);

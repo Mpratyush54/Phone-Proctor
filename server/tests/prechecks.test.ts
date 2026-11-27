@@ -401,3 +401,72 @@ test("closed sessions and closed exams accept no check changes", async () => {
     assert.equal((await call("POST", `/desktop/${a.session.id}/checks/id_face/start`, a.laptop)).body.code, "EXAM_CLOSED");
   } finally { await close(); }
 });
+
+
+// ---------------------------------------------------------------- PostgreSQL
+
+test("PostgreSQL: every attempt is a precheck_step row and check state survives a checkpoint restore", async (t) => {
+  if (!process.env.TEST_DATABASE_URL) return t.skip("Set TEST_DATABASE_URL to a disposable database");
+  const { default: pg } = await import("pg");
+  const { DurableStore } = await import("../src/db/checkpoint.js");
+  const { runMigrations } = await import("../src/db/migrate.js");
+  const { approveCheck, redoCheck, startCheck, completeCheck, workerVerdict } = await import("../src/prechecks.js");
+  const url = process.env.TEST_DATABASE_URL;
+  await runMigrations(url);
+  const previous = process.env.DATABASE_URL;
+  process.env.DATABASE_URL = url;
+  let store!: Store, durable!: InstanceType<typeof DurableStore>;
+  for (let attempt = 0; ; attempt++) {
+    store = new Store("test-pepper");
+    durable = new DurableStore(store, url, "test-encryption-key");
+    try { await durable.initialize(); break; } catch (error) {
+      if (attempt > 150 || !/Another control-plane/.test(String(error))) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  }
+  const client = new pg.Client({ connectionString: url });
+  await client.connect();
+  try {
+    const { sessionId, orgId, ctxId } = await durable.run(async () => {
+      const seeded = store.seedDev();
+      const ctx = store.lookupStaff(store.createStaffSession(seeded.orgId, seeded.userId).raw)!;
+      const exam = store.createExam(ctx, `PRE-${Date.now().toString(36)}`, "Prechecks DB", { camera: true, phone_evidence: true, prechecks: { required: ["room_scan", "desk_sweep"] } });
+      store.importRoster(ctx, exam.id, [{ student_external_id: "db-1", display_name: "Candidate" }]);
+      store.openExam(ctx, exam.id);
+      const enrollment = [...store.enrollments.values()].find((e) => e.examId === exam.id)!;
+      const laptop = store.redeemEnrollment(store.issueToken(ctx, enrollment.id).token, "fp-db");
+      const session = store.sessions.get(laptop.session_id)!;
+      startCheck(store, session, "room_scan", "phone");
+      completeCheck(store, session, "room_scan", "phone", {}, undefined);
+      workerVerdict(store, exam.id, { session_id: session.id, step: "room_scan", verdict: "fail", reasons: ["coverage_low"], detector_version: "prechecks@1" });
+      redoCheck(store, ctx, session, "room_scan", "Turn slowly.");
+      startCheck(store, session, "desk_sweep", "phone");
+      completeCheck(store, session, "desk_sweep", "phone", {}, undefined);
+      approveCheck(store, ctx, session, "desk_sweep", "looked fine");
+      await store.awaitDurable();
+      return { sessionId: session.id, orgId: seeded.orgId, ctxId: ctx.userId };
+    });
+    const rows = (await client.query(`SELECT step, attempt, state, decided_via, decided_by, reasons, started_at IS NOT NULL AS has_window
+      FROM precheck_step WHERE session_id = $1 ORDER BY step, attempt`, [sessionId])).rows;
+    assert.deepEqual(rows.map((r) => [r.step, r.attempt, r.state, r.decided_via]), [
+      ["desk_sweep", 1, "passed", "staff"], ["room_scan", 1, "failed", "worker"], ["room_scan", 2, "pending", "staff"],
+    ]);
+    assert.equal(rows[0].decided_by, ctxId);
+    assert.deepEqual(rows[1].reasons, ["coverage_low"]);
+    assert.equal(rows[1].has_window, true);
+    // Restart: the checkpoint brings the step states back.
+    await durable.close();
+    store = new Store("test-pepper");
+    durable = new DurableStore(store, url, "test-encryption-key");
+    await durable.initialize();
+    const session = store.sessions.get(sessionId) as { checks?: Record<string, { state: string; attempt: number; message?: string }> } | undefined;
+    assert.equal(session?.checks?.desk_sweep.state, "passed");
+    assert.equal(session?.checks?.room_scan.attempt, 2);
+    assert.equal(session?.checks?.room_scan.message, "Turn slowly.");
+    assert.ok(orgId);
+  } finally {
+    await client.end();
+    await durable.close();
+    if (previous === undefined) delete process.env.DATABASE_URL; else process.env.DATABASE_URL = previous;
+  }
+});

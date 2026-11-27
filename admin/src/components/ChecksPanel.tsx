@@ -8,8 +8,8 @@ import "./checks.css";
 
 type Decision = { kind: "approve" | "redo"; step: CheckStep };
 
-function StateChip({ state }: { state: string }) {
-  const shown = checkState(state);
+function StateChip({ state, via }: { state: string; via?: string | null }) {
+  const shown = checkState(state, via);
   return <span className={`status ${shown.tone === "neutral" ? "" : `status-${shown.tone}`}`}><span aria-hidden="true"/>{shown.label}</span>;
 }
 
@@ -19,7 +19,7 @@ export function CheckRow({ step, canDecide, busy, onDecide }: { step: CheckStep;
   const evidence = windowText(step);
   return <li className={`check-row ${step.state === "needs_review" || step.state === "failed" ? "needs-person" : ""}`}>
     <div className="check-row-main">
-      <div className="check-row-title"><strong>{stepName(step.step)}</strong><StateChip state={step.state}/></div>
+      <div className="check-row-title"><strong>{stepName(step.step)}</strong><StateChip state={step.state} via={step.decided_via}/></div>
       <dl className="check-facts">
         <div><dt>Attempt</dt><dd>{step.attempt} of {MAX_ATTEMPTS}</dd></div>
         <div><dt>Done on</dt><dd>{step.performed_on === "phone" ? "Phone" : "Laptop"}</dd></div>

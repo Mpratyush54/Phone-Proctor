@@ -63,7 +63,7 @@ export function Checks() {
     {checks.loading && !checks.data ? <Loading label="Loading checks…"/>
       : !checks.data?.required.length ? <EmptyState large title="No checks for this exam" description="This exam's policy does not ask candidates for checks before the exam."/>
       : <section className="panel">
-        <div className="panel-heading"><div><h2>Candidates</h2><p>{plural(review.length, "candidate")} need review · required: {checks.data.required.map(stepName).join(", ")}</p></div>
+        <div className="panel-heading checks-heading"><div><h2>Candidates</h2><p>{plural(review.length, "candidate")} need review · required: {checks.data.required.map(stepName).join(", ")}</p></div>
           <label className="checks-filter"><input type="checkbox" checked={onlyReview} onChange={(e) => setOnlyReview(e.target.checked)}/> Only those needing review</label></div>
         {shown.length ? <div className="table-scroll"><table className="checks-table"><thead><tr><th>Candidate</th><th>Status</th><th>Passed</th><th>Needs review</th><th><span className="sr-only">Steps</span></th></tr></thead>
           <tbody>{shown.map((item) => <CandidateRow key={item.session_id} item={item} expanded={expanded === item.session_id}
