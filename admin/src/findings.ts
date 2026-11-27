@@ -5,11 +5,12 @@ export const FINDING_STATUSES = ["provisional", "confirmed", "cleared", "appeale
 export type FindingStatusFilter = typeof FINDING_STATUSES[number];
 export const FINDINGS_PAGE_SIZE = 50;
 
-export function findingsPath(filters: { examId?: string; statuses?: readonly string[]; cursor?: number }): string {
+/** `cursor` is the opaque keyset cursor (`next_cursor`) the server returned for the previous page. */
+export function findingsPath(filters: { examId?: string; statuses?: readonly string[]; cursor?: string | null }): string {
   const params = new URLSearchParams();
   if (filters.examId) params.set("exam_id", filters.examId);
   if (filters.statuses?.length) params.set("status", filters.statuses.join(","));
-  if (filters.cursor) params.set("cursor", String(filters.cursor));
+  if (filters.cursor) params.set("cursor", filters.cursor);
   const query = params.toString();
   return "/api/v1/findings" + (query ? "?" + query : "");
 }
@@ -26,14 +27,24 @@ export function appealable<T extends { status: string; appealed?: boolean }>(fin
 }
 
 /** Every page of a filtered findings list (bounded so a runaway cursor cannot loop forever). */
-export async function loadAllFindings<T>(filters: { examId?: string; statuses?: readonly string[] } = {}, maxPages = 200): Promise<T[]> {
-  const items: T[] = [];
-  let cursor = 0;
+export type FindingsPage<T> = { items: T[]; total?: number; offset?: number; next_cursor?: string | null };
+
+/**
+ * Every page of a filtered findings list, following the server's keyset cursor (bounded so a
+ * runaway cursor cannot loop forever). Rows are de-duplicated by id.
+ */
+export async function loadAllFindings<T extends { id: string }>(filters: { examId?: string; statuses?: readonly string[] } = {}, maxPages = 200,
+  fetchPage: (path: string) => Promise<FindingsPage<T>> = api): Promise<T[]> {
+  const items = new Map<string, T>();
+  let cursor: string | null = null;
+  const used = new Set<string>();
   for (let page = 0; page < maxPages; page++) {
-    const result: { items: T[]; next_cursor?: number | null } = await api(findingsPath({ ...filters, cursor }));
-    items.push(...result.items);
-    if (typeof result.next_cursor !== "number" || result.next_cursor <= cursor) break;
-    cursor = result.next_cursor;
+    const result: FindingsPage<T> = await fetchPage(findingsPath({ ...filters, cursor }));
+    for (const item of result.items) if (!items.has(item.id)) items.set(item.id, item);
+    const next = result.next_cursor;
+    if (typeof next !== "string" || !next || used.has(next)) break;
+    used.add(next);
+    cursor = next;
   }
-  return items;
+  return [...items.values()];
 }

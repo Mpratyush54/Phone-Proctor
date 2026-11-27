@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { assignable, groupAssignments } from "./staff";
 import { safeLogoutUrl } from "./logout";
-import { appealable, findingsPath, pageRange } from "./findings";
+import { appealable, findingsPath, loadAllFindings, pageRange } from "./findings";
 import { shortDigest } from "./labels";
 
 test("staff assignments group by person with roles in a fixed order", () => {
@@ -41,9 +41,25 @@ test("logout only follows https URLs on the identity provider", () => {
 
 test("findings paths carry exam, status and cursor", () => {
   assert.equal(findingsPath({}), "/api/v1/findings");
-  assert.equal(findingsPath({ examId: "e1", statuses: ["confirmed", "cleared"], cursor: 50 }), "/api/v1/findings?exam_id=e1&status=confirmed%2Ccleared&cursor=50");
+  assert.equal(findingsPath({ examId: "e1", statuses: ["confirmed", "cleared"], cursor: "WzEsImEiXQ" }), "/api/v1/findings?exam_id=e1&status=confirmed%2Ccleared&cursor=WzEsImEiXQ");
+  assert.equal(findingsPath({ cursor: null }), "/api/v1/findings");
   assert.equal(pageRange(50, 50, 120), "51–100 of 120");
   assert.equal(pageRange(0, 0, 0), "No findings");
+});
+
+test("load all follows the keyset cursor and stops on a repeated or missing cursor", async () => {
+  const pages: Record<string, { items: { id: string }[]; next_cursor: string | null }> = {
+    "/api/v1/findings?status=provisional": { items: [{ id: "a" }, { id: "b" }], next_cursor: "c1" },
+    "/api/v1/findings?status=provisional&cursor=c1": { items: [{ id: "b" }, { id: "c" }], next_cursor: "c2" },
+    "/api/v1/findings?status=provisional&cursor=c2": { items: [{ id: "d" }], next_cursor: null },
+  };
+  const asked: string[] = [];
+  const rows = await loadAllFindings({ statuses: ["provisional"] }, 200, async (path) => { asked.push(path); return pages[path]; });
+  assert.deepEqual(rows.map((row) => row.id), ["a", "b", "c", "d"]);
+  assert.equal(asked.length, 3);
+  let calls = 0;
+  await loadAllFindings({}, 200, async () => { calls++; return { items: [], next_cursor: "same" }; });
+  assert.equal(calls, 2, "a cursor that repeats ends the loop");
 });
 
 test("only confirmed or cleared findings without an appeal can be appealed", () => {
