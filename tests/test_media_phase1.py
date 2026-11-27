@@ -71,7 +71,7 @@ def test_schedule_fetch_uses_the_device_credential_and_refusals_are_typed():
         return SimpleNamespace(status_code=200, json=lambda: {"server_time": 1, "chirps": []})
     assert fetch_beacon_schedule("http://api/", CREDENTIALS, get=get)["server_time"] == 1
     url, kwargs = calls[0]
-    assert url == f"http://api/api/v1/sessions/{SESSION}/beacon-schedule"
+    assert url == f"http://api/api/v1/desktop/{SESSION}/beacon-schedule"
     assert kwargs["headers"] == {"Authorization": "Bearer secret", "X-Device-Credential-Id": DEVICE}
     assert kwargs["params"] == {"count": 5} and kwargs["allow_redirects"] is False
     with pytest.raises(BeaconRefused) as refused:

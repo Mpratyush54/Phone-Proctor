@@ -78,12 +78,17 @@ class MediaTokenError(Exception):
         self.status = status
 
 
-def fetch_media_token(api: str, credentials: dict[str, Any], *, cert=None, post: Callable | None = None) -> dict[str, Any]:
-    """Exchange the device credential for a short-lived, publish-only LiveKit token."""
+def fetch_media_token(api: str, credentials: dict[str, Any], *, cert=None, post: Callable | None = None, kind: str = "laptop") -> dict[str, Any]:
+    """Exchange the device credential for a short-lived, publish-only LiveKit token.
+
+    The laptop asks on its managed-desktop path (/api/v1/desktop/..., behind the mTLS ingress); a
+    paired phone asks on /api/v1/sessions/.../media/token.
+    """
     if post is None:
         import requests
         post = requests.post
-    response = post(api.rstrip("/") + f"/api/v1/sessions/{credentials['session_id']}/media/token", headers={
+    prefix = "desktop" if kind == "laptop" else "sessions"
+    response = post(api.rstrip("/") + f"/api/v1/{prefix}/{credentials['session_id']}/media/token", headers={
         "Authorization": "Bearer " + credentials["refresh_token"],
         "X-Device-Credential-Id": credentials["device_credential_id"],
     }, timeout=(5, 10), allow_redirects=False, cert=cert)

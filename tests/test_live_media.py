@@ -252,7 +252,9 @@ def test_media_token_request_uses_the_device_credential_and_requires_wss_in_prod
     monkeypatch.setenv("PHONE_PROCTOR_MODE", "local")
     assert fetch_media_token("http://127.0.0.1:8080/", credentials, post=post)["token"] == "t"
     url, headers, kwargs = calls[0]
-    assert url == f"http://127.0.0.1:8080/api/v1/sessions/{SESSION}/media/token"
+    assert url == f"http://127.0.0.1:8080/api/v1/desktop/{SESSION}/media/token", "the laptop uses its managed-desktop path"
+    fetch_media_token("http://127.0.0.1:8080/", credentials, post=post, kind="phone")
+    assert calls[-1][0] == f"http://127.0.0.1:8080/api/v1/sessions/{SESSION}/media/token"
     assert headers == {"Authorization": "Bearer secret", "X-Device-Credential-Id": DEVICE}
     assert kwargs["allow_redirects"] is False
     monkeypatch.setenv("PHONE_PROCTOR_MODE", "product")

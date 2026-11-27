@@ -118,7 +118,7 @@ def set_capture_protection(hwnd: int, enabled: bool) -> bool:
 
 def fetch_screen_code(origin: str, credentials: dict, cert=None) -> dict:
     """The session's current rotating screen code, authenticated with the device credential."""
-    response = requests.get(origin + f"/api/v1/sessions/{credentials['session_id']}/screen-code", headers={
+    response = requests.get(origin + f"/api/v1/desktop/{credentials['session_id']}/screen-code", headers={
         "Authorization": "Bearer " + credentials["refresh_token"],
         "X-Device-Credential-Id": credentials["device_credential_id"],
     }, timeout=(5, 10), allow_redirects=False, cert=cert)

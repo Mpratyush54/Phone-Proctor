@@ -90,8 +90,8 @@ def test_worker_flags_absent_face_and_wrong_screen_code_into_the_queue(stack):
     api = info["api"]
     staff = {"cookie": info["staff"]["cookie"]}
 
-    async def publisher(credentials, frame, seconds, fps=5):
-        grant = await asyncio.to_thread(fetch_media_token, api, credentials)
+    async def publisher(credentials, frame, seconds, fps=5, kind="laptop"):
+        grant = await asyncio.to_thread(lambda: fetch_media_token(api, credentials, kind=kind))
         room = rtc.Room()
         await room.connect(grant["url"], grant["token"], rtc.RoomOptions(auto_subscribe=False))
         source = rtc.VideoSource(640, 480)
@@ -126,7 +126,7 @@ def test_worker_flags_absent_face_and_wrong_screen_code_into_the_queue(stack):
         worker = AiWorker(WorkerConfig(api=api, token=info["worker_token"], exam_id=info["exam_id"], sample_fps=1.0, state_poll_s=2.0))
         worker_task = asyncio.create_task(worker.run(stop))
         await asyncio.sleep(2)
-        await asyncio.gather(publisher(info["laptop"], empty_desk, 10), publisher(info["phone"], phone_view, 20))
+        await asyncio.gather(publisher(info["laptop"], empty_desk, 10), publisher(info["phone"], phone_view, 20, kind="phone"))
         # Let the worker see the tracks go and flush its reports.
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:

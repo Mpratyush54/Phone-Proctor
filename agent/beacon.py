@@ -119,7 +119,7 @@ def fetch_beacon_schedule(api: str, credentials: dict[str, Any], *, cert=None, g
     if get is None:
         import requests
         get = requests.get
-    response = get(api.rstrip("/") + f"/api/v1/sessions/{credentials['session_id']}/beacon-schedule", params={"count": count}, headers={
+    response = get(api.rstrip("/") + f"/api/v1/desktop/{credentials['session_id']}/beacon-schedule", params={"count": count}, headers={
         "Authorization": "Bearer " + credentials["refresh_token"],
         "X-Device-Credential-Id": credentials["device_credential_id"],
     }, timeout=(5, 10), allow_redirects=False, cert=cert)
