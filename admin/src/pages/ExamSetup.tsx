@@ -2,6 +2,7 @@ import React from "react";
 import { Link, useParams } from "react-router-dom";
 import { api } from "../api/client";
 import { useAuth } from "../auth";
+import { ExamsContext } from "../exams";
 import { parseRosterCsv } from "../roster";
 import { useUnsavedChanges } from "../unsaved";
 import { ConfirmDialog, EmptyState, ErrorNotice, Icon, Loading, PageHeader, Status, useResource } from "../components/ui";
@@ -12,7 +13,7 @@ import "../components/exam-tools.css";
 type Exam = { id: string; code: string; title: string; status: string; version: number; policy?: { body: Record<string, unknown>; version: number; immutable: boolean } };
 type Enrollment = { id: string; studentExternalId: string; displayName: string };
 export function ExamSetup({ embedded, onChanged }: { embedded?: boolean; onChanged?: () => void | Promise<unknown> }) {
-  const { id = "" } = useParams(); const auth = useAuth();
+  const { id = "" } = useParams(); const auth = useAuth(); const examList = React.useContext(ExamsContext);
   const exam = useResource<Exam>(() => api(`/api/v1/exams/${id}`), [id]);
   const roster = useResource<{ items: Enrollment[] }>(() => api(`/api/v1/exams/${id}/enrollments`), [id]);
   const [csv, setCsv] = React.useState("student_external_id,display_name\n");
@@ -59,7 +60,7 @@ export function ExamSetup({ embedded, onChanged }: { embedded?: boolean; onChang
     <ExamStaff examId={id} canManage={auth.can("exam.write")}/>
     {auth.can("roster.import") && exam.data.status !== "CLOSED" && <section className="panel"><div className="panel-heading"><div><h2>Import candidates</h2><p>Paste a CSV with a unique candidate ID and a display name for each candidate.</p></div><Icon name="people"/></div><form className="panel-body" onSubmit={importRoster}><label htmlFor="roster-csv">Candidate CSV {dirty && <span className="unsaved-label">Unsaved</span>}</label><textarea id="roster-csv" className="csv-input" rows={5} spellCheck={false} value={csv} onChange={(e) => setCsv(e.target.value)}/><div className="form-footer"><span className="field-help">First line: student_external_id,display_name. Names containing commas can be quoted.</span><button disabled={!!busy || !dirty} className="button-primary">{busy === "import" ? "Importing…" : "Import candidates"}</button></div></form></section>}
     <section className="panel"><div className="panel-heading"><h2>Candidate roster</h2><span className="muted">{roster.data ? plural(roster.data.items.length, "candidate") : "—"}</span></div><ErrorNotice error={roster.error} retry={roster.retry}/>{roster.loading ? <Loading label="Loading candidates…"/> : roster.data?.items.length ? <div className="table-scroll"><table><thead><tr><th>Candidate</th><th>Candidate ID</th>{auth.can("roster.import") && exam.data.status !== "CLOSED" && <th>Laptop token</th>}</tr></thead><tbody>{roster.data.items.map((candidate) => <tr key={candidate.id}><td>{candidate.displayName}</td><td className="mono">{candidate.studentExternalId}</td>{auth.can("roster.import") && exam.data?.status !== "CLOSED" && <td><button className="button-small" disabled={!!busy} onClick={() => setTokenFor(candidate)}>{busy === candidate.id ? "Issuing…" : "Issue laptop token"}</button></td>}</tr>)}</tbody></table></div> : !roster.error && <EmptyState title="No candidates yet" description="Import your roster above to add candidates to this exam."/>}</section>
-    {exam.data.status === "OPEN" && auth.can("exam.end") && <CloseExam examId={id} title={exam.data.title} onClosed={async (message) => { setNotice(message); await changed(); }}/>}
+    {exam.data.status === "OPEN" && auth.can("exam.end") && <CloseExam examId={id} title={exam.data.title} onClosed={async (message) => { setNotice(message); examList.reload(); await changed(); }}/>}
     </>}
     {token && <section className="panel token-panel"><div className="panel-heading"><div><h2>Laptop token</h2><p>For {token.candidate}. Share it privately — it works once, on the candidate's laptop.</p></div><button className="icon-button" aria-label="Hide laptop token" onClick={() => setToken(null)}><Icon name="close"/></button></div><div className="panel-body"><code className="token-value">{token.token}</code><button onClick={async () => { try { await navigator.clipboard.writeText(token.token); setCopied(true); } catch { setError(new Error("Clipboard access is unavailable. Select and copy the token above.")); } }}>{copied ? "Copied" : "Copy laptop token"}</button></div></section>}
     {tokenFor && <ConfirmDialog title={`Issue a laptop token for ${tokenFor.displayName}?`} description="The token works once and links this candidate to their laptop. Share it only with this candidate." confirmLabel="Issue laptop token" busyLabel="Issuing…" busy={busy === tokenFor.id} onConfirm={() => void issueToken(tokenFor)} onCancel={() => setTokenFor(null)}/>}

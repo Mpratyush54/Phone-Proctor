@@ -1,9 +1,9 @@
 /* Exam setup staff, question paper editor, close exam and review filters. Tokens only (see DESIGN.md). */
 
 /* ---------- Staff ---------- */
-.staff-list { border-top: 0; }
-.staff-list > li { padding: var(--space-3) var(--space-5); align-items: flex-start; }
-.staff-list > li:last-child { border-bottom: 0; }
+.row-list.staff-list { border-top: 0; }
+.row-list.staff-list > li { padding: var(--space-3) var(--space-5); align-items: flex-start; }
+.row-list.staff-list > li:last-child { border-bottom: 0; }
 .staff-list > li > .avatar { margin-top: 2px; }
 .role-chips { display: flex; flex-wrap: wrap; gap: var(--space-1); margin-top: var(--space-1); }
 .role-chip {
@@ -35,7 +35,7 @@ button.role-chip-remove {
 }
 button.role-chip-remove:hover:not(:disabled) { background: var(--surface-active); color: var(--text); }
 .staff-picker { display: grid; grid-template-columns: minmax(160px, 220px) minmax(200px, 1fr) auto; gap: var(--space-3); align-items: end; border-top: 1px solid var(--border); }
-.staff-picker > * + * { margin-top: 0; }
+.panel-body.staff-picker > * + * { margin-top: 0; }
 .staff-picker > .notice, .staff-picker > .field-help { grid-column: 1 / -1; }
 .staff-picker-actions { display: flex; gap: var(--space-2); }
 
@@ -46,17 +46,21 @@ button.role-chip-remove:hover:not(:disabled) { background: var(--surface-active)
 .dialog-list li + li { margin-top: var(--space-1); }
 .dialog-check { flex-direction: row; align-items: flex-start; gap: var(--space-2); margin-top: var(--space-4); font-weight: var(--weight-regular); }
 .dialog-check input { margin-top: 3px; }
+.confirm-dialog .notice { margin-top: var(--space-4); }
 
 /* ---------- Question paper ---------- */
 .paper-hidden { display: flex; align-items: flex-start; gap: var(--space-3); }
-.paper-hidden > svg { flex-shrink: 0; margin-top: 2px; color: var(--text-muted); }
+.panel-body.paper-hidden > * + * { margin-top: 0; }
+.paper-hidden > svg { flex-shrink: 0; margin-top: 1px; color: var(--text-muted); }
 .paper-hidden p { color: var(--text-muted); font-size: var(--text-sm); }
+.paper-hidden p + p { margin-top: var(--space-1); }
+.assessment-editor [aria-invalid="true"] { border-color: var(--danger); }
 .paper-hidden .heading-actions { margin-top: var(--space-3); }
 .question-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); flex-wrap: wrap; }
 .question-tools { display: flex; flex-wrap: wrap; gap: var(--space-1); }
 .option-row { display: grid; grid-template-columns: 1fr auto; gap: var(--space-2); align-items: end; }
 .option-row > label { min-width: 0; }
-.option-row > button { margin-bottom: 1px; }
+.option-row > button { margin-bottom: 4px; }
 .option-tools { display: flex; align-items: center; gap: var(--space-3); flex-wrap: wrap; }
 .question-issues { margin: 0; padding-left: var(--space-5); color: var(--danger); font-size: var(--text-xs); }
 

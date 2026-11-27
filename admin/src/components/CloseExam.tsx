@@ -21,7 +21,7 @@ export function CloseExam({ examId, title, onClosed }: { examId: string; title: 
       const ended = Number(result.ended_sessions) || 0;
       await onClosed(ended ? `Exam closed. ${ended === 1 ? "1 candidate's exam was" : `${ended} candidates' exams were`} ended and their saved answers submitted.` : "Exam closed. Results stay available.");
     } catch (err) {
-      if (err instanceof ApiError && err.status === 409 && /still taking/i.test(err.message)) setStillTaking(err.message.replace(/,? or close with force\.?$/i, "."));
+      if (err instanceof ApiError && err.status === 409 && /still taking/i.test(err.message)) setStillTaking(err.message.replace(/\s*End their exams first.*$/i, ""));
       else setError(err);
     } finally { setBusy(""); }
   }
