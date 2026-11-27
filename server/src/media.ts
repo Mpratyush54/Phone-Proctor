@@ -1,9 +1,10 @@
 import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import express, { type Express, type Request, type RequestHandler } from "express";
 import { mediaEnabled, type AppConfig } from "./config.js";
-import { ApiError, type BeaconChirp, type StaffContext, type Store } from "./store.js";
+import { ApiError, type BeaconChirp, type SessionMedia, type StaffContext, type Store } from "./store.js";
 import { managedFingerprint, requireDesktop } from "./desktop.js";
 import { candidateAdmission } from "./admission.js";
+import { recordGrant, staffIdentity } from "./media-revoke.js";
 
 /**
  * Live media over LiveKit (zero-trust plan, #94/#96/#97/#98).
@@ -184,7 +185,8 @@ export function beaconSchedule(store: Store, sessionId: string, count: number, a
   const session = store.sessions.get(sessionId);
   if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
   const beacon = session.beacon ??= { chirps: [], audibleFallback: false };
-  if (audible) beacon.audibleFallback = true;
+  // Audible fallback follows the exam policy (media routes); a device never chooses it.
+  beacon.audibleFallback = audible;
   // A chirp less than 2 s away may not be scheduled in time by the laptop; it still counts as issued.
   let upcoming = beacon.chirps.filter((c) => c.at > now + 2000);
   while (upcoming.length < count) {
@@ -218,14 +220,45 @@ function trackSource(raw: unknown): string {
 
 export type WebhookEvent = {
   event?: string; id?: string; createdAt?: string | number;
-  room?: { name?: string }; participant?: { identity?: string }; track?: { source?: string | number; sid?: string };
+  room?: { name?: string }; participant?: { identity?: string; sid?: string }; track?: { source?: string | number; sid?: string };
 };
 
-/** Apply one verified webhook event. Idempotent: replays and stale (out-of-order) events change nothing. */
+const SID = /^[A-Za-z0-9_-]{1,64}$/;
+const TRACKS_KEPT = 200;
+const LEFT_KEPT = 50;
+const STAFF_IDENTITY = new RegExp(`^staff:(${UUID}):(${UUID}|local)$`, "i");
+
+/** A staff participant joining or leaving an exam room (live desk coverage, #111). */
+export function staffWebhook(event: WebhookEvent) {
+  const type = String(event.event || "");
+  if (type !== "participant_joined" && type !== "participant_left") return;
+  const identity = String(event.participant?.identity || "");
+  const room = ROOM.exec(String(event.room?.name || ""));
+  if (!STAFF_IDENTITY.test(identity) || !room) return;
+  return { identity, examId: room[1].toLowerCase(), joined: type === "participant_joined" };
+}
+
+/** Which logical streams (`kind:source`) have at least one live track. */
+function liveStreams(media: SessionMedia) {
+  const live = new Set<string>();
+  for (const track of Object.values(media.tracks ?? {})) if (track.live) live.add(`${track.kind}:${track.source}`);
+  return live;
+}
+
+/**
+ * Apply one verified webhook event. Health is tracked per participant and track SID: a removed
+ * track stays as a tombstone (LiveKit never reuses a SID), a participant that left stays recorded,
+ * and events are ordered by createdAt. A logical stream (`laptop:camera`, `phone:camera`, ...) is
+ * live while any of its tracks is live, so a replacement device's new track is never undone by
+ * the old device's late leave. Replays and stale events change nothing. Events without a track
+ * SID fall back to one track per identity and source; events with the same timestamp apply in
+ * arrival order.
+ */
 export function applyWebhook(store: Store, event: WebhookEvent, now = Date.now()) {
   const type = String(event.event || "");
   if (!["track_published", "track_unpublished", "participant_left"].includes(type)) return { applied: false, reason: "ignored" };
-  const identity = IDENTITY.exec(String(event.participant?.identity || ""));
+  const rawIdentity = String(event.participant?.identity || "");
+  const identity = IDENTITY.exec(rawIdentity);
   const room = ROOM.exec(String(event.room?.name || ""));
   if (!identity || !room) return { applied: false, reason: "not a device" };
   const [, sessionId, deviceId, kindRaw] = identity;
@@ -235,43 +268,79 @@ export function applyWebhook(store: Store, event: WebhookEvent, now = Date.now()
   if (!session || session.examId !== room[1].toLowerCase() || !device || device.kind !== kind || device.enrollmentId !== session.enrollmentId) {
     return { applied: false, reason: "unknown participant" };
   }
+  const who = rawIdentity.toLowerCase();
   const media = session.media ??= { streams: {}, seen: [] };
+  const tracks = media.tracks ??= {};
+  const left = media.left ??= {};
   const eventId = typeof event.id === "string" && event.id ? event.id.slice(0, 100) : undefined;
   if (eventId && media.seen.includes(eventId)) return { applied: false, reason: "duplicate" };
+  const created = Number(event.createdAt);
+  const at = Number.isFinite(created) && created > 0 ? Math.min(created * 1000, now) : now;
+  const participant = typeof event.participant?.sid === "string" && SID.test(event.participant.sid) ? event.participant.sid : undefined;
+  const leftKey = participant ?? `id:${who}`;
+  const before = liveStreams(media);
+  const stale = (reason: string) => ({ applied: false, reason });
+
+  if (type === "participant_left") {
+    left[leftKey] = Math.max(left[leftKey] ?? 0, at);
+    for (const track of Object.values(tracks)) {
+      if (track.identity !== who || !track.live || track.at > at) continue;
+      if (participant && track.participant && track.participant !== participant) continue;
+      track.live = false;
+      track.at = at;
+      track.removedAt = at;
+    }
+  } else {
+    const source = trackSource(event.track?.source);
+    const sid = typeof event.track?.sid === "string" && SID.test(event.track.sid) ? event.track.sid : undefined;
+    const key = sid ?? `${who}|${source}`;
+    const track = tracks[key];
+    if (track && track.at > at) return stale("stale");
+    if (type === "track_unpublished") {
+      tracks[key] = { ...(track ?? { identity: who, participant, kind, source, real: !!sid }), live: false, at, removedAt: at };
+    } else {
+      if (device.revoked) return stale("revoked device");
+      if (track?.live) return stale("already live");
+      // A removed track SID never comes back; a SID-less fallback track can, once the removal is older.
+      if (track?.removedAt !== undefined && (track.real || track.removedAt > at)) return stale("stale");
+      const goneAt = left[leftKey];
+      if (goneAt !== undefined && (participant !== undefined || goneAt > at)) return stale("participant left");
+      tracks[key] = { identity: who, participant, kind, source, live: true, at, real: !!sid };
+    }
+  }
   if (eventId) {
     media.seen.push(eventId);
     if (media.seen.length > WEBHOOK_SEEN) media.seen.splice(0, media.seen.length - WEBHOOK_SEEN);
   }
-  const created = Number(event.createdAt);
-  const at = Number.isFinite(created) && created > 0 ? Math.min(created * 1000, now) : now;
+  // Bounded history: drop the oldest tombstones and departures.
+  const keys = Object.keys(tracks);
+  if (keys.length > TRACKS_KEPT) {
+    for (const key of keys.filter((k) => !tracks[k].live).sort((a, b) => tracks[a].at - tracks[b].at).slice(0, keys.length - TRACKS_KEPT)) delete tracks[key];
+  }
+  const departed = Object.keys(left);
+  if (departed.length > LEFT_KEPT) for (const key of departed.sort((a, b) => left[a] - left[b]).slice(0, departed.length - LEFT_KEPT)) delete left[key];
+
+  const after = liveStreams(media);
   const inExam = session.desired === "IN_EXAM" && session.observed === "IN_EXAM";
   const recorded: string[] = [];
-  const lose = (key: string, source: string, reason: string) => {
-    const stream = media.streams[key];
-    if (!stream?.live || stream.at > at) return;
-    stream.live = false;
-    stream.at = at;
-    delete stream.lostAt;
-    if (!inExam) return;
-    stream.lostAt = at;
-    store.recordServerEvent(session.id, "STREAM_LOST", { kind, source, stream: key, reason }, at);
-    recorded.push("STREAM_LOST");
-  };
-  if (type === "participant_left") {
-    for (const key of Object.keys(media.streams)) if (key.startsWith(kind + ":")) lose(key, key.slice(kind.length + 1), "participant_left");
-  } else {
-    const source = trackSource(event.track?.source);
-    const key = `${kind}:${source}`;
-    if (type === "track_unpublished") lose(key, source, "track_unpublished");
-    else {
-      const stream = media.streams[key];
-      if (stream && stream.at > at) return { applied: false, reason: "stale" };
-      if (stream?.live) return { applied: false, reason: "already live" };
-      if (stream?.lostAt !== undefined) {
-        store.recordServerEvent(session.id, "STREAM_RESTORED", { kind, source, stream: key, lost_ms: Math.max(0, at - stream.lostAt) }, at);
+  for (const stream of new Set([...before, ...after])) {
+    const was = before.has(stream), is = after.has(stream);
+    if (was === is) continue;
+    const [streamKind, streamSource] = stream.split(":");
+    const row = media.streams[stream];
+    if (was) {
+      media.streams[stream] = { live: false, at };
+      if (!inExam) continue;
+      media.streams[stream].lostAt = at;
+      store.recordServerEvent(session.id, "STREAM_LOST", { kind: streamKind, source: streamSource, stream,
+        reason: type === "participant_left" ? "participant_left" : "track_unpublished" }, at);
+      recorded.push("STREAM_LOST");
+    } else {
+      if (row?.lostAt !== undefined) {
+        store.recordServerEvent(session.id, "STREAM_RESTORED", { kind: streamKind, source: streamSource, stream, lost_ms: Math.max(0, at - row.lostAt) }, at);
         recorded.push("STREAM_RESTORED");
       }
-      media.streams[key] = { live: true, at };
+      media.streams[stream] = { live: true, at };
     }
   }
   return { applied: true, recorded };
@@ -279,7 +348,21 @@ export function applyWebhook(store: Store, event: WebhookEvent, now = Date.now()
 
 // ---------------------------------------------------------------- routes
 
-export function installMedia(app: Express, store: Store, cfg: AppConfig, staffFrom: (req: Request) => StaffContext) {
+/** Laptop-only routes. They live under /api/v1/desktop/ so the managed-desktop ingress (mTLS) carries them. */
+export const LAPTOP_MEDIA_ROUTES = [
+  ["POST", "/api/v1/desktop/:id/media/token"],
+  ["GET", "/api/v1/desktop/:id/beacon-schedule"],
+  ["GET", "/api/v1/desktop/:id/screen-code"],
+] as const;
+/** Phone route: phones are not managed computers and must not need a client certificate. */
+export const PHONE_MEDIA_ROUTES = [["POST", "/api/v1/sessions/:id/media/token"]] as const;
+
+export interface MediaHooks {
+  /** A staff participant joined or left an exam room (signed webhook). */
+  staffMedia?: (identity: string, examId: string, joined: boolean) => void;
+}
+
+export function installMedia(app: Express, store: Store, cfg: AppConfig, staffFrom: (req: Request) => StaffContext, hooks: MediaHooks = {}) {
   const handle = (fn: RequestHandler): RequestHandler => (req, res, next) => {
     try { fn(req, res, next); } catch (error) { next(error); }
   };
@@ -288,22 +371,27 @@ export function installMedia(app: Express, store: Store, cfg: AppConfig, staffFr
     return cfg.LIVEKIT_URL!.trim();
   };
 
-  // Device (laptop or paired phone) publish token.
-  app.post("/api/v1/sessions/:id/media/token", handle((req, res) => {
+  /** A device of one kind, authenticated by its credential; a laptop must also come through the managed-desktop ingress. */
+  const deviceSession = (req: Request, kind: MediaKind) => {
     const sessionId = String(req.params.id);
     const credential = req.get("X-Device-Credential-Id");
     const secret = /^Bearer ([^\s]{1,256})$/.exec(req.get("Authorization") || "")?.[1];
-    if (!credential || !secret || !store.authenticateDevice(sessionId, credential, secret)) {
+    if (!credential || !secret || !store.authenticateDevice(sessionId, credential, secret, kind)) {
       throw new ApiError("AUTH_DENIED", "invalid device credential", 401);
     }
-    const device = store.devices.get(credential)!;
-    const kind = device.kind;
     if (kind === "laptop") {
       const fingerprint = managedFingerprint(cfg, req);
-      if (fingerprint && fingerprint !== device.managedFingerprint) throw new ApiError("DESKTOP_REQUIRED", "This enrollment belongs to a different managed computer.", 403);
+      if (fingerprint && fingerprint !== store.devices.get(credential)?.managedFingerprint) {
+        throw new ApiError("DESKTOP_REQUIRED", "This enrollment belongs to a different managed computer.", 403);
+      }
     }
+    return { session: store.sessions.get(sessionId)!, credential };
+  };
+
+  const mediaToken = (kind: MediaKind): RequestHandler => handle((req, res) => {
+    const { session, credential } = deviceSession(req, kind);
     const url = configured();
-    const session = store.sessions.get(sessionId)!;
+    if (store.exams.get(session.examId)?.status !== "OPEN") throw new ApiError("CONFLICT", "This exam is not open.", 409);
     if (!mayPublish(session)) throw new ApiError("CONFLICT", "Live media is only available during the exam and its pre-exam checks.", 409);
     const sources = allowedSources(store, session.examId, kind);
     if (!sources.length) throw new ApiError("CONFLICT", "The exam policy does not allow live media from this device.", 409);
@@ -311,57 +399,55 @@ export function installMedia(app: Express, store: Store, cfg: AppConfig, staffFr
     const room = roomName(session.examId);
     const issued = accessToken(cfg, { identity, room, canPublish: true, canSubscribe: false, sources,
       metadata: JSON.stringify({ session_id: session.id, kind }) });
+    recordGrant(store, { room, identity, examId: session.examId, orgId: session.orgId, kind: "device", sessionId: session.id, deviceId: credential });
     res.json({ url, room, identity, sources, ...issued });
-  }));
+  });
+  // Device publish tokens: the laptop through the managed-desktop path, the paired phone on its own path.
+  app.post("/api/v1/desktop/:id/media/token", mediaToken("laptop"));
+  app.post("/api/v1/sessions/:id/media/token", mediaToken("phone"));
 
-  /** A laptop's own session, authenticated by its device credential (not the candidate browser). */
-  const laptopSession = (req: Request) => {
-    const sessionId = String(req.params.id);
-    const credential = req.get("X-Device-Credential-Id");
-    const secret = /^Bearer ([^\s]{1,256})$/.exec(req.get("Authorization") || "")?.[1];
-    if (!credential || !secret || !store.authenticateDevice(sessionId, credential, secret, "laptop")) {
-      throw new ApiError("AUTH_DENIED", "invalid device credential", 401);
-    }
-    const fingerprint = managedFingerprint(cfg, req);
-    if (fingerprint && fingerprint !== store.devices.get(credential)?.managedFingerprint) {
-      throw new ApiError("DESKTOP_REQUIRED", "This enrollment belongs to a different managed computer.", 403);
-    }
-    return store.sessions.get(sessionId)!;
-  };
-
-  // Laptop beacon schedule (#97): the desktop app plays the chirps itself, only in an active exam whose policy asks for it.
-  app.get("/api/v1/sessions/:id/beacon-schedule", handle((req, res) => {
-    const session = laptopSession(req);
+  /**
+   * Beacon schedule (#97), the same rules for the desktop app and the candidate page: an open
+   * exam whose policy uses the beacon, a session in the exam. Audible fallback is a server policy
+   * (`audio_beacon_audible`), never something a student device can ask for.
+   */
+  const beacon = (session: { id: string; examId: string; desired: string; observed: string }, rawCount: unknown) => {
     const policy = mediaPolicy(store, session.examId);
     if (!policy.open || !policy.audioBeacon) throw new ApiError("CONFLICT", "The exam policy does not use the audio beacon.", 409);
     if (session.desired !== "IN_EXAM" || session.observed !== "IN_EXAM") throw new ApiError("CONFLICT", "The audio beacon only plays during the exam.", 409);
-    const raw = req.query.count === undefined ? 5 : Number(req.query.count);
+    const raw = rawCount === undefined ? 5 : Number(rawCount);
     if (!Number.isInteger(raw) || raw < 1 || raw > 20) throw new ApiError("VALIDATION", "count must be 1 to 20", 400);
-    res.json(beaconSchedule(store, session.id, raw, req.query.fallback === "audible"));
+    return beaconSchedule(store, session.id, raw, policy.audioBeaconAudible);
+  };
+
+  app.get("/api/v1/desktop/:id/beacon-schedule", handle((req, res) => {
+    res.json(beacon(deviceSession(req, "laptop").session, req.query.count));
   }));
 
   // Laptop screen code: drawn by the desktop app in a small window that stays visible in the
   // screen stream while the exam window itself is excluded from capture.
-  app.get("/api/v1/sessions/:id/screen-code", handle((req, res) => {
-    const session = laptopSession(req);
+  app.get("/api/v1/desktop/:id/screen-code", handle((req, res) => {
+    const { session } = deviceSession(req, "laptop");
     if (!mayPublish(session)) throw new ApiError("CONFLICT", "The screen code is only shown during the exam and its pre-exam checks.", 409);
     const now = Date.now();
     const current = screenCode(store, session.id, now);
     res.json({ code: current.code, valid_until: current.valid_until, server_time: now, window_ms: SCREEN_CODE_WINDOW_MS });
   }));
 
-  // Staff subscribe token for one exam's room.
+  // Staff subscribe token for one exam's room. The identity is fixed per staff sign-in so that
+  // ending that access (unassignment, logout, expiry, exam close) can remove the participant.
   app.post("/api/v1/exams/:id/media/token", handle((req, res) => {
     const ctx = staffFrom(req);
-    store.require(ctx, "session.live_view");
     const exam = store.exams.get(String(req.params.id));
     if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
     store.assertOrg(ctx, exam.orgId);
-    store.assertExamScope(ctx, exam.id);
+    store.requireOnExam(ctx, "session.live_view", exam.id);
+    if (exam.status === "CLOSED") throw new ApiError("CONFLICT", "This exam is closed.", 409);
     const url = configured();
-    const identity = `staff:${ctx.userId}:${randomBytes(4).toString("hex")}`;
+    const identity = staffIdentity(ctx.userId, ctx.staffSessionId);
     const room = roomName(exam.id);
     const issued = accessToken(cfg, { identity, room, canPublish: false, canSubscribe: true, hidden: true });
+    recordGrant(store, { room, identity, examId: exam.id, orgId: exam.orgId, kind: "staff", userId: ctx.userId, staffSessionId: ctx.staffSessionId });
     store.audit.push({ orgId: exam.orgId, actorId: ctx.userId, action: "media.subscribe_token", payload: { examId: exam.id } });
     res.json({ url, room, identity, ...issued });
   }));
@@ -378,6 +464,12 @@ export function installMedia(app: Express, store: Store, cfg: AppConfig, staffFr
     let event: WebhookEvent;
     try { event = JSON.parse(req.body.toString("utf8")); } catch { throw new ApiError("VALIDATION", "invalid webhook body", 400); }
     if (!event || typeof event !== "object") throw new ApiError("VALIDATION", "invalid webhook body", 400);
+    const staff = staffWebhook(event);
+    if (staff) {
+      hooks.staffMedia?.(staff.identity, staff.examId, staff.joined);
+      res.json({ applied: true, recorded: [] });
+      return;
+    }
     res.json(applyWebhook(store, event));
   }));
 
@@ -396,9 +488,6 @@ export function installMedia(app: Express, store: Store, cfg: AppConfig, staffFr
   }));
 
   app.get("/api/v1/candidate/beacon-schedule", handle((req, res) => {
-    const session = candidateSession(req);
-    const raw = req.query.count === undefined ? 5 : Number(req.query.count);
-    if (!Number.isInteger(raw) || raw < 1 || raw > 20) throw new ApiError("VALIDATION", "count must be 1 to 20", 400);
-    res.json(beaconSchedule(store, session.id, raw, req.query.fallback === "audible"));
+    res.json(beacon(candidateSession(req), req.query.count));
   }));
 }

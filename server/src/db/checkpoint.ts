@@ -11,7 +11,8 @@ import { accrueClock } from "../assessment.js";
 const EXCLUDED = new Set(["pepper", "healthSnap", "redisDown", "presence", "liveViewers"]);
 // State added after checkpoints already existed: older checkpoints keep the defaults.
 const ADDITIVE_MAPS = new Set(["agentCapabilities", "assessments", "candidateAccess", "examAttempts",
-  "eventsIngested", "cameraFlags", "auditFlushed", "triageItems", "triageSampledAt"]);
+  "eventsIngested", "cameraFlags", "auditFlushed", "triageItems", "triageSampledAt",
+  "mediaGrants", "mediaRevocations"]);
 /** Audit rows kept in memory after they are committed to audit_action. */
 export const AUDIT_RETAIN = 2000;
 const QUEUE_LIMIT = 128;
@@ -348,7 +349,7 @@ const MUTATING_GETS = [
   /^\/api\/v1\/exams\/[^/]+\/submissions$/, // settles expired attempts
   /^\/api\/v1\/media\/[^/]+\/content$/, // full evidence views are audited immediately
   /^\/api\/v1\/candidate\/beacon-schedule$/, // issued chirps are stored for later matching
-  /^\/api\/v1\/sessions\/[^/]+\/beacon-schedule$/, // the laptop's own schedule: the same chirp store
+  /^\/api\/v1\/desktop\/[^/]+\/beacon-schedule$/, // the laptop's own schedule: the same chirp store
 ];
 
 /**

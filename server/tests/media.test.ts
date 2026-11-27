@@ -84,11 +84,16 @@ test("device media tokens: publish-only, policy-limited sources, only while the 
   const f = fixture();
   const { base, close } = await serve(f.store);
   const url = `${base}/sessions/${f.session.id}/media/token`;
-  const post = (headers: Record<string, string>, target = url) => fetch(target, { method: "POST", headers });
+  const laptopUrl = `${base}/desktop/${f.session.id}/media/token`;
+  // #111: the laptop asks on its managed-desktop path; the phone keeps the sessions path.
+  const post = (headers: Record<string, string>, target?: string) => fetch(target ??
+    (headers["x-device-credential-id"] === f.laptop.device_credential_id ? laptopUrl : url), { method: "POST", headers });
   try {
     assert.equal((await post({})).status, 401);
     assert.equal((await post({ ...deviceHeaders(f.laptop), authorization: "Bearer forged" })).status, 401);
-    assert.equal((await post(deviceHeaders(f.laptop), `${base}/sessions/${randomUUID()}/media/token`)).status, 401);
+    assert.equal((await post(deviceHeaders(f.laptop), `${base}/desktop/${randomUUID()}/media/token`)).status, 401);
+    assert.equal((await post(deviceHeaders(f.laptop), url)).status, 401, "a laptop credential is not a phone credential");
+    assert.equal((await post(deviceHeaders(f.phone), laptopUrl)).status, 401, "a phone credential is not a laptop credential");
     const issued = await post(deviceHeaders(f.laptop));
     assert.equal(issued.status, 200);
     const body = await issued.json();
@@ -127,7 +132,7 @@ test("device media tokens: publish-only, policy-limited sources, only while the 
   const unconfigured = await serve(f.store, { NODE_ENV: "test" });
   try {
     f.session.desired = f.session.observed = "READY";
-    assert.equal((await fetch(`${unconfigured.base}/sessions/${f.session.id}/media/token`, { method: "POST", headers: deviceHeaders(f.laptop) })).status, 503);
+    assert.equal((await fetch(`${unconfigured.base}/desktop/${f.session.id}/media/token`, { method: "POST", headers: deviceHeaders(f.laptop) })).status, 503);
   } finally { await unconfigured.close(); }
 });
 
@@ -285,6 +290,12 @@ test("beacon schedule: server-random signed chirps, stored per session, stable a
   const base = `http://127.0.0.1:${(server.address() as import("node:net").AddressInfo).port}/api/v1`;
   try {
     const c = await startedCandidate(store, base);
+    // #111: the candidate route has the laptop route's policy and lifecycle checks.
+    assert.equal((await c.candidate("beacon-schedule?count=8")).status, 409, "the exam policy does not use the beacon");
+    store.policies.get(c.exam.policyId!)!.body = { camera: true, audio_beacon: true };
+    c.session.desired = "PAUSED";
+    assert.equal((await c.candidate("beacon-schedule?count=8")).status, 409, "not during a pause");
+    c.session.desired = "IN_EXAM";
     const first = await c.candidate("beacon-schedule?count=8");
     assert.equal(first.status, 200);
     const schedule = first.json;
@@ -306,7 +317,7 @@ test("beacon schedule: server-random signed chirps, stored per session, stable a
     assert.deepEqual(store.sessions.get(c.session.id)!.beacon!.chirps.slice(0, 8), schedule.chirps, "stored for matching");
     assert.equal((await c.candidate("beacon-schedule?count=0")).status, 400);
     assert.equal((await c.candidate("beacon-schedule?count=21")).status, 400);
-    assert.equal((await c.candidate("beacon-schedule?count=2&fallback=audible")).json.audible_fallback, true);
+    assert.equal((await c.candidate("beacon-schedule?count=2&fallback=audible")).json.audible_fallback, false, "a candidate cannot ask for audible tones");
     const later = beaconSchedule(store, c.session.id, 2, false, schedule.chirps.at(-1).at + 1);
     assert.ok(later.chirps[0].seq > schedule.chirps.at(-1).seq, "past chirps are never reissued");
   } finally { await new Promise<void>((resolve) => server.close(() => resolve())); }

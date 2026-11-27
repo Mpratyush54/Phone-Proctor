@@ -41,9 +41,9 @@ const device = (cred: { refresh_token: string; device_credential_id: string }) =
 test("laptop beacon schedule: device credential, audio_beacon policy and an active exam only", async () => {
   const f = fixture({ camera: true, audio_beacon: true });
   const { base, close } = await serve(f.store);
-  const url = `${base}/sessions/${f.session.id}/beacon-schedule`;
+  const url = `${base}/desktop/${f.session.id}/beacon-schedule`;
   try {
-    assert.equal(isCheckpointedRequest("GET", `/api/v1/sessions/${f.session.id}/beacon-schedule`), true, "issued chirps are stored durably");
+    assert.equal(isCheckpointedRequest("GET", `/api/v1/desktop/${f.session.id}/beacon-schedule`), true, "issued chirps are stored durably");
     assert.equal((await fetch(url)).status, 401);
     assert.equal((await fetch(url, { headers: { ...device(f.laptop), authorization: "Bearer forged" } })).status, 401);
     assert.equal((await fetch(url, { headers: device(f.laptop) })).status, 409, "not in the exam yet");
@@ -56,7 +56,13 @@ test("laptop beacon schedule: device credential, audio_beacon policy and an acti
     assert.equal(typeof body.server_time, "number");
     assert.deepEqual(f.session.beacon!.chirps.slice(0, 3), body.chirps, "the same store the candidate route uses");
     assert.equal((await fetch(`${url}?count=99`, { headers: device(f.laptop) })).status, 400);
+    // #111: the laptop path is under /desktop/ (managed-desktop ingress); the old path is gone.
+    assert.ok([401, 404].includes((await fetch(`${base}/sessions/${f.session.id}/beacon-schedule`, { headers: device(f.laptop) })).status));
+    // Audible fallback is server policy only: a device asking for it changes nothing.
+    assert.equal((await (await fetch(`${url}?count=1&fallback=audible`, { headers: device(f.laptop) })).json()).audible_fallback, false);
     const policy = f.store.policies.get(f.store.exams.get(f.exam.id)!.policyId!)!;
+    policy.body = { camera: true, audio_beacon: true, audio_beacon_audible: true };
+    assert.equal((await (await fetch(`${url}?count=1`, { headers: device(f.laptop) })).json()).audible_fallback, true, "policy turns it on");
     policy.body = { camera: true };
     assert.equal((await fetch(url, { headers: device(f.laptop) })).status, 409, "policy without the beacon");
   } finally { await close(); }
@@ -65,7 +71,7 @@ test("laptop beacon schedule: device credential, audio_beacon policy and an acti
 test("laptop screen code: same rotating code as the exam page, device credential required", async () => {
   const f = fixture({ camera: true, screen: true });
   const { base, close } = await serve(f.store);
-  const url = `${base}/sessions/${f.session.id}/screen-code`;
+  const url = `${base}/desktop/${f.session.id}/screen-code`;
   try {
     assert.equal((await fetch(url)).status, 401);
     f.session.desired = f.session.observed = "PAUSED";
@@ -108,7 +114,24 @@ test("exam detail reports the media transport; LiveKit desk leases prove coverag
     f.store.agentCapabilities.set(f.session.id, { allowed: ["camera", "screen"], observationMode: "desktop-v1" });
     const ctx: StaffContext = f.ctx;
     const lease = desk.start(ctx, f.exam.id, [f.session.id], "room", undefined, false);
-    assert.equal(desk.hasCoverage(f.session.id), true);
+    // #111: a LiveKit lease is not supervision until media is actually connected and received.
+    assert.equal(desk.hasCoverage(f.session.id), false, "no coverage before media connects");
+    desk.report(ctx, f.exam.id, lease.id, { connected: true, receiving: [f.session.id] });
+    assert.equal(desk.hasCoverage(f.session.id), false, "the console's word alone is not enough");
+    const identity = `staff:${ctx.userId}:${ctx.staffSessionId ?? "local"}`;
+    desk.staffMedia(identity, f.exam.id, true);
+    assert.equal(desk.hasCoverage(f.session.id), true, "connected, receiving, and the media server saw the join");
+    desk.report(ctx, f.exam.id, lease.id, { connected: true, receiving: [] });
+    assert.equal(desk.hasCoverage(f.session.id), false, "video for this candidate lost");
+    desk.report(ctx, f.exam.id, lease.id, { connected: true, receiving: [f.session.id] });
+    desk.staffMedia(identity, f.exam.id, false);
+    assert.equal(desk.hasCoverage(f.session.id), false, "the media server saw the staff participant leave");
+    desk.staffMedia(identity, f.exam.id, true);
+    const realNow = Date.now;
+    try {
+      Date.now = () => realNow() + 8_000;
+      assert.equal(desk.hasCoverage(f.session.id), false, "a media report older than the lease window expires");
+    } finally { Date.now = realNow; }
     assert.deepEqual(desk.demand(f.session.id).kinds, [], "the laptop publishes over LiveKit; no JPEG previews");
     assert.equal(desk.read(ctx, f.exam.id, lease.id, 0).items[0].phone.state, "disabled", "phone snapshots still served");
     desk.start(ctx, f.exam.id, [f.session.id], "room");

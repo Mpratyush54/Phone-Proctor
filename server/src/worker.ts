@@ -1,10 +1,11 @@
 import http from "node:http";
-import { loadConfig } from "./config.js";
+import { loadConfig, mediaEnabled } from "./config.js";
 import { createLogger } from "./log.js";
 import { globalStore, type Store } from "./store.js";
 import { isMain } from "./entrypoint.js";
 import { clockDue, settleAssessments } from "./assessment.js";
 import { triageDue, triageTick } from "./triage.js";
+import { grantsDue, liveKitRoomService, processRevocations, reconcileGrants, revocationsDue, type RoomService } from "./media-revoke.js";
 
 export interface WorkerOptions {
   listen?: boolean;
@@ -16,6 +17,8 @@ export interface WorkerOptions {
   pending?: () => boolean;
   /** Record that the server is alive (durable heartbeat used to measure outages after a restart). */
   alive?: (at: number) => void | Promise<void>;
+  /** LiveKit RoomService used to evict participants whose access ended (default: from the config). */
+  roomService?: RoomService;
 }
 
 /** How often the durable liveness heartbeat is written. */
@@ -25,6 +28,8 @@ export const ALIVE_INTERVAL_MS = 5_000;
 export function tickDue(store: Store, now = Date.now(), spotCheckMs = 0): boolean {
   // Risk scores that decayed since their last refresh, and random spot checks (triage.ts).
   if (triageDue(store, now, spotCheckMs)) return true;
+  // LiveKit grants whose holder lost access must be queued for removal (media-revoke.ts).
+  if (grantsDue(store)) return true;
   for (const attempt of store.examAttempts.values()) {
     if (attempt.receipt) continue;
     const session = store.sessions.get(attempt.sessionId);
@@ -72,6 +77,7 @@ export function startWorker(store = globalStore, opts?: WorkerOptions) {
     store.pruneSettledCommands();
     store.pruneStaffSessions();
     triageTick(store, Date.now(), spotCheckMs);
+    reconcileGrants(store);
     for (const m of store.media.values()) {
       if (m.status === "pending_verification") {
         m.attempts += 1;
@@ -104,6 +110,20 @@ export function startWorker(store = globalStore, opts?: WorkerOptions) {
   }, 1000);
   timer.unref?.();
 
+  // LiveKit evictions run beside the tick: a slow or unreachable media server never delays it.
+  const roomService = opts?.roomService ?? (mediaEnabled(cfg) ? liveKitRoomService(cfg) : undefined);
+  let revoking = false;
+  const revoker = roomService && setInterval(() => {
+    if (revoking) return;
+    const inspect = opts?.inspect || (async <T>(work: () => T) => work());
+    revoking = true;
+    Promise.resolve().then(() => inspect(() => revocationsDue(store)))
+      .then((due) => due ? processRevocations(store, roomService, opts?.mutate) : undefined)
+      .catch((error) => log.warn({ error }, "media revocation pass failed"))
+      .finally(() => { revoking = false; });
+  }, 1000);
+  if (revoker) revoker.unref?.();
+
   if (opts?.listen !== false) {
     server.listen(cfg.WORKER_PORT, cfg.WORKER_HOST, () => {
       log.info({ host: cfg.WORKER_HOST, port: cfg.WORKER_PORT }, "worker listening");
@@ -112,6 +132,7 @@ export function startWorker(store = globalStore, opts?: WorkerOptions) {
   const close = server.close.bind(server);
   server.close = ((callback?: (error?: Error) => void) => {
     clearInterval(timer);
+    if (revoker) clearInterval(revoker);
     return close(callback);
   }) as typeof server.close;
   return Object.assign(server, { isReady });
