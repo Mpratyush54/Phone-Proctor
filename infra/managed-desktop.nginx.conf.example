@@ -30,12 +30,34 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $phone_proctor_connection;
+        proxy_set_header Host $host;
+        # Overwritten (never appended): the gateway caps unauthenticated sockets per client address.
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
         proxy_set_header X-Desktop-Client-Fingerprint $ssl_client_fingerprint;
         proxy_set_header X-Desktop-Gateway-Key "REPLACE_WITH_PRIVATE_DESKTOP_GATEWAY_KEY";
+        proxy_read_timeout 1h;
         proxy_pass http://127.0.0.1:8081;
     }
 
-    # Run the API with TRUST_PROXY=loopback so rate limits use X-Forwarded-For (overwritten above, never appended).
+    # Staff console delta stream: wss://exam.example.edu/console?exam_id=<id>&after_seq=<n>.
+    # The browser sends its pp_session cookie and Origin; the gateway checks both, and the exam
+    # assignment, at the upgrade. It must not receive desktop trust headers.
+    location = /console {
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $phone_proctor_connection;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Desktop-Client-Fingerprint "";
+        proxy_set_header X-Desktop-Gateway-Key "";
+        proxy_read_timeout 1h;
+        proxy_pass http://127.0.0.1:8081;
+    }
+
+    # Run the control plane with TRUST_PROXY=loopback so API rate limits and gateway per-address caps
+    # use X-Forwarded-For (overwritten in every location, never appended).
     # Scrape metrics on the private listener with METRICS_TOKEN; do not publish them.
     location = /metrics { return 404; }
 

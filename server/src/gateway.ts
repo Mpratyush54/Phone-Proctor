@@ -1,4 +1,6 @@
 import http from "node:http";
+import type { Duplex } from "node:stream";
+import express from "express";
 import { WebSocketServer, type WebSocket } from "ws";
 import { loadConfig } from "./config.js";
 import { createLogger } from "./log.js";
@@ -21,6 +23,29 @@ function validateEventMessage(msg: unknown) {
   const bytes = Buffer.byteLength(JSON.stringify((msg as { payload: unknown }).payload));
   if (bytes > RETENTION.eventPayloadBytes) throw Object.assign(new Error("event payload too large"), { code: "SCHEMA_REJECT" });
   return bytes;
+}
+
+/** Agents without upgrade credentials must send a valid `resume` within this window. */
+export const FIRST_MESSAGE_AUTH_MS = 3000;
+/** Pending (not yet authenticated) agent sockets per client address and in total. */
+export const PENDING_PER_ADDRESS = 8;
+export const PENDING_TOTAL = 128;
+
+type UpgradeAuth = {
+  console?: { examId: string; session: string; seq: number };
+  agent?: { deviceFingerprint?: string; preauth?: { sessionId: string; deviceId: string; secret: string }; release?: () => void };
+};
+
+/** Client address with Express `req.ip` semantics, so TRUST_PROXY applies to the gateway exactly as to the API. */
+export function clientAddress(trustProxy: boolean | number | string) {
+  const app = express();
+  app.set("trust proxy", trustProxy);
+  return (req: http.IncomingMessage): string => {
+    const view = Object.create(app.request, {
+      app: { value: app }, headers: { value: req.headers }, socket: { value: req.socket }, connection: { value: req.socket },
+    }) as { ip?: string };
+    return view.ip || req.socket.remoteAddress || "unknown";
+  };
 }
 
 interface GatewayOptions {
@@ -69,7 +94,12 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
       res.end(JSON.stringify({ status: req.url.endsWith("live") ? "live" : ready ? "ready" : "unavailable", service: "gateway", agents: agents.size, checks }));
     } else { res.statusCode = 404; res.end(); }
   });
-  const wss = new WebSocketServer({ server, maxPayload: 256 * 1024 });
+  // Upgrades are authenticated before a WebSocket exists (see the upgrade handler below).
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
+  const addressOf = clientAddress(cfg.trustProxy);
+  /** Agent sockets that have not yet proved a device credential, per client address and in total. */
+  const pendingByAddress = new Map<string, number>();
+  let pendingTotal = 0;
   let pumping = false;
   let draining = false;
   let wake = false;
@@ -118,6 +148,7 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
           const exam = store.exams.get(console.examId);
           if (!exam) throw new Error("exam missing");
           store.assertOrg(ctx, exam.orgId);
+          store.assertExamScope(ctx, exam.id);
           for (const item of store.deltas(console.examId, console.seq)) {
             send(ws, { v: 1, type: "console-delta", payload: item });
             console.seq = item.stream_seq;
@@ -137,38 +168,94 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
     if (!draining && agents.has(sessionId)) setImmediate(pump);
   });
 
-  wss.on("connection", (ws, req) => {
-    if (draining || wss.clients.size > cfg.GATEWAY_MAX_CONNECTIONS * 2) { ws.close(4429, "capacity"); return; }
-    if (req.headers.origin && !cfg.origins.includes(req.headers.origin)) { ws.close(4403, "origin"); return; }
-    const url = new URL(req.url || "/", "http://127.0.0.1");
-    const deadline = setTimeout(() => { if (!authenticated.has(ws) && !consoles.has(ws)) ws.close(4408, "authentication timeout"); }, 10_000);
-    deadline.unref();
+  /**
+   * Authentication happens at the HTTP upgrade, before a WebSocket is allocated:
+   * - /console needs a valid staff session cookie with session.read on an exam in scope;
+   * - an agent may present X-Session-Id, X-Device-Credential-Id and Authorization: Bearer <refresh token>;
+   * - agents without headers (the first-message `resume` flow) are admitted only within a per-address
+   *   and total cap of pending unauthenticated sockets, and must prove a credential within 3 seconds.
+   */
+  const deviceHeaders = (req: http.IncomingMessage) => {
+    const header = (name: string) => { const value = req.headers[name]; return typeof value === "string" ? value : undefined; };
+    const sessionId = header("x-session-id"), deviceId = header("x-device-credential-id");
+    const secret = /^Bearer (\S{1,512})$/.exec(header("authorization") || "")?.[1];
+    if (sessionId === undefined && deviceId === undefined && header("authorization") === undefined) return undefined;
+    return { sessionId, deviceId, secret };
+  };
+  server.on("upgrade", (req: http.IncomingMessage, socket: Duplex, head: Buffer) => {
+    socket.on("error", () => socket.destroy());
+    const reject = (status: number, reason: string) => {
+      if (socket.writable) socket.end(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+      socket.destroy();
+    };
+    if (String(req.headers.upgrade || "").toLowerCase() !== "websocket") return reject(400, "Bad Request");
+    if (draining || wss.clients.size >= cfg.GATEWAY_MAX_CONNECTIONS * 2) return reject(503, "Service Unavailable");
+    if (req.headers.origin && !cfg.origins.includes(req.headers.origin)) return reject(403, "Forbidden");
+    let url: URL;
+    try { url = new URL(req.url || "/", "http://127.0.0.1"); } catch { return reject(400, "Bad Request"); }
+    const accept = (auth: UpgradeAuth) => wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req, auth));
     if (url.pathname === "/console") {
       void inspect(() => {
-        try {
-          const raw = req.headers.cookie?.split(";").map((s) => s.trim()).find((s) => s.startsWith("pp_session="))?.slice(11) || "";
-          const ctx = store.lookupStaff(raw);
-          if (!ctx) throw new Error("authentication required");
-          store.require(ctx, "session.read");
-          const examId = url.searchParams.get("exam_id") || "";
-          const exam = store.exams.get(examId);
-          if (!exam) throw new Error("exam missing");
-          store.assertOrg(ctx, exam.orgId);
-          const seq = Number(url.searchParams.get("after_seq") || 0);
-          if (!Number.isSafeInteger(seq) || seq < 0) throw new Error("invalid cursor");
-          consoles.set(ws, { examId, session: raw, seq });
-          clearTimeout(deadline);
-        } catch { ws.close(4403, "console access denied"); }
-      }).catch(() => ws.close(1011, "service unavailable"));
-    } else if (url.pathname !== "/" && url.pathname !== "/agent") {
-      ws.close(4404, "unknown endpoint");
-    } else {
-      let deviceFingerprint: string | undefined;
-      try { deviceFingerprint = managedFingerprint(cfg, { get: (name) => {
-        const value = req.headers[name.toLowerCase()];
-        return typeof value === "string" ? value : undefined;
-      } }); }
-      catch { ws.close(4403, "managed desktop certificate required"); return; }
+        const raw = req.headers.cookie?.split(";").map((s) => s.trim()).find((s) => s.startsWith("pp_session="))?.slice(11) || "";
+        const ctx = raw ? store.lookupStaff(raw) : null;
+        if (!ctx) return 401;
+        const examId = url.searchParams.get("exam_id") || "";
+        const seq = Number(url.searchParams.get("after_seq") || 0);
+        if (!ctx.permissions.has("session.read") || !store.hasExamScope(ctx, examId)) return 403;
+        if (!Number.isSafeInteger(seq) || seq < 0) return 400;
+        return { console: { examId, session: raw, seq } };
+      }).then((result) => {
+        if (typeof result === "number") return reject(result, result === 401 ? "Unauthorized" : result === 400 ? "Bad Request" : "Forbidden");
+        accept(result);
+      }).catch(() => reject(503, "Service Unavailable"));
+      return;
+    }
+    if (url.pathname !== "/" && url.pathname !== "/agent") return reject(404, "Not Found");
+    let deviceFingerprint: string | undefined;
+    try { deviceFingerprint = managedFingerprint(cfg, { get: (name) => {
+      const value = req.headers[name.toLowerCase()];
+      return typeof value === "string" ? value : undefined;
+    } }); }
+    catch { return reject(403, "Forbidden"); }
+    const presented = deviceHeaders(req);
+    if (presented) {
+      const { sessionId, deviceId, secret } = presented;
+      if (!sessionId || !deviceId || !secret) return reject(401, "Unauthorized");
+      void inspect(() => store.authenticateDevice(sessionId, deviceId, secret, "laptop") &&
+        (!deviceFingerprint || deviceFingerprint === store.devices.get(deviceId)?.managedFingerprint))
+        .then((ok) => ok ? accept({ agent: { deviceFingerprint, preauth: { sessionId, deviceId, secret } } }) : reject(401, "Unauthorized"))
+        .catch(() => reject(503, "Service Unavailable"));
+      return;
+    }
+    const address = addressOf(req);
+    const count = pendingByAddress.get(address) || 0;
+    if (count >= PENDING_PER_ADDRESS || pendingTotal >= PENDING_TOTAL) return reject(429, "Too Many Requests");
+    pendingByAddress.set(address, count + 1);
+    pendingTotal += 1;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      pendingTotal -= 1;
+      const left = (pendingByAddress.get(address) || 1) - 1;
+      if (left > 0) pendingByAddress.set(address, left); else pendingByAddress.delete(address);
+    };
+    socket.once("close", release);
+    accept({ agent: { deviceFingerprint, release } });
+  });
+
+  wss.on("connection", (ws: WebSocket, _req: http.IncomingMessage, upgrade: UpgradeAuth) => {
+    let verified = false;
+    const deadline = setTimeout(() => { if (!verified && !authenticated.has(ws) && !consoles.has(ws)) ws.close(4408, "authentication timeout"); },
+      upgrade.agent && !upgrade.agent.preauth ? FIRST_MESSAGE_AUTH_MS : 10_000);
+    deadline.unref();
+    if (upgrade.console) {
+      consoles.set(ws, upgrade.console);
+      clearTimeout(deadline);
+    } else if (upgrade.agent) {
+      const { deviceFingerprint, preauth } = upgrade.agent;
+      const release = () => upgrade.agent?.release?.();
+      ws.once("close", release);
       let hello = false;
       let bucket = { count: 0, start: Date.now() };
       let pending = 0;
@@ -222,6 +309,22 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
               const auth = authenticated.get(ws);
               if (!auth || agents.get(auth.sessionId) !== ws) { ws.close(4401, "resume required"); return; }
               spendEventBytes(auth.sessionId, validateEventMessage(msg));
+            }
+            if (msg.type === "resume") {
+              if (authenticated.has(ws)) throw Object.assign(new Error("already authenticated"), { code: "CONFLICT" });
+              const p = msg.payload || {};
+              if (preauth && (p.session_id !== preauth.sessionId || p.device_credential_id !== preauth.deviceId || p.refresh_token !== preauth.secret)) {
+                throw Object.assign(new Error("resume does not match upgrade credentials"), { code: "AUTH_DENIED" });
+              }
+              // Verify on the read path first: a failed resume never enters the serialized write queue.
+              const valid = typeof p.session_id === "string" && typeof p.device_credential_id === "string" && typeof p.refresh_token === "string" &&
+                await inspect(() => store.authenticateDevice(p.session_id, p.device_credential_id, p.refresh_token, "laptop") &&
+                  (!deviceFingerprint || deviceFingerprint === store.devices.get(p.device_credential_id)?.managedFingerprint));
+              if (!valid) throw Object.assign(new Error("invalid credential"), { code: "AUTH_DENIED" });
+              if (!verified) { verified = true; release(); }
+            } else {
+              const auth = authenticated.get(ws);
+              if (!auth || agents.get(auth.sessionId) !== ws) { ws.close(4401, "resume required"); return; }
             }
             await mutate(async () => {
               if (msg.type === "resume") {

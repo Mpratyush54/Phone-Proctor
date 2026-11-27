@@ -52,7 +52,9 @@ test("appeals: original reviewer is recorded, reviewers are assigned, decisions 
   const author = { id: seeded.userId, session: store.createStaffSession(seeded.orgId, seeded.userId) };
   const second = addStaff(store, seeded.orgId, "Grace", ["reviewer"]);
   const third = addStaff(store, seeded.orgId, "Alan", ["reviewer"]);
-  const { session } = enrolledSession(store, store.lookupStaff(author.session.raw)!);
+  const { session, exam } = enrolledSession(store, store.lookupStaff(author.session.raw)!);
+  // Reviewers only see exams they are assigned to (#76).
+  for (const reviewer of [second, third]) store.assignStaff(store.lookupStaff(author.session.raw)!, exam.id, reviewer.id, "reviewer");
   const cfg = loadConfig({ NODE_ENV: "test", ORIGIN_ALLOWLIST: "http://127.0.0.1" } as NodeJS.ProcessEnv);
   const server = http.createServer(createApp(cfg, store));
   const base = await listen(server);
