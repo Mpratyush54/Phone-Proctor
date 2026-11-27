@@ -49,12 +49,19 @@ const reasonLabels: Record<string, string> = {
   staff_review_required: "Needs a person to look", staff_approved: "Approved by an invigilator", window_recorded: "Recorded",
   phone_paired: "Phone paired", phone_not_paired: "No phone paired", phone_camera_not_live: "Phone camera not sending video",
   no_id_still: "No ID photo", beacon_played: "Sound played",
+  id_match_ok: "ID photo matches the face", id_match_low: "ID photo may not match the face — compare them",
+  id_match_marginal: "ID photo match is uncertain — compare them", id_photo_not_found: "No face found on the ID photo",
+  id_still_unavailable: "ID photo could not be read", id_still_unreadable: "ID photo could not be read",
+  selfie_frames_low: "Too little face video to compare with the ID", identity_unchecked: "ID photo not compared automatically",
 };
 export function describeReasons(reasons: readonly string[] | undefined) {
   return (reasons || []).map((reason) => {
     const [key, value] = reason.split(":");
     if (key === "coverage_deg") return `About ${Number(value)}° of the room covered`;
     if (key === "one_face_pct") return `One face in ${Number(value)}% of the video`;
+    if (key === "id_match") return `ID photo similarity ${Number(value).toFixed(2)} (match from 0.36)`;
+    if (key === "id_emb") return `ID photo reference ${value}`;
+    if (key === "selfie_frames") return `${Number(value)} face frames compared`;
     return reasonLabels[key] || reason.replaceAll("_", " ");
   });
 }

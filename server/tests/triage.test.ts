@@ -113,6 +113,51 @@ test("risk: overlapping FACE_ABSENT + PHONE_VIEW_CHANGED and SPEECH + MULTIPLE_F
   assert.equal(riskLevel(8), "high");
 });
 
+test("Tier 1 (#100): looking away overlapping a book or phone is boosted; a second person or another face queues at once", () => {
+  const now = 10 * 3600_000;
+  const look = episode({ type: "LOOKING_AWAY_PATTERN", confidence: 0.7, startedAt: now - 90_000, endedAt: now - 10_000 });
+  const book = episode({ type: "BOOK_OR_PAPER", confidence: 0.6, startedAt: now - 60_000 });
+  const phone = episode({ type: "PHONE_ON_DESK", confidence: 0.8, startedAt: now - 30_000, endedAt: now - 5_000 });
+  const alone = riskScore([look], now).score + riskScore([book], now).score;
+  const together = riskScore([look, book], now);
+  const combo = together.parts.find((p) => p.kind === "combo")!;
+  assert.deepEqual(combo.types, ["LOOKING_AWAY_PATTERN", "BOOK_OR_PAPER"]);
+  assert.ok(Math.abs(together.score - (alone + combo.value)) < 1e-9 && combo.value > 0);
+  assert.ok(riskScore([look, phone], now).parts.some((p) => p.kind === "combo" && p.types.join() === "LOOKING_AWAY_PATTERN,PHONE_ON_DESK"));
+  // Alone, a looking-away pattern stays below the queue threshold.
+  assert.equal(riskLevel(riskScore([look], now).score), undefined);
+  for (const type of ["SECOND_PERSON", "IDENTITY_MISMATCH"] as const) assert.equal(RISK.severity[type].immediate, true);
+  for (const type of ["PHONE_ON_DESK", "BOOK_OR_PAPER", "LOOKING_AWAY_PATTERN"] as const) assert.equal(RISK.severity[type].immediate, false);
+
+  const f = fixture(2);
+  const [a, b] = f.sessions;
+  const second = ingestFinding(f.store, f.exam.id, finding(a.id, { type: "SECOND_PERSON", detector: { name: "objects", version: "0.1.0+nanodet-int8" },
+    details: { persons: 2 } }), Date.now());
+  assert.equal(second.item?.severity, "high");
+  const flag = (a.timeline ?? []).find((e) => e.event_type === "AI_FLAG")!;
+  assert.deepEqual(flag.details?.details, { persons: 2 });
+  assert.equal(flag.details?.detector, "objects@0.1.0+nanodet-int8");
+  const pattern = ingestFinding(f.store, f.exam.id, finding(b.id, { type: "LOOKING_AWAY_PATTERN", phase: "instant", confidence: 0.6,
+    started_at: Date.now() - 100_000, ended_at: Date.now() - 5_000, details: { direction: "down", excursions: 4 } }), Date.now());
+  assert.equal(pattern.item, undefined, "a pattern alone does not queue");
+});
+
+test("Tier 1 (#100): finding details are a few plain values; worker state reports each session's risk", async () => {
+  const f = fixture(1);
+  const { base, close } = await serve(f.store);
+  const [a] = f.sessions;
+  const post = (body: unknown) => fetch(`${base}/exams/${f.exam.id}/worker/findings`, { method: "POST", headers: workerHeaders(f.store, f.exam), body: JSON.stringify(body) });
+  try {
+    for (const details of [{ embedding: [0.1, 0.2] }, { Direction: "down" }, { note: "x".repeat(40) }, Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`k${"abcdefghi"[i]}`, i]))]) {
+      assert.equal((await post(finding(a.id, { type: "IDENTITY_MISMATCH", details } as Partial<FindingInput>))).status, 400, JSON.stringify(details));
+    }
+    assert.equal((await post(finding(a.id, { type: "IDENTITY_MISMATCH", details: { rechecks: 3, similarity: 0.12 } }))).status, 200);
+    const state = await (await fetch(`${base}/exams/${f.exam.id}/worker/state`, { headers: workerHeaders(f.store, f.exam) })).json();
+    const row = state.sessions.find((s: { session_id: string }) => s.session_id === a.id);
+    assert.ok(row.risk > 0, "the identity mismatch raised the risk the worker reads");
+  } finally { await close(); }
+});
+
 // ---------------------------------------------------------------- worker credential and token
 
 test("worker credential: bootstrap only mints; routes need an exam-scoped credential; token is subscribe-only, hidden and audited", async () => {

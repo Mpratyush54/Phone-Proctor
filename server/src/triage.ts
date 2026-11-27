@@ -20,7 +20,9 @@ import { workerChecks } from "./prechecks.js";
 
 // ---------------------------------------------------------------- finding types and weights
 
-export const FINDING_TYPES = ["FACE_ABSENT", "MULTIPLE_FACES", "SCREEN_CODE_MISSING", "SCREEN_CODE_MISMATCH", "PHONE_VIEW_CHANGED", "SPEECH_DETECTED"] as const;
+export const FINDING_TYPES = ["FACE_ABSENT", "MULTIPLE_FACES", "SCREEN_CODE_MISSING", "SCREEN_CODE_MISMATCH", "PHONE_VIEW_CHANGED", "SPEECH_DETECTED",
+  // Tier 1 (#100): triggered, budgeted detectors (ai_worker/tier1.py).
+  "SECOND_PERSON", "PHONE_ON_DESK", "BOOK_OR_PAPER", "IDENTITY_MISMATCH", "LOOKING_AWAY_PATTERN"] as const;
 export type FindingType = typeof FINDING_TYPES[number];
 export type TriageLevel = "high" | "medium" | "low";
 
@@ -38,6 +40,15 @@ export type TriageLevel = "high" | "medium" | "low";
  * | FACE_ABSENT           | 2        | no             | candidate left or covered the camera            |
  * | PHONE_VIEW_CHANGED    | 2        | no             | phone moved from its accepted placement         |
  * | SPEECH_DETECTED       | 1.5      | no             | talking (only when microphones are allowed)     |
+ * | IDENTITY_MISMATCH     | 4.5      | yes (high)     | 3 re-checks in a row: webcam face ≠ enrolled selfie |
+ * | SECOND_PERSON         | 4        | yes (high)     | object detector: two or more people in view     |
+ * | PHONE_ON_DESK         | 3        | no             | a (second) phone in view                        |
+ * | BOOK_OR_PAPER         | 2        | no             | a book in view (loose paper is not detectable)  |
+ * | LOOKING_AWAY_PATTERN  | 1.5      | no             | ≥ 4 long glances the same way within 2 min; weak alone |
+ *
+ * Tier 1 findings come from generic COCO / face models that make mistakes on real desks, so only
+ * the two with a strong, specific signal (a second person, a different face) queue at once; the
+ * rest raise the score and matter mostly in combination.
  *
  * duration(d) = clamp(0.5 + d / 1 min, 0.5, 3): an instant counts half, one minute 1.5, 2.5 minutes or more 3.
  * decay(age)  = 0.5 ^ (age / 10 min) after an episode ends; open episodes do not decay.
@@ -48,6 +59,9 @@ export type TriageLevel = "high" | "medium" | "low";
  * | FACE_ABSENT + PHONE_VIEW_CHANGED           | 3     |
  * | SCREEN_CODE_MISSING + PHONE_VIEW_CHANGED   | 2     |
  * | FACE_ABSENT + SPEECH_DETECTED              | 2     |
+ * | LOOKING_AWAY_PATTERN + PHONE_ON_DESK       | 3     |
+ * | LOOKING_AWAY_PATTERN + BOOK_OR_PAPER       | 3     |
+ * | SECOND_PERSON + SPEECH_DETECTED            | 3     |
  *
  * Queue thresholds: score ≥ 4 opens a medium item, ≥ 8 a high one.
  */
@@ -59,6 +73,11 @@ export const RISK = {
     FACE_ABSENT: { weight: 2, immediate: false },
     PHONE_VIEW_CHANGED: { weight: 2, immediate: false },
     SPEECH_DETECTED: { weight: 1.5, immediate: false },
+    IDENTITY_MISMATCH: { weight: 4.5, immediate: true },
+    SECOND_PERSON: { weight: 4, immediate: true },
+    PHONE_ON_DESK: { weight: 3, immediate: false },
+    BOOK_OR_PAPER: { weight: 2, immediate: false },
+    LOOKING_AWAY_PATTERN: { weight: 1.5, immediate: false },
   } satisfies Record<FindingType, { weight: number; immediate: boolean }>,
   duration: { floor: 0.5, perMinute: 1, cap: 3 },
   halfLifeMs: 10 * 60_000,
@@ -69,6 +88,9 @@ export const RISK = {
     { a: "FACE_ABSENT", b: "PHONE_VIEW_CHANGED", boost: 3 },
     { a: "SCREEN_CODE_MISSING", b: "PHONE_VIEW_CHANGED", boost: 2 },
     { a: "FACE_ABSENT", b: "SPEECH_DETECTED", boost: 2 },
+    { a: "LOOKING_AWAY_PATTERN", b: "PHONE_ON_DESK", boost: 3 },
+    { a: "LOOKING_AWAY_PATTERN", b: "BOOK_OR_PAPER", boost: 3 },
+    { a: "SECOND_PERSON", b: "SPEECH_DETECTED", boost: 3 },
   ] as { a: FindingType; b: FindingType; boost: number }[],
   thresholds: { medium: 4, high: 8 },
 } as const;
@@ -81,6 +103,11 @@ export const FINDING_LABELS: Record<FindingType, string> = {
   SCREEN_CODE_MISMATCH: "Phone camera shows a wrong or old screen code",
   PHONE_VIEW_CHANGED: "Phone camera view changed",
   SPEECH_DETECTED: "Speech detected",
+  IDENTITY_MISMATCH: "Face does not match the candidate's check-in photo",
+  SECOND_PERSON: "Another person in view",
+  PHONE_ON_DESK: "A phone in view",
+  BOOK_OR_PAPER: "A book in view",
+  LOOKING_AWAY_PATTERN: "Repeatedly looking away the same way",
 };
 
 export const CLAIM_TTL_MS = 3 * 60_000;
@@ -257,6 +284,9 @@ export const findingSchema = z.strictObject({
   ended_at: MS.optional(),
   evidence: z.array(evidenceSchema).max(10).default([]),
   detector: z.strictObject({ name: z.string().regex(/^[a-z0-9_.-]{1,40}$/), version: z.string().regex(/^[A-Za-z0-9_.+-]{1,40}$/) }),
+  /** A few plain facts for the timeline (direction, counts, similarity). Never biometric data. */
+  details: z.record(z.string().regex(/^[a-z_]{1,32}$/), z.union([z.string().regex(/^[a-z0-9_. -]{1,32}$/), z.number().finite()]))
+    .refine((value) => Object.keys(value).length <= 8, "at most 8 details").optional(),
 }).superRefine((value, ctx) => {
   if (value.phase === "end" && value.ended_at === undefined) ctx.addIssue({ code: "custom", path: ["ended_at"], message: "an end report needs ended_at" });
   if (value.phase === "start" && value.ended_at !== undefined) ctx.addIssue({ code: "custom", path: ["ended_at"], message: "a start report has no ended_at" });
@@ -324,6 +354,7 @@ export function ingestFinding(store: Store, examId: string, input: FindingInput,
     type: input.type, phase: input.phase, confidence: Math.round(input.confidence * 100) / 100, episode_id: input.episode_id,
     started_at: episode.startedAt, ...(episode.endedAt !== undefined ? { ended_at: episode.endedAt, duration_ms: episode.endedAt - episode.startedAt } : {}),
     detector: `${input.detector.name}@${input.detector.version}`,
+    ...(input.details ? { details: input.details } : {}),
   }, at);
   persist(() => insertAiFinding({ id: randomUUID(), orgId: session.orgId, examId, sessionId: session.id, findingKey: input.finding_id,
     episodeId: input.episode_id, type: input.type, phase: input.phase, confidence: input.confidence, startedAt: input.started_at,
@@ -669,6 +700,8 @@ export function installTriage(app: Express, store: Store, cfg: AppConfig, staffF
     const policy = mediaPolicy(store, exam.id);
     const sessions = exam.status !== "OPEN" ? [] : [...store.sessions.values()].filter((s) => s.examId === exam.id && !ended(s)).map((s) => ({
       session_id: s.id, lifecycle: s.observed, desired: s.desired, in_exam: inExam(s), placement_accepted_at: s.placementAcceptedAt ?? null,
+      /** Current risk score: at or above the worker's threshold it runs Tier 1 detectors (#100). */
+      risk: s.risk?.score ?? 0,
       /** Pre-exam checks the worker verifies, with their evidence windows (server times). */
       checks: workerChecks(s),
     }));

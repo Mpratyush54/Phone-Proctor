@@ -25,7 +25,10 @@ const serverEventLabels: Record<string, string> = {
 const flagNames: Record<string, string> = {
   FACE_ABSENT: "Face not visible", MULTIPLE_FACES: "More than one face visible", SCREEN_CODE_MISSING: "Phone camera cannot see the screen code",
   SCREEN_CODE_MISMATCH: "Phone camera shows a wrong or old screen code", PHONE_VIEW_CHANGED: "Phone camera view changed", SPEECH_DETECTED: "Speech detected",
+  IDENTITY_MISMATCH: "Face does not match the candidate's check-in photo", SECOND_PERSON: "Another person in view", PHONE_ON_DESK: "A phone in view",
+  BOOK_OR_PAPER: "A book in view", LOOKING_AWAY_PATTERN: "Repeatedly looking away the same way",
 };
+const lookDirections: Record<string, string> = { left: "to their left", right: "to their right", down: "down" };
 const streamNames: Record<string, string> = { "laptop:camera": "Webcam", "laptop:screen_share": "Screen share", "laptop:microphone": "Microphone", "phone:camera": "Phone camera" };
 const clockReasons: Record<string, string> = {
   paused_by_staff: "paused by staff", device_offline: "laptop offline", device_interrupted: "laptop interrupted", server_unavailable: "exam service unavailable",
@@ -38,6 +41,10 @@ function describeServerEvent(event: ServerEvent) {
   if (event.event_type === "STREAM_RESTORED") return `${streamNames[String(d.stream)] || "Stream"} back after ${plural(Math.round(Number(d.lost_ms || 0) / 1000), "second")}.`;
   if (event.event_type === "AI_FLAG") {
     const name = flagNames[String(d.type)] || "Flag";
+    const extra = (d.details || {}) as Record<string, unknown>;
+    if (d.type === "LOOKING_AWAY_PATTERN" && extra.direction) {
+      return `${name}: ${Number(extra.excursions || 0)} times ${lookDirections[String(extra.direction)] || String(extra.direction)} within 2 minutes.`;
+    }
     return d.phase === "end" ? `${name}: ended after ${plural(Math.round(Number(d.duration_ms || 0) / 1000), "second")}.` : d.phase === "instant" ? `${name}.` : `${name}: started.`;
   }
   if (event.event_type.startsWith("CHECK_")) {
