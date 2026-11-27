@@ -88,6 +88,9 @@
 .wall-feed-scene { position: relative; height: clamp(76px, 7.4vw, 122px); background: var(--feed-bg); overflow: hidden; }
 .wall-feed-scene img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .wall-feed:first-child .wall-feed-scene img { object-fit: contain; }
+.wall-live-tile { height: 100%; }
+.wall-live-tile video { display: block; width: 100%; height: 100%; object-fit: cover; background: var(--feed-bg); }
+.wall-feed:first-child .wall-live-tile video { object-fit: contain; }
 .wall-feed-empty { display: grid; place-content: center; justify-items: center; gap: var(--space-1); height: 100%; padding: 4px; color: var(--feed-muted); font-size: var(--text-xs); text-align: center; }
 .wall-seat.is-focused .wall-feed-scene { height: clamp(120px, 21vw, 280px); }
 .wall-seat-footer { min-height: 38px; padding: 4px 6px 4px 10px; }
