@@ -76,10 +76,14 @@ const capabilityLabels: Record<string, { title: string; description: string; una
   keystrokes: { title: "Keystroke signals", description: "Not available yet.", unavailable: true },
   network_monitor: { title: "Network signals", description: "Not available yet.", unavailable: true },
   phone_evidence: { title: "Phone evidence", description: "Allow evidence from a paired companion phone." },
+  prechecks: { title: "Checks before the exam", description: "Candidates show their ID, room, desk and phone placement before the exam can start." },
 };
+/** Policy settings stored at the top level of the policy body rather than under `capabilities`. */
+const topLevel = new Set(["prechecks"]);
+const enabledPrechecks = (value: unknown) => value === true || (!!value && typeof value === "object" && (value as { enabled?: unknown }).enabled !== false);
 function PolicyEditor({ id, policy, editable, onChanged, onDirtyChange }: { id: string; policy: { body: Record<string, unknown>; version: number; immutable: boolean }; editable: boolean; onChanged: () => Promise<void>; onDirtyChange: (dirty: boolean) => void }) {
   const existing = (policy.body.capabilities && typeof policy.body.capabilities === "object" ? policy.body.capabilities : policy.body) as Record<string, unknown>;
-  const initial = Object.fromEntries(Object.keys(capabilityLabels).map((key) => [key, existing[key] === true]));
+  const initial = Object.fromEntries(Object.keys(capabilityLabels).map((key) => [key, key === "prechecks" ? enabledPrechecks(policy.body.prechecks) : existing[key] === true]));
   const [values, setValues] = React.useState(initial);
   const [error, setError] = React.useState<unknown>(null); const [busy, setBusy] = React.useState(false); const [confirm, setConfirm] = React.useState(false);
   const dirty = Object.keys(values).some((key) => values[key] !== initial[key]);
@@ -89,8 +93,11 @@ function PolicyEditor({ id, policy, editable, onChanged, onDirtyChange }: { id: 
   async function save() {
     setBusy(true); setError(null);
     try {
-      const body = { ...policy.body, capabilities: { ...(typeof policy.body.capabilities === "object" ? policy.body.capabilities : {}), ...values } };
-      for (const key of Object.keys(capabilityLabels)) if (key in body) (body as Record<string, unknown>)[key] = values[key];
+      const capabilities = Object.fromEntries(Object.entries(values).filter(([key]) => !topLevel.has(key)));
+      const body: Record<string, unknown> = { ...policy.body, capabilities: { ...(typeof policy.body.capabilities === "object" ? policy.body.capabilities : {}), ...capabilities } };
+      for (const key of Object.keys(capabilityLabels)) if (!topLevel.has(key) && key in body) body[key] = values[key];
+      // Keep a configured list of required checks when the setting stays on.
+      body.prechecks = values.prechecks ? (enabledPrechecks(policy.body.prechecks) ? policy.body.prechecks : true) : false;
       await api(`/api/v1/exams/${id}/policy`, { method: "PATCH", headers: { "If-Match": String(policy.version) }, body: JSON.stringify(body) });
       await onChanged();
     } catch (e) { setError(e); } finally { setBusy(false); setConfirm(false); }

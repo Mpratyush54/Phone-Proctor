@@ -1,0 +1,51 @@
+/* Pre-exam checks (#101): the candidate's "Before the exam" panel, the exam Checks page and the tile indicator. */
+
+.check-list { list-style: none; margin: 0; padding: 0; }
+.check-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: var(--space-4);
+  align-items: start;
+  padding: var(--space-4) var(--space-5);
+  border-bottom: 1px solid var(--border);
+}
+.check-row:last-child { border-bottom: 0; }
+.check-row.needs-person { background: var(--warning-soft); }
+.check-row-title { display: flex; align-items: center; gap: var(--space-3); flex-wrap: wrap; }
+.check-row-title strong { font-size: var(--text-base); font-weight: var(--weight-medium); }
+.check-facts { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-5); margin: var(--space-2) 0 0; font-size: var(--text-sm); }
+.check-facts div { display: flex; gap: var(--space-2); }
+.check-facts dt { color: var(--text-muted); }
+.check-facts dd { margin: 0; color: var(--text); font-variant-numeric: tabular-nums; }
+.check-reasons { margin-top: var(--space-2); color: var(--text-muted); font-size: var(--text-sm); }
+.check-still { display: block; width: 120px; border: 1px solid var(--border); border-radius: var(--radius-md); overflow: hidden; background: var(--surface-subtle); }
+.check-still img { display: block; width: 100%; height: auto; }
+.check-still:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.check-actions { display: flex; flex-direction: column; gap: var(--space-2); align-items: stretch; }
+
+.checks-table td { vertical-align: top; }
+.checks-table .check-steps { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-2); }
+.checks-table tr.needs-person td { background: var(--warning-soft); }
+.checks-count { font-variant-numeric: tabular-nums; }
+.checks-filter { display: inline-flex; align-items: center; gap: var(--space-2); font-size: var(--text-sm); color: var(--text-muted); white-space: nowrap; }
+
+.wall-checks {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full);
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.wall-checks.is-attention { border-color: var(--warning-border); background: var(--warning-soft); color: var(--warning); }
+.wall-checks.is-done { border-color: var(--success-border); color: var(--success); }
+
+@media (max-width: 650px) {
+  .check-row { grid-template-columns: minmax(0, 1fr); }
+  .check-actions { flex-direction: row; }
+  .check-still { width: 100%; max-width: 240px; }
+}

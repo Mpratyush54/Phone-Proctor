@@ -40,11 +40,14 @@ export async function runInBatches(ids: readonly string[], send: (batch: string[
   return { accepted, rejected, total: ids.length };
 }
 
+/** Server refusal codes worded for staff. */
+const reasons: Record<string, string> = { PRECHECK_INCOMPLETE: "checks before the exam not finished" };
+
 /** Plain-language summary of a bulk outcome for staff. */
 export function describeOutcome(action: string, outcome: BulkOutcome, names: Map<string, string> = new Map()) {
   const head = `${action} accepted for ${outcome.accepted} of ${outcome.total} candidate${outcome.total === 1 ? "" : "s"}.`;
   if (!outcome.rejected.length) return { summary: head, failures: "" };
-  const shown = outcome.rejected.slice(0, 10).map((row) => `${names.get(row.session_id) || "Session " + row.session_id.slice(0, 8)}: ${String(row.error || "rejected").replaceAll("_", " ").toLowerCase()}`);
+  const shown = outcome.rejected.slice(0, 10).map((row) => `${names.get(row.session_id) || "Session " + row.session_id.slice(0, 8)}: ${reasons[String(row.error)] || String(row.error || "rejected").replaceAll("_", " ").toLowerCase()}`);
   const more = outcome.rejected.length > 10 ? `; and ${outcome.rejected.length - 10} more` : "";
   return { summary: head, failures: `${outcome.rejected.length} not accepted. ${shown.join("; ")}${more}.` };
 }
