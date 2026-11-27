@@ -7,7 +7,11 @@ step is submitted it evaluates the observations inside the window and posts a ve
 ``/worker/check-results``. The worker never passes anything a person cannot overturn: staff
 approve or ask for a redo, and anything doubtful goes to ``review``.
 
-* ``id_face`` (laptop camera): Tier 0 face count is exactly one during the window.
+* ``id_face`` (laptop camera): Tier 0 face count is exactly one during the window (with Tier 1,
+  the ID card's printed photo is not counted), then Tier 1 compares the ID photo with the selfie
+  (identity.py) and can only turn a pass into ``review``.
+* ``gaze_calibration`` (laptop camera, calibration only): never verified by the worker; its
+  window gives Tier 1 the candidate's head-pose baseline (headpose.py).
 * ``room_scan`` (phone camera): the horizontal panning accumulated from frame-to-frame optical
   flow covers at least 300 degrees, and no frame shows more than one face (YuNet faces stand in
   for a person detector for now).
@@ -31,8 +35,11 @@ from ai_worker import DETECTOR_VERSION
 
 CHECK_DETECTOR = f"prechecks@{DETECTOR_VERSION}"
 WORKER_STEPS = ("id_face", "room_scan", "placement")
+#: Windows the worker only watches (no verdict): Tier 1 baselines.
+CALIBRATION_STEPS = ("gaze_calibration",)
 #: Which camera each step watches.
-STEP_STREAM = {"id_face": "laptop:camera", "room_scan": "phone:camera", "placement": "phone:camera"}
+STEP_STREAM = {"id_face": "laptop:camera", "room_scan": "phone:camera", "placement": "phone:camera",
+               "gaze_calibration": "laptop:camera"}
 
 ROOM_SCAN_MIN_DEG = 300.0
 #: Horizontal field of view assumed for a phone's main back camera.
@@ -195,7 +202,7 @@ class CheckTracker:
             session_id = row.get("session_id") if isinstance(row, dict) else None
             for check in (row.get("checks") or []) if isinstance(session_id, str) else []:
                 step, started = check.get("step"), check.get("started_at")
-                if step not in WORKER_STEPS or not isinstance(started, (int, float)):
+                if step not in STEP_STREAM or not isinstance(started, (int, float)):
                     continue
                 ended = check.get("ended_at")
                 window = Window(session_id, step, int(check.get("attempt") or 1), str(check.get("state")),
@@ -216,6 +223,25 @@ class CheckTracker:
         with self._lock:
             return {w.step for w in self.windows.values() if w.session_id == session_id and STEP_STREAM[w.step] == stream}
 
+    def open_steps(self, session_id: str, stream: str) -> set[str]:
+        """Steps on this stream whose window is open or closed but not yet evaluated."""
+        with self._lock:
+            return {w.step for w in self.windows.values()
+                    if w.session_id == session_id and STEP_STREAM[w.step] == stream and w.key not in self.posted}
+
+    def window(self, session_id: str, step: str) -> Window | None:
+        """The latest window of a step for a session."""
+        with self._lock:
+            rows = [w for w in self.windows.values() if w.session_id == session_id and w.step == step]
+        return max(rows, key=lambda w: w.attempt) if rows else None
+
+    def calibrations_due(self, local_now: int) -> list[Window]:
+        """Closed calibration windows (submitted or already passed by the server) not yet used."""
+        with self._lock:
+            return [w for w in self.windows.values()
+                    if w.step in CALIBRATION_STEPS and w.state in ("submitted", "passed") and w.ended_at is not None
+                    and w.key not in self.posted and local_now >= w.ended_at + SETTLE_MS]
+
     @property
     def active(self) -> bool:
         with self._lock:
@@ -233,7 +259,7 @@ class CheckTracker:
         out = []
         with self._lock:
             for window in self.windows.values():
-                if window.state != "submitted" or window.ended_at is None or window.key in self.posted:
+                if window.step not in WORKER_STEPS or window.state != "submitted" or window.ended_at is None or window.key in self.posted:
                     continue
                 if local_now < window.ended_at + SETTLE_MS:
                     continue

@@ -63,6 +63,15 @@ class WorkerConfig:
     check_fps: float = 4.0
     #: State poll interval while candidates are still doing pre-exam checks.
     check_poll_s: float = 2.0
+    #: Tier 1 (tier1.py): triggered detectors and their budget. Off: Tier 0 only.
+    tier1: bool = True
+    #: COCO object detector: "nanodet" (fast, default) or "yolox" (slower, more accurate).
+    object_model: str = "nanodet"
+    tier1_fps: float = 4.0
+    tier1_risk: float = 4.0
+    audit_rate: float = 0.05
+    audit_period_s: float = 300.0
+    audit_duration_s: float = 60.0
 
 
 class ControlPlane:
@@ -157,6 +166,19 @@ class ControlPlane:
         """Verdict on a submitted pre-exam check step (docs/prechecks-contract.md)."""
         return self._call("POST", "/worker/check-results", {"session_id": session_id, "step": step, "verdict": verdict,
                                                             "reasons": reasons, "detector_version": detector_version})
+
+    def check_still(self, session_id: str, step: str) -> bytes | None:
+        """The still a device attached to a submitted check (JPEG), or None when there is none.
+        Read once for the verdict and never written to disk or logged."""
+        path = f"/worker/check-still?session_id={session_id}&step={step}"
+        response = self._request("GET", path, self.credential(), None, 10.0)
+        if response.status_code == 401:
+            response = self._request("GET", path, self.credential(force=True), None, 10.0)
+        if response.status_code == 404:
+            return None
+        if response.status_code >= 400:
+            raise self._error(response)
+        return response.content
 
     def post_findings(self, findings: list[Finding]) -> dict[str, Any]:
         return self._call("POST", "/worker/findings", {"findings": [f.to_json() for f in findings]})

@@ -261,6 +261,57 @@ test("stills: stored encrypted with quota, never as a live thumbnail; worker ver
   }
 });
 
+test("Tier 1 (#100): the worker reads a submitted id_face still once per verdict, sees the calibration window, posts identity reasons", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "phone-proctor-checks-"));
+  const previous = process.env.EVIDENCE_DIR;
+  process.env.EVIDENCE_DIR = directory;
+  const f = fixture();
+  const [a, b] = f.candidates;
+  const { base, call, close } = await serve(f.store);
+  const still = (sessionId: string, headers = workerHeaders(f.store, f.exam), step = "id_face") =>
+    fetch(`${base}/exams/${f.exam.id}/worker/check-still?session_id=${sessionId}&step=${step}`, { headers });
+  try {
+    assert.equal((await still(a.session.id)).status, 404, "nothing submitted yet");
+    await call("POST", `/desktop/${a.session.id}/checks/id_face/start`, a.laptop);
+    const photo = await jpeg();
+    await call("POST", `/desktop/${a.session.id}/checks/id_face/complete`, a.laptop, { still_base64: photo });
+    // Only the worker credential of this exam, only id_face.
+    assert.equal((await still(a.session.id, f.adminHeaders)).status, 401);
+    const other = fixture();
+    assert.equal((await still(a.session.id, workerHeaders(other.store, other.exam))).status, 401);
+    assert.equal((await still(a.session.id, workerHeaders(f.store, f.exam), "placement")).status, 400);
+    assert.equal((await still(b.session.id)).status, 404);
+    const got = await still(a.session.id);
+    assert.equal(got.status, 200);
+    assert.equal(got.headers.get("content-type"), "image/jpeg");
+    assert.equal(got.headers.get("cache-control"), "no-store");
+    assert.deepEqual(Buffer.from(await got.arrayBuffer()), Buffer.from(photo, "base64"));
+    assert.ok(f.store.audit.some((r) => r.action === "checks.worker_still_read"));
+
+    // Identity reasons (similarity, embedding hash) are accepted; a low match is a review, never a fail from the worker.
+    const verdict = await call("POST", `/exams/${f.exam.id}/worker/check-results`, workerHeaders(f.store, f.exam),
+      { session_id: a.session.id, step: "id_face", verdict: "review", detector_version: "prechecks@0.1.0",
+        reasons: ["one_face", "id_match_low", "id_match:0.214", "id_emb:0123456789ab", "selfie_frames:6"] });
+    assert.equal(verdict.body.state, "needs_review");
+    assert.deepEqual(f.store.sessions.get(a.session.id)!.checks!.id_face!.reasons!.slice(1, 3), ["id_match_low", "id_match:0.214"]);
+    assert.equal((await still(a.session.id)).status, 404, "decided: the still is no longer served to the worker");
+
+    // The gaze calibration window (passed by the server) is listed for the worker until the exam starts.
+    await call("POST", `/desktop/${b.session.id}/checks/gaze_calibration/start`, b.laptop);
+    await call("POST", `/desktop/${b.session.id}/checks/gaze_calibration/complete`, b.laptop);
+    const state = await call("GET", `/exams/${f.exam.id}/worker/state`, workerHeaders(f.store, f.exam));
+    const row = state.body.sessions.find((s: { session_id: string }) => s.session_id === b.session.id);
+    const calibration = row.checks.find((c: { step: string }) => c.step === "gaze_calibration");
+    assert.equal(calibration.state, "passed");
+    assert.ok(calibration.ended_at >= calibration.started_at);
+    assert.equal(typeof row.risk, "number");
+  } finally {
+    await close();
+    if (previous === undefined) delete process.env.EVIDENCE_DIR; else process.env.EVIDENCE_DIR = previous;
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 // ---------------------------------------------------------------- staff
 
 test("staff: exam-scoped permissions; approve and ask to redo are audited and reach the device", async () => {

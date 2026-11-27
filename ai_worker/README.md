@@ -1,0 +1,108 @@
+# AI worker
+
+Server-side, subscribe-only participant in an exam's LiveKit room (`python -m ai_worker --exam <id>`,
+environment in `__main__.py`). It reports findings with evidence pointers; a person decides.
+
+* **Tier 0** (every sampled frame, ~1 fps): face count (`faces.py`), rotating screen code
+  (`screen_code.py`), phone placement (`placement.py`), speech (`vad.py`), pre-exam check
+  verdicts (`prechecks.py`).
+* **Tier 1** (triggered and budgeted, `tier1.py`, #100): objects and people (`objects.py`),
+  identity (`identity.py`), head pose (`headpose.py`).
+
+## Tier 1: when it runs
+
+A session's camera tracks get Tier 1 only while at least one trigger holds:
+
+| Trigger | Holds while |
+| --- | --- |
+| `episode` | any episode (Tier 0 or Tier 1) is open for the session |
+| `risk` | the control plane's risk score for the session (`/worker/state` `risk`) is ≥ `AI_WORKER_TIER1_RISK` (4, the medium queue threshold) |
+| `audit` | a random audit picked it: every 5 min each session in the exam is picked with probability `AI_WORKER_AUDIT_RATE` (0.05, about 1 in 20) and watched for 60 s |
+| `precheck` | its `id_face` or `gaze_calibration` window is open (before the exam) |
+
+Identity re-checks run on their own random 10-20 minute schedule. Every Tier 1 frame goes
+through one global budget, `AI_WORKER_TIER1_FPS` (default 4 frames/s across all sessions), shared
+fairly (with n tracks asking, each gets at most one frame every n / budget seconds, and at most
+2 fps alone). Frames over budget are skipped, never queued.
+
+## Tier 1 detectors
+
+| Finding | Camera | Rule |
+| --- | --- | --- |
+| `SECOND_PERSON` | phone, webcam | ≥ 2 people (score ≥ 0.5) in ≥ 3 of the last 5 Tier 1 samples; ends after 3 clean samples |
+| `PHONE_ON_DESK` | phone, webcam | a cell phone (score ≥ 0.45) in ≥ 3 of 5. The companion phone films the scene, so on the phone camera any phone counts. On the webcam the companion phone can stand behind the candidate: a phone counts only if it covers ≥ 1 % of the frame and overlaps the candidate's (enlarged) person box |
+| `BOOK_OR_PAPER` | phone, webcam | a book (score ≥ 0.45) in ≥ 3 of 5. **Loose paper is not a COCO class and is not detected**; staff review the desk sweep |
+| `IDENTITY_MISMATCH` | webcam | 3 consecutive random re-checks with cosine similarity < 0.363 to the enrolled selfie; a later match ends it. No face: retried after a minute, nothing counted |
+| `LOOKING_AWAY_PATTERN` | webcam | ≥ 4 excursions towards the same side (left, right, down) within 2 min, each ≥ 1.5 s beyond baseline + 2.5 σ (σ ≥ 4°). Single glances never flag. No calibration baseline: never flags |
+
+When the trigger ends, open Tier 1 object episodes close at the last observation (the worker
+stopped looking, so it cannot say more). Findings carry `detector.version` = worker version +
+model tag (e.g. `0.1.0+nanodet-int8`) and a few plain `details` (people count, direction and
+number of excursions, similarity). Weights and combination boosts: `server/src/triage.ts` (`RISK`).
+
+**Pre-exam `id_face`.** During the window the worker embeds the candidate's face in each Tier 1
+frame (the ID card's printed photo, a face less than half the area of the largest one, is not
+counted as a second person). When the step is submitted it fetches the ID still once
+(`GET /worker/check-still`, audited), takes the card's face (the smaller one; a lone face only if
+it is under 30 % of the frame height), and compares it with the selfie frames (median cosine).
+`pass` needs ≥ 0.363 + 0.05; anything else is `review`; identity never turns a step into `fail`.
+Reasons: `id_match_ok|id_match_marginal|id_match_low`, `id_match:<similarity>`,
+`id_emb:<12-hex one-way hash>`, `selfie_frames:<n>`. Models missing: `identity_unchecked`.
+
+**Head-pose baseline.** Yaw and pitch from YuNet's five landmarks with `cv2.solvePnP` (SQPnP)
+against a generic 3D face; the per-session median and spread over the `gaze_calibration` window
+(nine dots on the screen) is the baseline. A worker that missed the window has no baseline for
+that session and does not flag looking away.
+
+**Biometric data (DPDP).** The selfie embedding (the enrolled template) lives only in the
+worker's memory, keyed by session. It is never logged, written to disk or sent to the control
+plane, and it is deleted when the session leaves `/worker/state` (exam ended), when the exam
+closes and when the worker stops. A restarted worker has no template and skips re-checks for
+sessions enrolled before the restart. See `docs/privacy.md`.
+
+## Models
+
+Downloaded from [opencv_zoo](https://github.com/opencv/opencv_zoo) at commit
+`f12e12798e8314f7c074a6656816c048dcc95b7a` (Git LFS) into `AI_WORKER_MODEL_DIR` or
+`.local/models/`. Never committed. Each file is used only if its SHA-256 equals the LFS object id
+pinned in `models.py`; a missing or altered file switches its detector off (logged once).
+
+| File | SHA-256 | Used for |
+| --- | --- | --- |
+| `face_detection_yunet_2023mar.onnx` | `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4` | faces + landmarks (Tier 0, head pose, identity) |
+| `face_recognition_sface_2021dec.onnx` | `0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79` | identity (128-d features) |
+| `object_detection_nanodet_2022nov_int8.onnx` | `8dd32b85f2d273e9047f1d6b59e0b2fd008b1076338107bb547ac28942cdf90b` | objects (default) |
+| `object_detection_yolox_2022nov.onnx` | `c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063` | objects (`AI_WORKER_OBJECT_MODEL=yolox`) |
+
+The int8 YOLOX export loads in OpenCV 5.1 but returns all-zero scores, so the fp32 file is
+pinned. Download (bash):
+
+```bash
+C=f12e12798e8314f7c074a6656816c048dcc95b7a
+Z="https://media.githubusercontent.com/media/opencv/opencv_zoo/$C/models"
+mkdir -p .local/models && cd .local/models
+curl -fsSLO "$Z/face_detection_yunet/face_detection_yunet_2023mar.onnx"
+curl -fsSLO "$Z/face_recognition_sface/face_recognition_sface_2021dec.onnx"
+curl -fsSLO "$Z/object_detection_nanodet/object_detection_nanodet_2022nov_int8.onnx"
+curl -fsSLO "$Z/object_detection_yolox/object_detection_yolox_2022nov.onnx"   # optional
+sha256sum *.onnx   # compare with the table
+```
+
+Only OpenCV (`cv2.dnn`, `FaceDetectorYN`, `FaceRecognizerSF`) and numpy are needed.
+
+## Benchmark
+
+`python -m ai_worker.bench [--threads N]`: median time per 640x480 frame. Measured on an
+Intel Core 11th gen (Tiger Lake, 4 cores / 8 threads), OpenCV 5.1.0:
+
+| Detector | 8 threads | 1 thread |
+| --- | --- | --- |
+| Tier 0 face count (YuNet at 320 px) | 2.7 ms (368 fps) | 4.6 ms (218 fps) |
+| YuNet 640x480 (landmarks) | 8.6 ms (117 fps) | 16.3 ms (62 fps) |
+| SFace embedding | 7.5 ms (133 fps) | 23.1 ms (43 fps) |
+| Head pose (solvePnP) | 0.09 ms | 0.09 ms |
+| NanoDet-Plus int8 (416) | 22.6 ms (44 fps) | 31.5 ms (32 fps) |
+| YOLOX-S fp32 (640) | 125 ms (8 fps) | 340 ms (2.9 fps) |
+
+A webcam Tier 1 frame (NanoDet + YuNet + pose) costs about 30-50 ms on one core, so the default
+budget of 4 frames/s uses roughly 15-20 % of one core whatever the number of candidates.

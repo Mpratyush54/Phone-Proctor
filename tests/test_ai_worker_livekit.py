@@ -304,3 +304,58 @@ def test_worker_verifies_pre_exam_placement_and_flags_a_short_room_scan(stack):
     covered = next(int(r.split(":")[1]) for r in verdict["details"]["reasons"] if r.startswith("coverage_deg:"))
     assert 60 <= covered < 300, covered
     assert not any(e["event_type"] == "AI_FLAG" for e in timeline), "no findings before the exam"
+
+
+def test_worker_runs_tier1_on_a_randomly_audited_session(stack):
+    """Tier 1 end to end (#100): the random audit (rate 1 for the test) picks the in-exam session
+    and the object detector, YuNet and head pose run on its webcam frames within the budget.
+    The synthetic face is one person with no phone or book: no Tier 1 finding is expected."""
+    import cv2
+    from livekit import rtc
+    from agent.live_publisher import fetch_media_token
+    from ai_worker.control import WorkerConfig
+    from ai_worker.models import find
+    from ai_worker.service import AiWorker
+    from tests.synthetic_face import face_frame
+    if find("nanodet") is None or find("yunet") is None:
+        pytest.skip("Tier 1 models not present under .local/models")
+    info, log_path = stack
+    api = info["api"]
+    frame = cv2.cvtColor(face_frame(), cv2.COLOR_BGR2RGBA)
+
+    async def scenario():
+        stop = asyncio.Event()
+        worker = AiWorker(WorkerConfig(api=api, token=info["worker_token"], exam_id=info["exam_id"], sample_fps=1.0, state_poll_s=1.0,
+                                       audit_rate=1.0, audit_duration_s=120.0, tier1_fps=4.0, tier1_risk=1000.0))
+        worker_task = asyncio.create_task(worker.run(stop))
+        await asyncio.sleep(2)
+        grant = await asyncio.to_thread(lambda: fetch_media_token(api, info["laptop"], kind="laptop"))
+        room = rtc.Room()
+        await room.connect(grant["url"], grant["token"], rtc.RoomOptions(auto_subscribe=False))
+        source = rtc.VideoSource(640, 480)
+        track = rtc.LocalVideoTrack.create_video_track("camera", source)
+        await room.local_participant.publish_track(track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_CAMERA))
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and worker.counters["tier1.runs.objects"] < 8:
+            source.capture_frame(rtc.VideoFrame(640, 480, rtc.VideoBufferType.RGBA, frame.tobytes()))
+            await asyncio.sleep(0.1)
+        await room.disconnect()
+        await asyncio.sleep(1)
+        stop.set()
+        await asyncio.wait_for(worker_task, 15)
+        return worker
+
+    try:
+        worker = asyncio.run(scenario())
+    finally:
+        print("--- livekit-server log tail ---")
+        print("\n".join(log_path.read_text(errors="replace").splitlines()[-10:]))
+    tier1 = {k: v for k, v in worker.counters.items() if k.startswith("tier1")}
+    print("tier1 counters:", tier1, "admitted:", worker.tier1.scheduler.admitted, "skipped:", worker.tier1.scheduler.skipped)
+    assert worker.counters["tier1.trigger.audit"] >= 1, "the random audit picked the session"
+    assert worker.counters["tier1.runs.objects"] >= 3 and worker.counters["tier1.runs.faces"] >= 3
+    assert worker.counters["tier1_samples"] >= 1, "triggered tracks sample between Tier 0 frames"
+    staff = {"cookie": info["staff"]["cookie"]}
+    flags = [e["details"]["type"] for e in _server_events(api, info, staff) if e["event_type"] == "AI_FLAG"]
+    assert not {"SECOND_PERSON", "PHONE_ON_DESK", "BOOK_OR_PAPER", "IDENTITY_MISMATCH", "LOOKING_AWAY_PATTERN"} & set(flags), flags
+    assert len(worker.tier1.templates) == 0, "templates dropped when the worker stops"

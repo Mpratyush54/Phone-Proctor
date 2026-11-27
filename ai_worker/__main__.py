@@ -14,6 +14,11 @@ Environment:
   AI_WORKER_LOG_LEVEL      INFO by default: aggregate counters only. DEBUG adds per-session
                            detail (session ids, finding types); keep it off in production.
   AI_WORKER_STATS_S        how often aggregate counters are logged (default 60)
+  AI_WORKER_TIER1          1 (default) runs the triggered Tier 1 detectors, 0 switches them off
+  AI_WORKER_OBJECT_MODEL   nanodet (default, fast) or yolox (slower, more accurate)
+  AI_WORKER_TIER1_FPS      Tier 1 frames per second across all sessions (default 4)
+  AI_WORKER_TIER1_RISK     risk score at which a session gets Tier 1 (default 4)
+  AI_WORKER_AUDIT_RATE     share of sessions randomly audited every 5 minutes (default 0.05)
 """
 
 from __future__ import annotations
@@ -57,7 +62,12 @@ def config_from(argv: list[str] | None = None, env: dict[str, str] | None = None
     return WorkerConfig(api=args.api, token=token, exam_id=args.exam, livekit_url=env.get("LIVEKIT_URL") or None,
                         sample_fps=max(0.1, min(args.sample_fps, 5.0)), cpu_budget_ms=float(env.get("AI_WORKER_CPU_BUDGET_MS", "250")),
                         model_dir=env.get("AI_WORKER_MODEL_DIR") or None, credential=credential,
-                        stats_interval_s=max(5.0, float(env.get("AI_WORKER_STATS_S", "60"))))
+                        stats_interval_s=max(5.0, float(env.get("AI_WORKER_STATS_S", "60"))),
+                        tier1=env.get("AI_WORKER_TIER1", "1").strip() not in ("0", "false", "off"),
+                        object_model=env.get("AI_WORKER_OBJECT_MODEL", "nanodet").strip() or "nanodet",
+                        tier1_fps=max(0.1, float(env.get("AI_WORKER_TIER1_FPS", "4"))),
+                        tier1_risk=float(env.get("AI_WORKER_TIER1_RISK", "4")),
+                        audit_rate=min(1.0, max(0.0, float(env.get("AI_WORKER_AUDIT_RATE", "0.05")))))
 
 
 def main(argv: list[str] | None = None) -> int:

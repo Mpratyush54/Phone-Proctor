@@ -371,7 +371,10 @@ export function checksTick(store: Store, now = Date.now()) {
   }
 }
 
-/** What the worker needs per session: worker-verified steps with an open or closed window. */
+/**
+ * What the worker needs per session: worker-verified steps with an open or closed window, and,
+ * until the exam starts, the gaze_calibration window (its Tier 1 head-pose baseline, #100).
+ */
 export function workerChecks(session: SessionRow) {
   const out = [];
   for (const step of WORKER_STEPS) {
@@ -379,6 +382,11 @@ export function workerChecks(session: SessionRow) {
     if (r && (r.state === "in_progress" || r.state === "submitted")) {
       out.push({ step, state: r.state, attempt: r.attempt, started_at: r.startedAt ?? null, ended_at: r.endedAt ?? null });
     }
+  }
+  const calibration = (session as WithChecks).checks?.gaze_calibration;
+  if (calibration?.startedAt && !inExam(session) && ["in_progress", "submitted", "passed"].includes(calibration.state)) {
+    out.push({ step: "gaze_calibration" as CheckStep, state: calibration.state, attempt: calibration.attempt,
+      started_at: calibration.startedAt, ended_at: calibration.endedAt ?? null });
   }
   return out;
 }
@@ -502,5 +510,27 @@ export function installPrechecks(app: Express, store: Store, cfg: AppConfig, sta
     store.audit.push({ orgId: exam.orgId, action: "checks.worker_verdict",
       payload: { session_id: body.session_id, step: body.step, verdict: body.verdict, state: record.state, credentialId: claims.id } });
     res.json({ session_id: body.session_id, step: body.step, state: record.state, attempt: record.attempt });
+  }));
+
+  // The still attached to a submitted id_face step, for the worker's ID-photo comparison (#100).
+  // Only while the step waits for the worker's verdict; every read is audited.
+  app.get("/api/v1/exams/:id/worker/check-still", handle(async (req, res) => {
+    const exam = store.exams.get(String(req.params.id));
+    const claims = workerCredentialFor(store, req.get("authorization"), String(req.params.id));
+    if (!claims || !exam) throw new ApiError("AUTH_DENIED", "invalid worker credential", 401);
+    if (exam.status !== "OPEN") throw new ApiError("EXAM_CLOSED", "The exam is not open.", 409);
+    const query = parseBody(z.strictObject({ session_id: z.string().uuid(), step: z.literal("id_face") }), req.query, "still request");
+    const session = store.sessions.get(query.session_id);
+    if (!session || session.examId !== exam.id) throw new ApiError("NOT_FOUND", "session not found in this exam", 404);
+    const record = checkRecord(session, query.step);
+    if (record.state !== "submitted" || !record.stillAssetId) throw new ApiError("NOT_FOUND", "no still waiting for a verdict", 404);
+    const { storage } = evidenceServices(cfg, store);
+    if (!storage) throw new ApiError("NOT_FOUND", "no still stored", 404);
+    let blob: Buffer;
+    try { blob = await storage.get(record.stillAssetId); }
+    catch { throw new ApiError("UNAVAILABLE", "the still could not be read", 503); }
+    store.audit.push({ orgId: exam.orgId, action: "checks.worker_still_read",
+      payload: { session_id: session.id, step: query.step, asset_id: record.stillAssetId, credentialId: claims.id } });
+    res.set("Cache-Control", "no-store").type("image/jpeg").send(blob);
   }));
 }
