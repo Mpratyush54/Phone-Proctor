@@ -50,6 +50,9 @@ export function parseMediaReport(raw: unknown): { connected: boolean; receiving:
   return { connected: report.connected, receiving: report.receiving as string[] };
 }
 
+/** A metadata change for console push (push.ts): never frame bytes, which stay on the live desk read path or LiveKit. */
+export type LiveDeskChange = { examId: string; sessionIds: string[]; reason: "frame" | "coverage"; kind?: Kind; at: number };
+
 export class LiveDesk {
   private leases = new Map<string, Lease>();
   private frames = new Map<string, Frame>();
@@ -58,7 +61,20 @@ export class LiveDesk {
   /** Staff LiveKit participants the media server reported in an exam room: `${examId}|${identity}`. */
   private joined = new Set<string>();
   private cleanup = setInterval(() => this.sweep(), 1000).unref();
+  private listeners = new Set<(change: LiveDeskChange) => void>();
   constructor(private store: Store) {}
+
+  /** Seat metadata and coverage changes, as hints: consumers re-read through the authorized read path. */
+  onChange(listener: (change: LiveDeskChange) => void) {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+
+  private emit(change: Omit<LiveDeskChange, "at">) {
+    for (const listener of this.listeners) {
+      try { listener({ ...change, at: Date.now() }); } catch { /* hints never fail live viewing */ }
+    }
+  }
 
   close() { clearInterval(this.cleanup); this.leases.clear(); this.frames.clear(); this.joined.clear(); }
 
@@ -66,6 +82,7 @@ export class LiveDesk {
   staffMedia(identity: string, examId: string, joined: boolean) {
     const key = `${examId}|${identity.toLowerCase()}`;
     if (joined) this.joined.add(key); else this.joined.delete(key);
+    this.emit({ examId, sessionIds: [], reason: "coverage" });
   }
 
   /**
@@ -104,7 +121,11 @@ export class LiveDesk {
   }
 
   private sweep(now = Date.now()) {
-    for (const [id, row] of this.leases) if (row.until <= now || !this.authorized(row)) this.leases.delete(id);
+    for (const [id, row] of this.leases) {
+      if (row.until > now && this.authorized(row)) continue;
+      this.leases.delete(id);
+      this.emit({ examId: row.examId, sessionIds: [...row.ids], reason: "coverage" });
+    }
     for (const [key, row] of this.frames) if (row.at + FRAME_MS <= now) this.frames.delete(key);
     for (const [key, at] of this.lastInput) if (at + FRAME_MS <= now) this.lastInput.delete(key);
   }
@@ -151,6 +172,8 @@ export class LiveDesk {
       if (normalized.length > MAX_BYTES || !await inspect(() => this.demand(sessionId).kinds.includes(kind) && this.store.sessions.get(sessionId)?.controlGen === generation)) return;
       if ((this.frames.get(key)?.sequence ?? 0) >= sequence) return;
       this.frames.set(key, { at: now, sequence, generation, mode, data: normalized.toString("base64") });
+      const examId = this.store.sessions.get(sessionId)?.examId;
+      if (examId) this.emit({ examId, sessionIds: [sessionId], reason: "frame", kind });
     } catch { /* Invalid or truncated preview frames can be dropped. */ }
   }
 
@@ -176,6 +199,7 @@ export class LiveDesk {
       else this.leases.delete(key);
     });
     this.leases.set(key, lease);
+    this.emit({ examId, sessionIds: [...lease.ids], reason: "coverage" });
     this.store.audit.push({ orgId: ctx.orgId, actorId: ctx.userId, action: "live_desk.opened", payload: { examId, sessions: ids, ...(frames ? {} : { transport: "livekit" }) } });
     return lease;
   }
@@ -189,7 +213,9 @@ export class LiveDesk {
   /** The console's media state for its lease (LiveKit: connected, and whose video it receives). */
   report(ctx: StaffContext, examId: string, id: unknown, media: { connected: boolean; receiving: string[] }) {
     const lease = this.own(ctx, examId, id);
+    const before = lease.media && lease.media.connected === media.connected ? [...lease.media.receiving].sort().join(",") : undefined;
     lease.media = { connected: media.connected, receiving: new Set(media.receiving.filter((sessionId) => lease.ids.has(sessionId))), at: Date.now() };
+    if (before !== [...lease.media.receiving].sort().join(",")) this.emit({ examId, sessionIds: [...lease.ids], reason: "coverage" });
     return lease;
   }
 
@@ -250,6 +276,7 @@ export class LiveDesk {
     const lease = this.leases.get(key);
     if (!lease || lease.id !== id || lease.staffSessionId !== ctx.staffSessionId) return;
     this.leases.delete(key);
+    this.emit({ examId, sessionIds: [...lease.ids], reason: "coverage" });
     this.store.audit.push({ orgId: ctx.orgId, actorId: ctx.userId, action: "live_desk.closed", payload: { examId } });
   }
 }

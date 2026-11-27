@@ -11,6 +11,7 @@ import { startAssessmentForSession } from "./assessment.js";
 import type { LiveDesk } from "./live-desk.js";
 import { managedFingerprint } from "./desktop.js";
 import { mediaPolicy } from "./media.js";
+import { ConsolePush, type PushOptions } from "./push.js";
 
 /**
  * NACK codes after which resending the same message can never succeed. Batch-scoped ones
@@ -41,7 +42,8 @@ export const PENDING_PER_ADDRESS = 8;
 export const PENDING_TOTAL = 128;
 
 type UpgradeAuth = {
-  console?: { examId: string; session: string; seq: number };
+  /** `examId` is set for the legacy single-exam delta feed (`?exam_id=`); push-only sockets subscribe to topics instead. */
+  console?: { examId?: string; session: string; seq: number };
   agent?: { deviceFingerprint?: string; preauth?: { sessionId: string; deviceId: string; secret: string }; release?: () => void };
 };
 
@@ -63,6 +65,8 @@ interface GatewayOptions {
   inspect?: <T>(work: () => T) => Promise<T>;
   live?: LiveDesk;
   available?: () => boolean;
+  /** Console push tuning (tests, load runs). */
+  push?: PushOptions;
 }
 
 export function startGateway(store: Store = globalStore, opts: GatewayOptions = {}) {
@@ -72,7 +76,7 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
   const authenticated = new WeakMap<WebSocket, { sessionId: string; deviceId: string; secret: string }>();
   const delivered = new WeakMap<WebSocket, Set<string>>();
   const liveDemand = new WeakMap<WebSocket, { kinds: string; at: number }>();
-  const consoles = new Map<WebSocket, { examId: string; session: string; seq: number }>();
+  const consoles = new Map<WebSocket, { examId?: string; session: string; seq: number }>();
   const eventBudget = new Map<string, { tokens: number; at: number }>();
   const spendEventBytes = (sessionId: string, bytes: number) => {
     const now = Date.now();
@@ -93,6 +97,7 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
   };
   const mutate = opts.mutate || (async <T>(work: () => T | Promise<T>) => work());
   const inspect = opts.inspect || (async <T>(work: () => T) => work());
+  const push = new ConsolePush(store, { inspect, live: opts.live, log, ...opts.push });
   const send = (ws: WebSocket, body: unknown) => { if (ws.readyState === 1) ws.send(JSON.stringify(body)); };
   const server = http.createServer((req, res) => {
     if (req.url === "/health/live" || req.url === "/health/ready") {
@@ -150,15 +155,17 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
         }
       }
       for (const [ws, console] of consoles) {
+        // Sockets that subscribed to topics get exam.deltas from console push instead.
+        if (push.isPushClient(ws)) continue;
         try {
           const ctx = store.lookupStaff(console.session);
           if (!ctx) throw new Error("session expired");
           store.require(ctx, "session.read");
-          const exam = store.exams.get(console.examId);
+          const exam = store.exams.get(console.examId!);
           if (!exam) throw new Error("exam missing");
           store.assertOrg(ctx, exam.orgId);
           store.assertExamScope(ctx, exam.id);
-          for (const item of store.deltas(console.examId, console.seq)) {
+          for (const item of store.deltas(console.examId!, console.seq)) {
             send(ws, { v: 1, type: "console-delta", payload: item });
             console.seq = item.stream_seq;
           }
@@ -210,9 +217,10 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
         if (!ctx) return 401;
         const examId = url.searchParams.get("exam_id") || "";
         const seq = Number(url.searchParams.get("after_seq") || 0);
-        if (!ctx.permissions.has("session.read") || !store.hasExamScope(ctx, examId)) return 403;
+        // Without exam_id the socket only carries console push topics, each authorized on subscribe.
+        if (!ctx.permissions.has("session.read") || (url.searchParams.has("exam_id") && !store.hasExamScope(ctx, examId))) return 403;
         if (!Number.isSafeInteger(seq) || seq < 0) return 400;
-        return { console: { examId, session: raw, seq } };
+        return { console: { examId: url.searchParams.has("exam_id") ? examId : undefined, session: raw, seq } };
       }).then((result) => {
         if (typeof result === "number") return reject(result, result === 401 ? "Unauthorized" : result === 400 ? "Bad Request" : "Forbidden");
         accept(result);
@@ -255,11 +263,12 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
 
   wss.on("connection", (ws: WebSocket, _req: http.IncomingMessage, upgrade: UpgradeAuth) => {
     let verified = false;
-    const deadline = setTimeout(() => { if (!verified && !authenticated.has(ws) && !consoles.has(ws)) ws.close(4408, "authentication timeout"); },
+    const deadline = setTimeout(() => { if (!verified && !authenticated.has(ws) && !upgrade.console) ws.close(4408, "authentication timeout"); },
       upgrade.agent && !upgrade.agent.preauth ? FIRST_MESSAGE_AUTH_MS : 10_000);
     deadline.unref();
     if (upgrade.console) {
-      consoles.set(ws, upgrade.console);
+      if (upgrade.console.examId) consoles.set(ws, upgrade.console);
+      push.attach(ws, upgrade.console.session);
       clearTimeout(deadline);
     } else if (upgrade.agent) {
       const { deviceFingerprint, preauth } = upgrade.agent;
@@ -446,18 +455,19 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
       }
     });
   });
-  server.on("close", () => { clearInterval(timer); unsubscribe(); });
+  server.on("close", () => { clearInterval(timer); unsubscribe(); push.close(); });
   const close = server.close.bind(server);
   server.close = ((callback?: (error?: Error) => void) => {
     draining = true;
     clearInterval(timer);
     unsubscribe();
+    push.close();
     for (const ws of wss.clients) ws.terminate();
     wss.close();
     return close(callback);
   }) as typeof server.close;
   if (opts.listen !== false) server.listen(opts.port ?? cfg.GATEWAY_PORT, opts.host ?? cfg.GATEWAY_HOST, () => log.info("gateway listening"));
-  return server;
+  return Object.assign(server, { push });
 }
 
 if (isMain(import.meta.url)) {
