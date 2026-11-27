@@ -43,7 +43,7 @@ export function normalizeIssuer(value: string) {
 }
 
 export function staffDestination(value: unknown): string {
-  const allowed = /^\/(?:exams(?:\/[\da-f-]{36}(?:\/(?:setup|assessment))?)?|sessions\/[\da-f-]{36}|review|appeals|platform)$/i;
+  const allowed = /^\/(?:exams(?:\/[\da-f-]{36}(?:\/(?:setup|assessment))?)?|sessions\/[\da-f-]{36}|review|appeals|platform|settings\/privacy)$/i;
   return typeof value === "string" && allowed.test(value) ? value : "/exams";
 }
 

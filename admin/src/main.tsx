@@ -19,6 +19,7 @@ import { ProductHome } from "./pages/ProductHome";
 import { ObservationDemo } from "./pages/ObservationDemo";
 import { AssessmentSetup } from "./pages/AssessmentSetup";
 import { Queue } from "./pages/Queue";
+import { Privacy } from "./pages/Privacy";
 import { StudentDrawer } from "./components/StudentDrawer";
 import { CommandPalette, type PaletteItem } from "./components/CommandPalette";
 import { EmptyState, ErrorNotice, Icon, Loading, ShellContext, SquareIcon, useMediaQuery, useResource } from "./components/ui";
@@ -35,6 +36,7 @@ const navigation: NavItem[] = [
   { path: "/review", label: "Review", icon: "review", permission: "review.annotate" },
   { path: "/appeals", label: "Appeals", icon: "appeals", permission: "review.annotate" },
   { path: "/platform", label: "Platform health", icon: "health", permission: "platform.ops" },
+  { path: "/settings/privacy", label: "Privacy", icon: "shield", permission: "privacy.read" },
 ];
 const isActive = (item: NavItem, path: string) => item.match ? item.match(path) : path.startsWith(item.path);
 
@@ -197,6 +199,7 @@ function Shell() {
             <Route path="/review" element={<Guard perm="review.annotate"><Review/></Guard>}/>
             <Route path="/appeals" element={<Guard perm="review.annotate"><Appeals/></Guard>}/>
             <Route path="/platform" element={<Guard perm="platform.ops"><PlatformHealth/></Guard>}/>
+            <Route path="/settings/privacy" element={<Guard perm="privacy.read"><Privacy/></Guard>}/>
             <Route path="*" element={<main><EmptyState large title="Page not found" description="This address doesn't match a page in your workspace." action={<Link className="button" to="/home">Go to Home</Link>}/></main>}/>
           </Routes>
         </div>
