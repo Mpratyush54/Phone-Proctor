@@ -2,8 +2,8 @@ import React from "react";
 import type { ConnectionState, RemoteParticipant, RemoteTrackPublication, RemoteVideoTrack, Room } from "livekit-client";
 import { api } from "../api/client";
 import {
-  GRID_FPS, parseIdentity, planSubscriptions, reconnectDelay, slotFor, tileKey, tokenRefreshDelay, tokenStale,
-  type Layer, type RoomState, type Slot, type TileDemand,
+  GRID_FPS, mediaState, reconcileSubscriptions, reconnectDelay, sameMediaState, tileKey, tokenRefreshDelay, tokenStale,
+  type Layer, type MediaState, type PublicationRow, type RoomState, type Slot,
 } from "../livekit-view";
 
 type Grant = { url: string; token: string; expires_at: string };
@@ -33,7 +33,10 @@ export class LiveKitDesk {
   private visible = new Map<string, boolean>();
   private order = new Map<string, number>();
   private focus?: string;
+  /** Track SID -> layer for every publication in the room. */
   private layers = new Map<string, Layer>();
+  /** Tile key -> its one authorized publication's track SID. */
+  private tiles = new Map<string, string>();
   private lk?: SDK;
 
   constructor(private examId: string, private changed: () => void,
@@ -114,6 +117,7 @@ export class LiveKitDesk {
     this.failed = this.failures >= FALLBACK_AFTER;
     this.state = "disconnected";
     this.layers.clear();
+    this.tiles.clear();
     this.changed();
     clearTimeout(this.retryTimer);
     this.retryTimer = setTimeout(() => void this.connect(), reconnectDelay(this.failures));
@@ -135,20 +139,27 @@ export class LiveKitDesk {
     this.schedulePlan();
   }
 
+  /** Every remote publication in the room, authorized or not: reconciliation must see all of them. */
   private publications() {
-    const rows: { key: string; sessionId: string; slot: Slot; publication: RemoteTrackPublication; participant: RemoteParticipant }[] = [];
+    const rows: { row: PublicationRow; publication: RemoteTrackPublication; participant: RemoteParticipant }[] = [];
     const lk = this.lk;
     if (!lk) return rows;
     for (const participant of this.room?.remoteParticipants.values() ?? []) {
-      const who = parseIdentity(participant.identity);
-      if (!who || !this.order.has(who.sessionId)) continue;
       for (const publication of participant.trackPublications.values()) {
-        if (publication.kind !== lk.Track.Kind.Video) continue;
-        const slot = slotFor(who.kind, publication.source);
-        if (slot) rows.push({ key: tileKey(who.sessionId, slot), sessionId: who.sessionId, slot, publication, participant });
+        rows.push({ publication, participant, row: {
+          sid: publication.trackSid, identity: participant.identity, source: publication.source,
+          video: publication.kind === lk.Track.Kind.Video, subscribed: publication.isSubscribed,
+          joinedAt: participant.joinedAt?.getTime(),
+        } });
       }
     }
     return rows;
+  }
+
+  private reconcile() {
+    const rows = this.publications();
+    const result = reconcileSubscriptions(rows.map((item) => item.row), this.order, (key) => this.visible.get(key) === true, this.focus);
+    return { rows, ...result };
   }
 
   private schedulePlan() {
@@ -156,20 +167,19 @@ export class LiveKitDesk {
     this.planTimer = setTimeout(() => { this.planTimer = undefined; this.applyPlan(); this.changed(); }, 100);
   }
 
-  /** Apply the subscription plan to the room: subscribe, pick the simulcast layer, pause or drop. */
+  /**
+   * Apply the plan to the room. Reconciles against what is actually subscribed: anything not
+   * authorized for the current roster (a removed session, a replaced device's duplicate track,
+   * a non-device participant) is unsubscribed, and each tile keeps one publication by track SID.
+   */
   applyPlan() {
     const lk = this.lk;
     if (!this.room || !lk || this.state !== "connected") return;
-    const rows = this.publications();
-    const demand: TileDemand[] = rows.map((row) => ({
-      key: row.key, order: this.order.get(row.sessionId) ?? Number.MAX_SAFE_INTEGER, visible: this.visible.get(row.key) === true,
-      focused: row.sessionId === this.focus, published: true,
-    }));
-    const plan = planSubscriptions(demand);
-    this.layers = plan;
-    for (const row of rows) {
-      const layer = plan.get(row.key) ?? "off";
-      const publication = row.publication;
+    const { rows, tiles, layers } = this.reconcile();
+    this.tiles = tiles;
+    this.layers = layers;
+    for (const { row, publication } of rows) {
+      const layer = layers.get(row.sid) ?? "off";
       if (layer === "off") { if (publication.isSubscribed) publication.setSubscribed(false); continue; }
       if (!publication.isSubscribed) publication.setSubscribed(true);
       publication.setEnabled(layer !== "paused");
@@ -178,30 +188,62 @@ export class LiveKitDesk {
     }
   }
 
-  /** Current track for one tile, for rendering. */
+  /** Current track for one tile, for rendering: only the tile's one authorized publication. */
   tile(sessionId: string, slot: Slot): TileTrack {
-    const key = tileKey(sessionId, slot);
-    const row = this.publications().find((item) => item.key === key);
-    if (!row) return { published: false, muted: false, layer: "off" };
-    const track = row.publication.isSubscribed ? row.publication.videoTrack as RemoteVideoTrack | undefined : undefined;
-    return { published: true, track, muted: row.publication.isMuted, layer: this.layers.get(key) ?? "off" };
+    const sid = this.tiles.get(tileKey(sessionId, slot));
+    const item = sid ? this.publications().find((entry) => entry.row.sid === sid) : undefined;
+    if (!item) return { published: false, muted: false, layer: "off" };
+    const track = item.publication.isSubscribed ? item.publication.videoTrack as RemoteVideoTrack | undefined : undefined;
+    return { published: true, track, muted: item.publication.isMuted, layer: this.layers.get(sid!) ?? "off" };
+  }
+
+  /** Server-checkable media readiness the console reports (see mediaState in livekit-view.ts). */
+  mediaState(): MediaState {
+    const connected = !!this.room && this.state === "connected";
+    const bySid = new Map(this.publications().map((entry) => [entry.row.sid, entry]));
+    const tiles = [...this.tiles].flatMap(([key, sid]) => {
+      const item = bySid.get(sid);
+      if (!item) return [];
+      const track = item.publication.videoTrack;
+      return [{ sessionId: key.slice(0, key.lastIndexOf(":")), subscribed: item.publication.isSubscribed, hasTrack: !!track,
+        muted: item.publication.isMuted, live: track?.mediaStreamTrack?.readyState === "live", layer: this.layers.get(sid) ?? "off" }];
+    });
+    return mediaState(connected, tiles);
   }
 }
 
-/** Subscribe-only LiveKit connection for the live desk, alive while `enabled`. */
-export function useLiveKitDesk(examId: string, enabled: boolean) {
+/**
+ * Subscribe-only LiveKit connection for the live desk, alive while `enabled`.
+ *
+ * `onMediaState` (optional) is called whenever the console's media readiness changes:
+ * `connected` is true only while the room is connected, and `receiving` lists (sorted) the
+ * session ids with at least one authorized tile track that is subscribed, forwarded (not
+ * paused off screen), unmuted and whose media track is live. It is reported as
+ * `{ connected: false, receiving: [] }` when the desk is disabled or closes.
+ */
+export function useLiveKitDesk(examId: string, enabled: boolean, onMediaState?: (state: MediaState) => void) {
   const [desk, setDesk] = React.useState<LiveKitDesk>();
   const [, setVersion] = React.useState(0);
+  const report = React.useRef(onMediaState);
+  report.current = onMediaState;
   React.useEffect(() => {
-    if (!enabled) { setDesk(undefined); return; }
+    let last: MediaState | undefined;
+    const emit = (state: MediaState) => {
+      if (sameMediaState(last, state)) return;
+      last = state;
+      report.current?.(state);
+    };
+    if (!enabled) { setDesk(undefined); emit({ connected: false, receiving: [] }); return; }
     let frame = 0;
     const next = new LiveKitDesk(examId, () => {
       if (frame) return;
-      frame = requestAnimationFrame(() => { frame = 0; setVersion((n) => n + 1); });
+      frame = requestAnimationFrame(() => { frame = 0; setVersion((n) => n + 1); emit(next.mediaState()); });
     });
     setDesk(next);
     next.start();
-    return () => { cancelAnimationFrame(frame); next.close(); };
+    // Frames can start or stop without a room event (a track's media ends): re-check periodically.
+    const poll = setInterval(() => emit(next.mediaState()), 2000);
+    return () => { cancelAnimationFrame(frame); clearInterval(poll); next.close(); emit({ connected: false, receiving: [] }); };
   }, [examId, enabled]);
   return desk;
 }
