@@ -12,8 +12,17 @@ const ADDITIVE_MAPS = new Set(["agentCapabilities", "assessments", "candidateAcc
 /** Audit rows kept in memory after they are committed to audit_action. */
 export const AUDIT_RETAIN = 2000;
 const QUEUE_LIMIT = 128;
-/** Unauthenticated bootstrap requests (enrollment, pairing) may only use part of the queue. */
+/** Unauthenticated bootstrap requests (development login) may only use part of the queue. */
 const PUBLIC_QUEUE_LIMIT = 32;
+/**
+ * One-time credential exchanges (enrollment, phone pairing, candidate join) and all other
+ * writes each keep this many slots the other side can never take: a burst of staff or
+ * candidate writes cannot block a room enrolling, and a burst of enrollments (a whole
+ * cohort at once) cannot block staff.
+ */
+const RESERVED_SLOTS = 16;
+/** A checkpointed request that has not finished by then is cancelled and rolled back. */
+const REQUEST_TIMEOUT_MS = 30_000;
 const READ_WAIT_LIMIT = 4096;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NIL_UUID = "00000000-0000-0000-0000-000000000000";
@@ -78,7 +87,10 @@ export class DurableStore {
   private owned = false;
   private queued = 0;
   private publicQueued = 0;
+  private credentialQueued = 0;
   private writing = false;
+  /** Contexts of write transactions that are still open (normally at most one). */
+  private active = new WeakSet<object>();
   private readers: Array<() => void> = [];
   constructor(private store: Store, private databaseUrl: string, private secret: string) {
     this.client = new pg.Client({ connectionString: databaseUrl, connectionTimeoutMillis: 5000,
@@ -120,16 +132,30 @@ export class DurableStore {
   get auditPending(): boolean { return this.store.audit.length > Math.min(this.store.auditFlushed, this.store.audit.length); }
 
   run<T>(operation: () => T | Promise<T>, lane: Lane = "normal"): Promise<T> {
+    // A write issued from inside the running write would queue behind itself forever.
+    // (Callbacks scheduled from a finished transaction inherit its context; those may queue normally.)
+    const current = mutationContext.getStore();
+    if (current && this.active.has(current)) return Promise.reject(Object.assign(new Error("nested control-plane write refused: already inside a write transaction"), { code: "UNAVAILABLE" }));
     if (this.queued >= QUEUE_LIMIT) return Promise.reject(new Error("control-plane mutation queue is full"));
+    if ((lane === "credential" ? this.credentialQueued : this.queued - this.credentialQueued) >= QUEUE_LIMIT - RESERVED_SLOTS) {
+      return Promise.reject(new Error("control-plane mutation queue is full"));
+    }
     if (lane === "public" && this.publicQueued >= PUBLIC_QUEUE_LIMIT) return Promise.reject(new Error("control-plane public queue is full"));
     this.queued += 1;
     if (lane === "public") this.publicQueued += 1;
+    if (lane === "credential") this.credentialQueued += 1;
     const job = this.chain.then(async () => {
       if (!this.available) throw new Error("Database ownership lost; restart required");
       this.writing = true;
+      let entered: object | undefined;
       try {
-        return await this.transaction(operation);
+        return await this.transaction(() => {
+          entered = mutationContext.getStore();
+          if (entered) this.active.add(entered);
+          return operation();
+        });
       } finally {
+        if (entered) this.active.delete(entered);
         this.writing = false;
         // Readers waiting for a consistent view run before the next write starts.
         for (const reader of this.readers.splice(0)) reader();
@@ -138,6 +164,7 @@ export class DurableStore {
     this.chain = job.catch(() => undefined).finally(() => {
       this.queued -= 1;
       if (lane === "public") this.publicQueued -= 1;
+      if (lane === "credential") this.credentialQueued -= 1;
     });
     return job;
   }
@@ -232,7 +259,7 @@ export class DurableStore {
   }
 }
 
-export type Lane = "normal" | "public";
+export type Lane = "normal" | "public" | "credential";
 export type Admission = { lane: Lane } | { status: number; code: string; error: string };
 export type Admit = (req: Request) => Admission;
 
@@ -247,10 +274,23 @@ const MUTATING_GETS = [
   /^\/api\/v1\/media\/[^/]+\/content$/, // full evidence views are audited immediately
 ];
 
+/**
+ * Path as Express routes it with its defaults (case-insensitive, non-strict): lower case and
+ * without one trailing slash. Classification must follow the same rules as routing, or an
+ * alias such as `/api/v1/auth/step-up/` reaches a handler under the wrong queue policy.
+ */
+export function routeKey(path: string): string {
+  const lower = path.toLowerCase();
+  return lower.length > 1 && lower.endsWith("/") ? lower.slice(0, -1) : lower;
+}
+
+const selfManaged = (method: string, key: string) => SELF_MANAGED.some(([m, pattern]) => m === method && pattern.test(key));
+
 /** Whether a request enters the serialized checkpoint transaction. */
-export function isCheckpointedRequest(method: string, path: string): boolean {
+export function isCheckpointedRequest(method: string, rawPath: string): boolean {
+  const path = routeKey(rawPath);
   if (!path.startsWith("/api/")) return false;
-  if (SELF_MANAGED.some(([m, pattern]) => m === method && pattern.test(path))) return false;
+  if (selfManaged(method, path)) return false;
   if (method === "GET" || method === "HEAD") return MUTATING_GETS.some((pattern) => pattern.test(path));
   return true;
 }
@@ -260,10 +300,13 @@ export function isCheckpointedRequest(method: string, path: string): boolean {
  * writes are admitted (authenticated) first and only then enter the single
  * serialized checkpoint transaction.
  */
-export function checkpointMiddleware(gate: Pick<DurableStore, "run" | "read">, admit?: Admit): RequestHandler {
+export function checkpointMiddleware(gate: Pick<DurableStore, "run" | "read">, admit?: Admit,
+  options: { timeoutMs?: number } = {}): RequestHandler {
+  const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
   return (req, res, next) => {
-    if (!req.path.startsWith("/api/")) return next();
-    if (SELF_MANAGED.some(([m, pattern]) => m === req.method && pattern.test(req.path))) return next();
+    const key = routeKey(req.path);
+    if (!key.startsWith("/api/")) return next();
+    if (selfManaged(req.method, key)) return next();
     if (!isCheckpointedRequest(req.method, req.path)) {
       void gate.read(next).catch(() => {
         if (!res.headersSent) res.status(503).json({ code: "UNAVAILABLE", error: "The service is temporarily unavailable." });
@@ -280,8 +323,14 @@ export function checkpointMiddleware(gate: Pick<DurableStore, "run" | "read">, a
     void gate.run(() => new Promise<void>((resolve, reject) => {
       let cancelled = req.aborted;
       // Disconnecting a caller must not detach an in-flight async handler from
-      // its transaction. Keep ownership until it completes, then roll it back.
-      const timeout = setTimeout(() => { cancelled = true; res.destroy(); }, 30_000);
+      // its transaction: keep ownership until it completes, then roll it back.
+      // A handler that never completes is cut off at the deadline and rolled back,
+      // so one stuck request cannot hold the single write queue forever.
+      const timeout = setTimeout(() => {
+        cancelled = true;
+        res.destroy();
+        reject(new Error(`request exceeded ${timeoutMs} ms inside the write transaction`));
+      }, timeoutMs);
       req.once("aborted", () => { cancelled = true; });
       res.end = ((...endArgs: unknown[]) => {
         args = endArgs;
