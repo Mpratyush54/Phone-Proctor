@@ -49,8 +49,13 @@ test("PostgreSQL: marks and released results survive a restart and keep an appen
     const server = await serve(store, durable);
     let enrollmentId: string;
     try {
+      // The helper names exams INT<n> by store size; other DB-backed tests already used the low
+      // numbers in this shared database (exam code is unique per organisation), so start higher.
+      const padding = Array.from({ length: 900 + Math.floor(Math.random() * 9000) }, (_, i) => `results-pad-${i}`);
+      for (const id of padding) store.exams.set(id, { id, orgId: "pad", code: id, title: "", status: "DRAFT", version: 0 });
       const c = await startedCandidate(store, server.base, { version: 1, durationMinutes: 30, instructions: "", restrictClipboard: false,
         questions: [{ type: "written", prompt: "Explain.", points: 4, rubric: "Two ideas" }] });
+      for (const id of padding) store.exams.delete(id);
       enrollmentId = c.enrollment.id;
       await durable.run(() => undefined);
       await flushPersist();
