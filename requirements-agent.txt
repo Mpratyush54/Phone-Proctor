@@ -3,3 +3,5 @@ opencv-python-headless==5.1.0.95
 requests==2.34.2
 websockets==17.4
 PyYAML==6.0.4
+# Live media over LiveKit WebRTC (policy media_transport: "livekit"); imported only when used.
+livekit==1.2.1
