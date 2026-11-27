@@ -27,7 +27,7 @@ function tokenByHash<T extends { hash: string }>(map: Map<string, T>, hash: stri
   }
   return index.byHash.get(hash) as T | undefined;
 }
-const DEVICE_BEARER = /^\/api\/v1\/(?:desktop\/([^/]+)\/(?:open|media\/token|beacon-schedule)|sessions\/([^/]+)\/(?:phone-snapshots|phone-unpair|media\/uploads|media\/token))$/;
+const DEVICE_BEARER = /^\/api\/v1\/(?:desktop\/([^/]+)\/(?:open|media\/token|beacon-schedule)|sessions\/([^/]+)\/(?:phone-snapshots|phone-unpair|media\/uploads|media\/token|consent))$/;
 const MEDIA_WEBHOOK = "/api/v1/media/livekit-webhook"; // LiveKit server, signed with the API secret
 const CANDIDATE = /^\/api\/v1\/candidate\//;
 /** Server-side AI worker (service credential): its media token and finding reports. */
