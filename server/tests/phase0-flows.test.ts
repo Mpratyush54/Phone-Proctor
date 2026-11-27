@@ -39,6 +39,7 @@ function addStaff(store: Store, orgId: string, name: string, roles: string[]) {
 
 function enrolledSession(store: Store, ctx: StaffContext, policy: unknown = { camera: true }) {
   const exam = store.createExam(ctx, "E" + store.exams.size, "Exam", policy);
+  store.openExam(ctx, exam.id);
   store.importRoster(ctx, exam.id, [{ student_external_id: "s" + store.enrollments.size, display_name: "Ada Lovelace" }]);
   const enrollment = [...store.enrollments.values()].at(-1)!;
   const cred = store.redeemEnrollment(store.issueToken(ctx, enrollment.id).token, "fp");

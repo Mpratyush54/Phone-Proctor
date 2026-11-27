@@ -46,6 +46,9 @@ class LifecycleState(str, Enum):
     ENDED = "ENDED"
 
 
+DEFAULT_WARNING = "Your invigilator has sent you a warning. Please follow the exam rules."
+
+
 class CommandDenied(Exception):
     pass
 
@@ -83,6 +86,9 @@ class AgentSupervisor:
         self.on_stop: Callable[[], None] | None = None
         self.display_ready: Callable[[], bool] | None = None
         self.workspace_ready: Callable[[], bool] | None = None
+        # Shows a staff warning to the candidate and returns when it was displayed
+        # (epoch seconds), or None if it could not be shown.
+        self.warning_display: Callable[[str], float | None] | None = None
         self._receipt_db = sqlite3.connect(str(wal.path), timeout=10, check_same_thread=False)
         self._receipt_db.execute("PRAGMA journal_mode=WAL")
         self._receipt_db.execute("PRAGMA synchronous=FULL")
@@ -254,7 +260,7 @@ class AgentSupervisor:
             self._set_observed(LifecycleState.ENDED)
             return {"ok": True, "state": "ENDED", "control_generation": self.control_generation}
         if ctype == "WARN":
-            return {"ok": True, "type": ctype, "accepted": True}
+            return self._show_warning(command)
         if ctype == "KICK":
             self._stop_observation()
             self._transition_desired(LifecycleState.BLOCKED)
@@ -265,6 +271,19 @@ class AgentSupervisor:
         if ctype in {"REQUEST_CLIP", "UPDATE_POLICY", "STOP_LIVE"}:
             raise CommandDenied(f"{ctype} integration is unavailable")
         raise CommandDenied(f"unknown command {ctype}")
+
+    def _show_warning(self, command: dict[str, Any]) -> dict[str, Any]:
+        """Acknowledge a warning only after the candidate has been shown it."""
+        body = command.get("body")
+        message = body.get("message") if isinstance(body, dict) else None
+        text = message.strip()[:500] if isinstance(message, str) and message.strip() else DEFAULT_WARNING
+        if self.warning_display is None:
+            raise CommandDenied("no candidate display is available to show the warning")
+        displayed_at = self.warning_display(text)
+        if displayed_at is None:
+            raise CommandDenied("the warning could not be shown to the candidate")
+        self.wal.append("WARNING_DISPLAYED", {"command_id": command.get("command_id"), "displayed_at": displayed_at}, priority="high")
+        return {"ok": True, "type": "WARN", "displayed_at": displayed_at, "observed": self.observed_lifecycle_state.value}
 
     def _transition_desired(self, nxt: LifecycleState) -> None:
         cur = self.desired_lifecycle_state.value

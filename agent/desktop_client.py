@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import threading
+import time
 import uuid
 from functools import partial
 from pathlib import Path
@@ -44,6 +45,24 @@ def deployment() -> argparse.Namespace:
     parser.add_argument("--development", action="store_true")
     parser.add_argument("--cert-dir")
     return parser.parse_args()
+
+
+# Desktop proofs expire after 30 minutes idle; renew well before that.
+PROOF_REFRESH_S = 17 * 60
+
+
+def open_desktop(origin: str, credentials: dict, cert=None) -> str:
+    """Exchange the device credential for a short-lived desktop proof for the exam page."""
+    response = requests.post(origin + f"/api/v1/desktop/{credentials['session_id']}/open", headers={
+        "Authorization": "Bearer " + credentials["refresh_token"],
+        "X-Device-Credential-Id": credentials["device_credential_id"],
+    }, timeout=(5, 10), allow_redirects=False, cert=cert)
+    if response.status_code != 200:
+        raise PermissionError("Secure desktop access was denied. Ask your invigilator to check device enrollment.")
+    proof = response.json()["desktop_proof"]
+    if not isinstance(proof, str) or not proof:
+        raise PermissionError("Secure desktop access was denied. Ask your invigilator to check device enrollment.")
+    return proof
 
 
 def normalized_origin(url: QUrl) -> tuple[str, str, int]:
@@ -100,6 +119,8 @@ class DesktopWindow(QMainWindow):
     workspace_updated = Signal()
     exam_finished = Signal()
     capture_requested = Signal(object)
+    warning_requested = Signal(object)
+    proof_refreshed = Signal(str)
 
     def __init__(self, config: argparse.Namespace):
         super().__init__()
@@ -131,6 +152,9 @@ class DesktopWindow(QMainWindow):
         self.workspace_check.setInterval(250)
         self.workspace_check.timeout.connect(self.refresh_workspace)
         self.capture_requested.connect(self.capture_screen)
+        self.warning_requested.connect(self.show_warning)
+        self.proof_refreshed.connect(self.replace_proof)
+        self.warning_boxes: list[QMessageBox] = []
         self.show_enrollment()
 
     def show_enrollment(self):
@@ -208,21 +232,18 @@ class DesktopWindow(QMainWindow):
             runtime = build_runtime(args, wal_path=root / "agent.sqlite")
             credentials = load_credentials(runtime, self.origin, CredentialStore(root / "credentials.json"),
                                            lambda api, code, fingerprint: enroll(api, code, fingerprint, cert=cert))
-            response = requests.post(self.origin + f"/api/v1/desktop/{credentials['session_id']}/open", headers={
-                "Authorization": "Bearer " + credentials["refresh_token"],
-                "X-Device-Credential-Id": credentials["device_credential_id"],
-            }, timeout=(5, 10), allow_redirects=False, cert=cert)
-            if response.status_code != 200:
-                raise PermissionError("Secure desktop access was denied. Ask your invigilator to check device enrollment.")
-            proof = response.json()["desktop_proof"]
-            if not isinstance(proof, str) or not proof or self.cancel.is_set():
+            proof = open_desktop(self.origin, credentials, cert)
+            if self.cancel.is_set():
                 return
             self.agent = RemoteAgent(runtime, credentials, desktop=True, screen_capture=self.request_screen if screen else None,
                                      single_display=self.single_display.is_set,
                                      workspace=self.workspace, workspace_updated=self.workspace_updated.emit,
                                      connector=partial(websocket_connector, cert=cert),
-                                     sharing_changed=self.sharing.emit)
+                                     sharing_changed=self.sharing.emit,
+                                     warning_display=self.request_warning)
             self.connected.emit(proof, enrollment)
+            stop_refresh = threading.Event()
+            threading.Thread(target=self.refresh_proof, args=(credentials, cert, stop_refresh), daemon=True).start()
 
             async def run():
                 self.loop = asyncio.get_running_loop()
@@ -231,7 +252,10 @@ class DesktopWindow(QMainWindow):
                     if runtime.supervisor.desired_lifecycle_state is LifecycleState.ENDED:
                         self.exam_finished.emit()
 
-            asyncio.run(run())
+            try:
+                asyncio.run(run())
+            finally:
+                stop_refresh.set()
         except PermissionError as error:
             self.problem.emit(str(error))
         except (OSError, requests.RequestException, RuntimeError, ValueError, KeyError):
@@ -242,6 +266,21 @@ class DesktopWindow(QMainWindow):
             self.loop = None
             self.agent = None
             self.finished.emit()
+
+    def refresh_proof(self, credentials: dict, cert, stop: threading.Event):
+        """Renew the exam page's desktop proof before it expires."""
+        delay = PROOF_REFRESH_S
+        while not stop.wait(delay) and not self.cancel.is_set():
+            try:
+                self.proof_refreshed.emit(open_desktop(self.origin, credentials, cert))
+                delay = PROOF_REFRESH_S
+            except (OSError, requests.RequestException, PermissionError, ValueError, KeyError):
+                delay = 60  # retry soon; the current proof is still valid for a while
+
+    @Slot(str)
+    def replace_proof(self, proof: str):
+        if getattr(self, "interceptor", None) is not None:
+            self.interceptor.proof = proof.encode("ascii")
 
     def refresh_display_count(self, _screen=None):
         if len(QApplication.screens()) == 1:
@@ -265,6 +304,33 @@ class DesktopWindow(QMainWindow):
         reply = {"ready": threading.Event(), "detail": detail}
         self.capture_requested.emit(reply)
         return reply.get("image") if reply["ready"].wait(2) else None
+
+    def request_warning(self, message: str) -> float | None:
+        """Called from the agent thread. Returns once the warning is on screen."""
+        reply = {"ready": threading.Event(), "message": message}
+        self.warning_requested.emit(reply)
+        return reply.get("displayed_at") if reply["ready"].wait(10) else None
+
+    @Slot(object)
+    def show_warning(self, reply):
+        try:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle("Message from your invigilator")
+            box.setText(reply["message"])
+            box.setInformativeText("Your exam is still running. Select OK to return to your exam.")
+            box.setStandardButtons(QMessageBox.StandardButton.Ok)
+            box.setWindowModality(Qt.WindowModality.WindowModal)
+            box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            box.finished.connect(lambda _result, shown=box: self.warning_boxes.remove(shown) if shown in self.warning_boxes else None)
+            self.warning_boxes.append(box)
+            box.open()
+            box.raise_()
+            box.activateWindow()
+            if box.isVisible():
+                reply["displayed_at"] = time.time()
+        finally:
+            reply["ready"].set()
 
     @Slot(object)
     def capture_screen(self, reply):

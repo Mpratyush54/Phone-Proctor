@@ -32,6 +32,20 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("agent.remote")
 
+RECONNECT_BASE_S = 1.0
+RECONNECT_CAP_S = 30.0
+# A connection that stayed up this long was healthy; the next outage backs off from scratch.
+HEALTHY_CONNECTION_S = 60.0
+# Server is overloaded (for example its write queue is full): pause and retry on this socket.
+RETRYABLE_NACKS = {"UNAVAILABLE", "QUOTA"}
+
+
+def reconnect_delay(failures: int, *, base: float = RECONNECT_BASE_S, cap: float = RECONNECT_CAP_S,
+                    rng: random.Random | None = None) -> float:
+    """Full-jitter exponential backoff so a fleet does not reconnect in lockstep."""
+    exponent = min(max(0, failures - 1), 16)
+    return (rng or random).uniform(0, min(cap, base * 2 ** exponent))
+
 
 def validate_endpoints(api: str, gateway: str) -> None:
     secure = current_mode() is ProductMode.PRODUCT
@@ -198,7 +212,8 @@ class RemoteAgent:
                  single_display: Callable[[], bool] | None = None,
                  workspace: WorkspacePresence | None = None,
                  workspace_updated: Callable[[], None] | None = None,
-                 sharing_changed: Callable[[bool], None] | None = None) -> None:
+                 sharing_changed: Callable[[bool], None] | None = None,
+                 warning_display: Callable[[str], float | None] | None = None) -> None:
         self.runtime = runtime
         self.credentials = credentials
         self.sensor = sensor_factory()
@@ -217,6 +232,8 @@ class RemoteAgent:
         self.runtime.supervisor.on_start = self.sensor.start
         self.runtime.supervisor.on_stop = self.sensor.stop
         self.runtime.supervisor.workspace_ready = workspace.ready if workspace else None
+        self.runtime.supervisor.warning_display = warning_display or getattr(runtime.shell, "show_warning", None)
+        self._connected_at = 0.0
         self.manager = ConnectionManager(runtime.gateway, credentials, runtime.wal)
         self._face_condition: str | None = None
         self._condition_since = 0.0
@@ -245,10 +262,12 @@ class RemoteAgent:
         return self.workspace is None or self.workspace.ready()
 
     async def run(self, *, max_connections: int | None = None) -> None:
-        attempts = 0
+        connections = 0
+        failures = 0
         try:
             while not self.stopped.is_set():
-                attempts += 1
+                connections += 1
+                failures += 1
                 try:
                     async with self.connector(self.runtime.gateway) as websocket:
                         await self.connection(websocket)
@@ -262,6 +281,12 @@ class RemoteAgent:
                     # Deliberately avoid logging credentials, URLs with secrets, or payloads.
                     log.warning("Connection unavailable (%s); camera stopped; awaiting reconnect", type(error).__name__)
                 finally:
+                    if self.connected and time.monotonic() - self._connected_at >= HEALTHY_CONNECTION_S:
+                        failures = 1
+                    if self.connected and self.runtime.supervisor.desired_lifecycle_state is LifecycleState.IN_EXAM:
+                        # Replayed on reconnect so reviewers see the interruption in the timeline.
+                        self.runtime.wal.append("OBSERVATION_UNAVAILABLE", {"event_type": "OBSERVATION_UNAVAILABLE", "capability": "connection",
+                                                                          "observed_at": time.time()}, priority="high")
                     if self.connected and self.workspace and self.runtime.supervisor.desired_lifecycle_state is not LifecycleState.ENDED:
                         self.workspace.interrupt()
                         self.workspace_updated()
@@ -269,10 +294,10 @@ class RemoteAgent:
                     self.sharing_changed(False)
                     await asyncio.to_thread(self.runtime.supervisor.suspend_observation)
                     self.runtime.shell.set_lifecycle(self.runtime.supervisor.observed_lifecycle_state)
-                if max_connections is not None and attempts >= max_connections:
+                if max_connections is not None and connections >= max_connections:
                     return
                 try:
-                    await asyncio.wait_for(self.stopped.wait(), min(30, 2 ** min(attempts - 1, 5)) + random.random())
+                    await asyncio.wait_for(self.stopped.wait(), reconnect_delay(failures))
                 except asyncio.TimeoutError:
                     pass
         finally:
@@ -300,6 +325,7 @@ class RemoteAgent:
         if server_state.get("session_id") != self.credentials["session_id"]:
             raise PermissionError("Gateway resumed a different session")
         self.connected = True
+        self._connected_at = time.monotonic()
         self.manager.connection_generation = server_state.get("connection_generation", 0)
         policy = [cap for cap in (Capability.CAMERA, Capability.SCREEN) if server_state.get(cap.value + "_enabled") is True]
         self.runtime.supervisor.apply_consent(policy)
@@ -325,6 +351,8 @@ class RemoteAgent:
         preview_mode = "room"
         demand_until = next_preview = 0.0
         sharing = False
+        overloaded = 0
+        resend_receipts = False
         while not self.stopped.is_set():
             now = time.monotonic()
             supervisor = self.runtime.supervisor
@@ -351,6 +379,10 @@ class RemoteAgent:
                 await send(self.manager.heartbeat_payload())
                 next_heartbeat = now + 5
             if now >= next_flush:
+                if resend_receipts:
+                    resend_receipts = False
+                    for receipt in list(self._receipts_sent.values()):
+                        await send(receipt)
                 for row in self.runtime.wal.pending(limit=20):
                     if row["seq_no"] in sent:
                         continue
@@ -434,10 +466,20 @@ class RemoteAgent:
                     raise PermissionError("Gateway acknowledgment is outside the sent event range")
                 await asyncio.to_thread(self.runtime.wal.ack_through, ack)
                 sent = {seq for seq in sent if seq > ack}
+                overloaded = 0
             elif kind == "nack":
                 payload = message.get("payload", {})
                 if payload.get("terminal") or payload.get("code") in {"AUTH_DENIED", "SCHEMA_REJECT"}:
                     raise PermissionError("Gateway rejected data; local evidence was retained for operator review")
+                if payload.get("code") in RETRYABLE_NACKS and not status_revisions:
+                    # Keep the connection; replay unacknowledged events and receipts after a pause.
+                    overloaded += 1
+                    hint = payload.get("retry_after_s")
+                    delay = float(hint) if isinstance(hint, (int, float)) and 0 < hint <= 60 else reconnect_delay(overloaded, cap=10.0)
+                    sent.clear()
+                    resend_receipts = bool(self._receipts_sent)
+                    next_flush = time.monotonic() + delay
+                    continue
                 raise ConnectionError("Gateway could not save data; reconnect will replay the local journal")
             elif kind == "command":
                 command = message.get("payload", {})
@@ -452,6 +494,8 @@ class RemoteAgent:
                 observed = result.get("state", result.get("observed", self.runtime.supervisor.observed_lifecycle_state.value))
                 receipt = {"v": 1, "type": "command-result", "payload": {"command_id": command.get("command_id"), "ok": result.get("ok") is True,
                            "observed_lifecycle_state": observed, "error": result.get("error")}}
+                if result.get("displayed_at") is not None:
+                    receipt["payload"]["displayed_at"] = result["displayed_at"]
                 self._receipts_sent[str(command.get("command_id"))] = receipt
                 await send(receipt)
                 self.runtime.shell.set_lifecycle(self.runtime.supervisor.observed_lifecycle_state)
