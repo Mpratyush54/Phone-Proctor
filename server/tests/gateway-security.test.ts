@@ -27,6 +27,16 @@ function waitClose(ws: WebSocket): Promise<number> {
   });
 }
 
+/** HTTP status of a refused upgrade; fails if the WebSocket opens. */
+function upgradeStatus(url: string, headers?: Record<string, string>): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url, { headers });
+    ws.once("open", () => { ws.terminate(); reject(new Error("upgrade was accepted")); });
+    ws.once("unexpected-response", (_req, res) => { resolve(res.statusCode || 0); res.resume(); ws.terminate(); });
+    ws.on("error", () => undefined);
+  });
+}
+
 async function connect(url: string, headers?: Record<string, string>) {
   const ws = new WebSocket(url, { headers });
   await new Promise<void>((resolve, reject) => { ws.once("open", resolve); ws.once("error", reject); });
@@ -76,12 +86,10 @@ test("console stream rejects unauthenticated, cross-tenant, revoked and disallow
     const outsider = f.store.createStaffSession(other.id, user.id);
     const revoked = f.store.createStaffSession(f.context.orgId, f.context.userId);
     f.store.logout(revoked.raw);
-    for (const headers of [undefined, { cookie: `pp_session=${outsider.raw}` }, { cookie: `pp_session=${revoked.raw}` }, { cookie: `pp_session=${f.staff.raw}`, origin: "https://untrusted.example" }]) {
-      const ws = new WebSocket(`${f.url}/console?exam_id=${f.exam.id}`, { headers });
-      const messages: unknown[] = [];
-      ws.on("message", (data) => messages.push(String(data)));
-      assert.equal(await waitClose(ws), 4403);
-      assert.equal(messages.length, 0);
+    // Denied at the HTTP upgrade (#79): no WebSocket is opened, so nothing can be streamed.
+    for (const [headers, status] of [[undefined, 401], [{ cookie: `pp_session=${outsider.raw}` }, 403], [{ cookie: `pp_session=${revoked.raw}` }, 401],
+      [{ cookie: `pp_session=${f.staff.raw}`, origin: "https://untrusted.example" }, 403]] as const) {
+      assert.equal(await upgradeStatus(`${f.url}/console?exam_id=${f.exam.id}`, headers), status);
     }
   } finally { await f.close(); }
 });
