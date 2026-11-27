@@ -11,8 +11,8 @@ import { createHash, createHmac, hkdfSync } from "node:crypto";
  * moving from the master to a dedicated key is a rotation: set the dedicated
  * key and put the old SESSION_SECRET in `<PURPOSE>_KEY_PREVIOUS`.
  */
-export type KeyPurpose = "checkpoint" | "evidence" | "desktop-proof" | "receipt";
-export const KEY_PURPOSES: readonly KeyPurpose[] = ["checkpoint", "evidence", "desktop-proof", "receipt"];
+export type KeyPurpose = "checkpoint" | "evidence" | "desktop-proof" | "receipt" | "screen-code" | "beacon";
+export const KEY_PURPOSES: readonly KeyPurpose[] = ["checkpoint", "evidence", "desktop-proof", "receipt", "screen-code", "beacon"];
 
 /** Environment variable holding the dedicated secret for each purpose. */
 export const KEY_ENV: Record<KeyPurpose, string> = {
@@ -20,6 +20,8 @@ export const KEY_ENV: Record<KeyPurpose, string> = {
   evidence: "EVIDENCE_KEY",
   "desktop-proof": "DESKTOP_PROOF_KEY",
   receipt: "RECEIPT_KEY",
+  "screen-code": "SCREEN_CODE_KEY",
+  beacon: "BEACON_KEY",
 };
 
 const SALT = Buffer.from("phone-proctor/keyring/v1");
@@ -95,6 +97,11 @@ export class Keyring {
   /** Key for `id` within `purpose` only: a key id from another purpose never resolves. */
   find(purpose: KeyPurpose, id: string): Buffer | undefined {
     return this.all.get(purpose)?.get(id);
+  }
+
+  /** Every key of `purpose`, current first (verifying material that carries no key id). */
+  keys(purpose: KeyPurpose): Buffer[] {
+    return [...(this.all.get(purpose)?.values() ?? [])];
   }
 
   /** Candidate keys for material written before key ids existed. */

@@ -27,7 +27,8 @@ function tokenByHash<T extends { hash: string }>(map: Map<string, T>, hash: stri
   }
   return index.byHash.get(hash) as T | undefined;
 }
-const DEVICE_BEARER = /^\/api\/v1\/(?:desktop\/([^/]+)\/open|sessions\/([^/]+)\/(?:phone-snapshots|phone-unpair|media\/uploads))$/;
+const DEVICE_BEARER = /^\/api\/v1\/(?:desktop\/([^/]+)\/open|sessions\/([^/]+)\/(?:phone-snapshots|phone-unpair|media\/uploads|media\/token))$/;
+const MEDIA_WEBHOOK = "/api/v1/media/livekit-webhook"; // LiveKit server, signed with the API secret
 const CANDIDATE = /^\/api\/v1\/candidate\//;
 
 /** A path segment as the route parameter sees it (original case). */
@@ -52,7 +53,7 @@ export function readCookie(req: Request, name: string): string | undefined {
  * repeated here so a well-shaped but unknown cookie never takes a queue slot. It must use
  * the same digest as assessment.ts; a drift fails closed and is caught by tests.
  */
-function candidateAdmission(store: Store, req: Request, desktop: { session: { enrollmentId: string }; deviceId: string }): Admission | undefined {
+export function candidateAdmission(store: Store, req: Request, desktop: { session: { enrollmentId: string }; deviceId: string }): Admission | undefined {
   const raw = readCookie(req, "pp_candidate") || "";
   if (!/^(?:[a-f0-9-]{36}\.)?[a-f0-9]{64}$/.test(raw)) return denied(401, "AUTH_DENIED", "Enter your candidate access code.");
   const digest = createHmac("sha256", store.pepper).update("candidate-browser:" + raw).digest("hex");
@@ -70,9 +71,13 @@ function candidateAdmission(store: Store, req: Request, desktop: { session: { en
   return undefined;
 }
 
-export function admitMutation(store: Store) {
+export function admitMutation(store: Store, opts: { mediaWebhook?: (authorization: string | undefined) => boolean } = {}) {
   return (req: Request): Admission => {
     const path = routeKey(req.path);
+    if (path === MEDIA_WEBHOOK) {
+      // The body digest is checked by the route; here only a validly signed, unexpired header is admitted.
+      return opts.mediaWebhook?.(req.get("authorization")) ? { lane: "normal" } : denied(401, "AUTH_DENIED", "invalid webhook signature");
+    }
     const pairing = PHONE_PAIR.exec(path);
     if (ENROLL.test(path) || pairing) {
       // One-time credential exchanges: answer invalid, expired and used tokens here

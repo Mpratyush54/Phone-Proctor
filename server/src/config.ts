@@ -41,6 +41,10 @@ const schema = z.object({
   DESKTOP_PROOF_KEY_PREVIOUS: z.string().optional(),
   RECEIPT_KEY: z.string().optional(),
   RECEIPT_KEY_PREVIOUS: z.string().optional(),
+  SCREEN_CODE_KEY: z.string().optional(),
+  SCREEN_CODE_KEY_PREVIOUS: z.string().optional(),
+  BEACON_KEY: z.string().optional(),
+  BEACON_KEY_PREVIOUS: z.string().optional(),
   ORIGIN_ALLOWLIST: z.string().default("http://127.0.0.1:8080,http://localhost:5173"),
   LIVEKIT_URL: z.string().optional(),
   LIVEKIT_API_KEY: z.string().optional(),
@@ -99,6 +103,28 @@ function checkDedicatedKeys(cfg: z.infer<typeof schema>, production: boolean) {
   }
 }
 
+/**
+ * LiveKit media: enabled only when URL, API key and API secret are all set. Production refuses a
+ * partial configuration, a non-wss URL and a short or shipped-default secret; elsewhere an
+ * incomplete configuration simply leaves media disabled.
+ */
+export function mediaEnabled(cfg: Pick<z.infer<typeof schema>, "LIVEKIT_URL" | "LIVEKIT_API_KEY" | "LIVEKIT_API_SECRET">) {
+  return [cfg.LIVEKIT_URL, cfg.LIVEKIT_API_KEY, cfg.LIVEKIT_API_SECRET].every((value) => !!value?.trim());
+}
+
+function checkMediaConfig(cfg: z.infer<typeof schema>, production: boolean) {
+  const values = [cfg.LIVEKIT_URL, cfg.LIVEKIT_API_KEY, cfg.LIVEKIT_API_SECRET].map((value) => value?.trim() || "");
+  if (values.every((value) => !value)) return;
+  let protocol = "";
+  try { protocol = cfg.LIVEKIT_URL ? new URL(cfg.LIVEKIT_URL.trim()).protocol : ""; } catch { throw new Error("refusing to start: LIVEKIT_URL is not a valid URL"); }
+  if (protocol && !["ws:", "wss:"].includes(protocol)) throw new Error("refusing to start: LIVEKIT_URL must be a ws:// or wss:// URL");
+  if (!production) return;
+  if (values.some((value) => !value)) throw new Error("refusing to start: LIVEKIT_URL, LIVEKIT_API_KEY and LIVEKIT_API_SECRET must be set together");
+  if (protocol !== "wss:") throw new Error("refusing to start: LIVEKIT_URL must use wss:// in production");
+  const secret = values[2];
+  if (KNOWN_DEFAULT_SECRETS.has(secret.toLowerCase()) || secret.length < 32) throw new Error("refusing to start: LIVEKIT_API_SECRET must be at least 32 characters and not a development default in production");
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const parsed = schema.safeParse(env);
   if (!parsed.success) {
@@ -108,6 +134,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const production = cfg.NODE_ENV === "production";
   const trustProxy = parseTrustProxy(cfg.TRUST_PROXY);
   checkDedicatedKeys(cfg, production);
+  checkMediaConfig(cfg, production);
   if (production) {
     if (cfg.DEV_LOGIN_ENABLED === "true") {
       throw new Error("refusing to start: DEV_LOGIN_ENABLED=true is not allowed when NODE_ENV=production");

@@ -343,6 +343,7 @@ const SELF_MANAGED: Array<[string, RegExp]> = [
 const MUTATING_GETS = [
   /^\/api\/v1\/exams\/[^/]+\/submissions$/, // settles expired attempts
   /^\/api\/v1\/media\/[^/]+\/content$/, // full evidence views are audited immediately
+  /^\/api\/v1\/candidate\/beacon-schedule$/, // issued chirps are stored for later matching
 ];
 
 /**

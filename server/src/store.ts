@@ -132,12 +132,17 @@ export interface StaffContext {
   staffSessionId?: string;
 }
 
+export type SessionMedia = { streams: Record<string, { live: boolean; at: number; lostAt?: number }>; seen: string[] };
+export type BeaconChirp = { seq: number; at: number; freq_hz: number; fallback_freq_hz: number; duration_ms: number };
+export type SessionBeacon = { chirps: BeaconChirp[]; audibleFallback: boolean };
 export type ServerTimelineEvent = { id: number; at: number; event_type: string; source: "server"; details?: Record<string, unknown> };
 
 /** Connection and phone events shown to invigilators as alerts. */
 export const CONNECTION_EVENTS = new Set(["DISCONNECTED", "RECONNECTED"]);
 export const PHONE_EVENTS = new Set(["PHONE_LOST", "PHONE_RESTORED", "PHONE_UNPAIRED"]);
 export const PHONE_LOST_AFTER_MS = 20_000;
+/** Live media streams (LiveKit webhooks, see media.ts). */
+export const STREAM_EVENTS = new Set(["STREAM_LOST", "STREAM_RESTORED"]);
 /** A laptop that sends no heartbeat for this long is treated as disconnected. */
 export const HEARTBEAT_TIMEOUT_MS = 30_000;
 const TIMELINE_LIMIT = 500;
@@ -170,6 +175,11 @@ export class Store {
     phoneSignal?: { kind: string; at: number };
     phoneSeenAt?: number;
     phoneLost?: boolean;
+    streamSignal?: { kind: string; at: number; stream?: string };
+    /** Live media stream state from signed LiveKit webhooks (media.ts). */
+    media?: SessionMedia;
+    /** Audio beacon schedule issued to the laptop (media.ts). */
+    beacon?: SessionBeacon;
   }>();
   attempts = new Map<string, { enrollmentId: string; terminal: boolean }>();
   events: { sessionId: string; seq: number; batchId: string; hash: string; payload: unknown; orgId: string }[] = [];
@@ -1101,6 +1111,7 @@ export class Store {
         observation_signal: s.observationSignal,
         connection_signal: s.connectionSignal,
         phone_signal: s.phoneSignal,
+        stream_signal: s.streamSignal,
         desktop_ready: this.assessmentReady(s.id),
         claim_owner: (s.claimUntil ?? 0) > Date.now() ? s.claimOwner ?? null : null,
         thumbnail_available: withThumbnail.has(s.id),
@@ -1483,6 +1494,9 @@ export class Store {
     const patch: Record<string, unknown> = {};
     if (CONNECTION_EVENTS.has(eventType)) patch.connection_signal = session.connectionSignal = { kind: eventType, at };
     if (PHONE_EVENTS.has(eventType)) patch.phone_signal = session.phoneSignal = { kind: eventType, at };
+    if (STREAM_EVENTS.has(eventType)) {
+      patch.stream_signal = session.streamSignal = { kind: eventType, at, ...(typeof details?.stream === "string" ? { stream: details.stream } : {}) };
+    }
     if (Object.keys(patch).length) this.appendStream(session.examId, { op: "upsert", session_id: sessionId, patch });
     return event;
   }
@@ -1625,7 +1639,7 @@ export class Store {
       postgres: postgresStatus(),
       redis: this.redisDown ? "down" : process.env.REDIS_URL ? "unverified" : "disabled",
       object: process.env.EVIDENCE_DIR ? "configured" : "unconfigured",
-      livekit: process.env.LIVEKIT_URL ? "unverified" : "unconfigured",
+      livekit: process.env.LIVEKIT_URL && process.env.LIVEKIT_API_KEY && process.env.LIVEKIT_API_SECRET ? "configured" : "unconfigured",
       fanout: this.redisDown ? "degraded" : "local",
     };
   }

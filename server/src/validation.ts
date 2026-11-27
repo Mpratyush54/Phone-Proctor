@@ -17,6 +17,8 @@ const capabilityShape = {
 export const policySchema = z.object({
   ...capabilityShape,
   capabilities: z.object(capabilityShape).strict().optional(),
+  /** Live media transport: "preview" (JPEG previews over the gateway, default) or "livekit" (WebRTC). */
+  media_transport: z.enum(["preview", "livekit"]).optional(),
 }).strict();
 
 export const examCreateSchema = z.object({
