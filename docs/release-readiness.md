@@ -32,6 +32,10 @@ The server implements the OIDC authorization code flow itself (with `jose` for J
 - Step-up sends `max_age=0`, `prompt=login` and `acr_values=OIDC_STEP_UP_ACR`. `OIDC_STEP_UP_ACR` may list several values separated by spaces or commas. The returned `acr` must be one of them, and `auth_time` must be present and no more than 60 seconds old. The provider must emit `acr` and `auth_time` for this client.
 - Staff sessions are bound to the issuer and subject that signed in. Logout revokes the session on the server. If discovery publishes `end_session_endpoint`, the logout response includes `logout_url` for RP-initiated logout. Set `OIDC_POST_LOGOUT_REDIRECT_URL` (HTTPS in production) if it is registered with the provider.
 
+### Gateway connections
+
+The gateway authenticates every WebSocket upgrade before opening a socket. `/console` needs the staff session cookie, an allowed `Origin`, and an exam in the caller's assignments. An agent can present `X-Session-Id`, `X-Device-Credential-Id` and `Authorization: Bearer <refresh token>` at the upgrade. Agents that send credentials in the first `resume` message, as the current Python agent does, must authenticate within 3 seconds. No more than 8 such pending sockets are allowed per client address (128 in total). The reverse proxy must overwrite `X-Forwarded-For` on `/agent` and `/console` as in `infra/managed-desktop.nginx.conf.example`.
+
 ## Gates before real exams
 
 - Verify the actual institutional OIDC provider, managed desktop mTLS, signed installers, endpoint application allowlists, role assignments, reauthentication policy and access revocation in staging. Exercise exit and recovery under the real Windows or macOS device policy. [Managed desktop](managed-desktop.md)
