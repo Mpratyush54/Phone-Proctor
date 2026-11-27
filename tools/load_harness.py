@@ -64,6 +64,10 @@ def run_profile(name: str, api: str, agents: int, events: int) -> dict:
     exam_id = exam["id"]
     rows = [{"student_external_id": str(i), "display_name": f"S{i}"} for i in range(agents)]
     st, roster = request(opener, "POST", f"{api}/api/v1/exams/{exam_id}/roster", {"rows": rows}, headers)
+    # Enrollment codes can only be redeemed while the exam is open.
+    st, opened = request(opener, "POST", f"{api}/api/v1/exams/{exam_id}/open", {}, headers)
+    if st >= 400:
+        raise RuntimeError(f"open {st} {opened}")
     session_ids = []
     for row in roster.get("results") or []:
         if not row.get("ok"):

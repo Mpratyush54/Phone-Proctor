@@ -206,6 +206,7 @@ test("refresh replay revokes family", () => {
   const ctx = store.lookupStaff(store.createStaffSession([...store.orgs.keys()][0], [...store.users.keys()][0]).raw)!;
   const exam = store.createExam(ctx, "C", "c", {});
   store.importRoster(ctx, exam.id, [{ student_external_id: "1", display_name: "A" }]);
+  store.openExam(ctx, exam.id); // enrollment can only be redeemed while the exam is OPEN
   const en = [...store.enrollments.values()][0];
   const tok = store.issueToken(ctx, en.id);
   const cred = store.redeemEnrollment(tok.token, "fp");

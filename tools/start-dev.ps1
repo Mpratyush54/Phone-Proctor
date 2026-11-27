@@ -61,6 +61,7 @@ SESSION_SECRET=$(New-Secret)
 TOKEN_PEPPER=$(New-Secret)
 ORIGIN_ALLOWLIST=http://127.0.0.1:8080,http://localhost:8080,http://127.0.0.1:5173,http://localhost:5173
 DEV_LOGIN_ENABLED=true
+DEV_LOGIN_SECRET=$(New-Secret)
 EVIDENCE_DIR=$($localRoot.Replace('\', '/'))/evidence
 "@ | Set-Content -LiteralPath $envFile -Encoding utf8
 }

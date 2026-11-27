@@ -12,6 +12,7 @@ function fixture() {
   const ctx = store.lookupStaff(session.raw)!;
   const exam = store.createExam(ctx, "SEC", "Security exam", {});
   store.importRoster(ctx, exam.id, [{ student_external_id: "s1", display_name: "Candidate" }]);
+  store.openExam(ctx, exam.id); // enrollment can only be redeemed while the exam is OPEN
   const enrollment = [...store.enrollments.values()][0];
   const device = store.redeemEnrollment(store.issueToken(ctx, enrollment.id).token, "fingerprint");
   return { store, session, ctx, exam, device };
@@ -67,12 +68,12 @@ test("tenant checks cover console streams, readiness, commands, findings, media,
       `/api/v1/exams/${f.exam.id}/enrollments`, `/api/v1/console/snapshot?exam_id=${f.exam.id}`,
       `/api/v1/console/deltas?exam_id=${f.exam.id}`, `/api/v1/commands/${command.id}`,
       `/api/v1/sessions/${f.device.session_id}/thumbnail`, `/api/v1/health/exams/${f.exam.id}`,
-    ]) assert.equal((await fetch(running.base + path, { headers })).status, 403, path);
+    ]) assert.equal((await fetch(running.base + path, { headers })).status, 404, path); // cross-tenant reads as not found
     for (const path of [
       `/api/v1/findings/${finding.id}/reviewers`, `/api/v1/findings/${finding.id}/appeal`,
       `/api/v1/sessions/${f.device.session_id}/legal-hold`, `/api/v1/sessions/${f.device.session_id}/live/start`,
       `/api/v1/sessions/${f.device.session_id}/media/uploads`,
-    ]) assert.equal((await fetch(running.base + path, { method: "POST", headers, body: "{}" })).status, 403, path);
+    ]) assert.equal((await fetch(running.base + path, { method: "POST", headers, body: "{}" })).status, 404, path);
     assert.deepEqual(await (await fetch(running.base + "/api/v1/findings", { headers })).json(), { items: [] });
     assert.equal(f.store.legalHold.size, 0);
   } finally { await running.close(); }
@@ -105,7 +106,7 @@ test("terminal sessions and immutable policy cannot be changed or resurrected", 
   const f = fixture();
   assert.throws(() => f.store.acceptCommand(f.ctx, f.device.session_id, "UNKNOWN", "unknown", {}), ApiError);
   assert.throws(() => f.store.acceptCommand(f.ctx, f.device.session_id, "EXAM_RESUME", "resume-before-pause", {}), ApiError);
-  f.store.openExam(f.ctx, f.exam.id);
+  // The fixture already opened the exam (required before enrollment); it cannot be opened twice.
   assert.throws(() => f.store.openExam(f.ctx, f.exam.id), ApiError);
   assert.throws(() => f.store.updatePolicy(f.ctx, f.exam.id, { camera: false }), ApiError);
   f.store.markStepUp(f.session.raw);
@@ -148,11 +149,13 @@ test("policy save requires the current version to prevent lost updates", async (
   const running = await serve(f.store);
   try {
     const headers = { cookie: `pp_session=${f.session.raw}`, "content-type": "application/json", "x-csrf-token": f.session.csrf };
-    const target = running.base + `/api/v1/exams/${f.exam.id}/policy`;
+    // The fixture exam is OPEN (so its candidate could enroll); version checks apply to draft policies.
+    const draft = f.store.createExam(f.ctx, "DRAFT", "Draft exam", {});
+    const target = running.base + `/api/v1/exams/${draft.id}/policy`;
     assert.equal((await fetch(target, { method: "PATCH", headers, body: "{}" })).status, 428);
     assert.equal((await fetch(target, { method: "PATCH", headers: { ...headers, "if-match": "1" }, body: '{"camera":true}' })).status, 200);
     assert.equal((await fetch(target, { method: "PATCH", headers: { ...headers, "if-match": "1" }, body: '{"camera":false}' })).status, 409);
-    assert.deepEqual([...f.store.policies.values()][0].body, { camera: true });
+    assert.deepEqual([...f.store.policies.values()].find((p) => p.examId === draft.id)!.body, { camera: true });
   } finally { await running.close(); }
 });
 

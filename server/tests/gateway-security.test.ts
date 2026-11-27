@@ -12,6 +12,7 @@ async function fixture() {
   const context = store.lookupStaff(staff.raw)!;
   const exam = store.createExam(context, "AUTH", "Gateway authentication", {});
   store.importRoster(context, exam.id, [{ student_external_id: "1", display_name: "A" }, { student_external_id: "2", display_name: "B" }]);
+  store.openExam(context, exam.id); // enrollment can only be redeemed while the exam is OPEN
   const credentials = [...store.enrollments.values()].map((enrollment) => store.redeemEnrollment(store.issueToken(context, enrollment.id).token, "fingerprint"));
   const server = startGateway(store, { listen: false });
   const url = await new Promise<string>((resolve) => server.listen(0, "127.0.0.1", () => resolve(`ws://127.0.0.1:${(server.address() as { port: number }).port}`)));

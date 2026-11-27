@@ -21,6 +21,7 @@ test("C2 hello resume heartbeat and C4 ack without duplicate", async () => {
   const ctx = store.lookupStaff(store.createStaffSession(seeded.orgId, seeded.userId).raw)!;
   const exam = store.createExam(ctx, "G", "g", {});
   store.importRoster(ctx, exam.id, [{ student_external_id: "1", display_name: "A" }]);
+  store.openExam(ctx, exam.id); // enrollment can only be redeemed while the exam is OPEN
   const en = [...store.enrollments.values()][0];
   const tok = store.issueToken(ctx, en.id);
   const cred = store.redeemEnrollment(tok.token, "fp");
@@ -71,6 +72,7 @@ test("connection takeover closes previous socket; pending command is delivered",
   const ctx = store.lookupStaff(store.createStaffSession(seeded.orgId, seeded.userId).raw)!;
   const exam = store.createExam(ctx, "T", "t", {});
   store.importRoster(ctx, exam.id, [{ student_external_id: "1", display_name: "A" }]);
+  store.openExam(ctx, exam.id); // enrollment can only be redeemed while the exam is OPEN
   const en = [...store.enrollments.values()][0];
   const cred = store.redeemEnrollment(store.issueToken(ctx, en.id).token, "fp");
   store.acceptCommand(ctx, cred.session_id, "WARN", "k1", {});

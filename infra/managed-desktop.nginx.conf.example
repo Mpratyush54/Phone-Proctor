@@ -18,6 +18,7 @@ server {
     location ~ ^/(candidate/?$|api/v1/(enroll/?$|desktop/|candidate/)) {
         if ($ssl_client_verify != SUCCESS) { return 403; }
         proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto https;
         proxy_set_header X-Desktop-Client-Fingerprint $ssl_client_fingerprint;
         proxy_set_header X-Desktop-Gateway-Key "REPLACE_WITH_PRIVATE_DESKTOP_GATEWAY_KEY";
@@ -34,8 +35,13 @@ server {
         proxy_pass http://127.0.0.1:8081;
     }
 
+    # Run the API with TRUST_PROXY=loopback so rate limits use X-Forwarded-For (overwritten above, never appended).
+    # Scrape metrics on the private listener with METRICS_TOKEN; do not publish them.
+    location = /metrics { return 404; }
+
     location / {
         proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto https;
         proxy_set_header X-Desktop-Client-Fingerprint "";
         proxy_set_header X-Desktop-Gateway-Key "";
