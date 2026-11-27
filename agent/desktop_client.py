@@ -27,6 +27,7 @@ from agent.beacon import default_sink, fetch_beacon_schedule
 from agent.bootstrap import build_runtime, parse_args
 from agent.credential_store import CredentialStore
 from agent.live_publisher import fetch_media_token
+from agent.prechecks import ChecksClient, PrechecksPanel
 from agent.remote import RemoteAgent, WorkspacePresence, enroll, load_credentials, validate_endpoints, websocket_connector
 from agent.supervisor import LifecycleState
 from utils.paths import user_data_root
@@ -348,6 +349,10 @@ class DesktopWindow(QMainWindow):
         self.screen_code_overlay: ScreenCodeOverlay | None = None
         self.screen_code_wanted = threading.Event()
         self.screen_code_changed.connect(self.show_screen_code)
+        # Pre-exam checks (#101): the exam page stays closed until the server says they passed.
+        self.checks_client: ChecksClient | None = None
+        self.prechecks_panel: PrechecksPanel | None = None
+        self.checks_ready = False
         self.show_enrollment()
 
     def show_enrollment(self):
@@ -442,6 +447,7 @@ class DesktopWindow(QMainWindow):
                                      microphone_stop=microphone.request_stop if microphone else None,
                                      beacon_fetch=partial(fetch_beacon_schedule, self.origin, credentials, cert=cert),
                                      beacon_sink=default_sink(self.tone_sink))
+            self.checks_client = ChecksClient(self.origin, credentials, cert)
             self.connected.emit(proof, enrollment)
             stop_refresh = threading.Event()
             threading.Thread(target=self.refresh_proof, args=(credentials, cert, stop_refresh), daemon=True).start()
@@ -686,6 +692,15 @@ class DesktopWindow(QMainWindow):
         self.microphone_review.clicked.connect(self.ask_microphone_consent)
         self.microphone_review.setVisible(self.microphone_answer is False)
         layout.addWidget(self.microphone_review)
+        if self.checks_client is not None:
+            self.prechecks_panel = PrechecksPanel(self.checks_client, self.camera_frame, self.request_check_capture,
+                                                  lambda: self.microphone_answer is True, body)
+            self.prechecks_panel.ready_changed.connect(self.set_checks_ready)
+            self.prechecks_panel.hide()
+            layout.addWidget(self.prechecks_panel)
+            self.prechecks_panel.start_polling()
+        else:
+            self.checks_ready = True
         self.view = QWebEngineView(body)
         self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         self.paste_blocker = PasteBlocker(self.view, self.report_blocked_paste)
@@ -719,6 +734,15 @@ class DesktopWindow(QMainWindow):
             self.view.hide()
             self.banner.setText("Exam hidden. Return to the full-screen exam window.")
             return
+        if not self.checks_ready and not self.exam_ended:
+            # Never open the exam page before the server reports every required check passed.
+            self.view.hide()
+            if self.prechecks_panel is not None:
+                self.prechecks_panel.show()
+            self.banner.setText("Before your exam")
+            return
+        if self.prechecks_panel is not None:
+            self.prechecks_panel.hide()
         if not self.exam_ended and not self.workspace.ready():
             self.view.hide()
             self.banner.setText("Checking exam access. Saved answers are kept. Your invigilator may need to resume the exam.")
@@ -729,6 +753,30 @@ class DesktopWindow(QMainWindow):
         elif self.loaded_revision == revision and not self.view.isVisible():
             self.view.show()
             self.sharing_notice(self.is_sharing)
+
+    @Slot(bool)
+    def set_checks_ready(self, ready: bool):
+        self.checks_ready = ready
+        self.refresh_workspace()
+
+    def camera_frame(self):
+        """The current webcam frame for the ID photo preview (None until the camera is open)."""
+        agent = self.agent
+        sensor = getattr(agent, "sensor", None) if agent is not None else None
+        read = getattr(sensor, "read_frame", None)
+        return read() if callable(read) else None
+
+    def request_check_capture(self, active: bool):
+        """Open (or close) the webcam for a laptop check, on a worker thread: opening a camera blocks."""
+        agent = self.agent
+        if agent is None:
+            return
+        def run():
+            try:
+                agent.set_check_capture(active)
+            except Exception:
+                self.problem.emit("The camera could not be opened. Close other apps that use it and try again.")
+        threading.Thread(target=run, daemon=True).start()
 
     def load_exam_page(self, revision: int):
         # A new page keeps the previous paper hidden until a fresh load succeeds. The
@@ -818,6 +866,8 @@ class DesktopWindow(QMainWindow):
                 event.ignore()
                 return
         self.cancel.set()
+        if self.prechecks_panel is not None:
+            self.prechecks_panel.stop_polling()
         self.screen_code_wanted.clear()
         if self.screen_code_overlay is not None:
             self.screen_code_overlay.close()

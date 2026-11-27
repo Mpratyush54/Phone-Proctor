@@ -298,6 +298,8 @@ class RemoteAgent:
         self.beacon_player: BeaconPlayer | None = None
         self._beacon_task: asyncio.Task | None = None
         self._beacon_stop: asyncio.Event | None = None
+        # A laptop pre-exam check is running (#101): the webcam is open and published.
+        self.check_capture = False
 
     def microphone_ready(self) -> bool:
         """Live microphone: policy asks for it over LiveKit, the candidate consented and a device exists."""
@@ -390,11 +392,32 @@ class RemoteAgent:
 
     def media_active(self) -> bool:
         supervisor = self.runtime.supervisor
+        if self.connected and self.checking():
+            return True
         return (self.connected and supervisor.desired_lifecycle_state is LifecycleState.IN_EXAM
                 and supervisor.may_start_ai() and self.workspace_ready())
 
+    def checking(self) -> bool:
+        """A laptop pre-exam check window is open, before (or outside) the running exam."""
+        state = self.runtime.supervisor.desired_lifecycle_state
+        return self.check_capture and state not in (LifecycleState.IN_EXAM, LifecycleState.ENDED, LifecycleState.BLOCKED)
+
+    def set_check_capture(self, active: bool) -> None:
+        """Open the consented webcam for a laptop pre-exam check (published so the server-side
+        worker sees the evidence window), and close it again afterwards unless the exam runs."""
+        if active and not self.runtime.supervisor.consent.granted(Capability.CAMERA):
+            return
+        self.check_capture = active
+        if active:
+            self.sensor.start()
+        elif self.runtime.supervisor.desired_lifecycle_state is not LifecycleState.IN_EXAM:
+            self.sensor.stop()
+
     def media_sources(self) -> set[str]:
         """Sources the candidate consented to and this laptop can currently provide."""
+        if self.checking():
+            # Pre-exam checks publish the webcam only.
+            return {SOURCE_CAMERA} if self.runtime.supervisor.consent.granted(Capability.CAMERA) else set()
         allowed = set(self.status()["payload"]["allowed_capabilities"])
         sources = set()
         if "camera" in allowed:
