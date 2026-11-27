@@ -1,0 +1,317 @@
+"""Integrity signals are bounded, fallible observations, never exam gates."""
+import asyncio
+import ctypes
+import json
+import sys
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from agent import integrity
+from agent.remote import RemoteAgent, wire_event
+from agent.supervisor import LifecycleState
+from agent.wal import EventWal
+
+
+@pytest.mark.parametrize("names,expected", [
+    (["AnyDesk.exe", "TeamViewer_Service.exe", "remoting_host.exe", "notepad.exe"],
+     ["anydesk.exe", "remoting_host.exe", "teamviewer_service.exe"]),
+    (["rustdesk.exe", "parsecd.exe", "tvnserver.exe", "winvnc.exe", "ZohoAssist.exe"],
+     ["parsecd.exe", "rustdesk.exe", "tvnserver.exe", "winvnc.exe", "zohoassist.exe"]),
+    (["explorer.exe", "chrome.exe"], []),
+])
+def test_remote_tool_matching(names, expected):
+    assert integrity.match_remote_tools(names) == expected
+
+
+@pytest.mark.parametrize("manufacturer,product,expected", [
+    ("VMware, Inc.", "VMware Virtual Platform", True),
+    ("Oracle", "VirtualBox", True), ("QEMU", "Standard PC", True),
+    ("Linux", "KVM", True), ("Xen", "HVM domU", True),
+    ("Parallels", "ARM Virtual Machine", True),
+    ("Microsoft Corporation", "Virtual Machine", True),
+    ("Microsoft Corporation", "Surface Laptop", False), ("Dell", "Latitude", False),
+])
+def test_hypervisor_heuristic(manufacturer, product, expected):
+    assert integrity.hypervisor_hint(manufacturer, product) is expected
+
+
+def test_process_list_is_injected(monkeypatch):
+    monkeypatch.setattr(integrity, "process_names", lambda: ["AnyDesk.exe", "python.exe"])
+    assert integrity.remote_tools() == ["anydesk.exe"]
+
+
+def test_optional_psutil_and_native_fallback(monkeypatch):
+    monkeypatch.setattr(integrity, "_windows", lambda: None)
+    monkeypatch.setitem(sys.modules, "psutil", SimpleNamespace(
+        process_iter=lambda fields: [SimpleNamespace(info={"name": "AnyDesk.exe"}), SimpleNamespace(info={"name": None})]))
+    assert integrity.process_names() == ["AnyDesk.exe"]
+    monkeypatch.setitem(sys.modules, "psutil", None)
+    monkeypatch.setattr(integrity, "windows_processes", lambda: {42: "rustdesk.exe"})
+    assert integrity.process_names() == ["rustdesk.exe"]
+
+
+def test_monitor_enumeration_counts_cloned_outputs(monkeypatch):
+    def monitors(_hdc, _rect, callback, _data):
+        callback(None, None, None, 0)
+        return True
+
+    def devices(parent, index, pointer, _flags):
+        if (parent is None and index > 0) or (parent is not None and index > 1):
+            return False
+        pointer._obj.DeviceName = "DISPLAY1"
+        pointer._obj.StateFlags = 1
+        return True
+
+    monkeypatch.setattr(integrity, "_user32", lambda: SimpleNamespace(
+        EnumDisplayMonitors=monitors, EnumDisplayDevicesW=devices))
+    # ctypes callbacks need no Windows runtime when native entry points are fake.
+    monkeypatch.setattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE, raising=False)
+    assert integrity.windows_monitor_count() == 2
+
+
+def test_monitor_qt_fallback_and_remote_session(monkeypatch):
+    def failed():
+        raise OSError("unavailable")
+    monkeypatch.setattr(integrity, "windows_monitor_count", failed)
+    monkeypatch.setattr(integrity, "qt_monitor_count", lambda: 3)
+    assert integrity.monitor_count() == 3
+    calls = []
+    monkeypatch.setattr(integrity, "_user32", lambda: SimpleNamespace(
+        GetSystemMetrics=lambda metric: calls.append(metric) or 1))
+    assert integrity.remote_session() is True
+    assert calls == [0x1000]
+
+
+class RegistryKey:
+    def __init__(self, path):
+        self.path = path
+    def __enter__(self): return self
+    def __exit__(self, *_): pass
+
+
+class Registry:
+    HKEY_LOCAL_MACHINE = "HKLM"
+    def OpenKey(self, root, path):
+        if path.startswith("SOFTWARE"):
+            raise FileNotFoundError(path)
+        return RegistryKey(path)
+    def QueryValueEx(self, key, name):
+        if name == "SystemManufacturer": return ("Microsoft Corporation", 1)
+        if name == "SystemProductName": return ("Virtual Machine", 1)
+        if name == "FriendlyName": return ("OBS Virtual Camera", 1)
+        raise FileNotFoundError(name)
+    def EnumKey(self, key, index):
+        if index == 0: return "0000"
+        error = OSError("end")
+        error.winerror = 259
+        raise error
+
+
+def test_registry_hypervisor_and_camera_enumeration(monkeypatch):
+    monkeypatch.setattr(integrity, "_registry", Registry)
+    assert integrity.hypervisor() is True
+    assert integrity.virtual_cameras() == ["OBS Virtual Camera"]
+    assert integrity.match_virtual_cameras(["Integrated Camera", "ManyCam", "Camo Camera", "iVCam"]) == ["Camo Camera", "ManyCam", "iVCam"]
+
+
+def test_registry_access_denied_is_unknown(monkeypatch):
+    registry = Registry()
+    def denied(*_): raise PermissionError("denied")
+    registry.OpenKey = denied
+    monkeypatch.setattr(integrity, "_registry", lambda: registry)
+    result = integrity.IntegrityProbe().snapshot()
+    assert result["virtual_cameras"] == result["hypervisor"] == "unknown"
+    assert "virtual_cameras: PermissionError" in result["errors"]
+
+
+def test_capture_affinity_ignores_own_and_hidden_windows(monkeypatch):
+    def enumerate_windows(callback, _):
+        for hwnd in range(1, 5): callback(hwnd, 0)
+        return True
+    def pid(hwnd, pointer):
+        pointer._obj.value = 100 if hwnd == 1 else 200
+        return 1
+    def affinity(hwnd, pointer):
+        pointer._obj.value = 0x11 if hwnd == 2 else 1
+        return True
+    def title(hwnd, buffer, size):
+        buffer.value = "Private window"
+        return 14
+    monkeypatch.setattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE, raising=False)
+    monkeypatch.setattr(integrity.os, "getpid", lambda: 100)
+    monkeypatch.setattr(integrity, "windows_processes", lambda: {200: "other.exe"})
+    monkeypatch.setattr(integrity, "_user32", lambda: SimpleNamespace(
+        EnumWindows=enumerate_windows, IsWindowVisible=lambda hwnd: hwnd != 4,
+        GetWindowThreadProcessId=pid, GetWindowDisplayAffinity=affinity, GetWindowTextW=title))
+    assert integrity.capture_excluded_windows() == [
+        {"title": "Private window", "process": "other.exe", "affinity": 1},
+        {"title": "Private window", "process": "other.exe", "affinity": 0x11}]
+
+
+def test_native_process_handles_close_on_failure(monkeypatch):
+    closed = []
+    monkeypatch.setattr(integrity, "_kernel32", lambda: SimpleNamespace(
+        CreateToolhelp32Snapshot=lambda *_: 123,
+        Process32FirstW=lambda *_: False, CloseHandle=closed.append))
+    with pytest.raises(OSError): integrity.windows_processes()
+    assert closed == [123]
+
+
+def test_window_affinity_query_failure_is_unknown(monkeypatch):
+    def enumerate_windows(callback, _):
+        callback(42, 0)
+        return True
+    def pid(hwnd, pointer):
+        pointer._obj.value = 200
+        return 1
+    monkeypatch.setattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE, raising=False)
+    monkeypatch.setattr(integrity, "windows_processes", lambda: {})
+    monkeypatch.setattr(integrity.os, "getpid", lambda: 100)
+    monkeypatch.setattr(integrity, "_user32", lambda: SimpleNamespace(
+        EnumWindows=enumerate_windows, IsWindowVisible=lambda _: True,
+        GetWindowThreadProcessId=pid, GetWindowDisplayAffinity=lambda *_: False))
+    result = integrity.IntegrityProbe().snapshot()
+    assert result["capture_excluded_windows"] == "unknown"
+    assert "capture_excluded_windows: OSError" in result["errors"]
+
+
+def test_every_probe_failure_is_isolated(monkeypatch):
+    def failed(): raise RuntimeError("private machine details")
+    for field in integrity.FIELDS: monkeypatch.setattr(integrity, field, failed)
+    result = integrity.IntegrityProbe().snapshot()
+    assert all(result[field] == "unknown" for field in integrity.FIELDS)
+    assert result["errors"] == [f"{field}: RuntimeError" for field in integrity.FIELDS]
+
+
+def test_non_windows_degrades_gracefully(monkeypatch):
+    monkeypatch.setattr(integrity.sys, "platform", "linux")
+    def no_qt(): raise OSError("no application")
+    monkeypatch.setattr(integrity, "qt_monitor_count", no_qt)
+    result = integrity.IntegrityProbe().snapshot()
+    assert all(result[field] == "unknown" for field in integrity.FIELDS)
+    assert len(result["errors"]) == 6
+
+
+def test_snapshot_payload_fits_gateway_cap_with_unicode(monkeypatch):
+    names = integrity.bounded_names([f"{index:02d}" + "\U0001f600" * 150 for index in range(100)])
+    assert len(names) == 20 and max(map(len, names)) == 120
+    for field in integrity.FIELDS: monkeypatch.setattr(integrity, field, lambda: False)
+    monkeypatch.setattr(integrity, "remote_tools", lambda: names.copy())
+    monkeypatch.setattr(integrity, "virtual_cameras", lambda: names.copy())
+    monkeypatch.setattr(integrity, "capture_excluded_windows", lambda: [
+        {"title": name, "process": name, "affinity": 17} for name in names])
+    hints = integrity.IntegrityProbe().snapshot()
+    payload = {"event_type": "INTEGRITY_HINT", "capability": "workspace", "hints": hints, "changed": list(hints)}
+    event = wire_event({"payload_json": json.dumps(payload), "event_type": "INTEGRITY_HINT",
+                        "seq_no": 1, "batch_id": "batch"})
+    assert event["payload"] == payload
+    assert len(json.dumps(payload, ensure_ascii=False).encode()) < 13_000
+    assert len(json.dumps(payload).encode()) < 13_000
+    assert integrity.bounded_text("broken\ud800title") == "broken?title"
+
+
+def make_agent(tmp_path, probe):
+    runtime = SimpleNamespace(
+        wal=EventWal(tmp_path / "wal.sqlite"), shell=SimpleNamespace(), gateway="ws://localhost/agent",
+        supervisor=SimpleNamespace(desired_lifecycle_state=LifecycleState.READY))
+    agent = RemoteAgent(runtime, {}, sensor_factory=lambda: SimpleNamespace(start=lambda: None, stop=lambda: None), integrity_probe=probe)
+    return agent
+
+
+async def finish_probe(agent, now):
+    agent.poll_integrity(now)
+    if agent._integrity_task:
+        await agent._integrity_task
+        agent.poll_integrity(now)
+
+
+def test_remote_emits_on_start_and_changes_only_regardless_of_screen_policy(tmp_path):
+    snapshots = iter([{"monitor_count": 1, "errors": []}, {"monitor_count": 1, "errors": []},
+                      {"monitor_count": 2, "errors": []}, {"monitor_count": 2, "errors": []}])
+    threads = []
+    def sample():
+        threads.append(threading.get_ident())
+        return next(snapshots)
+    agent = make_agent(tmp_path, SimpleNamespace(snapshot=sample))
+    async def exercise():
+        await finish_probe(agent, 0)
+        assert not threads
+        agent.runtime.supervisor.desired_lifecycle_state = LifecycleState.IN_EXAM
+        await finish_probe(agent, 0)
+        await finish_probe(agent, 14.9)
+        assert len(threads) == 1
+        await finish_probe(agent, 15)
+        await finish_probe(agent, 30)
+        agent.runtime.supervisor.desired_lifecycle_state = LifecycleState.PAUSED
+        await finish_probe(agent, 31)
+        agent.runtime.supervisor.desired_lifecycle_state = LifecycleState.IN_EXAM
+        await finish_probe(agent, 32)
+    try:
+        asyncio.run(exercise())
+        rows = [json.loads(row["payload_json"]) for row in agent.runtime.wal.pending()]
+        assert [row["hints"]["monitor_count"] for row in rows] == [1, 2, 2]
+        assert [row["changed"] for row in rows] == [["monitor_count", "errors"], ["monitor_count"], ["monitor_count", "errors"]]
+        assert all(row["capability"] == "workspace" and row["event_type"] == "INTEGRITY_HINT" for row in rows)
+        assert all(thread != threading.get_ident() for thread in threads)
+        assert agent.runtime.supervisor.desired_lifecycle_state is LifecycleState.IN_EXAM
+        assert agent.screen_capture is None
+    finally:
+        agent.runtime.wal.close()
+
+
+def test_remote_probe_failure_is_an_observation(tmp_path):
+    def failed(): raise OSError("unavailable")
+    agent = make_agent(tmp_path, SimpleNamespace(snapshot=failed))
+    agent.runtime.supervisor.desired_lifecycle_state = LifecycleState.IN_EXAM
+    try:
+        asyncio.run(finish_probe(agent, 0))
+        hints = json.loads(agent.runtime.wal.pending()[0]["payload_json"])["hints"]
+        assert hints["monitor_count"] == "unknown" and hints["errors"] == ["probe: OSError"]
+        assert agent.runtime.supervisor.desired_lifecycle_state is LifecycleState.IN_EXAM
+    finally:
+        agent.runtime.wal.close()
+
+
+def test_pending_probe_does_not_block_commands_or_emit_after_pause(tmp_path):
+    entered, release = threading.Event(), threading.Event()
+    def slow():
+        entered.set()
+        release.wait(5)
+        return {"monitor_count": 2, "errors": []}
+    agent = make_agent(tmp_path, SimpleNamespace(snapshot=slow))
+    async def exercise():
+        agent.runtime.supervisor.desired_lifecycle_state = LifecycleState.IN_EXAM
+        agent.poll_integrity(0)
+        for _ in range(100):
+            if entered.is_set(): break
+            await asyncio.sleep(0.001)
+        assert entered.is_set()
+        original = agent._integrity_task
+        agent.poll_integrity(30)
+        assert agent._integrity_task is original, "slow probes must not pile up workers"
+        agent.runtime.supervisor.desired_lifecycle_state = LifecycleState.PAUSED
+        agent.poll_integrity(31)
+        release.set()
+        await original
+        agent.poll_integrity(32)
+        assert agent.runtime.wal.pending() == []
+    try:
+        asyncio.run(exercise())
+    finally:
+        release.set()
+        agent.runtime.wal.close()
+
+
+def test_integrity_wal_failure_does_not_change_lifecycle(tmp_path, monkeypatch):
+    agent = make_agent(tmp_path, SimpleNamespace(snapshot=lambda: {"monitor_count": 1, "errors": []}))
+    agent.runtime.supervisor.desired_lifecycle_state = LifecycleState.IN_EXAM
+    def full(*_args, **_kwargs): raise OSError("full")
+    monkeypatch.setattr(agent.runtime.wal, "append", full)
+    try:
+        asyncio.run(finish_probe(agent, 0))
+        assert agent._integrity_last is None
+        assert agent.runtime.supervisor.desired_lifecycle_state is LifecycleState.IN_EXAM
+    finally:
+        agent.runtime.wal.close()

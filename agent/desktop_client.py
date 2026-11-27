@@ -19,7 +19,7 @@ from PySide6.QtCore import QByteArray, QBuffer, QEvent, QIODevice, QObject, QSet
 from PySide6.QtWidgets import (QApplication, QCheckBox, QLabel, QLineEdit, QMainWindow,
                                QMessageBox, QPushButton, QVBoxLayout, QWidget)
 from PySide6.QtWebEngineCore import (QWebEnginePage, QWebEngineProfile, QWebEngineSettings,
-                                    QWebEngineUrlRequestInterceptor)
+                                    QWebEngineScript, QWebEngineUrlRequestInterceptor)
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtNetwork import QSsl, QSslCertificate, QSslKey
 
@@ -49,6 +49,70 @@ def deployment() -> argparse.Namespace:
 
 # Desktop proofs expire after 30 minutes idle; renew well before that.
 PROOF_REFRESH_S = 17 * 60
+
+CLIPBOARD_BLOCKED_SCRIPT = "document.dispatchEvent(new Event('phone-proctor-clipboard-blocked'));"
+PASTE_GUARD_SCRIPT = """
+document.addEventListener('paste', event => {
+    event.preventDefault();
+    document.dispatchEvent(new Event('phone-proctor-clipboard-blocked'));
+}, true);
+document.addEventListener('phone-proctor-policy', event => {
+    console.info('__PHONE_PROCTOR_POLICY__' + JSON.stringify({
+        protect: event.detail?.active === true &&
+                 (event.detail?.restrictClipboard === true || event.detail?.protectScreen === true)
+    }));
+});
+"""
+
+
+def set_capture_protection(hwnd: int, enabled: bool) -> bool:
+    """Best effort capture exclusion, including PrintScreen; no keyboard hook.
+
+    Windows versions before 2004 only support WDA_MONITOR. This is a UI policy
+    aid, not a guarantee against capture or an integrity decision.
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        user = ctypes.WinDLL("user32", use_last_error=True)
+        setter = user.SetWindowDisplayAffinity
+        setter.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        setter.restype = ctypes.c_bool
+        if not enabled:
+            return bool(setter(hwnd, 0))
+        return bool(setter(hwnd, 0x11) or setter(hwnd, 0x1))
+    except Exception:
+        return False
+
+
+class PasteBlocker(QObject):
+    """Installed on the view and its Chromium focus proxy/children."""
+    def __init__(self, view, blocked):
+        super().__init__(view)
+        self.blocked = blocked
+        self.watch(view)
+
+    def watch(self, obj):
+        obj.installEventFilter(self)
+        for child in obj.children():
+            self.watch(child)
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.ChildAdded:
+            self.watch(event.child())
+        elif event.type() in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress):
+            modifiers = event.modifiers()
+            paste = ((event.key() == Qt.Key.Key_V and modifiers & Qt.KeyboardModifier.ControlModifier)
+                     or (event.key() == Qt.Key.Key_Insert and modifiers & Qt.KeyboardModifier.ShiftModifier))
+            if paste:
+                event.accept()
+                if event.type() == QEvent.Type.KeyPress:
+                    self.blocked()
+                return True
+        elif event.type() == QEvent.Type.ContextMenu:
+            event.accept()
+            return True
+        return super().eventFilter(obj, event)
 
 
 def open_desktop(origin: str, credentials: dict, cert=None) -> str:
@@ -87,6 +151,8 @@ class CandidateRequests(QWebEngineUrlRequestInterceptor):
 
 
 class CandidatePage(QWebEnginePage):
+    protection_changed = Signal(bool)
+
     def __init__(self, profile, parent, origin):
         super().__init__(profile, parent)
         self.origin = normalized_origin(QUrl(origin))
@@ -100,6 +166,23 @@ class CandidatePage(QWebEnginePage):
             attribute = getattr(QWebEngineSettings.WebAttribute, setting, None)
             if attribute is not None:
                 settings.setAttribute(attribute, False)
+        guard = QWebEngineScript()
+        guard.setName("Phone-Proctor paste guard")
+        guard.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
+        guard.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        guard.setRunsOnSubFrames(True)
+        guard.setSourceCode(PASTE_GUARD_SCRIPT)
+        self.scripts().insert(guard)
+
+    def javaScriptConsoleMessage(self, level, message, line, source):
+        prefix = "__PHONE_PROCTOR_POLICY__"
+        if message.startswith(prefix):
+            try:
+                self.protection_changed.emit(json.loads(message[len(prefix):]).get("protect") is True)
+            except (ValueError, AttributeError):
+                pass
+            return
+        super().javaScriptConsoleMessage(level, message, line, source)
 
     def acceptNavigationRequest(self, url, _navigation, is_main):
         return is_main and normalized_origin(url) == self.origin and url.path() == "/candidate" and not url.userInfo()
@@ -135,6 +218,8 @@ class DesktopWindow(QMainWindow):
         self.workspace = WorkspacePresence()
         self.is_sharing = False
         self.exam_ended = False
+        self.protect_screen = False
+        self._capture_protection: bool | None = None
         application = QApplication.instance()
         application.screenAdded.connect(self.refresh_display_count)
         application.screenRemoved.connect(self.refresh_display_count)
@@ -385,6 +470,7 @@ class DesktopWindow(QMainWindow):
         layout.addWidget(self.return_fullscreen)
         self.view = QWebEngineView(body)
         self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+        self.paste_blocker = PasteBlocker(self.view, self.report_blocked_paste)
         self.exam_page: CandidatePage | None = None
         self.requested_revision: int | None = None
         self.loaded_revision: int | None = None
@@ -407,6 +493,7 @@ class DesktopWindow(QMainWindow):
         if not hasattr(self, "view") or self.cancel.is_set():
             return
         foreground = QApplication.applicationState() == Qt.ApplicationState.ApplicationActive
+        self.refresh_capture_protection()
         present = foreground and self.isFullScreen() and not self.isMinimized()
         self.workspace.update(present)
         self.return_fullscreen.setVisible(foreground and not present and not self.isMinimized())
@@ -434,6 +521,8 @@ class DesktopWindow(QMainWindow):
         self.banner.setText("Loading the secure exam workspace…")
         previous = self.exam_page
         page = self.exam_page = CandidatePage(self.profile, self, self.origin)
+        self.set_screen_policy(False)
+        page.protection_changed.connect(lambda enabled: self.set_screen_policy(enabled) if page is self.exam_page else None)
         if self.certificate is not None:
             def select_certificate(selection):
                 match = next((item for item in selection.certificates() if item == self.certificate), None)
@@ -447,6 +536,21 @@ class DesktopWindow(QMainWindow):
         if previous is not None:
             previous.deleteLater()
         page.setUrl(QUrl(self.origin + "/candidate"))
+
+    def report_blocked_paste(self):
+        if self.exam_page is not None:
+            self.exam_page.runJavaScript(CLIPBOARD_BLOCKED_SCRIPT)
+
+    @Slot(bool)
+    def set_screen_policy(self, enabled: bool):
+        self.protect_screen = enabled
+        self.refresh_capture_protection()
+
+    def refresh_capture_protection(self):
+        enabled = self.protect_screen and self.isActiveWindow() and not self.exam_ended
+        if enabled != self._capture_protection:
+            set_capture_protection(int(self.winId()), enabled)
+            self._capture_protection = enabled
 
     def page_loaded(self, page: CandidatePage, revision: int, ok: bool):
         if page is not self.exam_page or revision != self.workspace.snapshot()[1]:
