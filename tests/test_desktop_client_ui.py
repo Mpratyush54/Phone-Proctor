@@ -182,3 +182,48 @@ def test_screen_protection_follows_policy_focus_and_exam_end(qt, window, monkeyp
     window.exam_ended = True
     window.refresh_capture_protection()
     assert calls[-1] is False
+
+
+def test_desktop_required_from_the_page_renews_the_proof_promptly(qt, window, monkeypatch):
+    desktop, application = qt
+    owner = desktop.QWidget()
+    profile = desktop.QWebEngineProfile(owner)
+    page = desktop.CandidatePage(profile, owner, "http://localhost")
+    found = page.scripts().find("Phone-Proctor paste guard")
+    guard = found[0] if isinstance(found, list) else found
+    assert desktop.DESKTOP_REQUIRED_PREFIX in guard.sourceCode() and "DESKTOP_REQUIRED" in guard.sourceCode()
+    requests_seen = []
+    page.desktop_required.connect(lambda: requests_seen.append(True))
+    page.javaScriptConsoleMessage(None, desktop.DESKTOP_REQUIRED_PREFIX, 1, "")
+    assert requests_seen == [True]
+
+    opened = []
+    monkeypatch.setattr(desktop, "open_desktop", lambda origin, credentials, cert: opened.append(time.monotonic()) or "fresh-proof")
+    monkeypatch.setattr(desktop, "PROOF_RETRY_MIN_S", 0.2)
+    proofs = []
+    window.proof_refreshed.disconnect()
+    window.proof_refreshed.connect(proofs.append)
+    stop = threading.Event()
+    worker = threading.Thread(target=window.refresh_proof, args=({}, None, stop), daemon=True)
+    worker.start()
+    try:
+        started = time.monotonic()
+        window.request_proof()  # within the minimum spacing: renewed once it has passed, not dropped
+        deadline = time.monotonic() + 5
+        while not opened and time.monotonic() < deadline:
+            application.processEvents()
+            time.sleep(0.02)
+        assert opened and opened[0] - started < 3, "renewed long before the scheduled 17 minute refresh"
+        assert window._reload_after_proof is True
+        deadline = time.monotonic() + 2
+        while not proofs and time.monotonic() < deadline:
+            application.processEvents()
+            time.sleep(0.02)
+        assert proofs == ["fresh-proof"]
+    finally:
+        stop.set()
+        worker.join(3)
+    assert not worker.is_alive()
+    page.deleteLater()
+    application.sendPostedEvents(None, desktop.QEvent.Type.DeferredDelete)
+    owner.deleteLater()

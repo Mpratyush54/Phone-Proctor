@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 from agent.consent import Capability, Readiness
 from agent.credential_store import CredentialStore
 from agent.integrity import IntegrityProbe, unknown_snapshot
+from agent.live_publisher import MEDIA_TRANSPORT_LIVEKIT, SOURCE_CAMERA, SOURCE_MICROPHONE, SOURCE_SCREEN, LiveKitPublisher
 from agent.product_mode import ProductMode, current_mode
 from agent.protocol_client import ConnectionManager
 from agent.supervisor import DuplicateCommand, LifecycleState
@@ -39,6 +40,9 @@ RECONNECT_CAP_S = 30.0
 HEALTHY_CONNECTION_S = 60.0
 # Server is overloaded (for example its write queue is full): pause and retry on this socket.
 RETRYABLE_NACKS = {"UNAVAILABLE", "QUOTA", "RATE_LIMITED"}
+# The server already holds this sequence number with other content: resending cannot succeed.
+# The event is quarantined locally (kept as evidence) and later events continue.
+BATCH_TERMINAL_NACKS = {"EVENT_CONFLICT", "HASH_MISMATCH"}
 
 
 def reconnect_delay(failures: int, *, base: float = RECONNECT_BASE_S, cap: float = RECONNECT_CAP_S,
@@ -106,6 +110,8 @@ class HaarFaceSensor:
         self.camera = None
         self.detector = None
         self.frame = None
+        # One camera, two readers (face presence and live media): reads are serialized.
+        self._lock = threading.Lock()
 
     def start(self) -> None:
         if self.camera is not None:
@@ -127,14 +133,25 @@ class HaarFaceSensor:
         import cv2
         if self.camera is None:
             raise RuntimeError("Camera is stopped")
-        ok, frame = self.camera.read()
-        if not ok or frame is None:
+        frame = self.read_frame()
+        if frame is None:
             raise RuntimeError("Camera frame could not be read")
-        if frame.shape[1] > 640:
-            frame = cv2.resize(frame, (640, max(1, round(frame.shape[0] * 640 / frame.shape[1]))))
-        self.frame = frame
         faces = self.detector.detectMultiScale(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), scaleFactor=1.1, minNeighbors=5)
         return {"event_type": "CAMERA_OBSERVATION", "face_count": len(faces), "observed_at": time.time(), "method": "haar-face-presence"}
+
+    def read_frame(self):
+        """Read one frame from the already-open camera (None when stopped or unreadable)."""
+        import cv2
+        with self._lock:
+            if self.camera is None:
+                return None
+            ok, frame = self.camera.read()
+            if not ok or frame is None:
+                return None
+            if frame.shape[1] > 640:
+                frame = cv2.resize(frame, (640, max(1, round(frame.shape[0] * 640 / frame.shape[1]))))
+            self.frame = frame
+            return frame
 
     def preview(self) -> bytes | None:
         import cv2
@@ -144,11 +161,12 @@ class HaarFaceSensor:
         return jpeg.tobytes() if ok else None
 
     def stop(self) -> None:
-        if self.camera is not None:
-            self.camera.release()
-            self.camera = None
-        self.detector = None
-        self.frame = None
+        with self._lock:
+            if self.camera is not None:
+                self.camera.release()
+                self.camera = None
+            self.detector = None
+            self.frame = None
 
 
 def websocket_connector(gateway: str, *, cert=None):
@@ -215,7 +233,10 @@ class RemoteAgent:
                  workspace_updated: Callable[[], None] | None = None,
                  sharing_changed: Callable[[bool], None] | None = None,
                  warning_display: Callable[[str], float | None] | None = None,
-                 integrity_probe: IntegrityProbe | None = None) -> None:
+                 integrity_probe: IntegrityProbe | None = None,
+                 media_token: Callable[[], dict[str, Any]] | None = None,
+                 media_publisher_factory: Callable[..., Any] = LiveKitPublisher,
+                 microphone: Callable[[], bytes | None] | None = None) -> None:
         self.runtime = runtime
         self.credentials = credentials
         self.sensor = sensor_factory()
@@ -248,6 +269,14 @@ class RemoteAgent:
         self._integrity_task: asyncio.Task | None = None
         self._integrity_generation = 0
         self._integrity_active = False
+        # Live media over LiveKit, when the exam policy selects it (media_transport: "livekit").
+        self.media_token = media_token
+        self.media_publisher_factory = media_publisher_factory
+        self.microphone = microphone
+        self.microphone_enabled = False
+        self.media_publisher: Any = None
+        self._media_task: asyncio.Task | None = None
+        self._media_stop: asyncio.Event | None = None
 
     def poll_integrity(self, now: float) -> None:
         """Schedule independently of sensors, screen policy, and readiness gates.
@@ -301,6 +330,54 @@ class RemoteAgent:
         return {"v": 1, "type": "agent-status", "payload": {"observed_lifecycle_state": state,
                 "allowed_capabilities": allowed, "observation_mode": "desktop-v1" if self.desktop else "camera-face-presence"}}
 
+    def media_active(self) -> bool:
+        supervisor = self.runtime.supervisor
+        return (self.connected and supervisor.desired_lifecycle_state is LifecycleState.IN_EXAM
+                and supervisor.may_start_ai() and self.workspace_ready())
+
+    def media_sources(self) -> set[str]:
+        """Sources the candidate consented to and this laptop can currently provide."""
+        allowed = set(self.status()["payload"]["allowed_capabilities"])
+        sources = set()
+        if "camera" in allowed:
+            sources.add(SOURCE_CAMERA)
+        if "screen" in allowed and self.screen_capture is not None:
+            sources.add(SOURCE_SCREEN)
+        if self.microphone is not None and self.microphone_enabled and self.runtime.supervisor.consent.granted(Capability.MICROPHONE):
+            sources.add(SOURCE_MICROPHONE)
+        return sources
+
+    def _media_unavailable(self, capability: str, reason: str) -> None:
+        self.runtime.wal.append("OBSERVATION_UNAVAILABLE", {"event_type": "OBSERVATION_UNAVAILABLE", "capability": capability,
+                                                           "transport": MEDIA_TRANSPORT_LIVEKIT, "reason": reason,
+                                                           "observed_at": time.time()}, priority="high")
+
+    def start_media(self, transport: str | None) -> None:
+        """Start the LiveKit publisher for this connection; the legacy preview path stays available."""
+        if transport != MEDIA_TRANSPORT_LIVEKIT or self.media_token is None or self._media_task is not None:
+            return
+        read_frame = getattr(self.sensor, "read_frame", None)
+        camera = read_frame if callable(read_frame) else (lambda: getattr(self.sensor, "frame", None))
+        screen = (lambda: self.screen_capture(True) if self.screen_ready else None) if self.screen_capture else None
+        self.media_publisher = self.media_publisher_factory(
+            token=self.media_token, should_publish=self.media_active, allowed=self.media_sources,
+            report_unavailable=self._media_unavailable, camera_frame=camera, screen_frame=screen, microphone=self.microphone)
+        self._media_stop = asyncio.Event()
+        self._media_task = asyncio.create_task(self.media_publisher.run(self._media_stop))
+
+    async def stop_media(self) -> None:
+        task, self._media_task = self._media_task, None
+        if task is None:
+            return
+        if self._media_stop is not None:
+            self._media_stop.set()
+        try:
+            await asyncio.wait_for(task, 6)
+        except asyncio.TimeoutError:
+            pass
+        except Exception as error:
+            log.warning("Live media stopped with %s", type(error).__name__)
+
     def screen_operational(self) -> bool:
         return self.screen_capture is not None and not self.screen_capture_failed and self.single_display()
 
@@ -342,6 +419,7 @@ class RemoteAgent:
                         self.workspace.interrupt()
                         self.workspace_updated()
                     self.connected = False
+                    await self.stop_media()
                     self.sharing_changed(False)
                     await asyncio.to_thread(self.runtime.supervisor.suspend_observation)
                     self.runtime.shell.set_lifecycle(self.runtime.supervisor.observed_lifecycle_state)
@@ -380,6 +458,8 @@ class RemoteAgent:
         self.manager.connection_generation = server_state.get("connection_generation", 0)
         policy = [cap for cap in (Capability.CAMERA, Capability.SCREEN) if server_state.get(cap.value + "_enabled") is True]
         self.runtime.supervisor.apply_consent(policy)
+        self.microphone_enabled = server_state.get("microphone_enabled") is True
+        self.start_media(server_state.get("media_transport"))
         requires_screen = Capability.SCREEN in policy and self.desktop
         self.runtime.supervisor.display_ready = self.screen_operational if requires_screen else None
         self.screen_ready = self.screen_operational()
@@ -521,6 +601,13 @@ class RemoteAgent:
                 overloaded = 0
             elif kind == "nack":
                 payload = message.get("payload", {})
+                seq = payload.get("seq_no")
+                if payload.get("code") in BATCH_TERMINAL_NACKS and payload.get("scope") == "batch" and type(seq) is int and seq in sent:
+                    # Keep the event as local evidence, marked rejected; never resend it or reconnect over it.
+                    await asyncio.to_thread(self.runtime.wal.reject, seq, str(payload["code"]))
+                    sent.discard(seq)
+                    log.warning("Gateway refused event %s (%s); quarantined locally", seq, payload["code"])
+                    continue
                 if payload.get("terminal") or payload.get("code") in {"AUTH_DENIED", "SCHEMA_REJECT"}:
                     raise PermissionError("Gateway rejected data; local evidence was retained for operator review")
                 if payload.get("code") in RETRYABLE_NACKS and not status_revisions:

@@ -1,5 +1,6 @@
 import React from "react";
 import { ConfirmDialog, Icon } from "../components/ui";
+import { ScreenCodeBadge } from "../components/ScreenCode";
 import { CandidateStatusReads, shouldFlushDraft, type DraftTarget } from "../candidate-status";
 import { candidateMessage, CONNECTION_LOST } from "../candidate-errors";
 import { plural, shortDigest, shortReference } from "../labels";
@@ -220,6 +221,7 @@ export function Candidate() {
   }
   return <div className="candidate-shell">
     <header className="candidate-header"><span><span className="brand-mark"><Icon name="shield" size={16}/></span><b>Phone-Proctor</b></span>{view && time && !view.receipt && <span className="candidate-clock" aria-hidden="true">{view.clockStopped ? `Paused at ${time}` : time}</span>}</header>
+    {view && !view.receipt && view.state !== "ended" && <ScreenCodeBadge/>}
     <main className="candidate-main" id="main-content">
       {booting ? <p role="status" className="candidate-status">Checking your exam access…</p> : !view ? <>
         <section className="candidate-intro"><h1>Join your exam</h1><p>Enter the candidate code your invigilator gave you.</p></section>

@@ -7,13 +7,14 @@ import { EmptyState, ErrorNotice, Icon, Loading, SquareIcon, Status, usePageTitl
 import { greeting } from "../labels";
 
 type Session = { session_id: string; display_name?: string; lifecycle: string; desired?: string; connectivity: string;
-  observation_signal?: { kind: string; at: number }; phone_signal?: { kind: string; at: number }; connection_signal?: { kind: string; at: number } };
+  observation_signal?: { kind: string; at: number }; phone_signal?: { kind: string; at: number }; connection_signal?: { kind: string; at: number };
+  stream_signal?: { kind: string; at: number } };
 type Attention = { examId: string; examTitle: string; session: Session; reason: string };
 type Appeal = { id: string; findingId: string; outcome?: string; appealReviewer?: string; requestedAt?: number };
 
 const signalLabels: Record<string, string> = {
   FACE_ABSENT: "Face not visible", MULTIPLE_FACES: "More than one face visible", OBSERVATION_UNAVAILABLE: "Observation interrupted",
-  DISCONNECTED: "Laptop disconnected", PHONE_LOST: "Phone stopped responding", PHONE_UNPAIRED: "Phone unpaired",
+  DISCONNECTED: "Laptop disconnected", PHONE_LOST: "Phone stopped responding", PHONE_UNPAIRED: "Phone unpaired", STREAM_LOST: "Live stream stopped",
 };
 const RECENT_MS = 15 * 60_000;
 
@@ -21,7 +22,7 @@ export function attentionReason(s: Session, now: number): string | null {
   if (s.lifecycle === "DEGRADED") return "Exam interrupted";
   if (s.lifecycle === "BLOCKED") return "Blocked before starting";
   if ((s.desired ?? s.lifecycle) === "IN_EXAM" && s.connectivity !== "online") return "Laptop offline during the exam";
-  const recent = [s.observation_signal, s.phone_signal, s.connection_signal].filter((x): x is { kind: string; at: number } => !!x && now - x.at < RECENT_MS && !!signalLabels[x.kind]).sort((a, b) => b.at - a.at)[0];
+  const recent = [s.observation_signal, s.phone_signal, s.connection_signal, s.stream_signal].filter((x): x is { kind: string; at: number } => !!x && now - x.at < RECENT_MS && !!signalLabels[x.kind]).sort((a, b) => b.at - a.at)[0];
   return recent ? signalLabels[recent.kind] : null;
 }
 

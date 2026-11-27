@@ -25,6 +25,7 @@ from PySide6.QtNetwork import QSsl, QSslCertificate, QSslKey
 
 from agent.bootstrap import build_runtime, parse_args
 from agent.credential_store import CredentialStore
+from agent.live_publisher import fetch_media_token
 from agent.remote import RemoteAgent, WorkspacePresence, enroll, load_credentials, validate_endpoints, websocket_connector
 from agent.supervisor import LifecycleState
 from utils.paths import user_data_root
@@ -49,6 +50,9 @@ def deployment() -> argparse.Namespace:
 
 # Desktop proofs expire after 30 minutes idle; renew well before that.
 PROOF_REFRESH_S = 17 * 60
+# A page that saw DESKTOP_REQUIRED asks for a new proof at most this often.
+PROOF_RETRY_MIN_S = 5.0
+DESKTOP_REQUIRED_PREFIX = "__PHONE_PROCTOR_DESKTOP_REQUIRED__"
 
 CLIPBOARD_BLOCKED_SCRIPT = "document.dispatchEvent(new Event('phone-proctor-clipboard-blocked'));"
 PASTE_GUARD_SCRIPT = """
@@ -62,6 +66,21 @@ document.addEventListener('phone-proctor-policy', event => {
                  (event.detail?.restrictClipboard === true || event.detail?.protectScreen === true)
     }));
 });
+(() => {
+    // Tell the app when the exam service no longer accepts this page's desktop proof.
+    const original = window.fetch;
+    if (typeof original !== 'function') return;
+    window.fetch = function (...args) {
+        return original.apply(this, args).then(response => {
+            if (response.status === 403) {
+                response.clone().json().then(body => {
+                    if (body && body.code === 'DESKTOP_REQUIRED') console.info('__PHONE_PROCTOR_DESKTOP_REQUIRED__');
+                }).catch(() => {});
+            }
+            return response;
+        });
+    };
+})();
 """
 
 
@@ -152,6 +171,7 @@ class CandidateRequests(QWebEngineUrlRequestInterceptor):
 
 class CandidatePage(QWebEnginePage):
     protection_changed = Signal(bool)
+    desktop_required = Signal()
 
     def __init__(self, profile, parent, origin):
         super().__init__(profile, parent)
@@ -175,6 +195,9 @@ class CandidatePage(QWebEnginePage):
         self.scripts().insert(guard)
 
     def javaScriptConsoleMessage(self, level, message, line, source):
+        if message == DESKTOP_REQUIRED_PREFIX:
+            self.desktop_required.emit()
+            return
         prefix = "__PHONE_PROCTOR_POLICY__"
         if message.startswith(prefix):
             try:
@@ -239,6 +262,10 @@ class DesktopWindow(QMainWindow):
         self.capture_requested.connect(self.capture_screen)
         self.warning_requested.connect(self.show_warning)
         self.proof_refreshed.connect(self.replace_proof)
+        # Set when the exam page reports DESKTOP_REQUIRED: the refresh thread renews the proof now.
+        self.proof_wanted = threading.Event()
+        self._reload_after_proof = False
+        self._last_proof_at = 0.0
         self.warning_boxes: list[QMessageBox] = []
         self.show_enrollment()
 
@@ -325,7 +352,8 @@ class DesktopWindow(QMainWindow):
                                      workspace=self.workspace, workspace_updated=self.workspace_updated.emit,
                                      connector=partial(websocket_connector, cert=cert),
                                      sharing_changed=self.sharing.emit,
-                                     warning_display=self.request_warning)
+                                     warning_display=self.request_warning,
+                                     media_token=partial(fetch_media_token, self.origin, credentials, cert=cert))
             self.connected.emit(proof, enrollment)
             stop_refresh = threading.Event()
             threading.Thread(target=self.refresh_proof, args=(credentials, cert, stop_refresh), daemon=True).start()
@@ -355,17 +383,41 @@ class DesktopWindow(QMainWindow):
     def refresh_proof(self, credentials: dict, cert, stop: threading.Event):
         """Renew the exam page's desktop proof before it expires."""
         delay = PROOF_REFRESH_S
-        while not stop.wait(delay) and not self.cancel.is_set():
+        self._last_proof_at = time.monotonic()
+        while self._wait_for_refresh(stop, delay):
             try:
                 self.proof_refreshed.emit(open_desktop(self.origin, credentials, cert))
+                self._last_proof_at = time.monotonic()
                 delay = PROOF_REFRESH_S
             except (OSError, requests.RequestException, PermissionError, ValueError, KeyError):
                 delay = 60  # retry soon; the current proof is still valid for a while
+
+    def _wait_for_refresh(self, stop: threading.Event, delay: float) -> bool:
+        """Sleep until the next scheduled renewal or a page request; False once stopped."""
+        end = time.monotonic() + delay
+        while not stop.is_set() and not self.cancel.is_set():
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return True
+            if self.proof_wanted.wait(min(0.5, remaining)):
+                self.proof_wanted.clear()
+                # Renew now, or as soon as the minimum spacing since the last renewal allows.
+                end = min(end, self._last_proof_at + PROOF_RETRY_MIN_S)
+        return False
+
+    @Slot()
+    def request_proof(self):
+        """The exam page got DESKTOP_REQUIRED: renew the desktop proof promptly, then reload the page."""
+        self._reload_after_proof = True
+        self.proof_wanted.set()
 
     @Slot(str)
     def replace_proof(self, proof: str):
         if getattr(self, "interceptor", None) is not None:
             self.interceptor.proof = proof.encode("ascii")
+        if self._reload_after_proof and getattr(self, "exam_page", None) is not None:
+            self._reload_after_proof = False
+            self.exam_page.triggerAction(QWebEnginePage.WebAction.Reload)
 
     def refresh_display_count(self, _screen=None):
         if len(QApplication.screens()) == 1:
@@ -523,6 +575,7 @@ class DesktopWindow(QMainWindow):
         page = self.exam_page = CandidatePage(self.profile, self, self.origin)
         self.set_screen_policy(False)
         page.protection_changed.connect(lambda enabled: self.set_screen_policy(enabled) if page is self.exam_page else None)
+        page.desktop_required.connect(lambda: self.request_proof() if page is self.exam_page else None)
         if self.certificate is not None:
             def select_certificate(selection):
                 match = next((item for item in selection.certificates() if item == self.certificate), None)

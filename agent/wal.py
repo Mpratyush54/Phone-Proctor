@@ -55,6 +55,11 @@ class EventWal:
                 k TEXT PRIMARY KEY,
                 v TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS wal_rejection (
+                seq_no INTEGER PRIMARY KEY,
+                reason TEXT NOT NULL,
+                rejected_at REAL NOT NULL
+            );
             INSERT OR IGNORE INTO wal_meta(k, v) VALUES ('next_seq', '1');
             INSERT OR IGNORE INTO wal_meta(k, v) VALUES ('acked_through', '0');
             """
@@ -140,12 +145,28 @@ class EventWal:
             return int(self._conn.execute("SELECT v FROM wal_meta WHERE k='acked_through'").fetchone()[0])
 
     def reject(self, seq_no: int, reason: str) -> None:
+        """Quarantine a pending event the server refused for good. It is kept (never compacted) with its reason."""
         with self._lock:
-            self._conn.execute(
+            cur = self._conn.execute(
                 "UPDATE wal_event SET status='rejected' WHERE seq_no=? AND status='pending'",
                 (seq_no,),
             )
+            if cur.rowcount:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO wal_rejection(seq_no, reason, rejected_at) VALUES (?, ?, ?)",
+                    (seq_no, str(reason)[:200], time.time()),
+                )
             self._conn.commit()
+
+    def rejected(self) -> list[dict[str, Any]]:
+        """Quarantined events with the reason the server gave, oldest first."""
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT e.*, r.reason AS reject_reason, r.rejected_at FROM wal_event e
+                   LEFT JOIN wal_rejection r ON r.seq_no = e.seq_no
+                   WHERE e.status='rejected' ORDER BY e.seq_no"""
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def compact(self) -> int:
         with self._lock:

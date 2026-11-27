@@ -15,7 +15,9 @@ const serverEventLabels: Record<string, string> = {
   DISCONNECTED: "Laptop disconnected", RECONNECTED: "Laptop reconnected", PHONE_LOST: "Phone stopped responding",
   PHONE_RESTORED: "Phone responding again", PHONE_UNPAIRED: "Phone unpaired by the candidate",
   EXAM_CLOCK_STOPPED: "Exam clock stopped", EXAM_CLOCK_ADJUSTED: "Exam time added back",
+  STREAM_LOST: "Live stream stopped", STREAM_RESTORED: "Live stream restored",
 };
+const streamNames: Record<string, string> = { "laptop:camera": "Webcam", "laptop:screen_share": "Screen share", "laptop:microphone": "Microphone", "phone:camera": "Phone camera" };
 const clockReasons: Record<string, string> = {
   paused_by_staff: "paused by staff", device_offline: "laptop offline", device_interrupted: "laptop interrupted", server_unavailable: "exam service unavailable",
 };
@@ -23,6 +25,8 @@ function describeServerEvent(event: ServerEvent) {
   const d = event.details || {};
   if (event.event_type === "EXAM_CLOCK_ADJUSTED") return `${plural(Math.round(Number(d.credited_ms || 0) / 1000), "second")} added back (${clockReasons[String(d.reason)] || "interruption"})${d.cap_reached ? ". The extension limit was reached." : "."}`;
   if (event.event_type === "EXAM_CLOCK_STOPPED") return `Clock stopped: ${clockReasons[String(d.reason)] || "interruption"}.`;
+  if (event.event_type === "STREAM_LOST") return `${streamNames[String(d.stream)] || "Stream"} stopped${d.reason === "participant_left" ? " (device left the media room)" : ""}.`;
+  if (event.event_type === "STREAM_RESTORED") return `${streamNames[String(d.stream)] || "Stream"} back after ${plural(Math.round(Number(d.lost_ms || 0) / 1000), "second")}.`;
   if (event.event_type === "PHONE_LOST") return `No contact from the phone for ${plural(Math.round(Number(d.silent_ms || 0) / 1000), "second")}.`;
   return "";
 }

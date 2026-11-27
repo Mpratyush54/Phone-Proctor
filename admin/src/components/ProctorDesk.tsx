@@ -15,6 +15,11 @@ const observationLabels: Record<string, string> = {
 };
 const connectionLabels: Record<string, string> = { DISCONNECTED: "Laptop disconnected", RECONNECTED: "Laptop reconnected after an interruption" };
 const phoneLabels: Record<string, string> = { PHONE_LOST: "Phone stopped responding", PHONE_RESTORED: "Phone responding again", PHONE_UNPAIRED: "Candidate unpaired their phone" };
+const streamNames: Record<string, string> = { "laptop:camera": "Webcam", "laptop:screen_share": "Screen", "laptop:microphone": "Microphone", "phone:camera": "Phone camera" };
+export function streamLabel(signal: { kind: string; stream?: string }) {
+  const name = streamNames[signal.stream || ""] || "A live";
+  return signal.kind === "STREAM_LOST" ? `${name} stream stopped` : signal.kind === "STREAM_RESTORED" ? `${name} stream restored` : undefined;
+}
 
 export function rosterOrder(sessions: Candidate[]) {
   return [...sessions].sort((a, b) => String(a.display_name || "").localeCompare(String(b.display_name || ""), undefined, { numeric: true }) || a.session_id.localeCompare(b.session_id));
@@ -123,6 +128,9 @@ export function ProctorDesk({ examId, sessions, canWatch, onCoverage }: { examId
     if (connection && connectionLabels[connection.kind]) observations.push({ label: connectionLabels[connection.kind], at: connection.at });
     const phoneSignal = row.phone_signal as { kind: string; at: number } | undefined;
     if (phoneSignal && phoneLabels[phoneSignal.kind]) observations.push({ label: phoneLabels[phoneSignal.kind], at: phoneSignal.at });
+    const streamSignal = row.stream_signal as { kind: string; at: number; stream?: string } | undefined;
+    const streamText = streamSignal && streamLabel(streamSignal);
+    if (streamSignal && streamText) observations.push({ label: streamText, at: streamSignal.at });
     if (staleAt != null) observations.push({ label: "Phone snapshot has stopped updating", at: staleAt });
     const placeholder = { message: !canWatch ? "Invigilator access required" : !watching ? "Viewing off" : index >= LIVE_ROOM_LIMIT ? "Outside live coverage" : row.connectivity !== "online" ? "Offline" : row.desired === "PAUSED" || row.lifecycle === "PAUSED" ? "Paused" : row.desired === "ENDED" || row.lifecycle === "ENDED" ? "Session ended" : "Waiting for session" };
     return {

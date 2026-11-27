@@ -12,6 +12,7 @@ import { isMain } from "./entrypoint.js";
 import { LiveDesk } from "./live-desk.js";
 import { admitMutation } from "./admission.js";
 import { Keyring } from "./keyring.js";
+import { webhookClaims } from "./media.js";
 
 export async function startRuntime() {
   const cfg = loadConfig();
@@ -49,7 +50,7 @@ export async function startRuntime() {
   });
   app.set("trust proxy", cfg.trustProxy);
   app.use(attemptGuard);
-  app.use(durable.middleware(admitMutation(store)));
+  app.use(durable.middleware(admitMutation(store, { mediaWebhook: (authorization) => !!webhookClaims(cfg, authorization) })));
   app.use(application);
   const api = http.createServer(app);
   const available = () => durable.available;
