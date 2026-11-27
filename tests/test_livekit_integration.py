@@ -204,4 +204,6 @@ def test_laptop_publishes_staff_subscribes_and_stream_loss_is_alerted(stack):
     restored = [e for e in events if e["event_type"] == "STREAM_RESTORED"]
     assert {e["details"]["stream"] for e in lost} >= {"laptop:camera", "laptop:screen_share"}
     assert {e["details"]["stream"] for e in restored} >= {"laptop:camera", "laptop:screen_share"}
-    assert all(e["details"]["lost_ms"] > 0 for e in restored)
+    # LiveKit webhook times have one-second resolution, so a stream that returns within the same
+    # second is reported as 0 ms lost; the duration is never negative or missing.
+    assert all(isinstance(e["details"]["lost_ms"], int) and e["details"]["lost_ms"] >= 0 for e in restored)
