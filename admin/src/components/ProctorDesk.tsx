@@ -2,7 +2,8 @@ import React from "react";
 import { api } from "../api/client";
 import type { Snapshot } from "../stream";
 import { ProctorWall, type WallFeed, type WallSeat } from "./ProctorWall";
-import { ErrorNotice } from "./ui";
+import { ErrorNotice, Icon } from "./ui";
+import { statusLabel } from "../labels";
 
 export const LIVE_ROOM_LIMIT = 100;
 type Feed = { state: "unavailable" | "waiting" | "live"; at?: number; data?: string };
@@ -10,10 +11,10 @@ type Phone = { state: "disabled" | "unavailable" | "not_paired" | "waiting" | "s
 type Feeds = { sessionId: string; screen: Feed; camera: Feed; phone?: Phone };
 type Candidate = Snapshot["sessions"][number];
 const observationLabels: Record<string, string> = {
-  FACE_ABSENT: "Face absent", MULTIPLE_FACES: "Multiple faces visible", OBSERVATION_UNAVAILABLE: "Observation interrupted",
+  FACE_ABSENT: "Face not visible", MULTIPLE_FACES: "More than one face visible", OBSERVATION_UNAVAILABLE: "Observation interrupted",
 };
 const connectionLabels: Record<string, string> = { DISCONNECTED: "Laptop disconnected", RECONNECTED: "Laptop reconnected after an interruption" };
-const phoneLabels: Record<string, string> = { PHONE_LOST: "Phone stopped responding", PHONE_RESTORED: "Phone responding again", PHONE_UNPAIRED: "Phone unpaired by the candidate" };
+const phoneLabels: Record<string, string> = { PHONE_LOST: "Phone stopped responding", PHONE_RESTORED: "Phone responding again", PHONE_UNPAIRED: "Candidate unpaired their phone" };
 
 export function rosterOrder(sessions: Candidate[]) {
   return [...sessions].sort((a, b) => String(a.display_name || "").localeCompare(String(b.display_name || ""), undefined, { numeric: true }) || a.session_id.localeCompare(b.session_id));
@@ -126,7 +127,7 @@ export function ProctorDesk({ examId, sessions, canWatch, onCoverage }: { examId
     const placeholder = { message: !canWatch ? "Invigilator access required" : !watching ? "Viewing off" : index >= LIVE_ROOM_LIMIT ? "Outside live coverage" : row.connectivity !== "online" ? "Offline" : row.desired === "PAUSED" || row.lifecycle === "PAUSED" ? "Paused" : row.desired === "ENDED" || row.lifecycle === "ENDED" ? "Session ended" : "Waiting for session" };
     return {
       id: row.session_id, name: String(row.display_name || "Candidate"), connection: String(row.connectivity || "unknown"),
-      state: String(row.lifecycle || "Waiting").replaceAll("_", " "),
+      state: statusLabel(row.lifecycle || "waiting"),
       screen: isActive ? frame(item?.screen) : placeholder, webcam: isActive ? frame(item?.camera) : placeholder,
       phone: isActive ? phoneSnapshot(phone, serverTime) : placeholder,
       observations,
@@ -134,9 +135,9 @@ export function ProctorDesk({ examId, sessions, canWatch, onCoverage }: { examId
     };
   });
   return <><ErrorNotice error={error}/>
-    {sorted.length > LIVE_ROOM_LIMIT && <p className="notice notice-warning">Live previews cover the first {LIVE_ROOM_LIMIT} candidates in roster order.</p>}
+    {sorted.length > LIVE_ROOM_LIMIT && <div className="notice notice-warning" role="status"><Icon name="alert"/><span>Live previews cover the first {LIVE_ROOM_LIMIT} candidates in roster order.</span></div>}
     <ProctorWall seats={seats} status={canWatch ? status : "Invigilator access required"} referenceTime={serverTime}
-      description="Screen, webcam, and the latest consented phone snapshot for each candidate."
+      description="Screen, webcam and the latest phone snapshot for each candidate."
       actions={canWatch && !!ids && <button className={watching ? "button-danger-quiet" : "button-primary"} onClick={() => setWatching(!watching)}>{watching ? "Stop live viewing" : "Start live viewing"}</button>}/>
   </>;
 }

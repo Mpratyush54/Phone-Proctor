@@ -6,10 +6,13 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "test": "node --import tsx --test src/stream.test.ts src/roster.test.ts src/candidate-status.test.ts src/bulk.test.ts"
+    "contrast": "node scripts/contrast.mjs",
+    "test": "node --import tsx --test src/stream.test.ts src/roster.test.ts src/candidate-status.test.ts src/bulk.test.ts src/labels.test.ts"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.67.2",
+    "phone-proctor-workspace": "file:..",
+    "qrcode-generator": "2.0.4",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-router-dom": "^7.18.7"

@@ -2,7 +2,7 @@ import React from "react";
 import { Link } from "react-router-dom";
 import { api } from "../api/client";
 import { useAuth } from "../auth";
-import { ConfirmDialog, EmptyState, ErrorNotice, Icon, Loading, PageHeader, Status, useResource } from "../components/ui";
+import { ConfirmDialog, EmptyState, ErrorNotice, Icon, Loading, PageHeader, Status, Truncated, useResource } from "../components/ui";
 export type Finding = { id: string; sessionId: string; label: string; status: string; actorId?: string; candidate_name?: string;
   original_reviewer_id?: string; reviewer_ids?: string[]; decidedBy?: string; decidedAt?: number; decisionNote?: string };
 export type Staff = { user_id: string; name: string; email: string };
@@ -47,15 +47,15 @@ export function Review() {
       setNote(""); setDecision(null); findings.refresh();
     } catch (e) { setError(e); } finally { setBusy(false); }
   }
-  return <main><PageHeader eyebrow="HUMAN REVIEW" title="Evidence review" description="Read each observation in context. A signal is a reason to review, never a verdict." actions={<button disabled={findings.loading} onClick={findings.retry}><Icon name="refresh" size={16}/>Refresh</button>}/>
-    <div className="review-principle"><Icon name="shield" size={22}/><div><strong>Every finding starts as provisional.</strong><p>Assign two independent reviewers, read the session timeline and evidence, then confirm or clear the finding. Appeals protect fair outcomes.</p></div></div>
-    <ErrorNotice error={error}/>{notice && <div className="notice notice-success" role="status">{notice}</div>}
+  return <main><PageHeader title="Review" description="Read each finding in context. A signal is a reason to look closer, never a verdict." actions={<button disabled={findings.loading} onClick={findings.retry}><Icon name="refresh" size={16}/>Refresh</button>}/>
+    <div className="review-principle"><Icon name="shield" size={18}/><div><strong>Every finding starts as awaiting review.</strong><p>Assign two independent reviewers. They read the session timeline and evidence, then confirm or clear the finding. Candidates can appeal.</p></div></div>
+    <ErrorNotice error={error}/>{notice && <div className="notice notice-success" role="status"><Icon name="check"/><span>{notice}</span></div>}
     <section className="panel"><div className="list-toolbar"><h2>Findings <span className="count">{findings.data?.items.length ?? "—"}</span></h2><div className="list-search"><Icon name="search" size={16}/><input aria-label="Search findings" placeholder="Search findings" value={query} onChange={(e) => setQuery(e.target.value)}/></div></div><ErrorNotice error={findings.error} retry={findings.retry}/><ErrorNotice error={staff.error} retry={staff.retry}/>
       {findings.loading ? <Loading label="Loading findings…"/> : items.length ? <div className="finding-list">{items.map((f) => {
         const assigned = f.reviewer_ids || [];
         const mayDecide = f.status === "provisional" && auth.can("review.annotate") && (!assigned.length || (!!me && assigned.includes(me)));
         return <article className="finding-row" key={f.id}><span className="record-icon"><Icon name="review"/></span><div>
-          <Link className="finding-label" to={`/sessions/${f.sessionId}`}>{f.label}</Link>
+          <Link className="finding-label" to={`/sessions/${f.sessionId}`}><Truncated text={f.label} max={90}/></Link>
           <p className="muted">{f.candidate_name || "Candidate"} · Recorded by {staffName(staff.data?.items, f.original_reviewer_id || f.actorId)}</p>
           <p className="muted">Reviewers: {assigned.length ? assigned.map((id) => staffName(staff.data?.items, id)).join(" and ") : "not assigned yet"}</p>
           {f.decidedBy && <p className="muted">{f.status === "cleared" ? "Cleared" : "Decided"} by {staffName(staff.data?.items, f.decidedBy)}{f.decidedAt ? " on " + new Date(f.decidedAt).toLocaleString() : ""}{f.decisionNote ? `: ${f.decisionNote}` : ""}</p>}
@@ -64,11 +64,11 @@ export function Review() {
             {mayDecide && <><button className="button-small" onClick={() => setDecision({ finding: f, value: "confirmed" })}>Confirm finding</button><button className="button-small" onClick={() => setDecision({ finding: f, value: "cleared" })}>Clear finding</button></>}
           </div>
           {open === f.id && staff.data && <AssignReviewers finding={f} staff={staff.data.items} onDone={(message) => { setNotice(message); setOpen(null); findings.refresh(); }}/>}
-        </div><Status value={f.status}/><Link className="icon-link" aria-label="Review session evidence" to={`/sessions/${f.sessionId}`}><Icon name="arrow"/></Link></article>;
-      })}</div> : !findings.error && <EmptyState icon="review" title={query ? "No matching findings" : "No findings to review"} description={query ? "Try a different search to find an observation." : "When an authorized reviewer adds a finding to a session, it will appear here."}/>}
+        </div><Status value={f.status}/><Link className="icon-link" aria-label={`Open session for ${f.candidate_name || "candidate"}`} to={`/sessions/${f.sessionId}`}><Icon name="arrow"/></Link></article>;
+      })}</div> : !findings.error && <EmptyState large title={query ? "No matching findings" : "No findings to review"} description={query ? "Try a different search." : "Findings that invigilators record on a session appear here."}/>}
     </section>
     {decision && <ConfirmDialog title={decision.value === "confirmed" ? "Confirm this finding?" : "Clear this finding?"} description={decision.value === "confirmed" ? "Confirming records that the evidence supports this finding. Your name and the time are recorded." : "Clearing records that the evidence does not support this finding. Your name and the time are recorded."}
-      confirmLabel={decision.value === "confirmed" ? "Confirm finding" : "Clear finding"} busy={busy} onConfirm={() => void decide()} onCancel={() => setDecision(null)}>
+      confirmLabel={decision.value === "confirmed" ? "Confirm finding" : "Clear finding"} busyLabel="Recording…" busy={busy} onConfirm={() => void decide()} onCancel={() => setDecision(null)}>
       <label className="form-stack">Review note (optional)<textarea maxLength={2000} rows={3} value={note} onChange={(e) => setNote(e.target.value)}/></label></ConfirmDialog>}
   </main>;
 }
