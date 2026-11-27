@@ -303,9 +303,14 @@ export class ConsolePush {
     this.enqueue(client, message);
   }
 
+  /** Published messages are shared by every subscriber: serialize each once. */
+  private serialized = new WeakMap<PushMessage, string>();
+
   private enqueue(client: Client, message: PushMessage) {
     if (client.ws.readyState !== 1) return;
-    client.queue.push(JSON.stringify(message));
+    let text = this.serialized.get(message);
+    if (text === undefined) this.serialized.set(message, text = JSON.stringify(message));
+    client.queue.push(text);
     if (client.queue.length > this.options.maxQueue) { this.resync(client); return; }
     this.drain(client);
   }
