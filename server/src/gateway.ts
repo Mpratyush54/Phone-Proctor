@@ -10,6 +10,15 @@ import { isMain } from "./entrypoint.js";
 import { startAssessmentForSession } from "./assessment.js";
 import type { LiveDesk } from "./live-desk.js";
 import { managedFingerprint } from "./desktop.js";
+import { mediaPolicy } from "./media.js";
+
+/**
+ * NACK codes after which resending the same message can never succeed. Batch-scoped ones
+ * (the server already holds that sequence number with other content) name the event so
+ * the agent quarantines it and continues; the others end the connection.
+ */
+export const TERMINAL_NACKS = new Set(["SCHEMA_REJECT", "AUTH_DENIED", "EVENT_CONFLICT", "HASH_MISMATCH"]);
+export const BATCH_TERMINAL_NACKS = new Set(["EVENT_CONFLICT", "HASH_MISMATCH"]);
 
 /** Per-session event byte budget: sustained rate and burst. */
 export const EVENT_BYTES_PER_SECOND = 64 * 1024;
@@ -265,8 +274,10 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
         if (++bucket.count > 40 || ++pending > 40) { ws.close(4429, "rate limit"); return; }
         messageChain = messageChain.then(async () => {
           const outgoing: unknown[] = [];
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          let msg: any;
           try {
-            const msg = JSON.parse(String(data));
+            msg = JSON.parse(String(data));
             if (!msg || typeof msg !== "object" || Array.isArray(msg)) throw Object.assign(new Error("invalid envelope"), { code: "SCHEMA_REJECT" });
             rejectUnknownMajor(msg);
             if (msg.type === "hello") {
@@ -346,9 +357,10 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
                 store.appendStream(session.examId, { op: "upsert", session_id: session.id, patch: { connectivity: "online", lifecycle: session.observed } });
                 store.noteConnection(session.id, true);
                 // Install socket ownership only after the transaction commits below.
-                const policy = store.capturePolicy(session.examId);
+                const policy = mediaPolicy(store, session.examId);
                 outgoing.push({ v: 1, type: "resumed", payload: { session_id: session.id, connection_generation: session.connGen,
                   camera_enabled: policy.open && policy.camera, screen_enabled: policy.open && policy.screen, acked_through: store.cursors.get(session.id) || 0,
+                  microphone_enabled: policy.open && policy.microphone, media_transport: policy.transport,
                   desired_lifecycle_state: session.desired, observed_lifecycle_state: session.observed,
                   control_generation: session.controlGen, pending_commands: store.pendingCommands(session.id).length } });
                 return;
@@ -404,7 +416,9 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
           } catch (error) {
             const code = (error as { code?: string }).code || "UNAVAILABLE";
             const retryAfterS = (error as { retryAfterS?: number }).retryAfterS;
-            send(ws, { v: 1, type: "nack", payload: { code, terminal: code === "SCHEMA_REJECT" || code === "AUTH_DENIED",
+            const batch = BATCH_TERMINAL_NACKS.has(code) && msg?.type === "event" && Number.isSafeInteger(msg.seq_no)
+              ? { scope: "batch", seq_no: msg.seq_no, ...(typeof msg.batch_id === "string" ? { batch_id: msg.batch_id.slice(0, 200) } : {}) } : {};
+            send(ws, { v: 1, type: "nack", payload: { code, terminal: TERMINAL_NACKS.has(code), ...batch,
               ...(retryAfterS ? { retry_after_s: retryAfterS } : {}) } });
             if (code === "AUTH_DENIED") ws.close(4401, "invalid credential");
           } finally { pending -= 1; }
