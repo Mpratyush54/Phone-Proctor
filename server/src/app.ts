@@ -141,6 +141,19 @@ export function createAttemptGuard(store: Store): RequestHandler {
   };
 }
 
+/**
+ * connect-src for the console: the API itself plus, when live media is configured, the LiveKit
+ * server's signalling WebSocket and its HTTP(S) twin (the client's connection diagnostics).
+ */
+export function mediaConnectSources(cfg: Pick<AppConfig, "LIVEKIT_URL" | "LIVEKIT_API_KEY" | "LIVEKIT_API_SECRET">) {
+  if (!mediaEnabled(cfg)) return "'self'";
+  try {
+    const url = new URL(cfg.LIVEKIT_URL!.trim());
+    const http = `${url.protocol === "wss:" ? "https:" : "http:"}//${url.host}`;
+    return `'self' ${url.protocol}//${url.host} ${http}`;
+  } catch { return "'self'"; }
+}
+
 export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(store), opts: AppOptions = {}): Express {
   const log = createLogger("api", cfg.LOG_LEVEL);
   const mutate = opts.mutate || (async <T>(work: () => T | Promise<T>) => work());
@@ -168,13 +181,14 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     next();
   });
   app.use(cookieParser());
+  const csp = `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src ${mediaConnectSources(cfg)}; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'`;
   app.use((req, res, next) => {
     req.requestId = requestId();
     res.setHeader("x-request-id", req.requestId);
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Referrer-Policy", "same-origin");
     res.setHeader("X-Frame-Options", "DENY");
-    res.setHeader("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'");
+    res.setHeader("Content-Security-Policy", csp);
     res.setHeader("Cache-Control", "no-store");
     const origin = req.headers.origin;
     if (origin && !cfg.origins.includes(origin)) {

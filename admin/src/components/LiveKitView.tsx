@@ -99,7 +99,8 @@ export class LiveKitDesk {
       this.state = "connected";
       this.applyPlan();
       this.changed();
-    } catch {
+    } catch (error) {
+      console.warn("Live video connection failed:", error instanceof Error ? error.message : error);
       if (this.room === room || !this.room) this.retry();
     }
   }

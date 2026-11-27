@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
 import test from "node:test";
-import { createApp } from "../src/app.js";
+import { createApp, mediaConnectSources } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { LiveDesk } from "../src/live-desk.js";
 import { Store, type StaffContext } from "../src/store.js";
@@ -115,4 +115,18 @@ test("exam detail reports the media transport; LiveKit desk leases prove coverag
     assert.deepEqual(desk.demand(f.session.id).kinds, ["screen", "camera"], "fallback lease asks for previews again");
     assert.throws(() => desk.start(ctx, f.exam.id, [f.session.id], "room", undefined, "no"), /Select up to/);
   } finally { desk.close(); }
+});
+
+test("console CSP lets the live desk reach the configured LiveKit server and nothing else", async () => {
+  assert.equal(mediaConnectSources(loadConfig({ NODE_ENV: "test" })), "'self'");
+  assert.equal(mediaConnectSources(loadConfig(MEDIA_ENV)), "'self' ws://127.0.0.1:17880 http://127.0.0.1:17880");
+  assert.equal(mediaConnectSources({ LIVEKIT_URL: "wss://media.example.edu", LIVEKIT_API_KEY: "k", LIVEKIT_API_SECRET: "s" }),
+    "'self' wss://media.example.edu https://media.example.edu");
+  const f = fixture({ camera: true });
+  const { base, close } = await serve(f.store);
+  try {
+    const csp = (await fetch(`${base}/exams`, { headers: f.staffHeaders })).headers.get("content-security-policy")!;
+    assert.match(csp, /connect-src 'self' ws:\/\/127\.0\.0\.1:17880 http:\/\/127\.0\.0\.1:17880;/);
+    assert.match(csp, /script-src 'self';/, "scripts stay same-origin");
+  } finally { await close(); }
 });
