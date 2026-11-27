@@ -11,17 +11,21 @@ import {
   upsertExam,
   upsertOrganization,
   upsertSession,
+  insertAnswerRevision,
 } from "./db/persist.js";
-import type { Assessment, CandidateAccess, ExamAttempt } from "./assessment.js";
+import { mutationContext } from "./db/context.js";
 import { Keyring } from "./keyring.js";
+import type { AnswerRevision } from "./integrity.js";
+import { accrueClock } from "./assessment.js";
+import type { Assessment, CandidateAccess, ExamAttempt } from "./assessment.js";
 
 export type Role = "invigilator" | "lead_invigilator" | "exam_admin" | "reviewer" | "platform_ops";
 
 export const ROLE_PERMS: Record<Role, string[]> = {
   invigilator: ["exam.read", "session.read", "session.live_view", "session.warn", "assignment.claim"],
   lead_invigilator: ["exam.read", "exam.write", "session.read", "session.warn", "session.terminate", "session.live_view", "session.command", "assignment.claim"],
-  exam_admin: ["exam.read", "exam.write", "exam.end", "roster.import", "session.read", "session.command", "session.live_view"],
-  reviewer: ["exam.read", "session.read", "review.annotate", "media.read"],
+  exam_admin: ["exam.read", "exam.write", "exam.end", "roster.import", "session.read", "session.command", "session.live_view", "evidence.hold", "submission.verify"],
+  reviewer: ["exam.read", "session.read", "review.annotate", "media.read", "evidence.hold", "submission.verify"],
   platform_ops: ["platform.ops"],
 };
 
@@ -114,6 +118,8 @@ export type ServerTimelineEvent = { id: number; at: number; event_type: string; 
 export const CONNECTION_EVENTS = new Set(["DISCONNECTED", "RECONNECTED"]);
 export const PHONE_EVENTS = new Set(["PHONE_LOST", "PHONE_RESTORED", "PHONE_UNPAIRED"]);
 export const PHONE_LOST_AFTER_MS = 20_000;
+/** A laptop that sends no heartbeat for this long is treated as disconnected. */
+export const HEARTBEAT_TIMEOUT_MS = 30_000;
 const TIMELINE_LIMIT = 500;
 
 export class Store {
@@ -190,12 +196,58 @@ export class Store {
   declare private ix: Indexes;
   /** Per-purpose keys (receipts, evidence, desktop proofs). Never checkpointed. */
   declare keyring: Keyring;
+  /**
+   * Answer revisions kept in memory when there is no database (development and
+   * unit tests). With PostgreSQL they live only in answer_revision.
+   */
+  declare answerRevisions: Map<string, AnswerRevision[]>;
+  /**
+   * Audit rows recorded outside a write transaction (for example a thumbnail
+   * view on the read path). The durable store moves them into the audit log in
+   * its next transaction, so a concurrent rollback can never discard them.
+   */
+  declare auditInbox: { orgId: string; actorId?: string; action: string; payload: unknown }[];
+  /** Set by the durable store: read-path audit rows wait in auditInbox. */
+  declare deferReadAudit: boolean;
+  /** Last time the previous process was known to be alive (restored at startup). */
+  declare serverAliveAt: number | undefined;
 
   constructor(pepper = "dev-pepper", keyring?: Keyring) {
     this.pepper = pepper;
     // Non-enumerable: excluded from checkpoints and structured clones.
     Object.defineProperty(this, "ix", { value: {}, enumerable: false, writable: true });
     Object.defineProperty(this, "keyring", { value: keyring ?? Keyring.fromSecret("dev-session-secret-change-me", pepper), enumerable: false, writable: true });
+    Object.defineProperty(this, "answerRevisions", { value: new Map(), enumerable: false, writable: true });
+    Object.defineProperty(this, "auditInbox", { value: [], enumerable: false, writable: true });
+    Object.defineProperty(this, "deferReadAudit", { value: false, enumerable: false, writable: true });
+    Object.defineProperty(this, "serverAliveAt", { value: undefined, enumerable: false, writable: true });
+  }
+
+  /**
+   * Audit a read (evidence view, thumbnail). Inside a write transaction the row
+   * joins that transaction; otherwise it waits in auditInbox for the next one.
+   */
+  auditAccess(row: { orgId: string; actorId?: string; action: string; payload: unknown }) {
+    if (this.deferReadAudit && !mutationContext.getStore()) this.auditInbox.push(row);
+    else this.audit.push(row);
+  }
+
+  /** Durable answer history: same transaction as the answer change when PostgreSQL is configured. */
+  recordAnswerRevision(row: AnswerRevision) {
+    if (process.env.DATABASE_URL || mutationContext.getStore()) {
+      enqueuePersist(() => insertAnswerRevision(row));
+      return;
+    }
+    const rows = this.answerRevisions.get(row.attemptId) ?? [];
+    rows.push(row);
+    this.answerRevisions.set(row.attemptId, rows);
+  }
+
+  /** Stop or restart the exam clock at the moment the session's state changed. */
+  syncExamClock(sessionId: string, at = Date.now()) {
+    const session = this.sessions.get(sessionId);
+    const attempt = session && this.examAttempts.get(session.enrollmentId);
+    if (attempt && attempt.sessionId === sessionId && !attempt.receipt) accrueClock(this, attempt, at);
   }
 
   /** Called after a checkpoint restore replaces collections. */
@@ -897,7 +949,7 @@ export class Store {
     if (type === "RESUME" || type === "EXAM_RESUME") session.desired = "IN_EXAM";
     if (type === "EXAM_END" || type === "END") session.desired = "ENDED";
     if (type === "KICK") session.desired = "BLOCKED";
-    if (lifecycleCommand) session.controlGen += 1;
+    if (lifecycleCommand) { session.controlGen += 1; this.syncExamClock(sessionId); }
     const id = uuid();
     const cmd = { id, sessionId, type, idempotencyKey, status: "accepted", orgId: session.orgId, createdAt: Date.now(), body, controlGen: session.controlGen, expectedObserved: session.desired };
     const index = this.commandIndex();
@@ -941,7 +993,10 @@ export class Store {
       const displayedAt = typeof detail?.displayed_at === "number" && Number.isFinite(detail.displayed_at) ? detail.displayed_at : undefined;
       cmd.result = { ok, observed, displayed_at: displayedAt, received_at: Date.now() };
     }
-    if (ok && lifecycleCommand && (cmd.controlGen === undefined || cmd.controlGen === session.controlGen)) session.observed = observed;
+    if (ok && lifecycleCommand && (cmd.controlGen === undefined || cmd.controlGen === session.controlGen)) {
+      session.observed = observed;
+      this.syncExamClock(sessionId);
+    }
     this.appendStream(session.examId, { op: "upsert", session_id: sessionId, patch: { last_command_status: cmd.status, lifecycle: session.observed } });
     this.persist(async () => { await upsertSession(session); await upsertCommand(cmd); });
     return cmd;
@@ -1277,14 +1332,42 @@ export class Store {
   }
 
   /** Laptop connection opened or dropped, as seen by the gateway. */
-  noteConnection(sessionId: string, online: boolean, reason?: string) {
+  noteConnection(sessionId: string, online: boolean, reason?: string, at = Date.now(), details?: Record<string, unknown>) {
     const session = this.sessions.get(sessionId);
     if (!session || session.desired === "ENDED" || session.observed === "ENDED") return;
     const last = session.connectionSignal?.kind;
     if (online) {
-      if (session.connGen > 1 || last === "DISCONNECTED") this.recordServerEvent(sessionId, "RECONNECTED", { connection_generation: session.connGen });
+      // A new socket (connGen > 1) or recovery from a recorded disconnect. A heartbeat
+      // that resumes on the same socket only counts after a DISCONNECTED.
+      if ((reason !== "heartbeat_resumed" && session.connGen > 1) || last === "DISCONNECTED") {
+        this.recordServerEvent(sessionId, "RECONNECTED", { connection_generation: session.connGen, ...(reason ? { reason } : {}) }, at);
+      }
     } else if (last !== "DISCONNECTED") {
-      this.recordServerEvent(sessionId, "DISCONNECTED", reason ? { reason } : undefined);
+      this.recordServerEvent(sessionId, "DISCONNECTED", reason || details ? { ...(reason ? { reason } : {}), ...details } : undefined, at);
+    }
+    // Same mutation as the connectivity change: the exam clock stops or restarts now.
+    this.syncExamClock(sessionId, at);
+  }
+
+  /** True when a laptop's heartbeat has stopped for longer than the timeout. */
+  presenceExpired(now = Date.now(), timeoutMs = HEARTBEAT_TIMEOUT_MS) {
+    for (const p of this.presence.values()) if (p.online && now - p.ts > timeoutMs) return true;
+    return false;
+  }
+
+  /**
+   * Mark laptops offline whose heartbeat stopped. Records DISCONNECTED once
+   * (reason heartbeat_timeout) and stops the exam clock, exactly like a socket close.
+   */
+  expirePresence(now = Date.now(), timeoutMs = HEARTBEAT_TIMEOUT_MS) {
+    for (const [id, p] of this.presence) {
+      if (!p.online || now - p.ts <= timeoutMs) continue;
+      p.online = false;
+      const session = this.sessions.get(id);
+      if (!session) continue;
+      session.connectivity = "offline";
+      this.appendStream(session.examId, { op: "upsert", session_id: id, patch: { connectivity: "offline" } });
+      this.noteConnection(id, false, "heartbeat_timeout", now, { last_heartbeat_at: p.ts });
     }
   }
 

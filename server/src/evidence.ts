@@ -274,7 +274,8 @@ export function installPhoneEvidence(app: Express, cfg: AppConfig, store: Store)
           thumbnails.set(asset.id, blob);
         }
       }
-      store.audit.push({ orgId: req.staff!.orgId, actorId: req.staff!.userId, action: thumbnail ? "evidence.thumbnail" : "evidence.view", payload: { asset_id: asset.id } });
+      // Thumbnails are served on the read path: the row waits for the next durable transaction.
+      store.auditAccess({ orgId: req.staff!.orgId, actorId: req.staff!.userId, action: thumbnail ? "evidence.thumbnail" : "evidence.view", payload: { asset_id: asset.id } });
       res.setHeader("Content-Disposition", `inline; filename="${asset.id}.jpg"`);
       res.type("image/jpeg").send(blob);
     } catch (error) { next(error); }

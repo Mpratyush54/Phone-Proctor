@@ -3,7 +3,7 @@ import { loadConfig } from "./config.js";
 import { createLogger } from "./log.js";
 import { globalStore, type Store } from "./store.js";
 import { isMain } from "./entrypoint.js";
-import { settleAssessments } from "./assessment.js";
+import { clockDue, settleAssessments } from "./assessment.js";
 
 export interface WorkerOptions {
   listen?: boolean;
@@ -13,7 +13,12 @@ export interface WorkerOptions {
   inspect?: <T>(work: () => T) => Promise<T>;
   /** Extra durable work outside the store (for example audit rows awaiting their checkpoint). */
   pending?: () => boolean;
+  /** Record that the server is alive (durable heartbeat used to measure outages after a restart). */
+  alive?: (at: number) => void | Promise<void>;
 }
+
+/** How often the durable liveness heartbeat is written. */
+export const ALIVE_INTERVAL_MS = 5_000;
 
 /** True when tick() would change durable state. Must not mutate anything. */
 export function tickDue(store: Store, now = Date.now()): boolean {
@@ -21,8 +26,10 @@ export function tickDue(store: Store, now = Date.now()): boolean {
     if (attempt.receipt) continue;
     const session = store.sessions.get(attempt.sessionId);
     if (now >= attempt.deadline || session?.desired === "ENDED" || session?.observed === "ENDED") return true;
+    // A pause, disconnect or recovery not yet reflected in the exam clock.
+    if (clockDue(store, attempt, now)) return true;
   }
-  for (const p of store.presence.values()) if (p.online && now - p.ts > 30_000) return true;
+  if (store.presenceExpired(now)) return true;
   for (const m of store.media.values()) if (m.status === "pending_verification") return true;
   // A paired phone that stopped polling must be flagged even when nothing else is due.
   if (!store.phonesLost(now).next().done) return true;
@@ -52,21 +59,14 @@ export function startWorker(store = globalStore, opts?: WorkerOptions) {
   });
 
   let working = false;
+  let aliveAt = 0;
   const tick = () => {
+    // Heartbeat timeouts first, so the exam clock stops in this same mutation.
+    store.expirePresence();
     settleAssessments(store);
     store.expireStaleCommands();
     store.pruneSettledCommands();
     store.pruneStaffSessions();
-    for (const [id, p] of store.presence) {
-      if (p.online && Date.now() - p.ts > 30_000) {
-        p.online = false;
-        const session = store.sessions.get(id);
-        if (session) {
-          session.connectivity = "offline";
-          store.appendStream(session.examId, { op: "upsert", session_id: id, patch: { connectivity: "offline" } });
-        }
-      }
-    }
     for (const m of store.media.values()) {
       if (m.status === "pending_verification") {
         m.attempts += 1;
@@ -87,7 +87,13 @@ export function startWorker(store = globalStore, opts?: WorkerOptions) {
     const inspect = opts?.inspect || (async <T>(work: () => T) => work());
     Promise.resolve().then(() => inspect(() => tickDue(store) || opts?.pending?.() === true))
       .then((due) => { if (due) return opts?.mutate ? opts.mutate(tick) : tick(); })
-      .then(() => { lastSuccessfulTick = Date.now(); })
+      .then(async () => {
+        const now = Date.now();
+        lastSuccessfulTick = now;
+        // In-process liveness: a later clock check never mistakes healthy time for an outage.
+        store.serverAliveAt = now;
+        if (opts?.alive && now - aliveAt >= ALIVE_INTERVAL_MS) { aliveAt = now; await opts.alive(now); }
+      })
       .catch((error) => { lastSuccessfulTick = 0; log.error({ error }, "worker mutation failed"); })
       .finally(() => { working = false; });
   }, 1000);

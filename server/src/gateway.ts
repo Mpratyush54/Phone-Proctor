@@ -205,6 +205,8 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
                   if (!session || session.connectivity === "online") return;
                   session.connectivity = "online";
                   store.appendStream(session.examId, { op: "upsert", session_id: session.id, patch: { connectivity: "online" } });
+                  // Recovery after a heartbeat timeout: RECONNECTED once, and the exam clock restarts.
+                  store.noteConnection(session.id, true, "heartbeat_resumed");
                 });
               }
               send(ws, { v: 1, type: "heartbeat-ok" });
@@ -260,6 +262,7 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
                   throw Object.assign(new Error("invalid capabilities"), { code: "SCHEMA_REJECT" });
                 }
                 session.observed = state;
+                store.syncExamClock(session.id);
                 store.agentCapabilities.set(session.id, { allowed, observationMode: p.observation_mode, deviceId: auth.deviceId });
                 store.appendStream(session.examId, { op: "upsert", session_id: session.id, patch: { lifecycle: state, desktop_ready: store.assessmentReady(session.id) } });
                 outgoing.push({ v: 1, type: "agent-status-ok", payload: { observed_lifecycle_state: state } });

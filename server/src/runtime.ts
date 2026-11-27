@@ -50,7 +50,8 @@ export async function startRuntime() {
   const api = http.createServer(app);
   const available = () => durable.available;
   const gateway = startGateway(store, { listen: false, live, mutate, available, inspect });
-  const worker = startWorker(store, { listen: false, mutate, inspect, available, pending: () => durable.auditPending });
+  const worker = startWorker(store, { listen: false, mutate, inspect, available, pending: () => durable.auditPending,
+    alive: (at) => durable.beat(at) });
   api.requestTimeout = 30_000;
   api.headersTimeout = 15_000;
   const listen = (server: http.Server, port: number, host: string) => new Promise<void>((resolve, reject) => {
