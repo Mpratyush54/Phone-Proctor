@@ -90,7 +90,7 @@ test("OIDC exchanges code with PKCE, validates nonce, rejects unknown identities
     wrongSignature = false;
     const session = store.createStaffSession(org.id, user.id);
     const weak = await transaction(session.raw);
-    await assert.rejects(login.complete(weak.callback, weak.tx.binding, session.raw), /strong authentication/);
+    await assert.rejects(login.complete(weak.callback, weak.tx.binding, session.raw), /step-up assurance level not met/);
     assert.equal(store.lookupStaff(session.raw)?.stepUpUntil, undefined);
     acr = "mfa";
     const strong = await transaction(session.raw);

@@ -18,7 +18,10 @@ const schema = z.object({
   // No default: institution sign-in is reported as unavailable until a client secret is configured.
   OIDC_CLIENT_SECRET: z.string().optional(),
   OIDC_REDIRECT_URL: z.string().default("http://127.0.0.1:8080/api/v1/auth/callback"),
+  // Space- or comma-separated ACR values that satisfy step-up (sent as acr_values, checked against the acr claim).
   OIDC_STEP_UP_ACR: z.string().optional(),
+  // Optional RP-initiated logout return URL; must be registered with the provider.
+  OIDC_POST_LOGOUT_REDIRECT_URL: z.string().optional(),
   DEV_LOGIN_ENABLED: z.enum(["true", "false"]).default("false"),
   DEV_LOGIN_SECRET: z.string().optional(),
   ALLOW_INSECURE_DEV: z.string().optional(),
@@ -104,7 +107,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     if (new Set(secrets).size !== secrets.length) {
       throw new Error("refusing to start: production needs distinct SESSION_SECRET, TOKEN_PEPPER and DESKTOP_GATEWAY_KEY values");
     }
-    for (const value of [cfg.OIDC_ISSUER, cfg.OIDC_REDIRECT_URL, ...cfg.ORIGIN_ALLOWLIST.split(",")]) {
+    for (const value of [cfg.OIDC_ISSUER, cfg.OIDC_REDIRECT_URL, ...(cfg.OIDC_POST_LOGOUT_REDIRECT_URL ? [cfg.OIDC_POST_LOGOUT_REDIRECT_URL] : []), ...cfg.ORIGIN_ALLOWLIST.split(",")]) {
       if (new URL(value.trim()).protocol !== "https:") throw new Error("refusing to start: production browser and identity endpoints require HTTPS");
     }
   } else if (cfg.ALLOW_INSECURE_DEV !== "1") {

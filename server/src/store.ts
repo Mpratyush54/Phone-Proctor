@@ -57,7 +57,7 @@ export const RETENTION = {
 type EventRow = { sessionId: string; seq: number; batchId: string; hash: string; payload: unknown; orgId: string };
 type CommandRow = { id: string; sessionId: string; type: string; idempotencyKey: string; status: string; result?: unknown; orgId: string; createdAt: number; body?: unknown; controlGen?: number; expectedObserved?: string };
 type StreamRow = { examId: string; seq: number; payload: unknown };
-type StaffSessionRow = { id: string; orgId: string; userId: string; sessionHash: string; refreshHash: string; expires: number; revoked?: boolean; replay?: boolean; stepUpUntil?: number; csrf: string };
+type StaffSessionRow = { id: string; orgId: string; userId: string; sessionHash: string; refreshHash: string; expires: number; revoked?: boolean; replay?: boolean; stepUpUntil?: number; csrf: string; issuer?: string; subject?: string };
 export type CameraFlags = { absence: number; multipleFaces: number; unavailable: number;
   screenUnavailable?: number; workspaceUnavailable?: number; connectionInterrupted?: number };
 
@@ -121,7 +121,7 @@ export class Store {
   users = new Map<string, { id: string; email: string; issuer: string; subject: string; name: string }>();
   memberships = new Map<string, { orgId: string; userId: string }>();
   roles: { orgId: string; userId: string; role: Role; examId?: string }[] = [];
-  staffSessions = new Map<string, { id: string; orgId: string; userId: string; sessionHash: string; refreshHash: string; expires: number; revoked?: boolean; replay?: boolean; stepUpUntil?: number; csrf: string }>();
+  staffSessions = new Map<string, StaffSessionRow>();
   oidcTx = new Map<string, { nonce: string; pkce: string; used?: boolean; expires: number }>();
   audit: { orgId: string; actorId?: string; action: string; payload: unknown }[] = [];
   exams = new Map<string, { id: string; orgId: string; code: string; title: string; status: string; version: number; policyId?: string }>();
@@ -407,7 +407,8 @@ export class Store {
     return true;
   }
 
-  createStaffSession(orgId: string, userId: string) {
+  /** `identity` binds an OIDC session to the provider issuer and subject that signed in. */
+  createStaffSession(orgId: string, userId: string, identity?: { issuer: string; subject: string }) {
     const raw = randomBytes(32).toString("hex");
     const refresh = randomBytes(32).toString("hex");
     const id = uuid();
@@ -419,6 +420,7 @@ export class Store {
       refreshHash: pepperHash(refresh, this.pepper),
       expires: nowPlus(8 * 3600_000),
       csrf,
+      ...(identity ? { issuer: identity.issuer, subject: identity.subject } : {}),
     });
     return { id, raw, refresh, csrf };
   }
@@ -432,6 +434,11 @@ export class Store {
   lookupStaffSession(id: string): StaffContext | null {
     const session = this.staffSessions.get(id);
     if (!session || session.revoked || session.expires <= Date.now()) return null;
+    if (session.issuer !== undefined) {
+      // An OIDC session stays valid only while the account is still bound to the identity that signed in.
+      const user = this.users.get(session.userId);
+      if (!user || user.issuer.replace(/\/$/, "") !== session.issuer || user.subject !== session.subject) return null;
+    }
     // Exam-scoped assignments must never become organization-wide privileges.
     const roles = this.roles.filter((r) => r.orgId === session.orgId && r.userId === session.userId && !r.examId).map((r) => r.role);
     const permissions = new Set(roles.flatMap((r) => ROLE_PERMS[r] || []));

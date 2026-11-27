@@ -252,12 +252,16 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     res.json({ ok: true, csrf: sess.csrf, org_id: orgId });
   });
 
-  app.post("/api/v1/auth/logout", (req, res) => {
-    staffFrom(req);
-    const raw = req.cookies?.pp_session;
-    if (raw) store.logout(raw);
-    res.clearCookie("pp_session");
-    res.json({ ok: true });
+  app.post("/api/v1/auth/logout", async (req, res, next) => {
+    try {
+      staffFrom(req);
+      // Revoke server-side first; the cookie is only a handle to the revoked row.
+      await mutate(() => store.logout(req.rawSession!));
+      res.clearCookie("pp_session", { path: "/", httpOnly: true, sameSite: "lax", secure: cfg.production });
+      // RP-initiated logout: the console may send the browser here to end the provider session too.
+      const logoutUrl = await oidc.logoutUrl();
+      res.json({ ok: true, ...(logoutUrl ? { logout_url: logoutUrl } : {}) });
+    } catch (err) { next(err); }
   });
 
   app.post("/api/v1/auth/step-up", async (req, res, next) => {

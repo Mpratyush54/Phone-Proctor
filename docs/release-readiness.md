@@ -21,6 +21,17 @@ Use a maintained Node.js 22 release, PostgreSQL 16, and persistent private evide
 
 Run `npm --prefix server run provision -- --org-name "Example Institution" --org-slug example --email staff@example.org --subject <oidc-subject> --name "Exam Administrator" --roles exam_admin` as an authorized operator while the service is stopped. Use the exact issuer and subject from the provider and grant each operator only the roles they need. Start the unified process with `npm --prefix server start`. Forward HTTPS requests to the API and the WSS agent path to the gateway. Restrict gateway, worker, database and metrics interfaces to their intended network boundaries.
 
+### Identity provider requirements
+
+The server implements the OIDC authorization code flow itself (with `jose` for JWS verification) so every check is explicit:
+
+- `OIDC_ISSUER` must match the discovery document's `issuer`; one trailing slash difference is tolerated. Discovery is cached for 1 hour and the JWKS for 10 minutes. An unknown `kid` refetches the JWKS at most once every 30 seconds, so key rotation works without a restart.
+- The provider must support PKCE `S256` and `client_secret_basic` or `client_secret_post`, and sign ID tokens with RS256, ES256 or PS256. Tokens signed with `none`, HS* or another algorithm are rejected.
+- The ID token must carry `iss`, `sub`, `aud` (containing `OIDC_CLIENT_ID`), `exp`, `iat` and the request `nonce`. With several audiences, `azp` must equal the client ID. Clock skew of up to 60 seconds is tolerated for `exp`, `nbf`, `iat` and `auth_time`. `at_hash` is checked when present.
+- Sign-in state is single-use and expires after 5 minutes. At most 1000 sign-ins can be pending.
+- Step-up sends `max_age=0`, `prompt=login` and `acr_values=OIDC_STEP_UP_ACR`. `OIDC_STEP_UP_ACR` may list several values separated by spaces or commas. The returned `acr` must be one of them, and `auth_time` must be present and no more than 60 seconds old. The provider must emit `acr` and `auth_time` for this client.
+- Staff sessions are bound to the issuer and subject that signed in. Logout revokes the session on the server. If discovery publishes `end_session_endpoint`, the logout response includes `logout_url` for RP-initiated logout. Set `OIDC_POST_LOGOUT_REDIRECT_URL` (HTTPS in production) if it is registered with the provider.
+
 ## Gates before real exams
 
 - Verify the actual institutional OIDC provider, managed desktop mTLS, signed installers, endpoint application allowlists, role assignments, reauthentication policy and access revocation in staging. Exercise exit and recovery under the real Windows or macOS device policy. [Managed desktop](managed-desktop.md)
