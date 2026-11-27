@@ -2,7 +2,14 @@
 
 Robustness: reconnects with full-jitter backoff, keeps at most two undecoded frames per
 track (older frames are dropped), adapts each track's sampling interval to a CPU budget,
-and on shutdown closes open episodes and flushes the outbox before leaving the room.
+supervises each detector (a failed one closes its episodes and restarts with bounded
+backoff), and on shutdown closes open episodes and flushes the outbox before leaving.
+
+Lifecycle: the control plane's /worker/state is authoritative. Only sessions it reports as
+in the exam are analysed (pre-exam checks are ignored), a session leaving the exam has its
+open episodes closed, and a closed exam stops the worker.
+
+Logging: aggregate counters at INFO; session ids appear only at DEBUG.
 """
 
 from __future__ import annotations
@@ -12,12 +19,13 @@ import logging
 import random
 import re
 import time
+from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 import numpy as np
 
-from ai_worker.control import ControlError, ControlPlane, Outbox, WorkerConfig
+from ai_worker.control import ControlError, ControlPlane, ExamClosed, Outbox, WorkerConfig
 from ai_worker.faces import FaceCounter, FacePresenceMonitor
 from ai_worker.findings import Finding, now_ms
 from ai_worker.placement import PlacementMonitor, ViewComparator
@@ -30,6 +38,10 @@ IDENTITY = re.compile(r"^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
 AUDIO_RATE = 16_000
 CODE_CACHE_MS = 6_000
 MAX_INTERVAL_S = 5.0
+#: A detector that keeps failing is restarted this many times, then its track is unregistered.
+MAX_RESTARTS = 5
+RESTART_BASE_S = 1.0
+RESTART_MAX_S = 30.0
 
 
 def parse_identity(identity: str) -> tuple[str, str] | None:
@@ -70,6 +82,22 @@ class PhoneView:
     checks: dict[str, tuple[int, Check]] = field(default_factory=dict)
 
 
+@dataclass
+class TrackWork:
+    """One watched track: its detector loop, the closer for its episodes, and the lock that
+    serializes processing (including a frame still running in a worker thread) with cleanup."""
+    key: str
+    session_id: str
+    kind: str
+    run: Callable[["TrackWork"], Awaitable[None]]
+    closer: Callable[[int], list[Finding]]
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    task: asyncio.Task | None = None
+    inflight: asyncio.Future | None = None
+    failures: int = 0
+    retired: bool = False
+
+
 class AiWorker:
     def __init__(self, config: WorkerConfig, control: ControlPlane | None = None, rtc_module: Any = None) -> None:
         self.config = config
@@ -77,9 +105,14 @@ class AiWorker:
         self._rtc = rtc_module
         self.outbox = Outbox(self.control.post_findings, limit=config.outbox_limit)
         self.placements: dict[str, int] = {}
-        self.tasks: dict[str, asyncio.Task] = {}
-        self.closers: dict[str, Callable[[int], list[Finding]]] = {}
-        self.counters = {"samples": 0, "findings": 0}
+        self.tasks: dict[str, TrackWork] = {}
+        self.cleanups: set[asyncio.Task] = set()
+        #: Sessions the control plane reports as in the exam. Nothing else is analysed.
+        self.in_exam: set[str] = set()
+        self.exam_closed = False
+        self.halt: asyncio.Event | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self.counters: Counter[str] = Counter(samples=0, findings=0)
 
     @property
     def rtc(self):
@@ -92,25 +125,61 @@ class AiWorker:
         if findings:
             self.counters["findings"] += len(findings)
             for finding in findings:
-                log.info("finding", extra={"session_id": finding.session_id, "type": finding.type, "phase": finding.phase})
+                self.counters[f"finding.{finding.type}.{finding.phase}"] += 1
+                # Session ids only at DEBUG: INFO carries aggregate counters (see stats()).
+                log.debug("finding", extra={"session_id": finding.session_id, "type": finding.type, "phase": finding.phase})
             self.outbox.put(findings)
+
+    def authorized(self, session_id: str) -> bool:
+        return not self.exam_closed and session_id in self.in_exam
+
+    def _close_exam(self) -> None:
+        """The exam closed: stop watching. Safe to call from worker threads."""
+        if self.exam_closed:
+            return
+        self.exam_closed = True
+        log.info("exam closed: worker stopping")
+        if self.halt is not None and self._loop is not None:
+            self._loop.call_soon_threadsafe(self.halt.set)
+
+    def stats(self) -> dict[str, Any]:
+        return {**self.counters, "tracks": len(self.tasks), "sessions_in_exam": len(self.in_exam),
+                "outbox_pending": len(self.outbox), "outbox_sent": self.outbox.sent, "outbox_dropped": self.outbox.dropped,
+                "outbox_rejected": self.outbox.rejected}
 
     # ------------------------------------------------------------ main loop
 
     async def run(self, stop: asyncio.Event) -> None:
-        outbox = asyncio.create_task(self.outbox.run(stop))
-        poller = asyncio.create_task(self._poll_state(stop))
+        self._loop = asyncio.get_running_loop()
+        self.halt = asyncio.Event()
+        drained = asyncio.Event()
+        relay = asyncio.create_task(self._relay(stop, self.halt))
+        outbox = asyncio.create_task(self.outbox.run(drained))
+        poller = asyncio.create_task(self._poll_state(self.halt))
         try:
-            await self._room_loop(stop)
+            # Know who is in the exam (and that it is open) before watching anyone.
+            await self.refresh_state()
+            if not self.halt.is_set() and not self.exam_closed:
+                await self._room_loop(self.halt)
         finally:
+            self.halt.set()
             for key in list(self.tasks):
                 self._stop_track(key)
             poller.cancel()
+            relay.cancel()
+            if self.cleanups:
+                await asyncio.wait(set(self.cleanups), timeout=10.0)
+            drained.set()
             try:
                 await asyncio.wait_for(outbox, timeout=5.0)
             except asyncio.TimeoutError:
                 log.warning("outbox not drained at shutdown", extra={"pending": len(self.outbox)})
-            log.info("stopped", extra={"sent": self.outbox.sent, "dropped": self.outbox.dropped, **self.counters})
+            log.info("stopped", extra=self.stats())
+
+    @staticmethod
+    async def _relay(stop: asyncio.Event, halt: asyncio.Event) -> None:
+        await stop.wait()
+        halt.set()
 
     async def _room_loop(self, stop: asyncio.Event) -> None:
         attempt = 0
@@ -122,7 +191,7 @@ class AiWorker:
                 disconnected = asyncio.Event()
                 self._wire(room, disconnected)
                 await room.connect(self.config.livekit_url or grant["url"], grant["token"])
-                log.info("joined exam room", extra={"room": grant.get("room")})
+                log.info("joined exam room")
                 attempt = 0
                 for participant in room.remote_participants.values():
                     for publication in participant.track_publications.values():
@@ -133,6 +202,8 @@ class AiWorker:
                 await asyncio.wait({waiter, stopper}, return_when=asyncio.FIRST_COMPLETED)
                 waiter.cancel()
                 stopper.cancel()
+            except ExamClosed:
+                self._close_exam()
             except ControlError as error:
                 log.warning("media token refused", extra={"status": error.status})
                 attempt = max(attempt, 3)
@@ -146,7 +217,7 @@ class AiWorker:
                         await room.disconnect()
                     except Exception:
                         pass
-            if stop.is_set():
+            if stop.is_set() or self.exam_closed:
                 return
             attempt += 1
             delay = random.uniform(0, min(30.0, 2 ** attempt))
@@ -161,25 +232,62 @@ class AiWorker:
         room.on("participant_disconnected", lambda participant: [self._stop_track(p.sid) for p in participant.track_publications.values()])
         room.on("disconnected", lambda *args: disconnected.set())
 
+    async def refresh_state(self) -> None:
+        """Apply the control plane's view of the exam: who is in it, accepted placements, closure."""
+        try:
+            state = await asyncio.to_thread(self.control.state)
+        except ExamClosed:
+            self._close_exam()
+            return
+        except Exception as error:
+            self.counters["state_poll_failures"] += 1
+            log.debug("state poll failed", extra={"error": type(error).__name__})
+            return
+        self.apply_state(state)
+
+    def apply_state(self, state: dict[str, Any]) -> None:
+        if state.get("status") != "OPEN":
+            self._close_exam()
+            return
+        current: set[str] = set()
+        for row in state.get("sessions", []):
+            session_id = row.get("session_id") if isinstance(row, dict) else None
+            if not isinstance(session_id, str):
+                continue
+            if row.get("placement_accepted_at"):
+                self.placements[session_id] = int(row["placement_accepted_at"])
+            # in_exam is authoritative; without it only a session observed and desired IN_EXAM counts.
+            in_exam = row.get("in_exam")
+            if in_exam is None:
+                in_exam = row.get("lifecycle") == "IN_EXAM" and row.get("desired", "IN_EXAM") == "IN_EXAM"
+            if in_exam is True:
+                current.add(session_id)
+        left = self.in_exam - current
+        self.in_exam = current
+        for work in list(self.tasks.values()):
+            if work.session_id in left:
+                # Out of the exam (paused, ended, back to checks): close what is open, keep the track.
+                self._spawn(self._close_work(work))
+
     async def _poll_state(self, stop: asyncio.Event) -> None:
+        last_stats = time.monotonic()
         while not stop.is_set():
-            try:
-                state = await asyncio.to_thread(self.control.state)
-                for row in state.get("sessions", []):
-                    if row.get("placement_accepted_at"):
-                        self.placements[row["session_id"]] = int(row["placement_accepted_at"])
-            except Exception as error:
-                log.debug("state poll failed", extra={"error": type(error).__name__})
             try:
                 await asyncio.wait_for(stop.wait(), timeout=self.config.state_poll_s)
             except asyncio.TimeoutError:
                 pass
+            if stop.is_set():
+                return
+            await self.refresh_state()
+            if time.monotonic() - last_stats >= self.config.stats_interval_s:
+                last_stats = time.monotonic()
+                log.info("worker stats", extra=self.stats())
 
     # ------------------------------------------------------------ tracks
 
     def _track_subscribed(self, track, publication, participant) -> None:
         who = parse_identity(participant.identity)
-        if who is None or publication.sid in self.tasks:
+        if who is None or publication.sid in self.tasks or self.exam_closed:
             return
         session_id, kind = who
         rtc = self.rtc
@@ -187,23 +295,28 @@ class AiWorker:
         if kind == "laptop" and source == rtc.TrackSource.SOURCE_CAMERA:
             monitor = FacePresenceMonitor(session_id, publication.sid)
             counter = FaceCounter(self.config.model_dir)
-            log.info("watching laptop camera", extra={"session_id": session_id, "backend": counter.backend})
+            log.debug("watching laptop camera", extra={"session_id": session_id, "backend": counter.backend})
 
             def faces(frame: np.ndarray, at: int) -> list[Finding]:
                 count, score = counter.count(frame)
                 return monitor.observe(at, count, score)
-            self._start(publication.sid, self._video(track, faces), lambda at: monitor.close(at))
+            self._start(publication.sid, session_id, "laptop:camera", lambda work: self._video(work, track, faces),
+                        lambda at: monitor.close(at))
         elif kind == "phone" and source == rtc.TrackSource.SOURCE_CAMERA:
             view = PhoneView(session_id, publication.sid, ScreenCodeMonitor(session_id, publication.sid), PlacementMonitor(session_id, publication.sid))
-            view.code.track_live(now_ms())
             view.placement.baseline_at = self.placements.get(session_id, 0)
-            log.info("watching phone camera", extra={"session_id": session_id})
-            self._start(publication.sid, self._video(track, lambda frame, at: self.phone_sample(view, frame, at)),
+            log.debug("watching phone camera", extra={"session_id": session_id})
+            self._start(publication.sid, session_id, "phone:camera",
+                        lambda work: self._video(work, track, lambda frame, at: self.phone_sample(view, frame, at)),
                         lambda at: view.code.close(at) + view.placement.close(at))
         elif kind == "laptop" and source == rtc.TrackSource.SOURCE_MICROPHONE:
             monitor = SpeechMonitor(session_id, AUDIO_RATE, publication.sid)
-            log.info("listening to laptop microphone", extra={"session_id": session_id})
-            self._start(publication.sid, self._audio(track, monitor), lambda at: monitor.close(at))
+            log.debug("listening to laptop microphone", extra={"session_id": session_id})
+            self._start(publication.sid, session_id, "laptop:microphone", lambda work: self._audio(work, track, monitor),
+                        lambda at: monitor.close(at))
+        else:
+            return
+        self.counters[f"tracks.{kind}"] += 1
 
     def phone_sample(self, view: PhoneView, frame: np.ndarray, at: int) -> list[Finding]:
         """One phone frame: screen code, then placement. Runs in a worker thread."""
@@ -214,6 +327,7 @@ class AiWorker:
             view.code.rebaseline(at)
         code = view.reader.read(frame)
         check = None
+        unavailable = False
         if code:
             cached = view.checks.get(code)
             if cached and at - cached[0] < CODE_CACHE_MS:
@@ -224,9 +338,15 @@ class AiWorker:
                     check = Check(bool(result.get("valid")), bool(result.get("stale")))
                     view.checks = {k: v for k, v in view.checks.items() if at - v[0] < CODE_CACHE_MS}
                     view.checks[code] = (at, check)
+                except ExamClosed:
+                    self._close_exam()
+                    unavailable = True
                 except Exception as error:
+                    # The verifier is unavailable: a degraded observation, never "no code seen".
+                    unavailable = True
+                    self.counters["verifier_unavailable"] += 1
                     log.debug("screen code check failed", extra={"error": type(error).__name__})
-        out += view.code.observe(at, code, check)
+        out += view.code.observe(at, code, check, unavailable=unavailable)
         # The badge rotates its code by design: its area never counts as a placement change.
         if view.placement.needs_reference:
             view.comparator.set_reference(frame, view.reader.badge)
@@ -236,19 +356,79 @@ class AiWorker:
             out += view.placement.observe(at, changed, confidence)
         return out
 
-    def _start(self, key: str, work, closer: Callable[[int], list[Finding]]) -> None:
-        self.closers[key] = closer
-        self.tasks[key] = asyncio.create_task(work)
+    def _start(self, key: str, session_id: str, kind: str, run: Callable[[TrackWork], Awaitable[None]],
+               closer: Callable[[int], list[Finding]]) -> TrackWork:
+        work = TrackWork(key, session_id, kind, run, closer)
+        self.tasks[key] = work
+        work.task = asyncio.create_task(self._supervise(work))
+        return work
+
+    def _spawn(self, coro) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        self.cleanups.add(task)
+        task.add_done_callback(self.cleanups.discard)
+        return task
+
+    async def _close_work(self, work: TrackWork) -> None:
+        """Close the track's open episodes, after any frame still being processed in a thread."""
+        async with work.lock:
+            inflight, work.inflight = work.inflight, None
+            if inflight is not None:
+                try:
+                    self.emit(await inflight)
+                except Exception:
+                    pass
+            self.emit(work.closer(now_ms()))
+
+    async def _supervise(self, work: TrackWork) -> None:
+        """Run a detector; on failure close its episodes and restart with bounded backoff."""
+        closed = False
+        while True:
+            try:
+                await work.run(work)
+                break  # the stream ended: the track is gone
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                work.failures += 1
+                self.counters["detector_failures"] += 1
+                log.warning("detector failed", extra={"stream": work.kind, "error": type(error).__name__, "failures": work.failures})
+                await self._close_work(work)
+                closed = True
+                if work.failures > MAX_RESTARTS or work.retired:
+                    self.counters["detector_gave_up"] += 1
+                    log.error("detector gave up: track unwatched", extra={"stream": work.kind})
+                    break
+                delay = min(RESTART_MAX_S, RESTART_BASE_S * 2 ** (work.failures - 1))
+                await asyncio.sleep(random.uniform(delay / 2, delay))
+                closed = False
+        # Ended or gave up: unregister so a later subscription can watch the track again.
+        if self.tasks.get(work.key) is work:
+            del self.tasks[work.key]
+            work.retired = True
+            if not closed:
+                await self._close_work(work)
 
     def _stop_track(self, key: str) -> None:
-        task = self.tasks.pop(key, None)
-        if task:
-            task.cancel()
-        closer = self.closers.pop(key, None)
-        if closer:
-            self.emit(closer(now_ms()))
+        work = self.tasks.pop(key, None)
+        if work is None:
+            return
+        work.retired = True
+        if work.task is not None:
+            work.task.cancel()
+        self._spawn(self._close_work(work))
 
-    async def _video(self, track, process: Callable[[np.ndarray, int], list[Finding]]) -> None:
+    async def _process(self, work: TrackWork, process: Callable[..., list[Finding]], *args: Any) -> None:
+        """Run `process` in a thread under the track's lock. If this task is cancelled meanwhile,
+        the cleanup waits for the thread and keeps its result (no episode is lost or double-closed)."""
+        async with work.lock:
+            future = asyncio.ensure_future(asyncio.to_thread(process, *args))
+            work.inflight = future
+            findings = await asyncio.shield(future)
+            work.inflight = None
+            self.emit(findings)
+
+    async def _video(self, work: TrackWork, track, process: Callable[[np.ndarray, int], list[Finding]]) -> None:
         import cv2
         rtc = self.rtc
         pacer = Pacer(self.config.sample_fps, self.config.cpu_budget_ms)
@@ -258,36 +438,34 @@ class AiWorker:
                 started = time.monotonic()
                 if not pacer.due(started):
                     continue
+                if not self.authorized(work.session_id):
+                    # Pre-exam checks, paused or ended: not analysed.
+                    pacer.done(started, 0.0)
+                    continue
                 frame = event.frame
                 rgb = np.frombuffer(frame.data, dtype=np.uint8).reshape(frame.height, frame.width, 3)
                 bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
                 self.counters["samples"] += 1
-                findings = await asyncio.to_thread(process, bgr, now_ms())
+                await self._process(work, process, bgr, now_ms())
                 pacer.done(started, time.monotonic() - started)
-                self.emit(findings)
-        except asyncio.CancelledError:
-            raise
-        except Exception as error:
-            log.warning("video track failed", extra={"error": type(error).__name__})
         finally:
             try:
                 await stream.aclose()
             except Exception:
                 pass
 
-    async def _audio(self, track, monitor: SpeechMonitor) -> None:
+    async def _audio(self, work: TrackWork, track, monitor: SpeechMonitor) -> None:
         rtc = self.rtc
         stream = rtc.AudioStream(track, sample_rate=AUDIO_RATE, num_channels=1, capacity=50)
         try:
             async for event in stream:
+                if not self.authorized(work.session_id):
+                    continue
                 frame = event.frame
                 samples = np.frombuffer(frame.data, dtype=np.int16)
                 at = now_ms() - int(frame.samples_per_channel * 1000 / frame.sample_rate)
-                self.emit(monitor.feed(at, samples))
-        except asyncio.CancelledError:
-            raise
-        except Exception as error:
-            log.warning("audio track failed", extra={"error": type(error).__name__})
+                async with work.lock:
+                    self.emit(monitor.feed(at, samples))
         finally:
             try:
                 await stream.aclose()
