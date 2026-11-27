@@ -42,11 +42,19 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
   const eventBudget = new Map<string, { tokens: number; at: number }>();
   const spendEventBytes = (sessionId: string, bytes: number) => {
     const now = Date.now();
+    if (eventBudget.size > 4096) {
+      // Buckets outlive reconnects (a reconnect must not refill the budget); drop only long-idle ones.
+      for (const [id, b] of eventBudget) if (now - b.at > 600_000) eventBudget.delete(id);
+    }
     const bucket = eventBudget.get(sessionId) || { tokens: EVENT_BYTES_BURST, at: now };
     bucket.tokens = Math.min(EVENT_BYTES_BURST, bucket.tokens + (now - bucket.at) * EVENT_BYTES_PER_SECOND / 1000);
     bucket.at = now;
     eventBudget.set(sessionId, bucket);
-    if (bucket.tokens < bytes) throw Object.assign(new Error("event byte rate exceeded"), { code: "RATE_LIMITED" });
+    if (bucket.tokens < bytes) {
+      // Tell the agent how long to back off on the same socket instead of reconnecting.
+      const retryAfterS = Math.min(60, Math.max(1, Math.ceil((bytes - bucket.tokens) / EVENT_BYTES_PER_SECOND)));
+      throw Object.assign(new Error("event byte rate exceeded"), { code: "RATE_LIMITED", retryAfterS });
+    }
     bucket.tokens -= bytes;
   };
   const mutate = opts.mutate || (async <T>(work: () => T | Promise<T>) => work());
@@ -289,7 +297,9 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
             for (const reply of outgoing) send(ws, reply);
           } catch (error) {
             const code = (error as { code?: string }).code || "UNAVAILABLE";
-            send(ws, { v: 1, type: "nack", payload: { code, terminal: code === "SCHEMA_REJECT" || code === "AUTH_DENIED" } });
+            const retryAfterS = (error as { retryAfterS?: number }).retryAfterS;
+            send(ws, { v: 1, type: "nack", payload: { code, terminal: code === "SCHEMA_REJECT" || code === "AUTH_DENIED",
+              ...(retryAfterS ? { retry_after_s: retryAfterS } : {}) } });
             if (code === "AUTH_DENIED") ws.close(4401, "invalid credential");
           } finally { pending -= 1; }
         }).catch((error) => { log.error({ error }, "gateway message failure"); ws.close(1011, "message failure"); });
@@ -302,7 +312,6 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
       const auth = authenticated.get(ws);
       if (!draining && auth && agents.get(auth.sessionId) === ws) {
         agents.delete(auth.sessionId);
-        eventBudget.delete(auth.sessionId);
         void mutate(() => {
           const session = store.sessions.get(auth.sessionId);
           if (session) {

@@ -172,3 +172,52 @@ def test_other_nacks_still_reconnect(tmp_path, monkeypatch):
             asyncio.run(agent.connection(socket))
     finally:
         runtime.close()
+
+
+def test_rate_limited_nack_backs_off_on_the_same_connection(tmp_path, monkeypatch):
+    """Review finding #13: gateway throttling must not turn into an exam interruption."""
+    runtime = _runtime(tmp_path, monkeypatch)
+    try:
+        agent = RemoteAgent(runtime, _credentials(), sensor_factory=_Sensor)
+        socket = _Socket([
+            {"v": 1, "type": "hello-ok"},
+            {"v": 1, "type": "resumed", "payload": {"session_id": SESSION, "camera_enabled": True}},
+            {"v": 1, "type": "agent-status-ok"},
+            {"v": 1, "type": "nack", "payload": {"code": "RATE_LIMITED", "terminal": False, "retry_after_s": 2}},
+        ], agent.stopped)
+        # Ends cleanly when the script runs out, instead of raising ConnectionError.
+        asyncio.run(agent.connection(socket))
+    finally:
+        runtime.close()
+
+
+def test_journal_failure_during_disconnect_still_cleans_up_and_reconnects(tmp_path, monkeypatch):
+    """Review finding #12: a full or unwritable WAL must not abort cleanup or the reconnect loop."""
+    runtime = _runtime(tmp_path, monkeypatch)
+    try:
+        agent = RemoteAgent(runtime, _credentials(), sensor_factory=_Sensor, connector=_Connector())
+        runtime.supervisor.desired_lifecycle_state = LifecycleState.IN_EXAM
+        monkeypatch.setattr(remote, "reconnect_delay", lambda n, **_: 0)
+        sharing: list[bool] = []
+        agent.sharing_changed = sharing.append
+        suspended: list[bool] = []
+        monkeypatch.setattr(runtime.supervisor, "suspend_observation", lambda: suspended.append(True))
+        attempts = 0
+
+        async def connection(_websocket):
+            nonlocal attempts
+            attempts += 1
+            agent.connected = True
+            agent._connected_at = time.monotonic()
+            raise ConnectionError("dropped")
+        agent.connection = connection
+
+        def broken_append(*_args, **_kwargs):
+            raise OSError("disk full")
+        monkeypatch.setattr(runtime.wal, "append", broken_append)
+        asyncio.run(agent.run(max_connections=3))
+        assert attempts == 3, "reconnection continued after the journal failed"
+        assert sharing == [False, False, False] and len(suspended) == 3, "cleanup ran on every disconnect"
+        assert agent.connected is False
+    finally:
+        runtime.close()

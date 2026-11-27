@@ -38,7 +38,7 @@ RECONNECT_CAP_S = 30.0
 # A connection that stayed up this long was healthy; the next outage backs off from scratch.
 HEALTHY_CONNECTION_S = 60.0
 # Server is overloaded (for example its write queue is full): pause and retry on this socket.
-RETRYABLE_NACKS = {"UNAVAILABLE", "QUOTA"}
+RETRYABLE_NACKS = {"UNAVAILABLE", "QUOTA", "RATE_LIMITED"}
 
 
 def reconnect_delay(failures: int, *, base: float = RECONNECT_BASE_S, cap: float = RECONNECT_CAP_S,
@@ -331,8 +331,13 @@ class RemoteAgent:
                         failures = 1
                     if self.connected and self.runtime.supervisor.desired_lifecycle_state is LifecycleState.IN_EXAM:
                         # Replayed on reconnect so reviewers see the interruption in the timeline.
-                        self.runtime.wal.append("OBSERVATION_UNAVAILABLE", {"event_type": "OBSERVATION_UNAVAILABLE", "capability": "connection",
-                                                                          "observed_at": time.time()}, priority="high")
+                        # A full or unwritable journal must not skip the cleanup below or end reconnection;
+                        # the server records its own DISCONNECTED event regardless.
+                        try:
+                            self.runtime.wal.append("OBSERVATION_UNAVAILABLE", {"event_type": "OBSERVATION_UNAVAILABLE", "capability": "connection",
+                                                                              "observed_at": time.time()}, priority="high")
+                        except Exception as error:
+                            log.warning("Could not journal the connection interruption (%s)", type(error).__name__)
                     if self.connected and self.workspace and self.runtime.supervisor.desired_lifecycle_state is not LifecycleState.ENDED:
                         self.workspace.interrupt()
                         self.workspace_updated()

@@ -1,6 +1,9 @@
 // Regressions for the seams between the Phase 0 security, durability and flow changes.
 import assert from "node:assert/strict";
+import http from "node:http";
 import test from "node:test";
+import { WebSocket } from "ws";
+import { startGateway, EVENT_BYTES_BURST } from "../src/gateway.js";
 import type { Request } from "express";
 import { admitMutation } from "../src/admission.js";
 import { tickDue } from "../src/worker.js";
@@ -22,7 +25,7 @@ function pairedPhone() {
   const cred = store.redeemEnrollment(store.issueToken(ctx, enrollment.id).token, "fp");
   const session = store.sessions.get(cred.session_id)!;
   const phone = store.redeemPhonePairing(session.id, store.issuePairingToken(ctx, session.id).token);
-  return { store, session, phone };
+  return { store, session, phone, cred };
 }
 
 test("phone-unpair passes the write admission gate with a valid phone credential only", () => {
@@ -68,4 +71,56 @@ test("per-capability review counters survive event compaction", () => {
   assert.equal(summary.workspaceUnavailable, total / 2);
   assert.equal(summary.absence, 1);
   assert.equal(summary.unavailable, 0, "screen and workspace loss are not filed under camera");
+});
+
+test("gateway throttling tells the agent when to retry, and a reconnect does not refill the budget", async () => {
+  const { store, cred } = pairedPhone();
+  const server = startGateway(store, { listen: false });
+  const port = await new Promise<number>((resolve) => server.listen(0, "127.0.0.1", () => resolve((server.address() as { port: number }).port)));
+  const connect = async () => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+    await new Promise((r) => ws.once("open", r));
+    const inbox: Array<Record<string, any>> = [];
+    const waiters: Array<() => void> = [];
+    ws.on("message", (d) => { inbox.push(JSON.parse(String(d))); waiters.splice(0).forEach((w) => w()); });
+    const next = async (...types: string[]) => {
+      for (;;) {
+        const i = inbox.findIndex((m) => types.includes(m.type));
+        if (i >= 0) return inbox.splice(i, 1)[0];
+        await new Promise<void>((r) => waiters.push(r));
+      }
+    };
+    ws.send(JSON.stringify({ v: 1, type: "hello" }));
+    await next("hello-ok");
+    ws.send(JSON.stringify({ v: 1, type: "resume", payload: { session_id: cred.session_id, device_credential_id: cred.device_credential_id, refresh_token: cred.refresh_token } }));
+    await next("resumed");
+    return { ws, next };
+  };
+  const blob = "x".repeat(15_000);
+  let seq = 0;
+  const send = (ws: WebSocket) => { seq += 1; ws.send(JSON.stringify({ v: 1, type: "event", seq_no: seq, batch_id: "rl" + seq, payload_hash: "a".repeat(64), payload: { event_type: "METRICS", blob } })); };
+  const first = await connect();
+  try {
+    let nack: Record<string, any> | undefined;
+    for (let i = 0; i < Math.ceil(EVENT_BYTES_BURST / 15_000) + 5 && !nack; i++) {
+      send(first.ws);
+      const reply = await first.next("ack", "nack");
+      if (reply.type === "nack") nack = reply;
+    }
+    assert.ok(nack, "the burst budget is enforced");
+    assert.equal(nack!.payload.code, "RATE_LIMITED");
+    assert.equal(nack!.payload.terminal, false);
+    assert.ok(nack!.payload.retry_after_s >= 1 && nack!.payload.retry_after_s <= 60, "a retry delay is provided");
+    first.ws.close();
+    await new Promise((r) => first.ws.once("close", r));
+    const second = await connect();
+    try {
+      send(second.ws);
+      const reply = await second.next("ack", "nack");
+      assert.equal(reply.type, "nack", "reconnecting immediately does not refill the byte budget");
+      assert.equal(reply.payload.code, "RATE_LIMITED");
+    } finally { second.ws.close(); }
+  } finally {
+    await new Promise<void>((r) => (server as http.Server).close(() => r()));
+  }
 });
