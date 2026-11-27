@@ -23,8 +23,15 @@ MAX_PIXEL_DIFF = 35
 MAX_CHANGED_AREA = 0.15
 
 
+Box = tuple[int, int, int, int]  # x0, y0, x1, y1 in frame pixels
+
+
 class ViewComparator:
-    """Holds a reference view and says whether a new frame shows a different view."""
+    """Holds a reference view and says whether a new frame shows a different view.
+
+    The screen-code badge changes by design every 12 s: callers pass its location as an
+    ignored box, and that area never counts as a change.
+    """
 
     def __init__(self) -> None:
         import cv2
@@ -33,45 +40,75 @@ class ViewComparator:
         self._matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
         self.reference = None
         self._ref_features = None
+        self._ref_box: Box | None = None
+        self._scale = 1.0
 
     def _prepare(self, frame):
         cv2 = self._cv2
         gray = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         h, w = gray.shape[:2]
-        small = cv2.resize(gray, (WIDTH, max(1, int(h * WIDTH / max(w, 1)))), interpolation=cv2.INTER_AREA)
+        self._scale = WIDTH / max(w, 1)
+        small = cv2.resize(gray, (WIDTH, max(1, int(h * self._scale))), interpolation=cv2.INTER_AREA)
         return cv2.GaussianBlur(small, (3, 3), 0)
 
-    def set_reference(self, frame) -> None:
+    def _small(self, box: Box | None, shape) -> tuple[slice, slice] | None:
+        if box is None:
+            return None
+        x0, y0, x1, y1 = (int(round(v * self._scale)) for v in box)
+        h, w = shape[:2]
+        return slice(max(0, y0 - 2), min(h, y1 + 3)), slice(max(0, x0 - 2), min(w, x1 + 3))
+
+    def set_reference(self, frame, ignore: Box | None = None) -> None:
+        import numpy as np
         self.reference = self._prepare(frame)
-        keypoints, descriptors = self._orb.detectAndCompute(self.reference, None)
+        self._ref_box = ignore
+        mask = np.full(self.reference.shape, 255, np.uint8)
+        region = self._small(ignore, mask.shape)
+        if region:
+            mask[region] = 0
+        keypoints, descriptors = self._orb.detectAndCompute(self.reference, mask)
         self._ref_features = (keypoints, descriptors) if descriptors is not None and len(keypoints) >= MIN_FEATURES else None
 
-    def changed(self, frame) -> tuple[bool, float]:
+    def changed(self, frame, ignore: Box | None = None) -> tuple[bool, float]:
         """(view differs from the reference, confidence)."""
+        import numpy as np
         if self.reference is None:
-            self.set_reference(frame)
+            self.set_reference(frame, ignore)
             return False, 0.0
         current = self._prepare(frame)
         if current.shape != self.reference.shape:
             return True, 0.9
+        regions = [r for r in (self._small(self._ref_box, current.shape), self._small(ignore, current.shape)) if r]
+        reference = self.reference
+        if regions:
+            reference = reference.copy()
+            for region in regions:
+                current[region] = reference[region] = 128
         if self._ref_features is not None:
-            verdict = self._by_features(current)
+            verdict = self._by_features(current, regions)
             if verdict is not None:
                 return verdict
-        score = ssim(self.reference, current)
+        score = ssim(reference, current)
         if score < MIN_SSIM:
             return True, min(1.0, max(0.5, 1.0 - score))
         # Plain scenes keep a high SSIM even when large areas change: compare brightness-compensated pixels too.
-        import numpy as np
-        diff = np.abs(current.astype(np.int16) - self.reference.astype(np.int16) - int(current.mean() - self.reference.mean()))
+        diff = np.abs(current.astype(np.int16) - reference.astype(np.int16) - int(current.mean() - reference.mean()))
         area = float((diff > MAX_PIXEL_DIFF).mean())
         return area > MAX_CHANGED_AREA, min(1.0, 0.5 + area)
 
-    def _by_features(self, current):
+    def _by_features(self, current, regions):
         import numpy as np
         cv2 = self._cv2
         ref_kp, ref_desc = self._ref_features
-        keypoints, descriptors = self._orb.detectAndCompute(current, None)
+        mask = np.full(current.shape, 255, np.uint8)
+        for region in regions:
+            mask[region] = 0
+        keep = [i for i, kp in enumerate(ref_kp) if mask[min(int(kp.pt[1]), mask.shape[0] - 1), min(int(kp.pt[0]), mask.shape[1] - 1)]]
+        if len(keep) < MIN_FEATURES:
+            return None
+        ref_kp = [ref_kp[i] for i in keep]
+        ref_desc = ref_desc[keep]
+        keypoints, descriptors = self._orb.detectAndCompute(current, mask)
         if descriptors is None or len(keypoints) < MIN_FEATURES // 2:
             return None
         pairs = self._matcher.knnMatch(ref_desc, descriptors, k=2)
@@ -80,10 +117,10 @@ class ViewComparator:
             return True, 0.8
         src = np.float32([ref_kp[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
         dst = np.float32([keypoints[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
-        homography, mask = cv2.findHomography(src, dst, cv2.RANSAC, 4.0)
+        homography, inlier_mask = cv2.findHomography(src, dst, cv2.RANSAC, 4.0)
         if homography is None:
             return True, 0.8
-        inliers = float(mask.sum()) / max(len(ref_kp), 1)
+        inliers = float(inlier_mask.sum()) / max(len(ref_kp), 1)
         h, w = current.shape[:2]
         corners = np.float32([[0, 0], [w, 0], [w, h], [0, h]]).reshape(-1, 1, 2)
         moved = cv2.perspectiveTransform(corners, homography)

@@ -227,11 +227,12 @@ class AiWorker:
                 except Exception as error:
                     log.debug("screen code check failed", extra={"error": type(error).__name__})
         out += view.code.observe(at, code, check)
+        # The badge rotates its code by design: its area never counts as a placement change.
         if view.placement.needs_reference:
-            view.comparator.set_reference(frame)
+            view.comparator.set_reference(frame, view.reader.badge)
             view.placement.needs_reference = False
         else:
-            changed, confidence = view.comparator.changed(frame)
+            changed, confidence = view.comparator.changed(frame, view.reader.badge)
             out += view.placement.observe(at, changed, confidence)
         return out
 

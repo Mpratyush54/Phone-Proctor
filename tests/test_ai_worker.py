@@ -218,6 +218,27 @@ def test_view_comparator_falls_back_to_structural_similarity_on_plain_scenes():
     assert comparator.changed(other)[0] is True
 
 
+def test_a_rotating_screen_code_is_not_a_placement_change():
+    reader = QrReader()
+    comparator = ViewComparator()
+    desk = textured(seed=4, size=(480, 640))
+
+    def with_badge(payload):
+        qr = cv2.resize(cv2.QRCodeEncoder.create().encode(payload), None, fx=4, fy=4, interpolation=cv2.INTER_NEAREST)
+        qr = cv2.copyMakeBorder(qr, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=255)
+        scene = desk.copy()
+        scene[300:300 + qr.shape[0], 480:480 + qr.shape[1]] = cv2.cvtColor(qr, cv2.COLOR_GRAY2BGR)
+        return scene
+
+    first, second = with_badge("PPSC1:ABC234"), with_badge("PPSC1:WXYZ23")
+    assert reader.read(first) == "ABC234"
+    comparator.set_reference(first, reader.badge)
+    assert reader.read(second) == "WXYZ23"
+    assert comparator.changed(second, reader.badge)[0] is False
+    moved = cv2.warpAffine(second, np.float32([[1, 0, -90], [0, 1, -50]]), (second.shape[1], second.shape[0]))
+    assert comparator.changed(moved, reader.badge)[0] is True
+
+
 def test_phone_view_changed_needs_10_s_of_change_and_rebaselines_after_acceptance():
     monitor = PlacementMonitor(SESSION, "TR_phone")
     out = []

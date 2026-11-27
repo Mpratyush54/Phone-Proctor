@@ -29,19 +29,32 @@ class QrReader:
         import cv2
         self._cv2 = cv2
         self._detector = cv2.QRCodeDetector()
+        # Where the badge (QR plus the text strip under it) was last seen, in frame pixels.
+        self.badge: tuple[int, int, int, int] | None = None
 
     def read(self, frame) -> str | None:
         cv2 = self._cv2
         gray = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         for image in (gray, cv2.equalizeHist(gray)):
             try:
-                text, _points, _ = self._detector.detectAndDecode(image)
+                text, points, _ = self._detector.detectAndDecode(image)
             except cv2.error:
-                text = ""
+                text, points = "", None
             code = parse_payload(text)
             if code:
+                if points is not None:
+                    self.badge = badge_box(points.reshape(-1, 2), gray.shape)
                 return code
         return None
+
+
+def badge_box(points, shape) -> tuple[int, int, int, int]:
+    """The QR corners grown to cover the whole badge: a margin around it and the code text below."""
+    x0, y0 = points.min(axis=0)
+    x1, y1 = points.max(axis=0)
+    size = max(x1 - x0, y1 - y0)
+    h, w = shape[:2]
+    return (max(0, int(x0 - 0.2 * size)), max(0, int(y0 - 0.2 * size)), min(w, int(x1 + 0.2 * size)), min(h, int(y1 + 0.5 * size)))
 
 
 def parse_payload(text: str | None) -> str | None:
