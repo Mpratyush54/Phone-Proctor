@@ -9,6 +9,8 @@ const capabilityShape = {
   keystrokes: z.boolean().optional(),
   network_monitor: z.boolean().optional(),
   phone_evidence: z.boolean().optional(),
+  /** Laptop plays server-scheduled near-ultrasonic chirps (#97) so recordings can be aligned. */
+  audio_beacon: z.boolean().optional(),
   /** Time added back for pauses and outages (assessment clock). */
   max_clock_extension_minutes: z.number().finite().min(0).max(240).optional(),
 };

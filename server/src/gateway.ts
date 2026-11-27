@@ -361,6 +361,7 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
                 outgoing.push({ v: 1, type: "resumed", payload: { session_id: session.id, connection_generation: session.connGen,
                   camera_enabled: policy.open && policy.camera, screen_enabled: policy.open && policy.screen, acked_through: store.cursors.get(session.id) || 0,
                   microphone_enabled: policy.open && policy.microphone, media_transport: policy.transport,
+                  audio_beacon_enabled: policy.open && policy.audioBeacon,
                   desired_lifecycle_state: session.desired, observed_lifecycle_state: session.observed,
                   control_generation: session.controlGen, pending_commands: store.pendingCommands(session.id).length } });
                 return;

@@ -4,7 +4,7 @@ import { randomBytes, createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ApiError, Store, type StaffContext } from "./store.js";
-import { isLoopbackHost, type AppConfig } from "./config.js";
+import { isLoopbackHost, mediaEnabled, type AppConfig } from "./config.js";
 import { createLogger, requestId } from "./log.js";
 import { OidcLogin } from "./oidc.js";
 import { installPhoneEvidence } from "./evidence.js";
@@ -444,7 +444,8 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     store.assertOrg(ctx, exam.orgId);
     store.assertExamScope(ctx, exam.id);
     res.json({ ...exam, policy: [...store.policies.values()].find((p) => p.examId === exam.id),
-      start_requires_live_viewing: cfg.production && store.assessments.has(exam.id) });
+      start_requires_live_viewing: cfg.production && store.assessments.has(exam.id),
+      media_transport: store.capturePolicy(exam.id).livekit ? "livekit" : "preview", media_available: mediaEnabled(cfg) });
   });
 
   app.get("/api/v1/exams/:id/enrollments", (req, res) => {
