@@ -2,12 +2,26 @@ import http from "node:http";
 import { WebSocketServer, type WebSocket } from "ws";
 import { loadConfig } from "./config.js";
 import { createLogger } from "./log.js";
-import { globalStore, type Store } from "./store.js";
-import { rejectUnknownMajor } from "./contracts.js";
+import { globalStore, onCommandQueued, RETENTION, type Store } from "./store.js";
+import { loadAjv, rejectUnknownMajor } from "./contracts.js";
 import { isMain } from "./entrypoint.js";
 import { startAssessmentForSession } from "./assessment.js";
 import type { LiveDesk } from "./live-desk.js";
 import { managedFingerprint } from "./desktop.js";
+
+/** Per-session event byte budget: sustained rate and burst. */
+export const EVENT_BYTES_PER_SECOND = 64 * 1024;
+export const EVENT_BYTES_BURST = 512 * 1024;
+
+type Validator = ((value: unknown) => boolean) & { errors?: unknown };
+let eventValidator: Validator | undefined;
+function validateEventMessage(msg: unknown) {
+  eventValidator ??= loadAjv().getSchema("event") as Validator;
+  if (!eventValidator(msg)) throw Object.assign(new Error("event does not match contract"), { code: "SCHEMA_REJECT" });
+  const bytes = Buffer.byteLength(JSON.stringify((msg as { payload: unknown }).payload));
+  if (bytes > RETENTION.eventPayloadBytes) throw Object.assign(new Error("event payload too large"), { code: "SCHEMA_REJECT" });
+  return bytes;
+}
 
 interface GatewayOptions {
   listen?: boolean; port?: number; host?: string;
@@ -25,6 +39,16 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
   const delivered = new WeakMap<WebSocket, Set<string>>();
   const liveDemand = new WeakMap<WebSocket, { kinds: string; at: number }>();
   const consoles = new Map<WebSocket, { examId: string; session: string; seq: number }>();
+  const eventBudget = new Map<string, { tokens: number; at: number }>();
+  const spendEventBytes = (sessionId: string, bytes: number) => {
+    const now = Date.now();
+    const bucket = eventBudget.get(sessionId) || { tokens: EVENT_BYTES_BURST, at: now };
+    bucket.tokens = Math.min(EVENT_BYTES_BURST, bucket.tokens + (now - bucket.at) * EVENT_BYTES_PER_SECOND / 1000);
+    bucket.at = now;
+    eventBudget.set(sessionId, bucket);
+    if (bucket.tokens < bytes) throw Object.assign(new Error("event byte rate exceeded"), { code: "RATE_LIMITED" });
+    bucket.tokens -= bytes;
+  };
   const mutate = opts.mutate || (async <T>(work: () => T | Promise<T>) => work());
   const inspect = opts.inspect || (async <T>(work: () => T) => work());
   const send = (ws: WebSocket, body: unknown) => { if (ws.readyState === 1) ws.send(JSON.stringify(body)); };
@@ -40,9 +64,12 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
   const wss = new WebSocketServer({ server, maxPayload: 256 * 1024 });
   let pumping = false;
   let draining = false;
-  const timer = setInterval(() => {
-    if (pumping || (!agents.size && !consoles.size)) return;
+  let wake = false;
+  const pump = () => {
+    if (pumping) { wake = true; return; }
+    if (!agents.size && !consoles.size) return;
     pumping = true;
+    wake = false;
     void inspect(() => {
       for (const [sessionId, ws] of agents) {
         const auth = authenticated.get(ws);
@@ -89,9 +116,18 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
           }
         } catch { ws.close(4403, "access expired"); }
       }
-    }).catch((error) => log.error({ error }, "gateway read failed")).finally(() => { pumping = false; });
-  }, cfg.COMMAND_POLL_MS);
+    }).catch((error) => log.error({ error }, "gateway read failed")).finally(() => {
+      pumping = false;
+      if (wake && !draining) setImmediate(pump);
+    });
+  };
+  const timer = setInterval(pump, cfg.COMMAND_POLL_MS);
   timer.unref();
+  // Event-driven delivery: a queued command wakes the pump. The pump reads through
+  // the consistent read path, so it only sees the command after its write commits.
+  const unsubscribe = onCommandQueued(store, (sessionId) => {
+    if (!draining && agents.has(sessionId)) setImmediate(pump);
+  });
 
   wss.on("connection", (ws, req) => {
     if (draining || wss.clients.size > cfg.GATEWAY_MAX_CONNECTIONS * 2) { ws.close(4429, "capacity"); return; }
@@ -153,6 +189,32 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
               if (verified) await opts.live.ingest(auth.sessionId, msg.payload?.kind, msg.payload?.data, inspect);
               return;
             }
+            if (msg.type === "heartbeat") {
+              // Presence is ephemeral: a heartbeat only enters the checkpoint queue when
+              // it changes durable connectivity (for example after the worker marked it offline).
+              const auth = authenticated.get(ws);
+              if (!auth || agents.get(auth.sessionId) !== ws) { ws.close(4401, "resume required"); return; }
+              const stale = await inspect(() => {
+                if (!store.authenticateDevice(auth.sessionId, auth.deviceId, auth.secret, "laptop")) throw Object.assign(new Error("credential revoked"), { code: "AUTH_DENIED" });
+                store.presence.set(auth.sessionId, { online: true, ts: Date.now() });
+                return store.sessions.get(auth.sessionId)?.connectivity !== "online";
+              });
+              if (stale) {
+                await mutate(() => {
+                  const session = store.sessions.get(auth.sessionId);
+                  if (!session || session.connectivity === "online") return;
+                  session.connectivity = "online";
+                  store.appendStream(session.examId, { op: "upsert", session_id: session.id, patch: { connectivity: "online" } });
+                });
+              }
+              send(ws, { v: 1, type: "heartbeat-ok" });
+              return;
+            }
+            if (msg.type === "event") {
+              const auth = authenticated.get(ws);
+              if (!auth || agents.get(auth.sessionId) !== ws) { ws.close(4401, "resume required"); return; }
+              spendEventBytes(auth.sessionId, validateEventMessage(msg));
+            }
             await mutate(async () => {
               if (msg.type === "resume") {
                 if (authenticated.has(ws)) throw Object.assign(new Error("already authenticated"), { code: "CONFLICT" });
@@ -200,10 +262,6 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
                 store.agentCapabilities.set(session.id, { allowed, observationMode: p.observation_mode, deviceId: auth.deviceId });
                 store.appendStream(session.examId, { op: "upsert", session_id: session.id, patch: { lifecycle: state, desktop_ready: store.assessmentReady(session.id) } });
                 outgoing.push({ v: 1, type: "agent-status-ok", payload: { observed_lifecycle_state: state } });
-              } else if (msg.type === "heartbeat") {
-                store.presence.set(auth.sessionId, { online: true, ts: Date.now() });
-                store.sessions.get(auth.sessionId)!.connectivity = "online";
-                outgoing.push({ v: 1, type: "heartbeat-ok" });
               } else if (msg.type === "event") {
                 const result = store.ingestEvent(auth.sessionId, msg.seq_no, msg.batch_id, msg.payload_hash, msg.payload);
                 await store.awaitDurable();
@@ -243,6 +301,7 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
       const auth = authenticated.get(ws);
       if (!draining && auth && agents.get(auth.sessionId) === ws) {
         agents.delete(auth.sessionId);
+        eventBudget.delete(auth.sessionId);
         void mutate(() => {
           const session = store.sessions.get(auth.sessionId);
           if (session) {
@@ -255,11 +314,12 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
       }
     });
   });
-  server.on("close", () => clearInterval(timer));
+  server.on("close", () => { clearInterval(timer); unsubscribe(); });
   const close = server.close.bind(server);
   server.close = ((callback?: (error?: Error) => void) => {
     draining = true;
     clearInterval(timer);
+    unsubscribe();
     for (const ws of wss.clients) ws.terminate();
     wss.close();
     return close(callback);
