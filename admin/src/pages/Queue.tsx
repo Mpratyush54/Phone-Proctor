@@ -4,7 +4,7 @@ import { api } from "../api/client";
 import { useAuth } from "../auth";
 import { ConfirmDialog, EmptyState, ErrorNotice, Icon, Loading, PageHeader, useResource } from "../components/ui";
 import { plural } from "../labels";
-import { ACTION_LABELS, actionsFor, ago, describeEvidence, severityChip, type ActionSpec, type QueueItem, type QueueList } from "../queue";
+import { ACTION_LABELS, actionsFor, ago, canClaim, describeEvidence, severityChip, type ActionSpec, type QueueItem, type QueueList } from "../queue";
 import "./queue.css";
 
 const POLL_MS = 4000;
@@ -78,8 +78,9 @@ export function Queue() {
               </div>
               {view === "open" && <div className="queue-claim">
                 {item.claimed_by_me ? <span className="muted">You are handling this</span>
-                  : item.claimed_by ? <span className="muted">Another invigilator is handling this</span> : null}
-                {canHandle && !item.claimed_by && <button className="button-small button-primary" disabled={!!busy} onClick={() => void call(item, "claim")}>{busy === item.id + "claim" ? "Claiming…" : "Claim"}</button>}
+                  : item.claimed_by ? <span className="muted">Another invigilator is handling this</span>
+                  : item.escalated && !canClaim(item, auth.can) ? <span className="muted">Waiting for a lead invigilator</span> : null}
+                {canHandle && canClaim(item, auth.can) && <button className="button-small button-primary" disabled={!!busy} onClick={() => void call(item, "claim")}>{busy === item.id + "claim" ? "Claiming…" : "Claim"}</button>}
                 {item.claimed_by_me && <button className="button-small" disabled={!!busy} onClick={() => void call(item, "release")}>Release</button>}
               </div>}
             </div>

@@ -1,9 +1,10 @@
-import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomInt, randomUUID, timingSafeEqual } from "node:crypto";
 import type { Express, Request, RequestHandler } from "express";
 import { z } from "zod";
 import { mediaEnabled, type AppConfig } from "./config.js";
 import { enqueuePersist, insertAiFinding, upsertTriageItem } from "./db/persist.js";
 import { accessToken, mediaPolicy, roomName, screenCode, SCREEN_CODE_WINDOW_MS, verifyScreenCode } from "./media.js";
+import { recordGrant } from "./media-revoke.js";
 import { ApiError, type StaffContext, type Store } from "./store.js";
 import { parseBody } from "./validation.js";
 
@@ -266,20 +267,41 @@ export const findingSchema = z.strictObject({
 export type FindingInput = z.infer<typeof findingSchema>;
 const findingsBody = z.union([findingSchema, z.strictObject({ findings: z.array(findingSchema).min(1).max(50) })]);
 
-/** Store one worker finding. Replays (same finding_id) change nothing. */
-export function ingestFinding(store: Store, examId: string, input: FindingInput, now = Date.now()) {
+const inExam = (s: SessionRow) => s.desired === "IN_EXAM" && s.observed === "IN_EXAM";
+
+/**
+ * Why one finding cannot be stored, or undefined. Never mutates: a refused finding leaves no
+ * trace (not even its id in the dedup window), so a corrected retry is not mistaken for a replay.
+ * Findings count only for an open exam and a session taking it: a start or instant report needs
+ * the session in the exam now; an end report is accepted for an episode opened while it was.
+ */
+export function findingProblem(store: Store, examId: string, input: FindingInput, now = Date.now()): ApiError | undefined {
+  if (store.exams.get(examId)?.status !== "OPEN") return new ApiError("EXAM_CLOSED", "The exam is not open.", 409);
   const session = store.sessions.get(input.session_id);
-  if (!session || session.examId !== examId) throw new ApiError("NOT_FOUND", "session not found in this exam", 404);
+  if (!session || session.examId !== examId) return new ApiError("NOT_FOUND", "session not found in this exam", 404);
   for (const at of [input.started_at, input.ended_at ?? input.started_at, ...input.evidence.flatMap((e) => [e.from, e.to])]) {
-    if (at < now - MAX_PAST_MS || at > now + MAX_FUTURE_MS) throw new ApiError("VALIDATION", "finding timestamps are outside the accepted window", 400);
+    if (at < now - MAX_PAST_MS || at > now + MAX_FUTURE_MS) return new ApiError("VALIDATION", "finding timestamps are outside the accepted window", 400);
   }
+  if (session.ai?.seen.includes(input.finding_id)) return undefined;
+  const episode = session.ai?.episodes.find((e) => e.id === input.episode_id);
+  if (episode && episode.type !== input.type) return new ApiError("CONFLICT", "episode_id belongs to another finding type", 409);
+  if (!inExam(session) && !(input.phase === "end" && episode)) {
+    return new ApiError("SESSION_NOT_IN_EXAM", "Findings count only while the session is in the exam.", 409);
+  }
+  return undefined;
+}
+
+/** Store one worker finding. Replays (same finding_id) change nothing; refused findings change nothing. */
+export function ingestFinding(store: Store, examId: string, input: FindingInput, now = Date.now()) {
+  const problem = findingProblem(store, examId, input, now);
+  if (problem) throw problem;
+  const session = store.sessions.get(input.session_id)!;
   const ai = session.ai ??= { episodes: [], seen: [] };
   if (ai.seen.includes(input.finding_id)) return { duplicate: true, session };
   ai.seen.push(input.finding_id);
   if (ai.seen.length > SEEN_KEPT) ai.seen.splice(0, ai.seen.length - SEEN_KEPT);
 
   let episode = ai.episodes.find((e) => e.id === input.episode_id);
-  if (episode && episode.type !== input.type) throw new ApiError("CONFLICT", "episode_id belongs to another finding type", 409);
   const endedAt = input.phase === "instant" ? input.ended_at ?? input.started_at : input.ended_at;
   if (!episode) {
     episode = { id: input.episode_id, type: input.type, confidence: input.confidence, startedAt: input.started_at,
@@ -351,6 +373,10 @@ function itemFor(store: Store, examId: string, itemId: string) {
 export function claimItem(store: Store, ctx: StaffContext, examId: string, itemId: string, now = Date.now()) {
   const item = itemFor(store, examId, itemId);
   if (item.status !== "open") throw new ApiError("CONFLICT", "This item was already resolved.", 409);
+  // An escalated item waits for a lead: nobody else can take it (and hold it away from the lead).
+  if (item.escalated && !ctx.permissions.has("session.command")) {
+    throw new ApiError("TENANT_DENIED", "Only a lead invigilator can take an escalated item.", 403);
+  }
   if (claimActive(item, now) && item.claimedBy !== ctx.userId) throw new ApiError("CONFLICT", "Another invigilator is handling this item.", 409);
   item.claimedBy = ctx.userId;
   item.claimUntil = now + CLAIM_TTL_MS;
@@ -493,17 +519,75 @@ export function triageTick(store: Store, now = Date.now(), spotCheckMs = 0) {
   }
 }
 
-// ---------------------------------------------------------------- worker service credential
+// ---------------------------------------------------------------- worker credentials (#108)
 
 const digest = (value: string) => createHash("sha256").update(value).digest();
+const bearer = (authorization: string | undefined) => authorization ? /^Bearer\s+(\S{1,512})$/i.exec(authorization.trim())?.[1] : undefined;
 
-/** Constant-time check of `Authorization: Bearer <WORKER_SERVICE_TOKEN>`. */
-export function workerAuthorized(cfg: Pick<AppConfig, "WORKER_SERVICE_TOKEN">, authorization: string | undefined) {
+/** Lifetime of an exam-scoped worker credential. The worker refreshes it before it ends. */
+export const WORKER_CREDENTIAL_TTL_S = 30 * 60;
+const CREDENTIAL_PREFIX = "pwc1";
+
+/**
+ * Constant-time check of `Authorization: Bearer <WORKER_SERVICE_TOKEN>`: the deployment's
+ * bootstrap secret. It can only mint exam-scoped credentials; no worker route accepts it.
+ */
+export function bootstrapAuthorized(cfg: Pick<AppConfig, "WORKER_SERVICE_TOKEN">, authorization: string | undefined) {
   const expected = cfg.WORKER_SERVICE_TOKEN?.trim();
-  if (!expected || !authorization) return false;
-  const presented = /^Bearer\s+(\S{1,512})$/i.exec(authorization.trim())?.[1];
-  if (!presented) return false;
+  const presented = bearer(authorization);
+  if (!expected || !presented) return false;
   return timingSafeEqual(digest(presented), digest(expected));
+}
+
+/** Kept for callers of the earlier name: the bootstrap check. */
+export const workerAuthorized = bootstrapAuthorized;
+
+export type WorkerCredential = { id: string; org: string; exam: string; iat: number; exp: number };
+
+/** A short-lived credential bound to one organisation and exam: `pwc1.<claims>.<key id>.<mac>` (keyring purpose "worker"). */
+export function mintWorkerCredential(store: Store, exam: { id: string; orgId: string }, now = Date.now()) {
+  const { id: keyId, key } = store.keyring.current("worker");
+  const iat = Math.floor(now / 1000);
+  const claims: WorkerCredential = { id: randomUUID(), org: exam.orgId, exam: exam.id, iat, exp: iat + WORKER_CREDENTIAL_TTL_S };
+  const body = Buffer.from(JSON.stringify(claims)).toString("base64url");
+  const mac = createHmac("sha256", key).update(`worker.v1:${keyId}:${body}`).digest("base64url");
+  return { credential: `${CREDENTIAL_PREFIX}.${body}.${keyId}.${mac}`, claims };
+}
+
+/** The credential's claims when it is authentic and unexpired; undefined otherwise. */
+export function readWorkerCredential(store: Store, authorization: string | undefined, now = Date.now()): WorkerCredential | undefined {
+  const token = bearer(authorization);
+  const parts = token?.split(".");
+  if (!parts || parts.length !== 4 || parts[0] !== CREDENTIAL_PREFIX) return;
+  const [, body, keyId, mac] = parts;
+  const key = store.keyring.find("worker", keyId);
+  if (!key) return;
+  const expected = Buffer.from(createHmac("sha256", key).update(`worker.v1:${keyId}:${body}`).digest("base64url"));
+  const given = Buffer.from(mac);
+  if (expected.length !== given.length || !timingSafeEqual(expected, given)) return;
+  try {
+    const claims = JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as WorkerCredential;
+    if (typeof claims?.exam !== "string" || typeof claims.org !== "string" || typeof claims.exp !== "number" || typeof claims.id !== "string") return;
+    if (claims.exp * 1000 <= now) return;
+    return claims;
+  } catch { return; }
+}
+
+/** A worker credential for exactly this exam (and its organisation). */
+export function workerCredentialFor(store: Store, authorization: string | undefined, examId: string, now = Date.now()) {
+  const claims = readWorkerCredential(store, authorization, now);
+  const exam = store.exams.get(examId);
+  if (!claims || !exam || claims.exam !== exam.id || claims.org !== exam.orgId) return;
+  return claims;
+}
+
+/**
+ * Write-queue admission for worker routes: an exam-scoped credential for the exam in the path.
+ * The credential route also admits the bootstrap secret (or falls through to staff sign-in).
+ */
+export function workerAdmission(store: Store, cfg: Pick<AppConfig, "WORKER_SERVICE_TOKEN">) {
+  return (authorization: string | undefined, examId: string, mint: boolean) =>
+    !!workerCredentialFor(store, authorization, examId) || (mint && bootstrapAuthorized(cfg, authorization));
 }
 
 // ---------------------------------------------------------------- routes
@@ -512,43 +596,78 @@ export function installTriage(app: Express, store: Store, cfg: AppConfig, staffF
   const handle = (fn: RequestHandler): RequestHandler => (req, res, next) => {
     try { fn(req, res, next); } catch (error) { next(error); }
   };
-  /** Worker routes exist only when a worker credential is configured. */
+  /** Worker routes need an unexpired credential minted for the exam in the path (never the bootstrap secret). */
   const worker = (req: Request) => {
-    if (!cfg.WORKER_SERVICE_TOKEN?.trim()) throw new ApiError("NOT_FOUND", "route not found", 404);
-    if (!workerAuthorized(cfg, req.get("authorization"))) throw new ApiError("AUTH_DENIED", "invalid worker credential", 401);
     const exam = store.exams.get(String(req.params.id));
-    if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
-    return exam;
+    const claims = workerCredentialFor(store, req.get("authorization"), String(req.params.id));
+    if (!claims || !exam) throw new ApiError("AUTH_DENIED", "invalid worker credential", 401);
+    return { exam, claims };
   };
+  const openOnly = (exam: { status: string }) => {
+    if (exam.status !== "OPEN") throw new ApiError("EXAM_CLOSED", "The exam is not open.", 409);
+  };
+  /** Exam-scoped staff routes use the roles assigned on this exam (store.examContext). */
   const staffExam = (req: Request, permission: string) => {
     const ctx = staffFrom(req);
-    store.require(ctx, permission);
     const exam = store.exams.get(String(req.params.id));
     if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
     store.assertOrg(ctx, exam.orgId);
-    store.assertExamScope(ctx, exam.id);
-    return { ctx, exam };
+    return { ctx: store.requireOnExam(ctx, permission, exam.id), exam };
   };
+
+  /**
+   * Mint an exam-scoped worker credential (≤ 30 min). Accepted callers: an exam admin (or
+   * platform ops) of the exam's organisation after step-up; the worker's current credential for
+   * this exam (refresh); or the deployment's bootstrap secret WORKER_SERVICE_TOKEN, which can do
+   * nothing else. Every mint is audited.
+   */
+  app.post("/api/v1/exams/:id/worker/credential", handle((req, res) => {
+    const examId = String(req.params.id);
+    const authorization = req.get("authorization");
+    const exam = store.exams.get(examId);
+    let via: "staff" | "refresh" | "bootstrap";
+    let actorId: string | undefined;
+    if (exam && workerCredentialFor(store, authorization, examId)) via = "refresh";
+    else if (bearer(authorization) && bootstrapAuthorized(cfg, authorization)) via = "bootstrap";
+    else if (bearer(authorization)) throw new ApiError("AUTH_DENIED", "invalid worker credential", 401);
+    else {
+      const ctx = staffFrom(req);
+      if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
+      store.assertOrg(ctx, exam.orgId);
+      if (ctx.permissions.has("platform.ops")) store.require(ctx, "platform.ops");
+      else store.requireOnExam(ctx, "exam.end", exam.id);
+      if ((ctx.stepUpUntil || 0) < Date.now()) throw new ApiError("STEP_UP_REQUIRED", "recent auth required", 403);
+      via = "staff";
+      actorId = ctx.userId;
+    }
+    if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
+    openOnly(exam);
+    const { credential, claims } = mintWorkerCredential(store, exam);
+    store.audit.push({ orgId: exam.orgId, actorId, action: "worker.credential_issued", payload: { examId: exam.id, credentialId: claims.id, via, expiresAt: claims.exp * 1000 } });
+    res.status(201).json({ credential, credential_id: claims.id, exam_id: exam.id, expires_at: new Date(claims.exp * 1000).toISOString(), expires_in_s: WORKER_CREDENTIAL_TTL_S });
+  }));
 
   // Subscribe-only, hidden LiveKit token for the AI worker.
   app.post("/api/v1/exams/:id/media/worker-token", handle((req, res) => {
-    const exam = worker(req);
+    const { exam, claims } = worker(req);
     if (!mediaEnabled(cfg)) throw new ApiError("UNAVAILABLE", "Live media is not configured.", 503);
-    if (exam.status !== "OPEN") throw new ApiError("CONFLICT", "The exam is not open.", 409);
+    openOnly(exam);
     if (mediaPolicy(store, exam.id).transport !== "livekit") throw new ApiError("CONFLICT", "This exam does not use live media.", 409);
     const identity = `ai-worker:${randomBytes(4).toString("hex")}`;
     const room = roomName(exam.id);
     const issued = accessToken(cfg, { identity, room, canPublish: false, canSubscribe: true, hidden: true });
-    store.audit.push({ orgId: exam.orgId, action: "media.worker_token", payload: { examId: exam.id, identity } });
+    recordGrant(store, { room, identity, examId: exam.id, orgId: exam.orgId, kind: "worker" });
+    store.audit.push({ orgId: exam.orgId, action: "media.worker_token", payload: { examId: exam.id, identity, credentialId: claims.id } });
     res.json({ url: cfg.LIVEKIT_URL!.trim(), room, identity, ...issued });
   }));
 
-  // What the worker needs to know about each session (no names or other personal data).
+  // What the worker needs to know about each session (no names or other personal data). The
+  // worker runs detectors only for sessions with in_exam, and stops when status is not OPEN.
   app.get("/api/v1/exams/:id/worker/state", handle((req, res) => {
-    const exam = worker(req);
+    const { exam } = worker(req);
     const policy = mediaPolicy(store, exam.id);
-    const sessions = [...store.sessions.values()].filter((s) => s.examId === exam.id && !ended(s)).map((s) => ({
-      session_id: s.id, lifecycle: s.observed, placement_accepted_at: s.placementAcceptedAt ?? null,
+    const sessions = exam.status !== "OPEN" ? [] : [...store.sessions.values()].filter((s) => s.examId === exam.id && !ended(s)).map((s) => ({
+      session_id: s.id, lifecycle: s.observed, desired: s.desired, in_exam: inExam(s), placement_accepted_at: s.placementAcceptedAt ?? null,
     }));
     res.json({ exam_id: exam.id, status: exam.status, server_time: Date.now(), screen_code_window_ms: SCREEN_CODE_WINDOW_MS,
       phone_camera: policy.camera && policy.phoneEvidence, microphone: policy.microphone, sessions });
@@ -556,7 +675,8 @@ export function installTriage(app: Express, store: Store, cfg: AppConfig, staffF
 
   // Read-only: is `code` this session's current screen code at `observed_at`?
   app.post("/api/v1/exams/:id/worker/screen-code-check", handle((req, res) => {
-    const exam = worker(req);
+    const { exam } = worker(req);
+    openOnly(exam);
     const body = parseBody(z.strictObject({ session_id: z.string().uuid(), code: z.string().min(1).max(64), observed_at: MS }), req.body, "screen code check");
     const session = store.sessions.get(body.session_id);
     if (!session || session.examId !== exam.id) throw new ApiError("NOT_FOUND", "session not found in this exam", 404);
@@ -573,17 +693,30 @@ export function installTriage(app: Express, store: Store, cfg: AppConfig, staffF
     res.json({ valid, stale });
   }));
 
+  /**
+   * Findings. A batch is answered item by item: each finding is checked before it changes
+   * anything, accepted ones are stored, refused ones are reported with their code (and whether
+   * retrying can help), so the worker retries only what failed. A single finding keeps the
+   * earlier shape and fails as a whole.
+   */
   app.post("/api/v1/exams/:id/worker/findings", handle((req, res) => {
-    const exam = worker(req);
+    const { exam } = worker(req);
+    openOnly(exam);
     const body = parseBody(findingsBody, req.body, "finding");
-    const list = "findings" in body ? body.findings : [body];
     const now = Date.now();
-    const results = list.map((finding) => {
+    const accepted = (finding: FindingInput) => {
       const result = ingestFinding(store, exam.id, finding, now);
-      return { finding_id: finding.finding_id, duplicate: result.duplicate, risk: result.session.risk?.score ?? 0,
-        placement_accepted_at: result.session.placementAcceptedAt ?? null, ...(result.item ? { queue_item_id: result.item.id } : {}) };
+      return { finding_id: finding.finding_id, status: result.duplicate ? "duplicate" : "accepted", duplicate: result.duplicate,
+        risk: result.session.risk?.score ?? 0, placement_accepted_at: result.session.placementAcceptedAt ?? null,
+        ...(result.item ? { queue_item_id: result.item.id } : {}) };
+    };
+    if (!("findings" in body)) { res.json(accepted(body)); return; }
+    const results = body.findings.map((finding) => {
+      const problem = findingProblem(store, exam.id, finding, now);
+      if (problem) return { finding_id: finding.finding_id, status: "rejected", code: problem.code, error: problem.message, retryable: false };
+      return accepted(finding);
     });
-    res.json("findings" in body ? { results } : results[0]);
+    res.json({ results });
   }));
 
   // ---- invigilator queue

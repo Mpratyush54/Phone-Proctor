@@ -119,7 +119,7 @@ def fetch_beacon_schedule(api: str, credentials: dict[str, Any], *, cert=None, g
     if get is None:
         import requests
         get = requests.get
-    response = get(api.rstrip("/") + f"/api/v1/sessions/{credentials['session_id']}/beacon-schedule", params={"count": count}, headers={
+    response = get(api.rstrip("/") + f"/api/v1/desktop/{credentials['session_id']}/beacon-schedule", params={"count": count}, headers={
         "Authorization": "Bearer " + credentials["refresh_token"],
         "X-Device-Credential-Id": credentials["device_credential_id"],
     }, timeout=(5, 10), allow_redirects=False, cert=cert)
@@ -154,8 +154,10 @@ class BeaconPlayer:
         self.audible = False
         self.offset_ms = 0.0
         self.played: set[int] = set()
-        # Every chirp ever queued (played, skipped as late, or pending): never queued twice.
-        self.seen: set[int] = set()
+        # Chirps that are finished (played or expired): never queued again. Pending chirps are
+        # not in here, so a pause that empties the queue does not lose them; the next fetch
+        # returns them again and they play at their time.
+        self.done: set[int] = set()
         self.next_fetch = 0.0
         self.unavailable_reported = False
 
@@ -165,9 +167,12 @@ class BeaconPlayer:
         for chirp in schedule["chirps"]:
             if not isinstance(chirp, dict) or not isinstance(chirp.get("seq"), int) or not isinstance(chirp.get("at"), (int, float)):
                 continue
-            if chirp["seq"] not in self.seen:
-                self.seen.add(chirp["seq"])
+            if chirp["seq"] not in self.done and all(queued["seq"] != chirp["seq"] for queued in self.queue):
                 self.queue.append(chirp)
+        if len(self.done) > 4096:
+            # Server sequence numbers only grow: anything older than the oldest pending chirp is safe to forget.
+            floor = min((c["seq"] for c in self.queue), default=max(self.done))
+            self.done = {seq for seq in self.done if seq >= floor - 64}
         self.queue.sort(key=lambda chirp: chirp["at"])
 
     def local_due(self, chirp: dict[str, Any]) -> float:
@@ -208,8 +213,11 @@ class BeaconPlayer:
                 self.queue.clear()
                 await self._wait(stop, 1.0)
                 continue
-            if len(self.queue) < LOW_WATER and self.clock() >= self.next_fetch and not await self.refill():
-                await self._wait(stop, self.retry_s)
+            if len(self.queue) < LOW_WATER and self.clock() >= self.next_fetch:
+                if not await self.refill():
+                    # Retry later, but keep playing what is already queued in the meantime.
+                    self.next_fetch = self.clock() + self.retry_s
+                # The exam may have paused or ended while the request was in flight.
                 continue
             if not self.queue:
                 await self._wait(stop, max(0.0, self.next_fetch - self.clock()) or 1.0)
@@ -217,12 +225,15 @@ class BeaconPlayer:
             chirp = self.queue[0]
             remaining = self.local_due(chirp) - self.clock()
             if remaining < -self.late_s:
-                self.queue.pop(0)
+                self.done.add(self.queue.pop(0)["seq"])
                 continue
             if remaining > 0.02:
                 await self._wait(stop, min(remaining, 1.0))
                 continue
+            if not self.active():
+                continue
             self.queue.pop(0)
+            self.done.add(chirp["seq"])
             if self.sink is None:
                 if not self.unavailable_reported:
                     self.unavailable_reported = True

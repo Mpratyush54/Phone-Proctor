@@ -156,14 +156,17 @@ test("findings list filters by exam and status and pages 50 at a time", async ()
     assert.equal(first.status, 200);
     assert.equal(first.json.items.length, 50);
     assert.equal(first.json.total, 120);
-    assert.equal(first.json.next_cursor, 50);
-    const second = await running.call(f.admin, `/api/v1/findings?exam_id=${f.exam.id}&cursor=50`);
+    assert.equal(typeof first.json.next_cursor, "string", "opaque keyset cursor");
+    assert.equal(first.json.offset, 0);
+    const second = await running.call(f.admin, `/api/v1/findings?exam_id=${f.exam.id}&cursor=${first.json.next_cursor}`);
     assert.equal(second.json.items.length, 50);
-    const third = await running.call(f.admin, `/api/v1/findings?exam_id=${f.exam.id}&cursor=100`);
+    assert.equal(second.json.offset, 50);
+    const third = await running.call(f.admin, `/api/v1/findings?exam_id=${f.exam.id}&cursor=${second.json.next_cursor}`);
     assert.equal(third.json.items.length, 20);
     assert.equal(third.json.next_cursor, null);
     const seen = [...first.json.items, ...second.json.items, ...third.json.items].map((row: { id: string }) => row.id);
-    assert.deepEqual(seen, ids, "pages are stable and complete");
+    const ordered = [...ids].sort((a, b) => (f.store.findings.get(a)!.createdAt! - f.store.findings.get(b)!.createdAt!) || (a < b ? -1 : a > b ? 1 : 0));
+    assert.deepEqual(seen, ordered, "pages are stable and complete, ordered by (created_at, id)");
 
     assert.equal((await running.call(f.admin, "/api/v1/findings")).json.total, 123, "no filter: every exam");
     assert.equal((await running.call(f.admin, `/api/v1/findings?exam_id=${other.id}`)).json.total, 3);
@@ -171,19 +174,47 @@ test("findings list filters by exam and status and pages 50 at a time", async ()
     assert.deepEqual(confirmed.json.items.map((row: { id: string }) => row.id), [ids[0]]);
     assert.equal((await running.call(f.admin, `/api/v1/findings?status=cleared`)).json.total, 2);
     const appealed = await running.call(f.admin, `/api/v1/findings?status=appealed`);
-    assert.deepEqual(appealed.json.items.map((row: { id: string }) => row.id), [ids[2], ids[3]]);
-    assert.equal(appealed.json.items[0].appealed, true);
+    assert.deepEqual(appealed.json.items.map((row: { id: string }) => row.id), ordered.filter((id) => id === ids[2] || id === ids[3]));
+    assert.equal(appealed.json.items.find((row: { id: string }) => row.id === ids[2]).appealed, true);
     assert.equal((await running.call(f.admin, `/api/v1/findings?status=confirmed,cleared`)).json.total, 3);
     assert.equal((await running.call(f.admin, `/api/v1/findings?status=provisional&exam_id=${f.exam.id}`)).json.total, 116);
 
     assert.equal((await running.call(f.admin, `/api/v1/findings?status=deleted`)).status, 400);
-    assert.equal((await running.call(f.admin, `/api/v1/findings?cursor=-1`)).status, 400);
+    for (const bad of ["-1", "50", "not-a-cursor", Buffer.from(JSON.stringify(["x", 1])).toString("base64url"), Buffer.from("[1]").toString("base64url")]) {
+      assert.equal((await running.call(f.admin, `/api/v1/findings?cursor=${encodeURIComponent(bad)}`)).status, 400, `cursor ${bad}`);
+    }
     assert.equal((await running.call(f.admin, `/api/v1/findings?exam_id=missing`)).status, 404);
     // Reviewers only page through exams they are assigned to.
     assert.equal((await running.call(reviewer, `/api/v1/findings?exam_id=${f.exam.id}`)).status, 404);
     assert.equal((await running.call(reviewer, `/api/v1/findings`)).json.total, 0);
     f.store.staffAssignments.push({ examId: other.id, userId: reviewer.id, role: "reviewer" });
     assert.equal((await running.call(reviewer, `/api/v1/findings`)).json.total, 3);
+  } finally { await running.close(); }
+});
+
+test("findings keyset paging does not skip rows when the filtered set changes between pages (#111)", async () => {
+  const f = fixture(1);
+  const ids: string[] = [];
+  for (let i = 0; i < 120; i++) ids.push(f.store.addFinding(f.ctx, f.sessions[0], "Finding " + i).id);
+  const running = await serve(f.store);
+  try {
+    const path = `/api/v1/findings?exam_id=${f.exam.id}&status=provisional`;
+    const first = await running.call(f.admin, path);
+    assert.equal(first.json.items.length, 50);
+    // A reviewer decides every finding on the first page: they leave the provisional filter.
+    for (const row of first.json.items as { id: string }[]) f.store.findings.get(row.id)!.status = "confirmed";
+    const seen = new Set<string>((first.json.items as { id: string }[]).map((row) => row.id));
+    let cursor: string | null = first.json.next_cursor;
+    while (cursor) {
+      const page = await running.call(f.admin, `${path}&cursor=${cursor}`);
+      assert.equal(page.status, 200);
+      for (const row of page.json.items as { id: string }[]) seen.add(row.id);
+      cursor = page.json.next_cursor;
+    }
+    assert.equal(seen.size, 120, "an offset cursor would have skipped 50 provisional findings");
+    assert.equal((await running.call(f.admin, `${path}&limit=10`)).json.items.length, 10);
+    assert.equal((await running.call(f.admin, `${path}&limit=0`)).status, 400);
+    assert.equal((await running.call(f.admin, `${path}&limit=51`)).status, 400);
   } finally { await running.close(); }
 });
 

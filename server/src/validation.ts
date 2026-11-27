@@ -11,6 +11,8 @@ const capabilityShape = {
   phone_evidence: z.boolean().optional(),
   /** Laptop plays server-scheduled near-ultrasonic chirps (#97) so recordings can be aligned. */
   audio_beacon: z.boolean().optional(),
+  /** Use the audible 2-4 kHz fallback tones (laptop speakers that cannot play 18.5 kHz). Never chosen by a device. */
+  audio_beacon_audible: z.boolean().optional(),
   /** Time added back for pauses and outages (assessment clock). */
   max_clock_extension_minutes: z.number().finite().min(0).max(240).optional(),
 };

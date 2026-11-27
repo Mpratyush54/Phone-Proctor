@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   HIGH_CAP, SUBSCRIPTION_CAP, parseIdentity, planSubscriptions, reconnectDelay, slotFor, streamKey, tileHealth, tileKey,
-  tokenRefreshDelay, tokenStale, type TileDemand,
+  tokenRefreshDelay, tokenStale, type TileDemand, reconcileSubscriptions, mediaState, sameMediaState, type PublicationRow,
 } from "./livekit-view.ts";
 
 const S = "11111111-1111-4111-8111-111111111111";
@@ -88,4 +88,44 @@ test("reconnect backoff is jittered, grows and is capped", () => {
   assert.equal(reconnectDelay(1, () => 0.999), 1998);
   assert.equal(reconnectDelay(3, () => 0.5), 4000);
   assert.equal(reconnectDelay(40, () => 0.999), 29_970, "capped at 30 s");
+});
+
+const S2 = "33333333-3333-4333-8333-333333333333";
+const D2 = "44444444-4444-4444-8444-444444444444";
+
+test("reconcile: a session removed from the roster is planned off even while still subscribed", () => {
+  const rows: PublicationRow[] = [
+    { sid: "TR_a", identity: `${S}:${D}:laptop`, source: "camera", video: true, subscribed: true },
+    { sid: "TR_b", identity: `${S2}:${D2}:laptop`, source: "camera", video: true, subscribed: true },
+    { sid: "TR_staff", identity: "staff:x:1", source: "camera", video: true, subscribed: true },
+    { sid: "TR_mic", identity: `${S}:${D}:laptop`, source: "microphone", video: false, subscribed: true },
+  ];
+  const { tiles, layers } = reconcileSubscriptions(rows, new Map([[S, 0]]), () => true);
+  assert.equal(layers.get("TR_a"), "low");
+  assert.equal(layers.get("TR_b"), "off", "not on the roster any more");
+  assert.equal(layers.get("TR_staff"), "off");
+  assert.equal(layers.get("TR_mic"), "off");
+  assert.deepEqual([...tiles], [[tileKey(S, "webcam"), "TR_a"]]);
+});
+
+test("reconcile: one publication per tile (newest device wins) and the cap counts track SIDs", () => {
+  const old = { sid: "TR_old", identity: `${S}:${D}:laptop`, source: "camera", video: true, subscribed: true, joinedAt: 1 };
+  const replacement = { sid: "TR_new", identity: `${S}:${D2}:laptop`, source: "camera", video: true, subscribed: false, joinedAt: 2 };
+  const other = { sid: "TR_other", identity: `${S2}:${D2}:laptop`, source: "camera", video: true, subscribed: false, joinedAt: 1 };
+  const { tiles, layers } = reconcileSubscriptions([old, replacement, other], new Map([[S, 0], [S2, 1]]), () => true, undefined, 2);
+  assert.equal(tiles.get(tileKey(S, "webcam")), "TR_new");
+  assert.equal(layers.get("TR_old"), "off", "the duplicate never takes a slot");
+  assert.equal(layers.get("TR_new"), "low");
+  assert.equal(layers.get("TR_other"), "low", "the cap of 2 is not consumed by the duplicate");
+  assert.equal([...layers.values()].filter((l) => l !== "off").length, 2);
+});
+
+test("mediaState reports only connected, forwarded, unmuted live tracks", () => {
+  const tile = { sessionId: S, subscribed: true, hasTrack: true, muted: false, live: true, layer: "low" as const };
+  assert.deepEqual(mediaState(true, [tile, { ...tile, sessionId: S2, layer: "paused" }]), { connected: true, receiving: [S] });
+  assert.deepEqual(mediaState(true, [{ ...tile, muted: true }]), { connected: true, receiving: [] });
+  assert.deepEqual(mediaState(true, [{ ...tile, live: false }]).receiving, []);
+  assert.deepEqual(mediaState(false, [tile]), { connected: false, receiving: [] });
+  assert.equal(sameMediaState({ connected: true, receiving: [S] }, { connected: true, receiving: [S] }), true);
+  assert.equal(sameMediaState(undefined, { connected: false, receiving: [] }), false);
 });

@@ -11,14 +11,17 @@ import { admitMutation } from "../src/admission.js";
 import { isCheckpointedRequest } from "../src/db/checkpoint.js";
 import { screenCode, verifyJwt, SCREEN_CODE_WINDOW_MS } from "../src/media.js";
 import {
-  CLAIM_TTL_MS, RISK, evaluateSession, ingestFinding, riskLevel, riskScore, triageDue, triageTick, workerAuthorized,
+  CLAIM_TTL_MS, RISK, evaluateSession, ingestFinding, mintWorkerCredential, riskLevel, riskScore, triageDue, triageTick, workerAdmission, workerAuthorized,
   type Episode, type FindingInput,
 } from "../src/triage.js";
 
 const SECRET = "test-livekit-secret-that-is-long-enough-000";
 const WORKER = "w".repeat(20) + "-worker-service-token-0001";
 const ENV = { NODE_ENV: "test", LIVEKIT_URL: "ws://127.0.0.1:17880", LIVEKIT_API_KEY: "devkey", LIVEKIT_API_SECRET: SECRET, WORKER_SERVICE_TOKEN: WORKER } as const;
-const workerHeaders = { authorization: `Bearer ${WORKER}`, "content-type": "application/json" };
+/** #108: worker routes take an exam-scoped credential, never the bootstrap token. */
+const workerHeaders = (store: Store, exam: { id: string; orgId: string }) =>
+  ({ authorization: `Bearer ${mintWorkerCredential(store, exam).credential}`, "content-type": "application/json" });
+const bootstrapHeaders = { authorization: `Bearer ${WORKER}`, "content-type": "application/json" };
 
 async function serve(store: Store, env: Record<string, string> = ENV) {
   const server = http.createServer(createApp(loadConfig(env), store));
@@ -112,7 +115,7 @@ test("risk: overlapping FACE_ABSENT + PHONE_VIEW_CHANGED and SPEECH + MULTIPLE_F
 
 // ---------------------------------------------------------------- worker credential and token
 
-test("worker credential: constant-time bearer check; routes vanish when unconfigured; token is subscribe-only, hidden and audited", async () => {
+test("worker credential: bootstrap only mints; routes need an exam-scoped credential; token is subscribe-only, hidden and audited", async () => {
   assert.equal(workerAuthorized({ WORKER_SERVICE_TOKEN: WORKER }, `Bearer ${WORKER}`), true);
   assert.equal(workerAuthorized({ WORKER_SERVICE_TOKEN: WORKER }, `Bearer ${WORKER}x`), false);
   assert.equal(workerAuthorized({ WORKER_SERVICE_TOKEN: undefined }, `Bearer ${WORKER}`), false);
@@ -124,10 +127,11 @@ test("worker credential: constant-time bearer check; routes vanish when unconfig
     const url = `${base}/exams/${f.exam.id}/media/worker-token`;
     assert.equal((await fetch(url, { method: "POST" })).status, 401);
     assert.equal((await fetch(url, { method: "POST", headers: { authorization: "Bearer nope" } })).status, 401);
-    // A staff session is not a worker credential.
+    // A staff session is not a worker credential, and neither is the bootstrap secret.
     assert.equal((await fetch(url, { method: "POST", headers: f.invigilator.headers })).status, 401);
-    assert.equal((await fetch(`${base}/exams/${randomUUID()}/media/worker-token`, { method: "POST", headers: workerHeaders })).status, 404);
-    const response = await fetch(url, { method: "POST", headers: workerHeaders });
+    assert.equal((await fetch(url, { method: "POST", headers: bootstrapHeaders })).status, 401);
+    assert.equal((await fetch(`${base}/exams/${randomUUID()}/media/worker-token`, { method: "POST", headers: workerHeaders(f.store, f.exam) })).status, 401);
+    const response = await fetch(url, { method: "POST", headers: workerHeaders(f.store, f.exam) });
     assert.equal(response.status, 200);
     const grant = await response.json();
     const claims = verifyJwt(SECRET, grant.token) as Record<string, any>;
@@ -139,27 +143,29 @@ test("worker credential: constant-time bearer check; routes vanish when unconfig
     assert.ok(f.store.audit.some((row) => row.action === "media.worker_token" && (row.payload as any).examId === f.exam.id));
   } finally { await close(); }
 
-  const unconfigured = await serve(f.store, { ...ENV, WORKER_SERVICE_TOKEN: "" });
-  try {
-    assert.equal((await fetch(`${unconfigured.base}/exams/${f.exam.id}/media/worker-token`, { method: "POST", headers: workerHeaders })).status, 404);
-    assert.equal((await fetch(`${unconfigured.base}/exams/${f.exam.id}/worker/findings`, { method: "POST", headers: workerHeaders, body: "{}" })).status, 404);
-  } finally { await unconfigured.close(); }
-
   const preview = fixture(1, { camera: true });
   const server = await serve(preview.store);
   try {
-    assert.equal((await fetch(`${server.base}/exams/${preview.exam.id}/media/worker-token`, { method: "POST", headers: workerHeaders })).status, 409);
+    assert.equal((await fetch(`${server.base}/exams/${preview.exam.id}/media/worker-token`, { method: "POST", headers: workerHeaders(preview.store, preview.exam) })).status, 409);
   } finally { await server.close(); }
 });
 
-test("worker routes: admitted to the write queue only with the worker credential; screen-code check stays on the read path", () => {
+test("worker routes: admitted to the write queue only with a credential for that exam; screen-code check stays on the read path", () => {
   const store = new Store();
-  const admit = admitMutation(store, { workerService: (auth) => workerAuthorized({ WORKER_SERVICE_TOKEN: WORKER }, auth) });
+  const { orgId } = store.seedDev();
+  const exam = { id: randomUUID(), orgId };
+  store.exams.set(exam.id, { ...exam, code: "W", title: "W", status: "OPEN", version: 1 });
+  const admit = admitMutation(store, { workerService: workerAdmission(store, { WORKER_SERVICE_TOKEN: WORKER }) });
   const req = (path: string, authorization?: string) => ({ path, method: "POST", headers: authorization ? { authorization } : {},
     get: (name: string) => name.toLowerCase() === "authorization" ? authorization : undefined, socket: {} } as unknown as Request);
-  const id = randomUUID();
-  assert.deepEqual(admit(req(`/api/v1/exams/${id}/worker/findings`, `Bearer ${WORKER}`)), { lane: "normal" });
-  assert.deepEqual(admit(req(`/api/v1/exams/${id}/media/worker-token`, `Bearer ${WORKER}`)), { lane: "normal" });
+  const id = exam.id;
+  const credential = `Bearer ${mintWorkerCredential(store, exam).credential}`;
+  assert.deepEqual(admit(req(`/api/v1/exams/${id}/worker/findings`, credential)), { lane: "normal" });
+  assert.deepEqual(admit(req(`/api/v1/exams/${id}/media/worker-token`, credential)), { lane: "normal" });
+  assert.equal((admit(req(`/api/v1/exams/${randomUUID()}/worker/findings`, credential)) as { status: number }).status, 401, "another exam");
+  assert.equal((admit(req(`/api/v1/exams/${id}/worker/findings`, `Bearer ${WORKER}`)) as { status: number }).status, 401, "bootstrap cannot report");
+  assert.deepEqual(admit(req(`/api/v1/exams/${id}/worker/credential`, `Bearer ${WORKER}`)), { lane: "normal" }, "bootstrap can mint");
+  assert.equal((admit(req(`/api/v1/exams/${id}/worker/credential`)) as { status: number }).status, 401, "staff minting needs a staff sign-in");
   assert.equal((admit(req(`/api/v1/exams/${id}/worker/findings`, "Bearer wrong")) as { status: number }).status, 401);
   assert.equal((admit(req(`/api/v1/exams/${id}/worker/findings`)) as { status: number }).status, 401);
   assert.equal(isCheckpointedRequest("POST", `/api/v1/exams/${id}/worker/findings`), true);
@@ -172,12 +178,12 @@ test("findings: validated, scoped to the exam, deduplicated, and recorded on the
   const f = fixture(2);
   const other = fixture(1);
   const { base, close } = await serve(f.store);
-  const post = (body: unknown, headers: Record<string, string> = workerHeaders) =>
+  const post = (body: unknown, headers: Record<string, string> = workerHeaders(f.store, f.exam)) =>
     fetch(`${base}/exams/${f.exam.id}/worker/findings`, { method: "POST", headers, body: JSON.stringify(body) });
   try {
     const [a] = f.sessions;
     assert.equal((await post(finding(a.id), { "content-type": "application/json" })).status, 401);
-    assert.equal((await post(finding(a.id), { ...workerHeaders, authorization: "Bearer " + "x".repeat(40) })).status, 401);
+    assert.equal((await post(finding(a.id), { ...workerHeaders(f.store, f.exam), authorization: "Bearer " + "x".repeat(40) })).status, 401);
     for (const bad of [
       { ...finding(a.id), type: "LOOKED_AWAY" },
       { ...finding(a.id), confidence: 1.5 },
@@ -297,9 +303,8 @@ test("queue: scoped list sorted by severity then age; exclusive expiring claims;
     assert.equal(escalated.id, older.id);
     assert.equal(escalated.escalated, true);
     assert.equal(escalated.claimed_by, null);
-    assert.equal((await fetch(`${queue}/${older.id}/claim`, { method: "POST", headers: f.invigilator.headers })).status, 200);
-    assert.equal((await fetch(`${queue}/${older.id}/resolve`, { method: "POST", headers: f.invigilator.headers, body: JSON.stringify({ action: "dismiss", reason: "ok" }) })).status, 403);
-    assert.equal((await fetch(`${queue}/${older.id}/release`, { method: "POST", headers: f.invigilator.headers })).status, 200);
+    // #111: an escalated item waits for a lead; an invigilator cannot claim it (and so cannot hold it).
+    assert.equal((await fetch(`${queue}/${older.id}/claim`, { method: "POST", headers: f.invigilator.headers })).status, 403);
     assert.equal((await fetch(`${queue}/${older.id}/claim`, { method: "POST", headers: f.lead.headers })).status, 200);
     const paused = await fetch(`${queue}/${older.id}/resolve`, { method: "POST", headers: f.lead.headers, body: JSON.stringify({ action: "paused" }) });
     assert.equal(paused.status, 200);
@@ -319,7 +324,7 @@ test("queue: scoped list sorted by severity then age; exclusive expiring claims;
     assert.equal((await fetch(`${queue}/${phone.id}/claim`, { method: "POST", headers: f.invigilator.headers })).status, 200);
     assert.equal((await fetch(`${queue}/${phone.id}/resolve`, { method: "POST", headers: f.invigilator.headers, body: JSON.stringify({ action: "placement_accepted" }) })).status, 200);
     assert.ok(c.placementAcceptedAt);
-    const state = await (await fetch(`${base}/exams/${f.exam.id}/worker/state`, { headers: workerHeaders })).json();
+    const state = await (await fetch(`${base}/exams/${f.exam.id}/worker/state`, { headers: workerHeaders(f.store, f.exam) })).json();
     assert.equal(state.sessions.find((s: { session_id: string }) => s.session_id === c.id).placement_accepted_at, c.placementAcceptedAt);
     assert.equal(JSON.stringify(state).includes("Candidate"), false, "worker state carries no names");
   } finally { await close(); }
@@ -390,7 +395,7 @@ test("screen-code check: current code is valid, a code from minutes ago is repor
   const [s] = f.sessions;
   const { base, close } = await serve(f.store);
   const check = (code: string, observed_at = Date.now()) => fetch(`${base}/exams/${f.exam.id}/worker/screen-code-check`, {
-    method: "POST", headers: workerHeaders, body: JSON.stringify({ session_id: s.id, code, observed_at }) }).then(async (r) => ({ status: r.status, body: await r.json() }));
+    method: "POST", headers: workerHeaders(f.store, f.exam), body: JSON.stringify({ session_id: s.id, code, observed_at }) }).then(async (r) => ({ status: r.status, body: await r.json() }));
   try {
     const now = Date.now();
     assert.deepEqual((await check("PPSC1:" + screenCode(f.store, s.id, now).code)).body, { valid: true, stale: false });

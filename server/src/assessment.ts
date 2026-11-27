@@ -35,7 +35,7 @@ export type ExamAttempt = {
   /** Head and length of the per-attempt answer hash chain (answer_revision). */
   chain?: { head: string; length: number };
   receipt?: {
-    id: string; at: number; reason: "submitted" | "time_limit" | "session_ended";
+    id: string; at: number; reason: "submitted" | "time_limit" | "session_ended" | "exam_closed";
     /** base64url HMAC-SHA256 over the canonical submission (see integrity.ts). */
     digest?: string; keyId?: string; chainHead?: string;
   };
@@ -190,6 +190,20 @@ function settle(store: Store, attempt: ExamAttempt, now: number) {
   // Answers already in flight at the deadline are accepted during a short server-time grace.
   if (now >= effectiveDeadline(store, attempt, now) + ANSWER_GRACE_MS) finalize(store, attempt, "time_limit");
   else if (session?.desired === "ENDED" || session?.observed === "ENDED") finalize(store, attempt, "session_ended");
+}
+
+/**
+ * Closing an exam finalizes every attempt that has no receipt yet, in the same transaction as the
+ * close: when the close returns, each candidate who started has a receipt (reason "exam_closed").
+ */
+export function finalizeForExamClose(store: Store, examId: string, now = Date.now()) {
+  const receipts: string[] = [];
+  for (const attempt of store.examAttempts.values()) {
+    if (attempt.receipt || store.sessions.get(attempt.sessionId)?.examId !== examId) continue;
+    accrueClock(store, attempt, now);
+    receipts.push(finalize(store, attempt, "exam_closed").id);
+  }
+  return receipts;
 }
 
 /** Worker tick: exam clocks, auto-submit and server-side phone supervision. */
@@ -490,15 +504,16 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
   }));
   app.post("/api/v1/candidate/submit", handle((req, res) => {
     const { enrollmentId, closed } = candidate(req, true, true);
-    const { attempt } = assessmentView(enrollmentId);
-    if (!attempt) throw assessmentError("This assessment has not started.");
-    if (closed) {
-      // The session already ended: a retried submit (e.g. the first response was lost) gets the
-      // stored receipt, and nothing else can change.
-      if (!attempt.receipt) throw new ApiError("DESKTOP_REQUIRED", "This exam has ended.", 403);
-      res.json({ receipt: attempt.receipt });
+    // A stored receipt is returned before anything else: the session or the whole exam may have
+    // closed since (e.g. the first response was lost), and nothing can change any more.
+    const stored = store.examAttempts.get(enrollmentId);
+    if (closed || stored?.receipt) {
+      if (!stored?.receipt) throw new ApiError("DESKTOP_REQUIRED", "This exam has ended.", 403);
+      res.json({ receipt: stored.receipt });
       return;
     }
+    const { attempt } = assessmentView(enrollmentId);
+    if (!attempt) throw assessmentError("This assessment has not started.");
     const now = Date.now();
     settle(store, attempt, now);
     if (!attempt.receipt && req.body?.version !== attempt.version) throw assessmentError("Refresh after the last answer saves before submitting.");

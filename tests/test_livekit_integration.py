@@ -75,6 +75,7 @@ webhook:
 """
         media = subprocess.Popen([str(_binary()), "--dev", "--bind", "127.0.0.1", "--config-body", config], stdout=log, stderr=subprocess.STDOUT)
         _wait_port(LK_PORT)
+        info["_harness"] = harness
         yield info, tmp_path / "livekit.log"
     finally:
         for process in (media, harness):
@@ -123,7 +124,7 @@ def test_laptop_publishes_staff_subscribes_and_stream_loss_is_alerted(stack):
         task = asyncio.create_task(publisher.run(stop))
 
         grant = requests.post(f"{info['api']}/api/v1/exams/{info['exam_id']}/media/token",
-                              headers={"cookie": info["staff"]["cookie"], "x-csrf-token": info["staff"]["csrf"]}, timeout=5).json()
+                              headers={"cookie": info["viewer"]["cookie"], "x-csrf-token": info["viewer"]["csrf"]}, timeout=5).json()
         room = rtc.Room()
         received: dict[str, int] = {}
         identities: set[str] = set()
@@ -174,6 +175,20 @@ def test_laptop_publishes_staff_subscribes_and_stream_loss_is_alerted(stack):
         await asyncio.wait_for(task, 15)
         for consumer in consumers:
             consumer.cancel()
+
+        # #111: ending the viewer's control-plane access removes it from the media room.
+        assert room.connection_state == rtc.ConnectionState.CONN_CONNECTED
+        harness = info["_harness"]
+        harness.stdin.write("revoke-viewer\n")
+        harness.stdin.flush()
+        revoked = json.loads(await asyncio.to_thread(harness.stdout.readline))
+        print("revocation:", revoked)
+        assert revoked["queued"] == [{"identity": grant["identity"], "reason": "staff_session_ended"}]
+        assert revoked["removed"] == 1 and revoked["failed"] == 0
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and room.connection_state == rtc.ConnectionState.CONN_CONNECTED:
+            await asyncio.sleep(0.2)
+        assert room.connection_state != rtc.ConnectionState.CONN_CONNECTED, "the revoked viewer was removed from the room"
         await room.disconnect()
         return received
 

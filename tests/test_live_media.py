@@ -41,9 +41,14 @@ def fake_rtc(fail_connects: int = 0):
     class Participant:
         def __init__(self):
             self.tracks = []
+            self.unpublished = []
 
         async def publish_track(self, track, options):
             self.tracks.append((track, options.source))
+            return SimpleNamespace(sid=f"TR_{len(self.tracks)}", track=track)
+
+        async def unpublish_track(self, sid):
+            self.unpublished.append(sid)
 
     class Room:
         def __init__(self):
@@ -147,6 +152,72 @@ def test_microphone_requires_policy_grant_and_consent():
     assert [source for _track, source in rtc.rooms[0].local_participant.tracks] == ["CAM"], "server did not grant the microphone"
 
 
+def test_consent_withdrawal_unpublishes_the_microphone_and_stops_capture_while_connected():
+    # #111: allowed sources are reconciled during the connection, not only when it starts.
+    rtc = fake_rtc()
+    allowed = {"camera", "microphone"}
+    reads, stops = [], []
+
+    def microphone():
+        reads.append("microphone" in allowed)
+        return b"\x01\x00" * 480
+    publisher, _reports, _active = _publisher(rtc, allowed=allowed, microphone=microphone, microphone_stop=lambda: stops.append(True))
+
+    async def scenario():
+        stop = asyncio.Event()
+        task = asyncio.create_task(publisher.run(stop))
+        for _ in range(300):
+            await asyncio.sleep(0.01)
+            if rtc.rooms and len(rtc.rooms[0].local_participant.tracks) == 2 and len(reads) > 3:
+                break
+        room = rtc.rooms[0]
+        audio = [track for track, source in room.local_participant.tracks if source == "MIC"][0].source
+        assert audio.frames, "microphone was live"
+        allowed.discard("microphone")  # the candidate withdrew consent
+        for _ in range(100):
+            await asyncio.sleep(0.01)
+            if room.local_participant.unpublished:
+                break
+        assert room.local_participant.unpublished == ["TR_2"], "the microphone track is unpublished"
+        assert stops == [True], "capture stopped"
+        assert "microphone" not in publisher.published and "camera" in publisher.published
+        sent, read_count = len(audio.frames), len(reads)
+        await asyncio.sleep(0.2)
+        assert len(audio.frames) == sent and len(reads) == read_count, "no audio read or sent after withdrawal"
+        assert room.connected and len(rtc.rooms) == 1, "camera keeps publishing on the same connection"
+        allowed.add("microphone")  # consent given again
+        for _ in range(100):
+            await asyncio.sleep(0.01)
+            if len(room.local_participant.tracks) == 3:
+                break
+        assert [source for _t, source in room.local_participant.tracks] == ["CAM", "MIC", "MIC"]
+        stop.set()
+        await asyncio.wait_for(task, 5)
+    asyncio.run(scenario())
+
+
+def test_state_is_rechecked_after_each_await_before_media_is_sent():
+    rtc = fake_rtc()
+    state = {"reads": 0}
+    publisher = None
+
+    def microphone():
+        state["reads"] += 1
+        active["on"] = False  # paused while the read was in flight
+        return b"\x01\x00" * 480
+
+    def camera():
+        allowed.discard("camera")  # consent withdrawn while the frame was captured
+        return np.zeros((48, 64, 3), dtype=np.uint8)
+    allowed = {"camera", "microphone"}
+    publisher, _reports, active = _publisher(rtc, allowed=allowed, microphone=microphone, camera_frame=camera)
+    asyncio.run(_run_for(publisher, 1, until=lambda: state["reads"] and rtc.rooms and not rtc.rooms[0].connected))
+    room = rtc.rooms[0]
+    for track, source in room.local_participant.tracks:
+        assert track.source.frames == [], f"{source} sent media after the state changed"
+    assert not room.connected and publisher.published == set()
+
+
 def test_media_failure_is_reported_once_and_retried_with_jitter_without_blocking():
     rtc = fake_rtc(fail_connects=3)
     publisher, reports, _active = _publisher(rtc)
@@ -181,7 +252,9 @@ def test_media_token_request_uses_the_device_credential_and_requires_wss_in_prod
     monkeypatch.setenv("PHONE_PROCTOR_MODE", "local")
     assert fetch_media_token("http://127.0.0.1:8080/", credentials, post=post)["token"] == "t"
     url, headers, kwargs = calls[0]
-    assert url == f"http://127.0.0.1:8080/api/v1/sessions/{SESSION}/media/token"
+    assert url == f"http://127.0.0.1:8080/api/v1/desktop/{SESSION}/media/token", "the laptop uses its managed-desktop path"
+    fetch_media_token("http://127.0.0.1:8080/", credentials, post=post, kind="phone")
+    assert calls[-1][0] == f"http://127.0.0.1:8080/api/v1/sessions/{SESSION}/media/token"
     assert headers == {"Authorization": "Bearer secret", "X-Device-Credential-Id": DEVICE}
     assert kwargs["allow_redirects"] is False
     monkeypatch.setenv("PHONE_PROCTOR_MODE", "product")

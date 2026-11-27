@@ -71,7 +71,7 @@ def test_schedule_fetch_uses_the_device_credential_and_refusals_are_typed():
         return SimpleNamespace(status_code=200, json=lambda: {"server_time": 1, "chirps": []})
     assert fetch_beacon_schedule("http://api/", CREDENTIALS, get=get)["server_time"] == 1
     url, kwargs = calls[0]
-    assert url == f"http://api/api/v1/sessions/{SESSION}/beacon-schedule"
+    assert url == f"http://api/api/v1/desktop/{SESSION}/beacon-schedule"
     assert kwargs["headers"] == {"Authorization": "Bearer secret", "X-Device-Credential-Id": DEVICE}
     assert kwargs["params"] == {"count": 5} and kwargs["allow_redirects"] is False
     with pytest.raises(BeaconRefused) as refused:
@@ -180,6 +180,58 @@ def test_player_without_an_audio_output_reports_once():
     assert [(e["event_type"], e["capability"], e["reason"]) for e in events] == [("OBSERVATION_UNAVAILABLE", "beacon", "no_audio_output")]
 
 
+def test_pending_chirps_survive_a_pause_and_play_after_resume():
+    # #111: only played or expired chirps are deduplicated; a pause must not drop issued chirps.
+    clock = FakeClock(1_000.0)
+    now = 1_000_000.0
+    issued = [(1, now + 3_000), (2, now + 20_000), (3, now + 60_000)]
+
+    def fetch():
+        # The server re-sends the issued chirps that are still upcoming.
+        return _schedule(clock() * 1000, [c for c in issued if c[1] > clock() * 1000 + 2000])
+    sink = FakeSink(clock)
+    events = []
+    player = BeaconPlayer(fetch=fetch, sink=sink, active=lambda: not (1_005 <= clock() < 1_015), report=events.append,
+                          clock=clock, sleep=clock.sleep)
+    _run_player(player, lambda event: event.get("beacon_id") == 2, clock)
+    assert [event["beacon_id"] for event in events] == [1, 2]
+    assert abs(events[1]["played_at"] - (now + 20_000)) <= 30
+
+
+def test_a_failing_refill_never_delays_a_due_chirp():
+    clock = FakeClock(2_000.0)
+    now = 2_000_000.0
+    calls = []
+
+    def fetch():
+        calls.append(clock())
+        if len(calls) == 1:
+            return _schedule(now, [(1, now + 8_000)])
+        raise ConnectionError("down")
+    sink = FakeSink(clock)
+    events = []
+    player = BeaconPlayer(fetch=fetch, sink=sink, active=lambda: True, report=events.append, clock=clock, sleep=clock.sleep)
+    _run_player(player, lambda event: True, clock)
+    assert [event["beacon_id"] for event in events] == [1]
+    assert len(calls) >= 2, "the refill failed before the chirp was due"
+    assert abs(events[0]["played_at"] - (now + 8_000)) <= 30
+
+
+def test_player_rechecks_active_after_the_fetch():
+    clock = FakeClock(3_000.0)
+    now = 3_000_000.0
+    state = {"active": True}
+
+    def fetch():
+        state["active"] = False  # the exam paused while the request was in flight
+        return _schedule(now, [(1, now), (2, now + 500)])
+    sink = FakeSink(clock)
+    events = []
+    player = BeaconPlayer(fetch=fetch, sink=sink, active=lambda: state["active"], report=events.append, clock=clock, sleep=clock.sleep)
+    _run_player(player, lambda event: True, clock, limit=300)
+    assert events == [] and sink.played == []
+
+
 def test_winsound_fallback_plays_an_in_memory_wav():
     played = []
     sink = WinsoundSink(player=lambda data, flags: played.append(data), clock=lambda: 12.5)
@@ -256,6 +308,38 @@ def test_microphone_is_asked_only_when_policy_requests_it_and_consent_reaches_re
         consent_rows = [json.loads(row["payload_json"]) for row in runtime.wal.pending() if row["event_type"] == "CONSENT_CHANGED"]
         assert consent_rows[0]["capability"] == "microphone" and consent_rows[0]["granted"] is True
         assert "microphone" in agent.media_sources(), "the publisher now includes the consented microphone"
+    finally:
+        runtime.close()
+
+
+def test_withdrawing_microphone_consent_stops_capture_at_once_and_gates_reads(tmp_path, monkeypatch):
+    runtime = _runtime(tmp_path, monkeypatch)
+    reads, stops = [], []
+    try:
+        agent = RemoteAgent(runtime, CREDENTIALS, sensor_factory=_Sensor, media_token=lambda: {}, media_publisher_factory=_Publisher,
+                            microphone=lambda: reads.append(1) or b"\0\0" * 480, microphone_stop=lambda: stops.append(True))
+        agent.microphone_enabled = True
+        agent.media_transport = "livekit"
+        agent.connected = True
+        runtime.supervisor.desired_lifecycle_state = LifecycleState.IN_EXAM
+        monkeypatch.setattr(runtime.supervisor, "may_start_ai", lambda: True)
+        agent.set_microphone_consent(True)
+
+        async def scenario():
+            agent.start_media("livekit")
+            publisher = agent.media_publisher
+            read = publisher.kwargs["microphone"]
+            assert read() and reads == [1]
+            agent.set_microphone_consent(False)
+            assert stops == [True], "capture stops when consent is withdrawn, not at the next publisher pass"
+            assert read() is None and reads == [1], "the device is never read (or reopened) without consent"
+            agent.set_microphone_consent(True)
+            runtime.supervisor.desired_lifecycle_state = LifecycleState.PAUSED
+            assert read() is None and reads == [1], "no audio while paused"
+            publisher.kwargs["microphone_stop"]()
+            assert stops == [True, True]
+            await agent.stop_media()
+        asyncio.run(scenario())
     finally:
         runtime.close()
 
@@ -352,6 +436,17 @@ def test_microphone_frames_are_10ms_48k_mono_and_conversion_handles_device_forma
     mic._source = None
     mic._check_idle()
     assert not mic.running, "closed again once the publisher stops reading"
+
+
+def test_microphone_request_stop_discards_audio_and_closes_the_device(qt):
+    from agent.qt_audio import FRAME_SAMPLES, MicrophoneCapture, _format
+    mic = MicrophoneCapture(device_factory=lambda: _NullDevice())
+    mic._io = object()
+    mic.accept(np.zeros(FRAME_SAMPLES * 3, dtype="<i2").tobytes(), _format(48_000, 1))
+    mic.request_stop()
+    assert mic._buffered == 0, "audio captured before the withdrawal is never handed out"
+    qt[1].processEvents()
+    assert not mic.running
 
 
 def test_tone_sink_without_an_output_device_reports_nothing(qt):

@@ -8,7 +8,7 @@ import { isLoopbackHost, mediaEnabled, type AppConfig } from "./config.js";
 import { createLogger, requestId } from "./log.js";
 import { OidcLogin } from "./oidc.js";
 import { installPhoneEvidence } from "./evidence.js";
-import { installAssessments } from "./assessment.js";
+import { finalizeForExamClose, installAssessments } from "./assessment.js";
 import { installDesktop, managedFingerprint, readDesktop, requireDesktop, safeEqual } from "./desktop.js";
 import { AttemptLimiter } from "./rate-limit.js";
 import { installLiveDesk, LiveDesk } from "./live-desk.js";
@@ -356,7 +356,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   installDesktop(app, store, cfg);
   installAssessments(app, store, cfg, staffFrom, (id) => !cfg.production || live.hasCoverage(id));
   installLiveDesk(app, store, live, staffFrom);
-  installMedia(app, store, cfg, staffFrom);
+  installMedia(app, store, cfg, staffFrom, { staffMedia: (identity, examId, joined) => live.staffMedia(identity, examId, joined) });
   installTriage(app, store, cfg, staffFrom);
 
   // All remaining API routes default to staff authentication.
@@ -366,7 +366,9 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
       const deviceUpload = req.method === "POST" && /^\/v1\/sessions\/[^/]+\/(?:media\/uploads|phone-snapshots)$/.test(req.path);
       const phoneStatus = req.method === "GET" && /^\/v1\/sessions\/[^/]+\/phone-status$/.test(req.path);
       if (!publicTokenRoute && !deviceUpload && !phoneStatus) req.staff = staffFrom(req);
-      for (const key of ["cursor", "after_seq", "limit"]) {
+      // GET /v1/findings uses an opaque keyset cursor and checks it (and its limit) itself.
+      const keyset = req.method === "GET" && req.path === "/v1/findings";
+      for (const key of keyset ? ["after_seq"] : ["cursor", "after_seq", "limit"]) {
         if (req.query[key] !== undefined && (typeof req.query[key] !== "string" || !/^\d+$/.test(req.query[key] as string) || !Number.isSafeInteger(Number(req.query[key])) || (key === "limit" && (Number(req.query[key]) < 1 || Number(req.query[key]) > 500)))) throw new ApiError("VALIDATION", `invalid ${key}`, 400);
       }
       next();
@@ -484,7 +486,10 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   app.post("/api/v1/exams/:id/close", (req, res) => {
     const exam = examFrom(req, req.params.id, "exam.end");
     if (req.body.force !== undefined && typeof req.body.force !== "boolean") throw new ApiError("VALIDATION", "force must be true or false", 400);
-    res.json(store.closeExam(req.staff!, exam.id, req.body.force === true));
+    const closed = store.closeExam(req.staff!, exam.id, req.body.force === true);
+    // Same transaction: every started attempt has its receipt before the close is reported.
+    const receipts = finalizeForExamClose(store, exam.id);
+    res.json({ ...closed, finalized_attempts: receipts.length });
   });
 
   app.patch("/api/v1/exams/:id/policy", (req, res) => {
@@ -672,9 +677,25 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     res.json(store.addFinding(staffFrom(req), req.params.id, req.body.label, req.body.event_seq));
   });
 
-  // Paged review queue: ?exam_id=&status=provisional,confirmed,cleared,appealed&cursor= (offset, 50 per page).
+  // Paged review queue: ?exam_id=&status=provisional,confirmed,cleared,appealed&cursor=&limit=
+  // Keyset paging on (created_at, id): the cursor names the last row returned, so rows that
+  // leave or join the filter between pages never shift the next page (an offset skipped rows).
   const FINDINGS_PAGE = 50;
   const FINDING_FILTERS = new Set(["provisional", "confirmed", "cleared", "appealed"]);
+  type FindingKey = [number, string];
+  const findingKey = (f: { id: string; createdAt?: number }): FindingKey => [f.createdAt ?? 0, f.id];
+  const compareKeys = (a: FindingKey, b: FindingKey) => a[0] - b[0] || (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0);
+  const encodeFindingCursor = (key: FindingKey) => Buffer.from(JSON.stringify(key)).toString("base64url");
+  const decodeFindingCursor = (raw: unknown): FindingKey | undefined => {
+    if (raw === undefined || raw === "") return undefined;
+    const invalid = () => new ApiError("VALIDATION", "invalid cursor", 400);
+    if (typeof raw !== "string" || raw.length > 200 || !/^[A-Za-z0-9_-]+$/.test(raw)) throw invalid();
+    let value: unknown;
+    try { value = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")); } catch { throw invalid(); }
+    if (!Array.isArray(value) || value.length !== 2 || !Number.isSafeInteger(value[0]) || value[0] < 0 ||
+        typeof value[1] !== "string" || !value[1] || value[1].length > 100) throw invalid();
+    return [value[0], value[1]];
+  };
   app.get("/api/v1/findings", (req, res) => {
     const ctx = req.staff!;
     store.require(ctx, "review.annotate");
@@ -695,15 +716,20 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
       value === "appealed" ? appealed.has(f.id) || ["upheld", "overturned", "modified"].includes(f.status) : f.status === value);
     const all = [...store.findings.values()].filter((f) => f.orgId === ctx.orgId && sessionInScope(ctx, f.sessionId)
       && (examId === undefined || store.sessions.get(f.sessionId)?.examId === examId) && matches(f));
-    const cursor = Number(req.query.cursor || 0);
-    const page = all.slice(cursor, cursor + FINDINGS_PAGE);
-    const next = cursor + page.length;
-    res.json({ items: page.map((f) => {
+    const after = decodeFindingCursor(req.query.cursor);
+    const rawLimit = req.query.limit === undefined ? FINDINGS_PAGE : Number(req.query.limit);
+    if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > FINDINGS_PAGE) throw new ApiError("VALIDATION", `limit must be 1 to ${FINDINGS_PAGE}`, 400);
+    all.sort((a, b) => compareKeys(findingKey(a), findingKey(b)));
+    const start = after ? all.findIndex((f) => compareKeys(findingKey(f), after) > 0) : 0;
+    const offset = start < 0 ? all.length : start;
+    const page = all.slice(offset, offset + rawLimit);
+    const more = offset + page.length < all.length;
+    res.json({ offset, items: page.map((f) => {
       const session = store.sessions.get(f.sessionId);
       const { original, assigned } = store.findingReviewers(f.id);
       return { ...f, original_reviewer_id: original, reviewer_ids: assigned, appealed: appealed.has(f.id),
         candidate_name: session ? store.enrollments.get(session.enrollmentId)?.displayName : undefined, exam_id: session?.examId };
-    }), total: all.length, next_cursor: next < all.length ? next : null });
+    }), total: all.length, next_cursor: more && page.length ? encodeFindingCursor(findingKey(page[page.length - 1])) : null });
   });
 
   app.post("/api/v1/findings/:id/decision", (req, res) => {

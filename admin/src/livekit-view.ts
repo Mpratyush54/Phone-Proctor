@@ -118,3 +118,75 @@ export function reconnectDelay(attempt: number, random = Math.random, capMs = RE
   const ceiling = Math.min(capMs, 1000 * 2 ** Math.max(0, Math.min(attempt, 10)));
   return Math.max(250, Math.floor(random() * ceiling));
 }
+
+/** One remote publication as the room reports it (no SDK types). */
+export type PublicationRow = {
+  /** Track SID: the only key the server and SDK both agree on. */
+  sid: string;
+  identity: string;
+  source: string;
+  video: boolean;
+  subscribed: boolean;
+  /** Participant join time (ms); the newest device wins a contested tile. */
+  joinedAt?: number;
+};
+
+export type Reconciliation = {
+  /** Tile key -> the one authorized publication (track SID) shown there. */
+  tiles: Map<string, string>;
+  /** Track SID -> layer, for EVERY publication in the room. Anything not authorized is "off". */
+  layers: Map<string, Layer>;
+};
+
+/**
+ * Reconcile the room's actual publications against the roster (#111). Only video tracks of
+ * device identities whose session is on the current roster are authorized, and each tile gets
+ * exactly one publication (the newest participant's, then the highest SID), so a replaced or
+ * duplicate device can never take a second slot. The cap counts track SIDs, and every other
+ * publication, including ones subscribed earlier for a session since removed, is planned "off".
+ */
+export function reconcileSubscriptions(rows: PublicationRow[], roster: Map<string, number>, visible: (tile: string) => boolean,
+  focus?: string, maxSubscribed = SUBSCRIPTION_CAP, maxHigh = HIGH_CAP): Reconciliation {
+  const chosen = new Map<string, { row: PublicationRow; sessionId: string }>();
+  for (const row of rows) {
+    if (!row.video) continue;
+    const who = parseIdentity(row.identity);
+    if (!who || !roster.has(who.sessionId)) continue;
+    const slot = slotFor(who.kind, row.source);
+    if (!slot) continue;
+    const key = tileKey(who.sessionId, slot);
+    const current = chosen.get(key);
+    const newer = !current || (row.joinedAt ?? 0) > (current.row.joinedAt ?? 0) ||
+      (row.joinedAt ?? 0) === (current.row.joinedAt ?? 0) && row.sid > current.row.sid;
+    if (newer) chosen.set(key, { row, sessionId: who.sessionId });
+  }
+  const tiles = new Map<string, string>();
+  const demand: TileDemand[] = [];
+  for (const [key, { row, sessionId }] of chosen) {
+    tiles.set(key, row.sid);
+    demand.push({ key: row.sid, order: roster.get(sessionId)!, visible: visible(key), focused: sessionId === focus, published: true });
+  }
+  const plan = planSubscriptions(demand, maxSubscribed, maxHigh);
+  const layers = new Map<string, Layer>();
+  for (const row of rows) layers.set(row.sid, plan.get(row.sid) ?? "off");
+  return { tiles, layers };
+}
+
+export type MediaState = { connected: boolean; receiving: string[] };
+
+/**
+ * What the console can honestly report as watched (#111 finding 3): the room is connected and,
+ * per session, at least one authorized tile track is subscribed, forwarded (layer high or low),
+ * unmuted and its media track is live. Paused (off-screen) and unsubscribed tiles do not count.
+ */
+export function mediaState(connected: boolean, tiles: { sessionId: string; subscribed: boolean; hasTrack: boolean; muted: boolean; live: boolean; layer: Layer }[]): MediaState {
+  if (!connected) return { connected: false, receiving: [] };
+  const receiving = new Set<string>();
+  for (const tile of tiles) {
+    if (tile.subscribed && tile.hasTrack && !tile.muted && tile.live && (tile.layer === "high" || tile.layer === "low")) receiving.add(tile.sessionId);
+  }
+  return { connected: true, receiving: [...receiving].sort() };
+}
+
+export const sameMediaState = (a: MediaState | undefined, b: MediaState) =>
+  !!a && a.connected === b.connected && a.receiving.length === b.receiving.length && a.receiving.every((id, i) => id === b.receiving[i]);

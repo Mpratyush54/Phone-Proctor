@@ -21,7 +21,8 @@
         "camera": { "type": "boolean" },
         "network_monitor": { "type": "boolean" },
         "phone_evidence": { "type": "boolean" },
-        "audio_beacon": { "type": "boolean" }
+        "audio_beacon": { "type": "boolean" },
+        "audio_beacon_audible": { "type": "boolean" }
       }
     }
   }

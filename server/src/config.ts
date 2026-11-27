@@ -45,11 +45,22 @@ const schema = z.object({
   SCREEN_CODE_KEY_PREVIOUS: z.string().optional(),
   BEACON_KEY: z.string().optional(),
   BEACON_KEY_PREVIOUS: z.string().optional(),
+  WORKER_CREDENTIAL_KEY: z.string().optional(),
+  WORKER_CREDENTIAL_KEY_PREVIOUS: z.string().optional(),
   ORIGIN_ALLOWLIST: z.string().default("http://127.0.0.1:8080,http://localhost:5173"),
   LIVEKIT_URL: z.string().optional(),
   LIVEKIT_API_KEY: z.string().optional(),
   LIVEKIT_API_SECRET: z.string().optional(),
-  /** Bearer credential of the server-side AI worker (ai_worker/). Unset: the worker endpoints do not exist. */
+  /**
+   * HTTP(S) base URL of the LiveKit server API (RoomService), used to evict participants whose
+   * access ended. Unset: derived from LIVEKIT_URL (ws -> http, wss -> https).
+   */
+  LIVEKIT_API_URL: z.string().optional(),
+  /**
+   * Bootstrap credential of the server-side AI worker (ai_worker/). It can only mint short-lived,
+   * exam-scoped worker credentials (POST /exams/:id/worker/credential); every other worker route
+   * needs such a credential. Unset: only an exam admin can mint worker credentials.
+   */
   WORKER_SERVICE_TOKEN: z.string().optional(),
   /** Minutes between random spot checks of quiet candidates in each live exam (0 turns them off). */
   TRIAGE_SPOT_CHECK_MINUTES: z.coerce.number().min(0).max(240).default(5),

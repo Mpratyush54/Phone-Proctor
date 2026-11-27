@@ -1,8 +1,13 @@
-"""Control-plane client: worker media token, session state, screen-code checks and finding reports.
+"""Control-plane client: worker credential, media token, session state, screen-code checks and findings.
 
-Authenticated with the worker service credential (``Authorization: Bearer``). Finding
-reports go through a bounded outbox that retries with jittered backoff; when the outbox
-is full the oldest reports are dropped and counted.
+Every worker endpoint is authorized by a short-lived (at most 30 min) credential bound to one
+exam (#108). The worker obtains it from ``POST /exams/:id/worker/credential`` with either the
+bootstrap WORKER_SERVICE_TOKEN (which can do nothing else) or its current credential, and
+refreshes it before it expires and once after a 401. Credentials are never logged.
+
+Finding reports go through a bounded outbox that retries with jittered backoff; when the
+outbox is full the oldest reports are dropped and counted. The server answers a batch with
+one result per finding, and only the findings it asks to retry are sent again.
 """
 
 from __future__ import annotations
@@ -10,6 +15,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import threading
+import time
 from collections import deque
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -18,16 +25,28 @@ from ai_worker.findings import Finding
 
 log = logging.getLogger("ai_worker.control")
 
+#: Refresh the exam credential when less than this much of its lifetime remains.
+REFRESH_MARGIN_S = 600.0
+
 
 class ControlError(Exception):
     def __init__(self, status: int, message: str = "") -> None:
         super().__init__(f"control plane answered {status} {message}".strip())
         self.status = status
+        self.code = message
+
+
+class ExamClosed(ControlError):
+    """The exam is no longer open: the worker must stop watching and reporting."""
+
+    def __init__(self) -> None:
+        super().__init__(409, "EXAM_CLOSED")
 
 
 @dataclass
 class WorkerConfig:
     api: str
+    #: Bootstrap WORKER_SERVICE_TOKEN: it can only mint exam credentials. May be empty when a credential is given.
     token: str
     exam_id: str
     livekit_url: str | None = None
@@ -36,25 +55,89 @@ class WorkerConfig:
     model_dir: str | None = None
     state_poll_s: float = 10.0
     outbox_limit: int = 1000
+    #: Initial exam credential minted by an exam admin (WORKER_CREDENTIAL). Refreshed with itself.
+    credential: str | None = None
+    #: Aggregate counters are logged this often (seconds).
+    stats_interval_s: float = 60.0
 
 
 class ControlPlane:
-    def __init__(self, config: WorkerConfig, session=None) -> None:
+    def __init__(self, config: WorkerConfig, session=None, clock: Callable[[], float] = time.monotonic) -> None:
         import requests
+        if not (config.token or config.credential):
+            raise ValueError("a bootstrap token or an exam credential is required")
         self.config = config
         self.http = session or requests.Session()
-        self.http.headers.update({"Authorization": f"Bearer {config.token}", "User-Agent": "phone-proctor-ai-worker"})
+        self.http.headers.update({"User-Agent": "phone-proctor-ai-worker"})
         self.base = config.api.rstrip("/") + f"/api/v1/exams/{config.exam_id}"
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._credential: str | None = config.credential or None
+        # An operator-supplied credential has an unknown lifetime: exchange it on first use.
+        self._expires_at = 0.0
+
+    # ------------------------------------------------------------ credential
+
+    def _request(self, method: str, path: str, bearer: str, body: Any, timeout: float):
+        return self.http.request(method, self.base + path, json=body, timeout=timeout, headers={"Authorization": f"Bearer {bearer}"})
+
+    @staticmethod
+    def _error(response) -> ControlError:
+        code = ""
+        try:
+            code = response.json().get("code", "")
+        except (ValueError, AttributeError):
+            pass
+        if response.status_code == 409 and code == "EXAM_CLOSED":
+            return ExamClosed()
+        return ControlError(response.status_code, code)
+
+    def _mint(self) -> None:
+        """Get a fresh exam credential: refresh with the current one, else use the bootstrap token."""
+        bearers = []
+        if self._credential:
+            bearers.append(self._credential)
+        if self.config.token:
+            bearers.append(self.config.token)
+        last: ControlError | None = None
+        for bearer in bearers:
+            response = self._request("POST", "/worker/credential", bearer, {}, 10.0)
+            if response.status_code < 400:
+                body = response.json()
+                credential = body.get("credential")
+                if not isinstance(credential, str) or not credential:
+                    raise ControlError(502, "BAD_CREDENTIAL")
+                lifetime = float(body.get("expires_in_s") or 0) or 1800.0
+                self._credential = credential
+                self._expires_at = self._clock() + min(lifetime, 1800.0)
+                log.debug("worker credential renewed", extra={"expires_in_s": int(lifetime)})
+                return
+            last = self._error(response)
+            if isinstance(last, ExamClosed) or last.status != 401:
+                raise last
+        raise last or ControlError(401, "NO_CREDENTIAL")
+
+    def credential(self, force: bool = False) -> str:
+        with self._lock:
+            if force or not self._credential or self._expires_at - self._clock() < REFRESH_MARGIN_S:
+                try:
+                    self._mint()
+                except ControlError as error:
+                    # A transient refresh failure (5xx) keeps a credential that has not expired yet.
+                    still_valid = self._expires_at == 0 or self._expires_at > self._clock()
+                    if force or isinstance(error, ExamClosed) or error.status == 401 or not self._credential or not still_valid:
+                        raise
+            return self._credential  # type: ignore[return-value]
+
+    # ------------------------------------------------------------ calls
 
     def _call(self, method: str, path: str, body: Any = None, timeout: float = 10.0) -> Any:
-        response = self.http.request(method, self.base + path, json=body, timeout=timeout)
+        response = self._request(method, path, self.credential(), body, timeout)
+        if response.status_code == 401:
+            # Revoked or expired early: renew once and retry.
+            response = self._request(method, path, self.credential(force=True), body, timeout)
         if response.status_code >= 400:
-            code = ""
-            try:
-                code = response.json().get("code", "")
-            except ValueError:
-                pass
-            raise ControlError(response.status_code, code)
+            raise self._error(response)
         return response.json()
 
     def media_token(self) -> dict[str, Any]:
@@ -71,7 +154,12 @@ class ControlPlane:
 
 
 class Outbox:
-    """Bounded queue of finding reports with retry. Delivery order is preserved."""
+    """Bounded queue of finding reports with retry. Delivery order is preserved.
+
+    The control plane answers a batch with a result per finding: ``accepted`` and
+    ``duplicate`` are done, ``rejected`` is dropped unless it is marked ``retryable``,
+    and only the retryable ones are sent again. A closed exam ends delivery.
+    """
 
     def __init__(self, send: Callable[[list[Finding]], Any], limit: int = 1000, batch: int = 50,
                  on_result: Callable[[dict[str, Any]], None] | None = None) -> None:
@@ -81,6 +169,8 @@ class Outbox:
         self.batch = batch
         self.dropped = 0
         self.sent = 0
+        self.rejected = 0
+        self.closed = False
         self._wake = asyncio.Event()
         self._on_result = on_result
 
@@ -88,6 +178,9 @@ class Outbox:
         return len(self._queue)
 
     def put(self, findings: list[Finding]) -> None:
+        if self.closed:
+            self.dropped += len(findings)
+            return
         for finding in findings:
             if len(self._queue) >= self.limit:
                 self._queue.popleft()
@@ -98,7 +191,14 @@ class Outbox:
 
     async def run(self, stop: asyncio.Event, max_backoff: float = 30.0) -> None:
         delay = 0.5
-        while True:
+
+        async def back_off() -> bool:
+            nonlocal delay
+            await self._backoff(stop, delay)
+            delay = min(max_backoff, delay * 2)
+            return stop.is_set() and delay >= 4
+
+        while not self.closed:
             if not self._queue:
                 if stop.is_set():
                     return
@@ -112,35 +212,68 @@ class Outbox:
             batch = list(self._queue)[: self.batch]
             try:
                 result = await asyncio.to_thread(self._send, batch)
+            except ExamClosed:
+                log.info("exam closed: finding delivery stopped", extra={"pending": len(self._queue)})
+                self.close()
+                return
             except ControlError as error:
                 if error.status in (400, 404, 409):
-                    # The control plane refuses these reports for good (validation, ended exam): drop them.
+                    # The control plane refuses the whole request for good (validation, unknown exam): drop it.
                     log.warning("finding batch refused", extra={"status": error.status, "count": len(batch)})
-                    self._drop(batch)
+                    self.rejected += len(batch)
+                    self._remove({f.finding_id for f in batch})
                     continue
-                await self._backoff(stop, delay)
-                delay = min(max_backoff, delay * 2)
-                if stop.is_set() and delay >= 4:
+                if await back_off():
                     return
                 continue
             except Exception as error:  # network
                 log.warning("finding delivery failed", extra={"error": type(error).__name__})
-                await self._backoff(stop, delay)
-                delay = min(max_backoff, delay * 2)
-                if stop.is_set() and delay >= 4:
+                if await back_off():
                     return
                 continue
-            delay = 0.5
-            self._drop(batch)
-            self.sent += len(batch)
-            if self._on_result and isinstance(result, dict):
-                self._on_result(result)
+            retry = self._settle(batch, result)
+            if retry:
+                if await back_off():
+                    return
+            else:
+                delay = 0.5
 
-    def _drop(self, batch: list[Finding]) -> None:
-        # Reports may have been evicted meanwhile: remove exactly the delivered ones.
-        ids = {f.finding_id for f in batch}
-        while self._queue and self._queue[0].finding_id in ids:
-            self._queue.popleft()
+    def _settle(self, batch: list[Finding], result: Any) -> int:
+        """Remove what the server settled; return how many findings it asked to retry."""
+        rows = result.get("results") if isinstance(result, dict) else None
+        by_id = {row.get("finding_id"): row for row in rows if isinstance(row, dict)} if isinstance(rows, list) else {}
+        done: set[str] = set()
+        retry = 0
+        for finding in batch:
+            row = by_id.get(finding.finding_id)
+            status = row.get("status") if row else None
+            if status == "rejected":
+                if row.get("retryable"):
+                    retry += 1
+                    continue
+                self.rejected += 1
+                log.warning("finding refused", extra={"code": row.get("code"), "type": finding.type})
+            else:
+                # accepted, duplicate, or a server that answers without per-item results.
+                self.sent += 1
+                if row and self._on_result:
+                    self._on_result(row)
+            done.add(finding.finding_id)
+        self._remove(done)
+        if self._on_result and isinstance(result, dict) and not by_id:
+            self._on_result(result)
+        return retry
+
+    def _remove(self, ids: set[str]) -> None:
+        # Reports may have been evicted meanwhile: remove exactly the settled ones, keep the order.
+        if ids:
+            self._queue = deque(f for f in self._queue if f.finding_id not in ids)
+
+    def close(self) -> None:
+        self.closed = True
+        self.dropped += len(self._queue)
+        self._queue.clear()
+        self._wake.set()
 
     @staticmethod
     async def _backoff(stop: asyncio.Event, delay: float) -> None:

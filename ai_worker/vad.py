@@ -101,7 +101,13 @@ class SpeechMonitor:
         return []
 
     def close(self, at: int | None = None) -> list[Finding]:
-        if not self.episode.open:
-            return []
-        end = self.last_speech or (at or 0)
-        return [self.episode.end(end, self._evidence(self.episode.started_at, end))]
+        """Track gone, session out of the exam, or worker stopping: close and start afresh."""
+        out = []
+        if self.episode.open:
+            end = self.last_speech or (at or 0)
+            out.append(self.episode.end(end, self._evidence(self.episode.started_at, end)))
+        self.flags.clear()
+        self.pending = np.zeros(0, dtype=np.float32)
+        self.silent = 0
+        self.clock = None
+        return out

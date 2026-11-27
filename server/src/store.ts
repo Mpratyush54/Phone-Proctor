@@ -133,7 +133,26 @@ export interface StaffContext {
   staffSessionId?: string;
 }
 
-export type SessionMedia = { streams: Record<string, { live: boolean; at: number; lostAt?: number }>; seen: string[] };
+/** One published track as LiveKit webhooks report it (keyed by track SID; removed tracks stay as tombstones). */
+export type MediaTrack = { identity: string; participant?: string; kind: "laptop" | "phone"; source: string; live: boolean; at: number; real: boolean; removedAt?: number };
+export type SessionMedia = {
+  /** Logical stream health per `${kind}:${source}`, derived from `tracks`. */
+  streams: Record<string, { live: boolean; at: number; lostAt?: number }>;
+  seen: string[];
+  tracks?: Record<string, MediaTrack>;
+  /** Participants (participant SID, or `id:<identity>` without one) that left, and when. */
+  left?: Record<string, number>;
+};
+/** A LiveKit access grant the control plane issued; kept while the holder may still be connected. */
+export type MediaGrantRow = {
+  room: string; identity: string; examId: string; orgId: string; kind: "staff" | "device" | "worker"; issuedAt: number;
+  staffSessionId?: string; userId?: string; sessionId?: string; deviceId?: string;
+};
+/** A participant that must be removed from LiveKit, retried until the media server confirms. */
+export type MediaRevocation = {
+  id: string; room: string; identity: string; examId: string; orgId: string; reason: string;
+  queuedAt: number; attempts: number; nextAt: number; lastError?: string;
+};
 export type BeaconChirp = { seq: number; at: number; freq_hz: number; fallback_freq_hz: number; duration_ms: number };
 export type SessionBeacon = { chirps: BeaconChirp[]; audibleFallback: boolean };
 export type ServerTimelineEvent = { id: number; at: number; event_type: string; source: "server"; details?: Record<string, unknown> };
@@ -187,6 +206,10 @@ export class Store {
     /** Staff accepted the phone's current view; the AI worker re-baselines its placement reference. */
     placementAcceptedAt?: number;
   }>();
+  /** LiveKit grants issued, keyed by `${room}|${identity}` (media.ts, media-revoke.ts). */
+  mediaGrants = new Map<string, MediaGrantRow>();
+  /** LiveKit participants awaiting removal because their control-plane access ended. */
+  mediaRevocations = new Map<string, MediaRevocation>();
   /** Invigilator triage queue (triage.ts). */
   triageItems = new Map<string, TriageItem>();
   /** Last random spot check per exam (triage.ts). */
@@ -724,6 +747,8 @@ export class Store {
       phoneEvidence: capabilities?.phone_evidence === true,
       microphone: capabilities?.microphone === true,
       audioBeacon: capabilities?.audio_beacon === true,
+      /** Play the beacon's 2-4 kHz fallback tones instead of near-ultrasonic ones (server policy only). */
+      audioBeaconAudible: capabilities?.audio_beacon_audible === true,
       livekit: body?.media_transport === "livekit",
     };
   }
@@ -1437,6 +1462,30 @@ export class Store {
     const exam = this.exams.get(examId);
     if (!exam || exam.orgId !== ctx.orgId) return false;
     return ctx.roles.includes("exam_admin") || this.staffAssignments.some((row) => row.examId === examId && row.userId === ctx.userId);
+  }
+
+  /**
+   * The caller's permissions on one exam. exam_admin (an organisation role) keeps its
+   * organisation-wide permissions; everyone else gets only the roles they are assigned on
+   * that exam (and still hold in the organisation). Someone who is an invigilator and a
+   * reviewer in the organisation but assigned to this exam only as reviewer cannot watch it.
+   */
+  examContext(ctx: StaffContext, examId: string): StaffContext {
+    if (ctx.roles.includes("exam_admin")) return ctx;
+    const exam = this.exams.get(examId);
+    const held = new Set(ctx.roles);
+    const roles = !exam || exam.orgId !== ctx.orgId ? [] : [...new Set(this.staffAssignments
+      .filter((row) => row.examId === examId && row.userId === ctx.userId && held.has(row.role as Role))
+      .map((row) => row.role as Role))];
+    return { ...ctx, roles, permissions: new Set(roles.flatMap((role) => ROLE_PERMS[role] || [])) };
+  }
+
+  /** Exam scope plus `perm` from the roles that apply to this exam; returns the exam-scoped context. */
+  requireOnExam(ctx: StaffContext, perm: string, examId: string): StaffContext {
+    this.assertExamScope(ctx, examId);
+    const scoped = this.examContext(ctx, examId);
+    this.require(scoped, perm, examId);
+    return scoped;
   }
 
   /** Uniform 404 for exams outside the caller's organisation or assignments. */

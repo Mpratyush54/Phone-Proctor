@@ -6,7 +6,7 @@ import { statusLabel } from "../labels";
 import { ConfirmDialog, EmptyState, ErrorNotice, Icon, Loading, PageHeader, Status, Truncated, useResource } from "../components/ui";
 import "../components/exam-tools.css";
 import { ExamsContext } from "../exams";
-import { FINDING_STATUSES, FINDINGS_PAGE_SIZE, findingsPath, pageRange } from "../findings";
+import { FINDING_STATUSES, FINDINGS_PAGE_SIZE, findingsPath, pageRange, type FindingsPage } from "../findings";
 export type Finding = { id: string; sessionId: string; label: string; status: string; actorId?: string; candidate_name?: string;
   original_reviewer_id?: string; reviewer_ids?: string[]; decidedBy?: string; decidedAt?: number; decisionNote?: string;
   appealed?: boolean; exam_id?: string };
@@ -38,16 +38,19 @@ export function Review() {
   const [params, setParams] = useSearchParams();
   const examId = params.get("exam") || "";
   const status = (FINDING_STATUSES as readonly string[]).includes(params.get("status") || "") ? params.get("status")! : "";
-  const cursor = Math.max(0, Number(params.get("from")) || 0);
+  // Opaque keyset cursor of the current page; earlier pages' cursors are kept for "Previous".
+  const cursor = params.get("from") || "";
+  const [trail, setTrail] = React.useState<string[]>([]);
   const { exams } = React.useContext(ExamsContext);
-  const findings = useResource<{ items: Finding[]; total?: number; next_cursor?: number | null }>(
+  const findings = useResource<FindingsPage<Finding>>(
     () => api(findingsPath({ examId, statuses: status ? [status] : [], cursor })), [examId, status, cursor]);
-  function filter(next: { exam?: string; status?: string; from?: number }) {
-    const merged = { exam: examId, status, from: 0, ...next };
+  function filter(next: { exam?: string; status?: string; from?: string }, keepTrail?: string[]) {
+    const merged = { exam: examId, status, from: "", ...next };
     const search = new URLSearchParams();
     if (merged.exam) search.set("exam", merged.exam);
     if (merged.status) search.set("status", merged.status);
-    if (merged.from) search.set("from", String(merged.from));
+    if (merged.from) search.set("from", merged.from);
+    setTrail(keepTrail ?? []);
     setParams(search, { replace: true });
   }
   const filtered = !!(examId || status);
@@ -95,9 +98,9 @@ export function Review() {
         </div><Status value={f.status}/><Link className="icon-link" aria-label={`Open session for ${f.candidate_name || "candidate"}`} to={`/sessions/${f.sessionId}`}><Icon name="arrow"/></Link></article>;
       })}</div> : !findings.error && <EmptyState large title={query || filtered ? "No matching findings" : "No findings to review"} description={query ? "Try a different search." : filtered ? "No findings match these filters. Try another exam or status." : "Findings that invigilators record on a session appear here."}/>}
       {!!findings.data && total > FINDINGS_PAGE_SIZE && <nav className="review-pager" aria-label="Findings pages">
-        <button disabled={cursor === 0 || findings.loading} onClick={() => filter({ from: Math.max(0, cursor - FINDINGS_PAGE_SIZE) })}>Previous</button>
-        <span aria-live="polite">{pageRange(cursor, findings.data.items.length, total)}</span>
-        <button disabled={typeof findings.data.next_cursor !== "number" || findings.loading} onClick={() => filter({ from: findings.data!.next_cursor! })}>Next</button>
+        <button disabled={!cursor || findings.loading} onClick={() => filter({ from: trail.at(-1) ?? "" }, trail.slice(0, -1))}>Previous</button>
+        <span aria-live="polite">{pageRange(findings.data.offset ?? 0, findings.data.items.length, total)}</span>
+        <button disabled={typeof findings.data.next_cursor !== "string" || findings.loading} onClick={() => filter({ from: findings.data!.next_cursor! }, [...trail, cursor])}>Next</button>
       </nav>}
     </section>
     {decision && <ConfirmDialog title={decision.value === "confirmed" ? "Confirm this finding?" : "Clear this finding?"} description={decision.value === "confirmed" ? "Confirming records that the evidence supports this finding. Your name and the time are recorded." : "Clearing records that the evidence does not support this finding. Your name and the time are recorded."}

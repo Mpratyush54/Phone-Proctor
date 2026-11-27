@@ -4,6 +4,7 @@ import sharp from "sharp";
 import { startAssessmentForSession } from "./assessment.js";
 import { ApiError, type StaffContext, type Store } from "./store.js";
 import { mutationContext } from "./db/context.js";
+import { staffIdentity } from "./media-revoke.js";
 
 export const LIVE_DESK_SIZE = 12;
 export const LIVE_ROOM_SIZE = 100;
@@ -15,16 +16,38 @@ const PHONE_STALE_S = 20;
 type Kind = "screen" | "camera";
 type Mode = "detail" | "room";
 type Frame = { at: number; sequence: number; generation: number; data: string; mode: Mode };
-/** `frames: false`: the console watches over LiveKit; the lease still proves coverage and serves phone snapshots, but asks no JPEG previews. */
-type Lease = { id: string; examId: string; staffSessionId?: string; ids: Set<string>; until: number; mode: Mode; focus?: string; afterSequence: number; frames: boolean };
+/**
+ * `frames: false`: the console watches over LiveKit and asks no JPEG previews. Such a lease proves
+ * coverage of a candidate only while the console reports that it is connected and receiving
+ * that candidate's video (`media`, renewed with every heartbeat) and the media server confirmed
+ * (signed webhook) that this staff sign-in joined the exam room.
+ */
+type Lease = { id: string; examId: string; userId: string; staffSessionId?: string; ids: Set<string>; until: number; mode: Mode; focus?: string;
+  afterSequence: number; frames: boolean; media?: { connected: boolean; receiving: Set<string>; at: number } };
+/** How long a console media report counts. The console reports with every heartbeat (every few seconds). */
+const MEDIA_REPORT_MS = LEASE_MS;
 type PhoneFeed = {
   state: "disabled" | "unavailable" | "not_paired" | "waiting" | "snapshot" | "stale";
   cadence_s: number; stale_after_s: number; reason?: string;
   url?: string; at?: number; received_at?: string;
 };
 
+/** Watching uses the roles assigned on this exam (exam_admin keeps its organisation-wide access). */
 function canWatchExam(store: Store, ctx: StaffContext, examId: string) {
-  return ctx.permissions.has("session.live_view") && store.hasExamScope(ctx, examId);
+  return store.hasExamScope(ctx, examId) && store.examContext(ctx, examId).permissions.has("session.live_view");
+}
+
+/** A console media report: `{ connected, receiving: [session ids] }` (header or body). */
+export function parseMediaReport(raw: unknown): { connected: boolean; receiving: string[] } | undefined {
+  let value = raw;
+  if (typeof raw === "string") {
+    if (raw.length > 8192) return;
+    try { value = JSON.parse(raw); } catch { return; }
+  }
+  const report = value as { connected?: unknown; receiving?: unknown } | undefined;
+  if (!report || typeof report !== "object" || typeof report.connected !== "boolean" || !Array.isArray(report.receiving) ||
+      report.receiving.length > 200 || report.receiving.some((id) => typeof id !== "string" || id.length > 64)) return;
+  return { connected: report.connected, receiving: report.receiving as string[] };
 }
 
 export class LiveDesk {
@@ -32,10 +55,39 @@ export class LiveDesk {
   private frames = new Map<string, Frame>();
   private lastInput = new Map<string, number>();
   private frameSequence = 0;
+  /** Staff LiveKit participants the media server reported in an exam room: `${examId}|${identity}`. */
+  private joined = new Set<string>();
   private cleanup = setInterval(() => this.sweep(), 1000).unref();
   constructor(private store: Store) {}
 
-  close() { clearInterval(this.cleanup); this.leases.clear(); this.frames.clear(); }
+  close() { clearInterval(this.cleanup); this.leases.clear(); this.frames.clear(); this.joined.clear(); }
+
+  /** Signed LiveKit webhook: a staff participant joined or left an exam room. */
+  staffMedia(identity: string, examId: string, joined: boolean) {
+    const key = `${examId}|${identity.toLowerCase()}`;
+    if (joined) this.joined.add(key); else this.joined.delete(key);
+  }
+
+  /**
+   * Does this lease actually show the candidate? LiveKit: the console's fresh report that it is
+   * connected and receiving the candidate, and the server-observed join of this staff sign-in.
+   * JPEG previews: before the exam starts nothing can flow yet, so the lease alone counts (it
+   * gates the start command); in the exam, a fresh preview frame of this candidate must have
+   * been produced for this lease.
+   */
+  private covers(lease: Lease, sessionId: string, now: number) {
+    if (!lease.frames) {
+      const media = lease.media;
+      return !!media && media.connected && now - media.at <= MEDIA_REPORT_MS && media.receiving.has(sessionId) &&
+        this.joined.has(`${lease.examId}|${staffIdentity(lease.userId, lease.staffSessionId).toLowerCase()}`);
+    }
+    const session = this.store.sessions.get(sessionId);
+    if (session?.desired !== "IN_EXAM" || session.observed !== "IN_EXAM") return true;
+    return (["screen", "camera"] as const).some((kind) => {
+      const frame = this.frames.get(`${sessionId}:${kind}`);
+      return !!frame && frame.sequence > lease.afterSequence && frame.at + FRAME_MS > now && frame.generation === session.controlGen;
+    });
+  }
 
   private authorized(lease: Lease) {
     if (!lease.staffSessionId) return true;
@@ -46,7 +98,7 @@ export class LiveDesk {
   hasCoverage(sessionId: string) {
     const now = Date.now();
     for (const lease of this.leases.values()) {
-      if (lease.until > now && lease.ids.has(sessionId) && this.authorized(lease)) return true;
+      if (lease.until > now && lease.ids.has(sessionId) && this.authorized(lease) && this.covers(lease, sessionId, now)) return true;
     }
     return false;
   }
@@ -116,7 +168,7 @@ export class LiveDesk {
     }
     const key = `${ctx.userId}:${examId}`;
     if (!this.leases.has(key) && this.leases.size >= 64) throw new ApiError("QUOTA", "The live desk is at capacity.", 429);
-    const lease: Lease = { id: randomUUID(), examId, staffSessionId: ctx.staffSessionId, ids: new Set<string>(ids), mode,
+    const lease: Lease = { id: randomUUID(), examId, userId: ctx.userId, staffSessionId: ctx.staffSessionId, ids: new Set<string>(ids), mode,
       focus: typeof focus === "string" ? focus : undefined, until: Date.now() + LEASE_MS, afterSequence: this.frameSequence, frames };
     const previous = this.leases.get(key);
     mutationContext.getStore()?.rollback.push(async () => {
@@ -128,11 +180,25 @@ export class LiveDesk {
     return lease;
   }
 
-  read(ctx: StaffContext, examId: string, id: unknown, after: number) {
-    this.sweep();
+  private own(ctx: StaffContext, examId: string, id: unknown) {
     const lease = this.leases.get(`${ctx.userId}:${examId}`);
     if (!lease || lease.id !== id || lease.staffSessionId !== ctx.staffSessionId) throw new ApiError("CONFLICT", "Live viewing stopped. Start viewing again to continue.", 409);
+    return lease;
+  }
+
+  /** The console's media state for its lease (LiveKit: connected, and whose video it receives). */
+  report(ctx: StaffContext, examId: string, id: unknown, media: { connected: boolean; receiving: string[] }) {
+    const lease = this.own(ctx, examId, id);
+    lease.media = { connected: media.connected, receiving: new Set(media.receiving.filter((sessionId) => lease.ids.has(sessionId))), at: Date.now() };
+    return lease;
+  }
+
+  read(ctx: StaffContext, examId: string, id: unknown, after: number, media?: { connected: boolean; receiving: string[] }) {
+    this.sweep();
+    const lease = this.own(ctx, examId, id);
+    if (media) this.report(ctx, examId, id, media);
     lease.until = Date.now() + LEASE_MS;
+    const scoped = this.store.examContext(ctx, examId);
     const now = Date.now();
     const pairedEnrollments = new Set([...this.store.devices.values()]
       .filter((device) => device.kind === "phone" && !device.revoked).map((device) => device.enrollmentId));
@@ -151,7 +217,7 @@ export class LiveDesk {
     const phone = (sessionId: string): PhoneFeed => {
       const base = { cadence_s: PHONE_CADENCE_S, stale_after_s: PHONE_STALE_S };
       const session = this.store.sessions.get(sessionId);
-      if (!session || session.examId !== examId || session.orgId !== ctx.orgId || !ctx.permissions.has("session.read")) {
+      if (!session || session.examId !== examId || session.orgId !== ctx.orgId || !scoped.permissions.has("session.read")) {
         return { ...base, state: "unavailable", reason: "access_restricted" };
       }
       const policy = this.store.capturePolicy(examId);
@@ -167,6 +233,7 @@ export class LiveDesk {
         url: `/api/v1/media/${encodeURIComponent(snapshot.id)}/thumbnail` };
     };
     return { serverTime: now, items: [...lease.ids].map((sessionId) => {
+      const covered = lease.until > now && this.covers(lease, sessionId, now);
       const result = (kind: Kind) => {
         if (!this.allowed(sessionId, kind)) return { state: "unavailable" };
         const frame = this.frames.get(`${sessionId}:${kind}`);
@@ -174,7 +241,7 @@ export class LiveDesk {
             frame.generation !== this.store.sessions.get(sessionId)?.controlGen) return { state: "waiting" };
         return { state: "live", at: frame.at, data: frame.at > after ? frame.data : undefined };
       };
-      return { sessionId, screen: result("screen"), camera: result("camera"), phone: phone(sessionId) };
+      return { sessionId, covered, screen: result("screen"), camera: result("camera"), phone: phone(sessionId) };
     }) };
   }
 
@@ -198,7 +265,7 @@ export function installLiveDesk(app: Express, store: Store, live: LiveDesk, staf
     if (!canWatchExam(store, ctx, examId)) {
       throw new ApiError("AUTH_DENIED", "You need an invigilation assignment for this exam.", 403);
     }
-    return { ctx, examId };
+    return { ctx: store.examContext(ctx, examId), examId };
   };
   const path = "/api/v1/exams/:id/live-desk";
   app.post(path, (req, res) => {
@@ -212,7 +279,20 @@ export function installLiveDesk(app: Express, store: Store, live: LiveDesk, staf
   app.get(path, (req, res) => {
     const { ctx, examId } = authorize(req);
     const after = Number(req.query.after || 0);
-    res.json(live.read(ctx, examId, req.get("X-Live-Desk"), Number.isSafeInteger(after) ? after : 0));
+    const header = req.get("X-Live-Desk-Media");
+    const media = header === undefined ? undefined : parseMediaReport(header);
+    if (header !== undefined && !media) throw new ApiError("VALIDATION", "Invalid live desk media report.", 400);
+    res.json(live.read(ctx, examId, req.get("X-Live-Desk"), Number.isSafeInteger(after) ? after : 0, media));
+  });
+  // The console now receives media for more candidates: record it, and open any paper that was
+  // waiting for live supervision (a write, unlike the heartbeat above).
+  app.post(path + "/media", (req, res) => {
+    const { ctx, examId } = authorize(req);
+    const media = parseMediaReport(req.body);
+    if (!media) throw new ApiError("VALIDATION", "Invalid live desk media report.", 400);
+    const lease = live.report(ctx, examId, req.get("X-Live-Desk"), media);
+    for (const sessionId of lease.ids) startAssessmentForSession(store, sessionId, live.hasCoverage(sessionId));
+    res.status(204).end();
   });
   app.delete(path, (req, res) => {
     const { ctx, examId } = authorize(req);

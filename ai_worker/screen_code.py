@@ -5,6 +5,9 @@ it from the phone's view and asks the control plane whether it is the session's 
 code. SCREEN_CODE_MISSING opens when no valid code was seen for 45 s while the phone track
 is live; SCREEN_CODE_MISMATCH opens when decoded codes are wrong (another screen, or a
 recording of this one).
+
+A code that was read but could not be verified (control plane unreachable) is not "no code
+seen": it is a degraded observation that adds no risk and holds the missing timer.
 """
 
 from __future__ import annotations
@@ -82,6 +85,9 @@ class ScreenCodeMonitor:
         self.missing = Episode(session_id, SCREEN_CODE_MISSING, DETECTOR)
         self.mismatch = Episode(session_id, SCREEN_CODE_MISMATCH, DETECTOR)
         self.stale_seen = False
+        # Last time a code was read but the verifier was unavailable; it holds the missing timer.
+        self.unverified_at: int | None = None
+        self.unverified = 0
 
     def _evidence(self, start: int, end: int) -> list[Evidence]:
         return [Evidence(self.track_sid, self.stream, start, end)] if self.track_sid else []
@@ -90,10 +96,17 @@ class ScreenCodeMonitor:
         if self.live_since is None:
             self.live_since = at
 
-    def observe(self, at: int, decoded: str | None, check: Check | None) -> list[Finding]:
-        """One sampled frame: `decoded` is the code read (or None), `check` the server's verdict for it."""
+    def observe(self, at: int, decoded: str | None, check: Check | None, unavailable: bool = False) -> list[Finding]:
+        """One sampled frame: `decoded` is the code read (or None), `check` the server's verdict for it.
+
+        `unavailable`: a code was read but the server could not be asked. That frame proves
+        nothing either way: no risk, and the missing timer does not advance through it.
+        """
         self.track_live(at)
         out: list[Finding] = []
+        if decoded and check is None and unavailable:
+            self.unverified_at = at
+            self.unverified += 1
         if decoded and check is not None:
             if check.valid:
                 self.last_valid = at
@@ -113,7 +126,7 @@ class ScreenCodeMonitor:
             end = self.mismatches[-1]
             out.append(self.mismatch.end(end, self._evidence(self.mismatch.started_at, end)))
             self.mismatches.clear()
-        reference = max(v for v in (self.last_valid, self.live_since) if v is not None)
+        reference = max(v for v in (self.last_valid, self.live_since, self.unverified_at) if v is not None)
         if not self.missing.open and at - reference >= MISSING_AFTER_MS:
             out.append(self.missing.start(reference, 0.9, self._evidence(reference, at)))
         return out
@@ -122,6 +135,7 @@ class ScreenCodeMonitor:
         """Placement accepted by staff: give the reader a fresh 45 s."""
         self.live_since = at
         self.last_valid = None
+        self.unverified_at = None
 
     def close(self, at: int) -> list[Finding]:
         """Phone track gone or worker stopping."""
@@ -131,5 +145,6 @@ class ScreenCodeMonitor:
                 out.append(episode.end(at, self._evidence(episode.started_at, at)))
         self.live_since = None
         self.last_valid = None
+        self.unverified_at = None
         self.mismatches.clear()
         return out

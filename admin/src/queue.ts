@@ -28,6 +28,11 @@ export type ActionSpec = {
 };
 
 /** What an invigilator can do with an item they are handling. Every action is confirmed first. */
+/** Escalated items wait for a lead invigilator: only someone who can command sessions may take one (#111). */
+export function canClaim(item: Pick<QueueItem, "escalated" | "claimed_by">, can: (permission: string) => boolean) {
+  return can("queue.handle") && !item.claimed_by && (!item.escalated || can("session.command"));
+}
+
 export function actionsFor(item: Pick<QueueItem, "types" | "escalated">, can: (permission: string) => boolean): ActionSpec[] {
   const out: ActionSpec[] = [
     { action: "dismiss", button: "Dismiss", title: "Dismiss this item?", description: "Nothing is sent to the candidate. Say what you saw so the decision can be reviewed later.",

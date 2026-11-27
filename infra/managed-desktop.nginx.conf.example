@@ -15,6 +15,11 @@ server {
     add_header Strict-Transport-Security "max-age=31536000" always;
     # Configure the institution's certificate revocation checks before use.
 
+    # Managed-desktop routes (mTLS client certificate, desktop trust headers): the exam page, laptop
+    # enrollment, and every laptop route under /api/v1/desktop/<session>/ (open, media/token,
+    # beacon-schedule, screen-code). The paired phone is not a managed computer: its media token
+    # (/api/v1/sessions/<session>/media/token) and snapshots go through "location /" without a
+    # client certificate. server/tests/nginx-example.test.ts checks this list against the server.
     location ~ ^/(candidate/?$|api/v1/(enroll/?$|desktop/|candidate/)) {
         if ($ssl_client_verify != SUCCESS) { return 403; }
         proxy_set_header Host $host;
