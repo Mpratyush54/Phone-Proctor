@@ -4,6 +4,7 @@ import { api } from "../api/client";
 import { useAuth } from "../auth";
 import { ConfirmDialog, EmptyState, ErrorNotice, Icon, Loading, PageHeader, Status, useResource } from "./ui";
 import { plural, statusLabel } from "../labels";
+import { needsRefresh, usePush } from "../push";
 import { ObservationMedia } from "./ObservationMedia";
 import { ChecksPanel } from "./ChecksPanel";
 import { describeReasons, stepName } from "../checks";
@@ -77,7 +78,9 @@ export function StudentDrawer() {
   const [warning, setWarning] = React.useState(""); const [holdConfirm, setHoldConfirm] = React.useState(false);
   const keys = React.useRef(new Map<string, string>());
   useUnsavedChanges(!!note.trim());
-  React.useEffect(() => { const timer = setInterval(detail.refresh, 5000); return () => clearInterval(timer); }, [id]);
+  // Timeline and command receipts: pushed (session.<id>), polled every 5 s while push is down.
+  usePush(id ? { topic: `session.${id}` } : null, (event) => { if (needsRefresh(event)) detail.refresh(); },
+    { poll: detail.refresh, intervalMs: 5000, immediate: false });
   const candidateName = detail.data?.candidate?.display_name;
   const session = detail.data?.session; const terminal = session?.desired === "ENDED" || session?.observed === "ENDED";
   const action = transition(detail.data);

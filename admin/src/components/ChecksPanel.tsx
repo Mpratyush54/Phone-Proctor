@@ -4,6 +4,7 @@ import { api } from "../api/client";
 import { useAuth } from "../auth";
 import { canApprove, canRedo, checkState, describeReasons, MAX_ATTEMPTS, stepName, windowText, type CheckStep, type ExamChecks } from "../checks";
 import { ConfirmDialog, EmptyState, ErrorNotice, Icon, Loading, useResource } from "./ui";
+import { needsRefresh, usePush } from "../push";
 import "./checks.css";
 
 type Decision = { kind: "approve" | "redo"; step: CheckStep };
@@ -72,7 +73,9 @@ export function useCheckDecisions(sessionId: string, done: () => void) {
 export function ChecksPanel({ sessionId, examId, terminal }: { sessionId: string; examId: string; terminal: boolean }) {
   const auth = useAuth();
   const checks = useResource<ExamChecks>(() => api(`/api/v1/exams/${examId}/checks?session_id=${sessionId}`), [examId, sessionId]);
-  React.useEffect(() => { const timer = setInterval(checks.refresh, 5000); return () => clearInterval(timer); }, [examId, sessionId]);
+  usePush(examId ? { topic: "exam.checks", exam_id: examId } : null, (event) => {
+    if (needsRefresh(event) && (!Array.isArray(event.session_ids) || event.session_ids.includes(sessionId))) checks.refresh();
+  }, { poll: checks.refresh, intervalMs: 5000, immediate: false });
   const decisions = useCheckDecisions(sessionId, checks.retry);
   const item = checks.data?.items[0];
   const canDecide = auth.can("checks.review") && !terminal;

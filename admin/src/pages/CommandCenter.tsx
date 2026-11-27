@@ -5,7 +5,8 @@ import { useAuth } from "../auth";
 import { LIVE_ROOM_LIMIT, ProctorDesk, rosterOrder } from "../components/ProctorDesk";
 import { ConfirmDialog, ErrorNotice, Icon, Loading, PageHeader, Status } from "../components/ui";
 import { plural } from "../labels";
-import { applyDelta, type Snapshot } from "../stream";
+import { applyBatch, applyDelta, type DeltaBatch, type Snapshot } from "../stream";
+import { usePush, type PushEvent } from "../push";
 import { describeOutcome, runInBatches } from "../bulk";
 export function CommandCenter() {
   const { id = "" } = useParams(); const auth = useAuth();
@@ -45,33 +46,59 @@ export function CommandCenter() {
     setFailures(text.failures);
     return outcome;
   }
-  React.useEffect(() => {
-    let active = true; let current: Snapshot | null = null; let timer: ReturnType<typeof setTimeout>; let lastSnapshot = 0;
-    const controller = new AbortController(); setSnap(null); setError(null); setConnection("connecting");
-    async function snapshot() {
-      const result: Snapshot = await api(`/api/v1/console/snapshot?exam_id=${id}&limit=500`, { signal: controller.signal });
-      let cursor = (result as any).next_cursor;
-      while (cursor != null && result.sessions.length < Number((result as any).total || Infinity)) {
-        const page = await api(`/api/v1/console/snapshot?exam_id=${id}&limit=500&cursor=${cursor}`, { signal: controller.signal });
-        if (!page.sessions.length || page.next_cursor === cursor) break;
-        result.sessions.push(...page.sessions); cursor = page.next_cursor;
-      }
-      const detail = await api(`/api/v1/exams/${id}`, { signal: controller.signal });
-      if (active) { setSnap(result); setExam(detail); } lastSnapshot = Date.now(); return result;
+  // Snapshot plus deltas: pushed over the console socket (#92), polled every 2 s while push is down.
+  const current = React.useRef<Snapshot | null>(null);
+  const lastSnapshot = React.useRef(0);
+  const aborter = React.useRef(new AbortController());
+  React.useLayoutEffect(() => {
+    const controller = new AbortController(); aborter.current = controller;
+    current.current = null; setSnap(null); setError(null); setConnection("connecting");
+    return () => controller.abort();
+  }, [id]);
+  async function snapshot(signal: AbortSignal) {
+    const result: Snapshot = await api(`/api/v1/console/snapshot?exam_id=${id}&limit=500`, { signal });
+    let cursor = (result as any).next_cursor;
+    while (cursor != null && result.sessions.length < Number((result as any).total || Infinity)) {
+      const page = await api(`/api/v1/console/snapshot?exam_id=${id}&limit=500&cursor=${cursor}`, { signal });
+      if (!page.sessions.length || page.next_cursor === cursor) break;
+      result.sessions.push(...page.sessions); cursor = page.next_cursor;
     }
-    async function poll() {
-      try {
-        if (!current || Date.now() - lastSnapshot > 15_000) current = await snapshot();
-        else {
-          const deltas = await api(`/api/v1/console/deltas?exam_id=${id}&after_seq=${current.stream_seq}`, { signal: controller.signal });
-          for (const delta of deltas.items || []) { const next = applyDelta(current, delta); if (next === "resnapshot") { current = await snapshot(); break; } current = next; }
+    const detail = await api(`/api/v1/exams/${id}`, { signal });
+    if (!signal.aborted) setExam(detail);
+    lastSnapshot.current = Date.now();
+    return result;
+  }
+  async function poll() {
+    const { signal } = aborter.current;
+    try {
+      if (!current.current || Date.now() - lastSnapshot.current > 15_000) current.current = await snapshot(signal);
+      else {
+        const deltas = await api(`/api/v1/console/deltas?exam_id=${id}&after_seq=${current.current.stream_seq}`, { signal });
+        for (const delta of deltas.items || []) {
+          const next = applyDelta(current.current!, delta);
+          if (next === "resnapshot") { current.current = await snapshot(signal); break; }
+          current.current = next;
         }
-        if (active) { setSnap(current); setConnection("connected"); setError(null); }
-      } catch (e) { if (active) { setError(e); setConnection("reconnecting"); current = null; } }
-      if (active) timer = setTimeout(() => void poll(), 2000);
+      }
+      if (!signal.aborted) { setSnap(current.current); setConnection("connected"); setError(null); }
+    } catch (e) { if (!signal.aborted) { setError(e); setConnection("reconnecting"); current.current = null; } }
+  }
+  function onPush(event: PushEvent) {
+    if (event.type === "deltas") {
+      // While a snapshot loads, batches are skipped: the snapshot includes them or the next batch shows a gap.
+      if (!current.current) return;
+      const next = applyBatch(current.current, event as unknown as DeltaBatch);
+      if (next === "resnapshot") { current.current = null; pollNow(); return; }
+      if (next !== current.current) { current.current = next; setSnap(next); }
+    } else if (event.type === "snapshot_required" || event.type === "resync" || (event.type === "subscribed" && event.snapshot_required)) {
+      current.current = null; pollNow();
     }
-    void poll(); return () => { active = false; controller.abort(); clearTimeout(timer); };
-  }, [id, revision]);
+  }
+  const { live, pollNow } = usePush(id ? { topic: "exam.deltas", exam_id: id } : null, onPush,
+    { poll, intervalMs: 2000, cursor: () => current.current?.stream_seq });
+  React.useEffect(() => { if (revision) { current.current = null; pollNow(); } }, [revision]);
+  /** Header indicator: Live while pushed, Reconnecting… while the console falls back to polling. */
+  const indicator = !snap && connection === "connecting" ? "connecting" : live && connection === "connected" ? "connected" : "reconnecting";
   async function bulkWarn() {
     setBusy(true); setError(null); setReceipt("");
     try {
@@ -92,7 +119,7 @@ export function CommandCenter() {
     try { await bulk("RECOVER", recoverBatch.ids, recoverBatch.key, "Resume"); setRecoverBatch(undefined); }
     catch (err) { setError(err); } finally { setBusy(false); }
   }
-  return <main className="command-center"><PageHeader eyebrow={exam?.code} title={exam?.title || "Live desk"} actions={<><Status value={connection}/><button className="icon-button" aria-label="Refresh live desk" onClick={() => setRevision((n) => n + 1)}><Icon name="refresh"/></button>{auth.can("session.live_view") && <Link className="button" to={`/exams/${id}/queue`}>Queue{flagged ? <span className="count">{flagged}</span> : null}</Link>}{checksUsed && <Link className="button" to={`/exams/${id}/checks`}>Checks{checksReview ? <span className="count">{checksReview}</span> : null}</Link>}<Link className="button" to={`/exams/${id}/setup`}>Exam setup</Link>{auth.can("exam.write") && <Link className="button" to={`/exams/${id}/assessment`}>Question paper</Link>}</>}/>
+  return <main className="command-center"><PageHeader eyebrow={exam?.code} title={exam?.title || "Live desk"} actions={<><span className="connection-state" data-testid="connection-state" data-push={live ? "live" : "polling"}><Status value={indicator}/></span><button className="icon-button" aria-label="Refresh live desk" onClick={() => setRevision((n) => n + 1)}><Icon name="refresh"/></button>{auth.can("session.live_view") && <Link className="button" to={`/exams/${id}/queue`}>Queue{flagged ? <span className="count">{flagged}</span> : null}</Link>}{checksUsed && <Link className="button" to={`/exams/${id}/checks`}>Checks{checksReview ? <span className="count">{checksReview}</span> : null}</Link>}<Link className="button" to={`/exams/${id}/setup`}>Exam setup</Link>{auth.can("exam.write") && <Link className="button" to={`/exams/${id}/assessment`}>Question paper</Link>}</>}/>
     <div className="exam-state-rail"><div><span>Enrollment</span><Status value={exam?.status}/></div><div><span>Readiness</span><Status value={snap?.readiness}/></div><div><span>Candidates</span><strong>{snap?.sessions.length ?? "—"}</strong></div><div><span>Need attention</span><strong>{snap ? snap.sessions.filter((s) => s.lifecycle === "DEGRADED" || s.lifecycle === "BLOCKED").length : "—"}</strong></div></div>
     <p className="rail-note">Changes apply once each candidate's laptop confirms them.</p>
     <div className="command-center-actions">

@@ -1,6 +1,7 @@
 import React from "react";
 import { api } from "../api/client";
 import type { Snapshot } from "../stream";
+import { needsRefresh, usePush } from "../push";
 import { ProctorWall, type WallFeed, type WallSeat } from "./ProctorWall";
 import { ErrorNotice, Icon } from "./ui";
 import { statusLabel } from "../labels";
@@ -9,6 +10,8 @@ import { coveredSessions, mediaHeader, newlyReceiving, receivingNow, type MediaR
 import { healthBadge, streamKey, tileHealth, tileKey, type Slot } from "../livekit-view";
 
 export const LIVE_ROOM_LIMIT = 100;
+/** Live desk read cadence while push is down; the lease heartbeat while it is live; the minimum spacing of pushed wake-ups. */
+const POLL_MS = 1250, HEARTBEAT_MS = 2500, WAKE_SPACING_MS = 1000;
 type Feed = { state: "unavailable" | "waiting" | "live"; at?: number; data?: string };
 type Phone = { state: "disabled" | "unavailable" | "not_paired" | "waiting" | "snapshot" | "stale"; url?: string; at?: number; stale_after_s?: number };
 type Feeds = { sessionId: string; covered?: boolean; screen: Feed; camera: Feed; phone?: Phone };
@@ -75,6 +78,13 @@ export function ProctorDesk({ examId, sessions, canWatch, onCoverage, mediaTrans
   React.useEffect(() => { desk?.configure(ids ? ids.split(",") : [], focused); });
   React.useEffect(() => { if (desk?.failed) setFallback(true); });
   React.useEffect(() => { if (!watching) setFallback(false); }, [watching]);
+  // Seat metadata and coverage changes are pushed (#93): a change fetches at once, and the lease
+  // read below slows to a heartbeat. Frames themselves still come from that read or LiveKit.
+  const wake = React.useRef<() => void>();
+  const pushed = usePush(watching && canWatch && ids ? { topic: "livedesk", exam_id: examId } : null,
+    (event) => { if (needsRefresh(event)) wake.current?.(); }, { intervalMs: POLL_MS });
+  const pushLive = React.useRef(false);
+  pushLive.current = pushed.live;
 
   function stopActiveLease() {
     const lease = activeLease.current;
@@ -101,6 +111,13 @@ export function ProctorDesk({ examId, sessions, canWatch, onCoverage, mediaTrans
     let timer: ReturnType<typeof setTimeout>;
     let after = 0;
     let shown: Feeds[] = [];
+    let inFlight = false, woken = false, lastRead = 0, lease = "";
+    wake.current = () => {
+      if (!lease || controller.signal.aborted) return;
+      if (inFlight) { woken = true; return; }
+      clearTimeout(timer);
+      timer = setTimeout(() => void poll(lease), Math.max(0, WAKE_SPACING_MS - (performance.now() - lastRead)));
+    };
     const reported = new Set<string>();
     const failed = (err: unknown) => {
       if (controller.signal.aborted) return;
@@ -110,6 +127,7 @@ export function ProctorDesk({ examId, sessions, canWatch, onCoverage, mediaTrans
     };
 
     async function poll(lease: string) {
+      inFlight = true;
       try {
         const report = receivingNow(livekit, media.current, shown);
         const fresh = newlyReceiving(reported, report);
@@ -135,8 +153,11 @@ export function ProctorDesk({ examId, sessions, canWatch, onCoverage, mediaTrans
         })));
         setStatus("Viewing on");
         onCoverage?.(coveredSessions(next.items));
-        timer = setTimeout(() => void poll(lease), 1250);
-      } catch (err) { failed(err); }
+        inFlight = false; lastRead = performance.now();
+        // Pushed: the read is a lease and media heartbeat (well inside the 7 s lease); a pushed change wakes it early.
+        timer = setTimeout(() => void poll(lease), woken ? WAKE_SPACING_MS : pushLive.current ? HEARTBEAT_MS : POLL_MS);
+        woken = false;
+      } catch (err) { inFlight = false; failed(err); }
     }
 
     setError(undefined);
@@ -148,9 +169,10 @@ export function ProctorDesk({ examId, sessions, canWatch, onCoverage, mediaTrans
           return;
         }
         activeLease.current = { route, id: row.lease };
+        lease = row.lease;
         void poll(row.lease);
       }).catch(failed);
-    return () => { controller.abort(); clearTimeout(timer); };
+    return () => { controller.abort(); clearTimeout(timer); wake.current = undefined; };
   }, [examId, ids, canWatch, watching, livekit]);
 
   const seats: WallSeat[] = sorted.map((row, index) => {
