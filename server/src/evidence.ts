@@ -6,6 +6,7 @@ import type { Request, Express } from "express";
 import { ApiError, type Store } from "./store.js";
 import type { AppConfig } from "./config.js";
 import { mutationContext } from "./db/context.js";
+import { createLogger } from "./log.js";
 
 const MAX_BYTES = 300_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -49,6 +50,80 @@ export class EvidenceStorage {
   }
 }
 
+/** Size-capped LRU of generated thumbnails (bytes are already integrity-checked). */
+export class ThumbnailCache {
+  private entries = new Map<string, Buffer>();
+  private bytes = 0;
+  constructor(private maxBytes = 16 * 1024 * 1024, private maxEntries = 512) {}
+  get(id: string): Buffer | undefined {
+    const hit = this.entries.get(id);
+    if (hit) { this.entries.delete(id); this.entries.set(id, hit); }
+    return hit;
+  }
+  set(id: string, blob: Buffer) {
+    if (blob.length > this.maxBytes) return;
+    this.delete(id);
+    this.entries.set(id, blob);
+    this.bytes += blob.length;
+    for (const [key, value] of this.entries) {
+      if (this.bytes <= this.maxBytes && this.entries.size <= this.maxEntries) break;
+      this.entries.delete(key);
+      this.bytes -= value.length;
+    }
+  }
+  delete(id: string) {
+    const old = this.entries.get(id);
+    if (old) { this.entries.delete(id); this.bytes -= old.length; }
+  }
+  get size() { return this.entries.size; }
+  get totalBytes() { return this.bytes; }
+}
+
+/**
+ * Evidence storage accounting: per-organisation quota with a global upper bound.
+ * Running counters avoid scanning every asset per upload; an exact recount runs
+ * only when a limit would be crossed (counters may over-count after rollbacks).
+ */
+export class EvidenceQuota {
+  private byOrg?: Map<string, number>;
+  private total = 0;
+  private warned = new Set<string>();
+  constructor(private store: Store, public perOrg: number, public global: number,
+    private warn: (detail: { orgId: string; used: number; quota: number }) => void = () => undefined) {}
+  private recount() {
+    this.byOrg = new Map();
+    this.total = 0;
+    for (const asset of this.store.media.values()) {
+      const size = asset.bytes + 28;
+      this.byOrg.set(asset.orgId, (this.byOrg.get(asset.orgId) || 0) + size);
+      this.total += size;
+    }
+  }
+  used(orgId: string) {
+    if (!this.byOrg) this.recount();
+    return this.byOrg!.get(orgId) || 0;
+  }
+  /** Throws QUOTA when storing `bytes` more would exceed the organisation or global limit. */
+  check(orgId: string, bytes: number) {
+    const size = bytes + 28;
+    if (!this.byOrg) this.recount();
+    if (this.used(orgId) + size > this.perOrg || this.total + size > this.global) {
+      this.recount();
+      if (this.used(orgId) + size > this.perOrg) throw new ApiError("QUOTA", "evidence storage quota reached for this organisation", 507);
+      if (this.total + size > this.global) throw new ApiError("QUOTA", "evidence storage quota reached", 507);
+    }
+  }
+  add(orgId: string, bytes: number) {
+    if (!this.byOrg) this.recount();
+    const used = this.used(orgId) + bytes + 28;
+    this.byOrg!.set(orgId, used);
+    this.total += bytes + 28;
+    if (used >= this.perOrg * 0.8) {
+      if (!this.warned.has(orgId)) { this.warned.add(orgId); this.warn({ orgId, used, quota: this.perOrg }); }
+    } else this.warned.delete(orgId);
+  }
+}
+
 export async function validateSnapshot(body: unknown): Promise<{ blob: Buffer; hash: string }> {
   const value = body as { content_type?: unknown; data_base64?: unknown; sha256?: unknown } | undefined;
   if (!value || value.content_type !== "image/jpeg" || typeof value.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(value.sha256)
@@ -74,6 +149,12 @@ export function installPhoneEvidence(app: Express, cfg: AppConfig, store: Store)
   const storage = directory ? new EvidenceStorage(directory, cfg.SESSION_SECRET) : undefined;
   const quota = Number(process.env.EVIDENCE_QUOTA_BYTES || 2 * 1024 ** 3);
   if (!Number.isSafeInteger(quota) || quota < MAX_BYTES) throw new Error("EVIDENCE_QUOTA_BYTES must be an integer at least 300000");
+  const perOrgQuota = Number(process.env.EVIDENCE_QUOTA_BYTES_PER_ORG || quota);
+  if (!Number.isSafeInteger(perOrgQuota) || perOrgQuota < MAX_BYTES) throw new Error("EVIDENCE_QUOTA_BYTES_PER_ORG must be an integer at least 300000");
+  const log = createLogger("evidence", cfg.LOG_LEVEL);
+  const quotas = new EvidenceQuota(store, Math.min(perOrgQuota, quota), quota, (detail) =>
+    log.warn({ ...detail, metric: "phoneproctor_evidence_quota_warning" }, "organisation evidence storage above 80% of quota"));
+  const thumbnails = new ThumbnailCache();
   const uploaded = new Map<string, number>();
   function phone(req: Request) {
     const secret = /^Bearer (\S+)$/.exec(String(req.headers.authorization))?.[1];
@@ -109,8 +190,7 @@ export function installPhoneEvidence(app: Express, cfg: AppConfig, store: Store)
       for (const [device, timestamp] of uploaded) if (now - timestamp > 60_000) uploaded.delete(device);
       if (now - (uploaded.get(id) || 0) < 3000) throw new ApiError("QUOTA", "send at most one snapshot every three seconds", 429);
       const { blob, hash } = await validateSnapshot(req.body);
-      const used = [...store.media.values()].reduce((sum, asset) => sum + asset.bytes + 28, 0);
-      if (used + blob.length + 28 > quota) throw new ApiError("QUOTA", "evidence storage quota reached", 507);
+      quotas.check(session.orgId, blob.length);
       const receipt = store.presignUpload(session.id, "image/jpeg", blob.length, hash, "snapshot");
       try { await storage.put(receipt.asset_id, blob); }
       catch (error) {
@@ -119,6 +199,7 @@ export function installPhoneEvidence(app: Express, cfg: AppConfig, store: Store)
         throw new ApiError("UNAVAILABLE", "snapshot storage is unavailable; retry later", 503);
       }
       const asset = store.verifyMedia(receipt.asset_id, true, hash, true);
+      quotas.add(session.orgId, blob.length);
       const receivedAt = new Date(now).toISOString();
       (asset as typeof asset & { receivedAt?: string }).receivedAt = receivedAt;
       uploaded.set(id, now);
@@ -137,11 +218,16 @@ export function installPhoneEvidence(app: Express, cfg: AppConfig, store: Store)
       store.require(req.staff!, thumbnail ? "session.read" : "media.read");
       store.assertOrg(req.staff!, asset.orgId);
       if (!storage) throw new ApiError("UNAVAILABLE", "private evidence storage is not configured", 503);
-      let blob: Buffer;
-      try { blob = await storage.get(asset.id); }
-      catch { throw new ApiError("UNAVAILABLE", "evidence could not be read or its integrity could not be verified", 503); }
-      if (createHash("sha256").update(blob).digest("hex") !== asset.sha256) throw new ApiError("UNAVAILABLE", "evidence digest mismatch", 503);
-      if (thumbnail) blob = await sharp(blob, { limitInputPixels: 8_000_000 }).resize({ width: 320, height: 320, fit: "inside", withoutEnlargement: true }).jpeg({ quality: 65 }).toBuffer();
+      let blob: Buffer | undefined = thumbnail ? thumbnails.get(asset.id) : undefined;
+      if (!blob) {
+        try { blob = await storage.get(asset.id); }
+        catch { throw new ApiError("UNAVAILABLE", "evidence could not be read or its integrity could not be verified", 503); }
+        if (createHash("sha256").update(blob).digest("hex") !== asset.sha256) throw new ApiError("UNAVAILABLE", "evidence digest mismatch", 503);
+        if (thumbnail) {
+          blob = await sharp(blob, { limitInputPixels: 8_000_000 }).resize({ width: 320, height: 320, fit: "inside", withoutEnlargement: true }).jpeg({ quality: 65 }).toBuffer();
+          thumbnails.set(asset.id, blob);
+        }
+      }
       store.audit.push({ orgId: req.staff!.orgId, actorId: req.staff!.userId, action: thumbnail ? "evidence.thumbnail" : "evidence.view", payload: { asset_id: asset.id } });
       res.setHeader("Content-Disposition", `inline; filename="${asset.id}.jpg"`);
       res.type("image/jpeg").send(blob);
