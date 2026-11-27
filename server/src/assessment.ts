@@ -191,17 +191,6 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
     const paper = store.assessments.get(exam.id);
     const offset = req.query.offset === undefined ? 0 : Number(req.query.offset);
     if (!Number.isSafeInteger(offset) || offset < 0) throw assessmentError("Invalid submission offset.", 400);
-    const cameraFlags = new Map<string, { absence: number; multipleFaces: number; unavailable: number }>();
-    for (const entry of store.events) {
-      if (entry.orgId !== exam.orgId || store.sessions.get(entry.sessionId)?.examId !== exam.id) continue;
-      const event = (entry.payload as { event_type?: string } | null)?.event_type;
-      const kind = event === "FACE_ABSENT" ? "absence" : event === "MULTIPLE_FACES" ? "multipleFaces" :
-        event === "OBSERVATION_UNAVAILABLE" ? "unavailable" : undefined;
-      if (!kind) continue;
-      const count = cameraFlags.get(entry.sessionId) || { absence: 0, multipleFaces: 0, unavailable: 0 };
-      count[kind]++;
-      cameraFlags.set(entry.sessionId, count);
-    }
     const items = [...store.enrollments.values()].filter((row) => row.examId === exam.id).map((row) => {
       const attempt = store.examAttempts.get(row.id);
       if (attempt) settle(store, attempt, Date.now());
@@ -210,7 +199,8 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
       return { id: row.id, displayName: row.displayName, sessionId: attempt?.sessionId,
         state: attempt?.receipt ? "Submitted" : attempt ? "In progress" : "Waiting",
         answered: Object.keys(attempt?.answers || {}).length, receipt: attempt?.receipt, signals: attempt?.signals,
-        camera: (attempt && cameraFlags.get(attempt.sessionId)) || { absence: 0, multipleFaces: 0, unavailable: 0 },
+        // Running totals maintained on ingest; the in-memory event list is bounded.
+        camera: attempt ? store.cameraSummary(attempt.sessionId) : { absence: 0, multipleFaces: 0, unavailable: 0 },
         score: attempt?.receipt ? { correct: marked.reduce((a, b) => a + b, 0), total: marked.length } : undefined };
     });
     const flags = (row: typeof items[number]) => [...Object.values(row.camera), ...Object.values(row.signals || {})].reduce((a, b) => a + b, 0);

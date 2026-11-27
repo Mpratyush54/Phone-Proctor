@@ -125,10 +125,15 @@ test("event cursor fills gaps and evidence is preserved beyond the old truncatio
   assert.equal(f.store.ingestEvent(sid, 1, "first", "a".repeat(64), payload).acked_through, 2);
   assert.throws(() => f.store.ingestEvent(sid, -1, "bad", "a".repeat(64), payload));
   assert.throws(() => f.store.ingestEvent(sid, 3, "bad", "invalid", payload));
-  f.store.events.push(...Array.from({ length: 5000 }, (_, i) => ({ sessionId: sid, seq: i + 3, batchId: `batch-${i}`, hash: "c".repeat(64), payload, orgId: f.ctx.orgId })));
+  // The old fixed 5000-row truncation is gone. Memory now keeps a bounded recent
+  // window per session (PostgreSQL holds full history; see phase0-durability tests),
+  // and nothing is dropped below the compaction threshold.
+  for (let i = 0; i < 5000; i++) f.store.ingestEvent(sid, i + 3, `batch-${i}`, "c".repeat(64), payload);
   f.store.ingestEvent(sid, 5003, "after-threshold", "d".repeat(64), payload);
   assert.equal(f.store.events.length, 5003);
+  assert.equal(f.store.eventsIngested, 5003);
   assert.equal(f.store.events[0].batchId, "second");
+  assert.equal(f.store.cursors.get(sid), 5003);
 });
 
 test("stream cursors never reset after retention and stale consumers must request a snapshot", () => {
