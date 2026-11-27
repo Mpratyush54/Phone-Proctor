@@ -4,12 +4,13 @@ import { randomBytes, createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ApiError, Store, type StaffContext } from "./store.js";
-import type { AppConfig } from "./config.js";
+import { isLoopbackHost, type AppConfig } from "./config.js";
 import { createLogger, requestId } from "./log.js";
 import { OidcLogin } from "./oidc.js";
 import { installPhoneEvidence } from "./evidence.js";
 import { installAssessments } from "./assessment.js";
-import { installDesktop, managedFingerprint, requireDesktop } from "./desktop.js";
+import { installDesktop, managedFingerprint, readDesktop, requireDesktop, safeEqual } from "./desktop.js";
+import { AttemptLimiter } from "./rate-limit.js";
 import { installLiveDesk, LiveDesk } from "./live-desk.js";
 import { ping as pingPostgres } from "./db/persist.js";
 
@@ -76,6 +77,18 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   const app = express();
   const oidc = new OidcLogin(cfg, store);
   const developmentLogin = !cfg.production && cfg.DEV_LOGIN_ENABLED === "true";
+  const proxyHeaders = ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "via"];
+  function directLoopback(req: Request) {
+    let host = "";
+    try { host = new URL("http://" + (req.headers.host || "")).hostname; } catch { return false; }
+    return isLoopbackHost(req.socket.remoteAddress || "") && isLoopbackHost(host) && !proxyHeaders.some((name) => req.headers[name] !== undefined);
+  }
+  function localDevelopmentRequest(req: Request) {
+    if (cfg.NODE_ENV !== "development" || !directLoopback(req)) return false;
+    const origin = req.headers.origin;
+    if (!origin) return true;
+    try { return isLoopbackHost(new URL(origin).hostname); } catch { return false; }
+  }
   app.disable("x-powered-by");
   app.use(express.json({ limit: "512kb" }));
   app.use((req, _res, next) => {
@@ -108,30 +121,44 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     next();
   });
 
-  const authAttempts = new Map<string, { count: number; until: number }>();
-  let sweepAuthAt = 0;
+  app.set("trust proxy", cfg.trustProxy);
+  // Failed-attempt limits for credential routes. Only 4xx outcomes count, so a busy campus NAT
+  // sharing one address is not locked out by its own successful sign-ins. A per-target bucket
+  // (session or enrollment) limits guessing against one candidate without letting one client
+  // lock out a whole exam, and a separate per-address cap bounds OIDC sign-in starts.
+  const failures = new AttemptLimiter();
+  const PER_ADDRESS_FAILURES = 100, PER_TARGET_FAILURES = 10, PER_ADDRESS_LOGIN_STARTS = 60;
   app.use((req, res, next) => {
     const staffAuth = req.path.startsWith("/api/v1/auth/") && req.path !== "/api/v1/auth/config";
-    const deviceAuth = req.path === "/api/v1/enroll" || req.path === "/api/v1/candidate/join" || req.path.endsWith("/phone-pair");
+    const phonePair = /^\/api\/v1\/sessions\/[^/]+\/phone-pair$/.test(req.path);
+    const deviceAuth = req.path === "/api/v1/enroll" || req.path === "/api/v1/candidate/join" || phonePair;
     if (!staffAuth && !deviceAuth) return next();
-    const now = Date.now();
-    if (now >= sweepAuthAt) {
-      for (const [key, value] of authAttempts) if (value.until <= now) authAttempts.delete(key);
-      sweepAuthAt = now + 60_000;
+    const route = staffAuth ? "staff" : phonePair ? "phone" : req.path === "/api/v1/enroll" ? "enroll" : "join";
+    const address = req.ip || req.socket.remoteAddress || "unknown";
+    const addressKey = `ip:${address}:${route}`;
+    let targetKey: string | undefined;
+    if (phonePair) targetKey = `target:phone:${req.path.split("/")[4]}`;
+    else if (route === "join") {
+      const desktop = readDesktop(store, req.get("X-Exam-Desktop"));
+      if (desktop) targetKey = `target:join:${desktop.session.id}`;
+    } else if (route === "enroll") {
+      const enrollmentId = store.tokenEnrollment(req.body?.token);
+      if (enrollmentId) targetKey = `target:enroll:${enrollmentId}`;
     }
-    const route = staffAuth ? "staff" : req.path.endsWith("/phone-pair") ? "phone" : req.path;
-    const key = `${req.socket.remoteAddress || "unknown"}:${route}`;
-    const attempts = authAttempts.get(key);
-    if ((attempts && attempts.until > now && attempts.count >= 60) || authAttempts.size >= 10000) {
-      return next(new ApiError("QUOTA", "too many authentication attempts; retry later", 429));
+    const startKey = req.method === "GET" && req.path === "/api/v1/auth/login" ? `start:${address}` : undefined;
+    if (failures.blocked(addressKey, PER_ADDRESS_FAILURES) || (targetKey && failures.blocked(targetKey, PER_TARGET_FAILURES)) ||
+        (startKey && failures.blocked(startKey, PER_ADDRESS_LOGIN_STARTS))) {
+      return next(new ApiError("QUOTA", "Too many attempts. Wait a minute and try again.", 429));
     }
+    if (startKey) failures.hit(startKey);
     res.once("finish", () => {
-      if (!staffAuth && ![400, 401, 403, 409].includes(res.statusCode)) return;
-      const now = Date.now();
-      const existing = authAttempts.get(key);
-      const current = existing && existing.until > now ? existing : { count: 0, until: now + 60_000 };
-      current.count++;
-      authAttempts.set(key, current);
+      const failed = res.statusCode >= 400 && res.statusCode < 500 && res.statusCode !== 429;
+      if (!failed) {
+        if (targetKey && res.statusCode < 400) failures.reset(targetKey);
+        return;
+      }
+      failures.hit(addressKey);
+      if (targetKey) failures.hit(targetKey);
     });
     next();
   });
@@ -150,13 +177,13 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
 
   function staffFrom(req: Request): StaffContext {
     const raw = req.cookies?.pp_session;
-    if (!raw) throw new ApiError("AUTH_DENIED", "no session", 401);
+    if (!raw) throw new ApiError("AUTH_DENIED", "authentication required", 401);
     const ctx = store.lookupStaff(raw);
-    if (!ctx) throw new ApiError("AUTH_DENIED", "invalid session", 401);
+    if (!ctx) throw new ApiError("AUTH_DENIED", "authentication required", 401);
     req.rawSession = raw;
     if (["POST", "PUT", "PATCH", "DELETE"].includes(req.method)) {
       const csrf = req.headers["x-csrf-token"];
-      if (!csrf || csrf !== ctx.csrf) throw new ApiError("CSRF_DENIED", "csrf", 403);
+      if (typeof csrf !== "string" || !ctx.csrf || !safeEqual(csrf, ctx.csrf)) throw new ApiError("CSRF_DENIED", "csrf", 403);
     }
     return ctx;
   }
@@ -169,10 +196,11 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   });
   app.get("/api/v1/openapi.json", (_req, res) => res.json(OPENAPI));
 
-  app.get("/api/v1/auth/config", (_req, res) => res.json({ developmentLogin, oidcEnabled: true }));
+  app.get("/api/v1/auth/config", (req, res) => res.json({ developmentLogin: developmentLogin && localDevelopmentRequest(req), oidcEnabled: cfg.oidcEnabled }));
 
   app.get("/api/v1/auth/login", async (req, res, next) => {
     try {
+      if (!cfg.oidcEnabled) throw new ApiError("UNAVAILABLE", "Institution sign-in is not configured.", 503);
       if (req.query.step_up === "true") staffFrom(req);
       const tx = await oidc.begin(req.query.step_up === "true" ? req.rawSession : undefined, req.query.return_to);
       res.cookie("pp_oidc", tx.binding, { httpOnly: true, sameSite: "lax", secure: cfg.production, maxAge: 300_000, path: "/api/v1/auth" });
@@ -194,8 +222,15 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     } catch (err) { next(err instanceof ApiError ? err : new ApiError("AUTH_DENIED", "identity verification failed", 401)); }
   });
 
+  // Development login is never available in production (config refuses to start). Otherwise a caller
+  // must present DEV_LOGIN_SECRET in x-dev-login-secret, or (NODE_ENV=development only) talk to the
+  // API directly on loopback: loopback socket, loopback Host and Origin, and no proxy headers.
   app.post("/api/v1/auth/dev-login", (req, res) => {
-    if (!developmentLogin || !["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress || "")) throw new ApiError("AUTH_DENIED", "local development login disabled", 401);
+    const presented = req.get("x-dev-login-secret");
+    const allowed = developmentLogin && (presented !== undefined
+      ? !!cfg.DEV_LOGIN_SECRET && safeEqual(presented, cfg.DEV_LOGIN_SECRET)
+      : localDevelopmentRequest(req));
+    if (!allowed) throw new ApiError("AUTH_DENIED", "authentication failed", 401);
     const { orgId, userId } = store.seedDev();
     const sess = store.createStaffSession(orgId, userId);
     res.cookie("pp_session", sess.raw, { httpOnly: true, sameSite: "lax", secure: false });
@@ -217,6 +252,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
         store.markStepUp(req.rawSession!);
         return res.json({ ok: true, acr: "development-only" });
       }
+      if (!cfg.oidcEnabled) throw new ApiError("UNAVAILABLE", "Institution sign-in is not configured.", 503);
       const tx = await oidc.begin(req.rawSession);
       res.cookie("pp_oidc", tx.binding, { httpOnly: true, sameSite: "lax", secure: cfg.production, maxAge: 300_000, path: "/api/v1/auth" });
       res.json({ url: tx.url });
@@ -247,7 +283,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     const ctx = req.staff || staffFrom(req);
     store.require(ctx, permission);
     const exam = store.exams.get(id);
-    if (!exam) throw new ApiError("NOT_FOUND", "exam", 404);
+    if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
     store.assertOrg(ctx, exam.orgId);
     return exam;
   }
@@ -256,7 +292,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     const ctx = req.staff || staffFrom(req);
     store.require(ctx, permission);
     const session = store.sessions.get(id);
-    if (!session) throw new ApiError("NOT_FOUND", "session", 404);
+    if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
     store.assertOrg(ctx, session.orgId);
     return session;
   }
@@ -275,7 +311,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     const ctx = req.staff || staffFrom(req);
     store.require(ctx, "review.annotate");
     const finding = store.findings.get(id);
-    if (!finding) throw new ApiError("NOT_FOUND", "finding", 404);
+    if (!finding) throw new ApiError("NOT_FOUND", "not found", 404);
     store.assertOrg(ctx, finding.orgId);
     return finding;
   }
@@ -308,7 +344,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     const ctx = staffFrom(req);
     store.require(ctx, "exam.read");
     const exam = store.exams.get(req.params.id);
-    if (!exam) throw new ApiError("NOT_FOUND", "exam", 404);
+    if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
     store.assertOrg(ctx, exam.orgId);
     res.json({ ...exam, policy: [...store.policies.values()].find((p) => p.examId === exam.id) });
   });
@@ -393,7 +429,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     const ctx = staffFrom(req);
     store.require(ctx, "session.read");
     const s = store.sessions.get(req.params.id);
-    if (!s) throw new ApiError("NOT_FOUND", "session", 404);
+    if (!s) throw new ApiError("NOT_FOUND", "not found", 404);
     store.assertOrg(ctx, s.orgId);
     const cursor = Number(req.query.cursor || 0);
     const items = store.events.filter((e) => e.sessionId === s.id).slice(cursor, cursor + 100);
@@ -404,7 +440,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     const ctx = staffFrom(req);
     store.require(ctx, "session.read");
     const cmd = store.commands.get(req.params.id);
-    if (!cmd) throw new ApiError("NOT_FOUND", "command", 404);
+    if (!cmd) throw new ApiError("NOT_FOUND", "not found", 404);
     store.assertOrg(ctx, cmd.orgId);
     res.json(cmd);
   });
@@ -454,7 +490,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     const ctx = staffFrom(req);
     store.require(ctx, "session.read");
     const s = store.sessions.get(req.params.id);
-    if (!s) throw new ApiError("NOT_FOUND", "session", 404);
+    if (!s) throw new ApiError("NOT_FOUND", "not found", 404);
     store.assertOrg(ctx, s.orgId);
     const cmds = [...store.commands.values()].filter((c) => c.sessionId === s.id);
     const events = store.events.filter((e) => e.sessionId === s.id).slice(-50);
@@ -478,7 +514,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     const ctx = req.staff!;
     store.require(ctx, "platform.ops");
     const asset = store.media.get(req.params.id);
-    if (!asset) throw new ApiError("NOT_FOUND", "asset", 404);
+    if (!asset) throw new ApiError("NOT_FOUND", "not found", 404);
     store.assertOrg(ctx, asset.orgId);
     if (cfg.production) throw new ApiError("UNAVAILABLE", "server-side object verification is not configured", 503);
     res.json(store.verifyMedia(req.params.id, !!req.body.head_ok, req.body.sha256, !!req.body.decodable));
@@ -625,7 +661,15 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     );
   });
 
-  app.get("/metrics", (_req, res) => {
+  // Metrics: bearer METRICS_TOKEN when configured. Without a token, production serves metrics only
+  // to direct, unproxied loopback scrapers; development and test keep the open local endpoint.
+  app.get("/metrics", (req, res, next) => {
+    if (cfg.METRICS_TOKEN) {
+      const presented = /^Bearer (\S{1,512})$/.exec(req.get("authorization") || "")?.[1];
+      if (!presented || !safeEqual(presented, cfg.METRICS_TOKEN)) return next(new ApiError("AUTH_DENIED", "authentication required", 401));
+    } else if (cfg.production && !directLoopback(req)) {
+      return next(new ApiError("NOT_FOUND", "route not found", 404));
+    }
     res.type("text/plain").send(
       [
         "# HELP phoneproctor_events_ingested_total Events ingested",

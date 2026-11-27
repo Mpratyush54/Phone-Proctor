@@ -15,10 +15,16 @@ const schema = z.object({
   OBJECT_STORE_BUCKET: z.string().default("phone-proctor"),
   OIDC_ISSUER: z.string().default("http://127.0.0.1:5556"),
   OIDC_CLIENT_ID: z.string().default("phone-proctor"),
-  OIDC_CLIENT_SECRET: z.string().default("dev-secret"),
+  // No default: institution sign-in is reported as unavailable until a client secret is configured.
+  OIDC_CLIENT_SECRET: z.string().optional(),
   OIDC_REDIRECT_URL: z.string().default("http://127.0.0.1:8080/api/v1/auth/callback"),
   OIDC_STEP_UP_ACR: z.string().optional(),
-  DEV_LOGIN_ENABLED: z.enum(["true", "false"]).default("true"),
+  DEV_LOGIN_ENABLED: z.enum(["true", "false"]).default("false"),
+  DEV_LOGIN_SECRET: z.string().optional(),
+  ALLOW_INSECURE_DEV: z.string().optional(),
+  // Express "trust proxy" setting: "false" (default), "loopback", a hop count, or proxy addresses/CIDRs. Never "true".
+  TRUST_PROXY: z.string().default("false"),
+  METRICS_TOKEN: z.string().optional(),
   SESSION_SECRET: z.string().default("dev-session-secret-change-me"),
   DESKTOP_GATEWAY_KEY: z.string().optional(),
   TOKEN_PEPPER: z.string().default("dev-pepper"),
@@ -30,7 +36,32 @@ const schema = z.object({
   COMMAND_POLL_MS: z.coerce.number().int().min(10).max(60000).default(100),
 });
 
-export type AppConfig = z.infer<typeof schema> & { origins: string[]; production: boolean };
+export type AppConfig = z.infer<typeof schema> & {
+  origins: string[];
+  production: boolean;
+  oidcEnabled: boolean;
+  trustProxy: boolean | number | string;
+};
+
+/** Values shipped in examples, scripts or earlier defaults. A production deployment must never use them. */
+export const KNOWN_DEFAULT_SECRETS = new Set([
+  "dev-secret", "dev-session-secret-change-me", "dev-pepper", "change-me", "changeme", "secret", "password",
+]);
+
+export function isLoopbackHost(host: string) {
+  const value = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return value === "localhost" || value === "::1" || value === "::ffff:127.0.0.1" || /^127(?:\.\d{1,3}){3}$/.test(value);
+}
+
+function parseTrustProxy(raw: string): boolean | number | string {
+  const value = raw.trim();
+  if (!value || value === "false" || value === "0") return false;
+  if (value === "true") {
+    throw new Error("refusing to start: TRUST_PROXY=true trusts any client-supplied X-Forwarded-For; use \"loopback\", a hop count, or the proxy addresses");
+  }
+  if (/^\d+$/.test(value)) return Number(value);
+  return value;
+}
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const parsed = schema.safeParse(env);
@@ -39,24 +70,60 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   }
   const cfg = parsed.data;
   const production = cfg.NODE_ENV === "production";
+  const trustProxy = parseTrustProxy(cfg.TRUST_PROXY);
   if (production) {
+    if (cfg.DEV_LOGIN_ENABLED === "true") {
+      throw new Error("refusing to start: DEV_LOGIN_ENABLED=true is not allowed when NODE_ENV=production");
+    }
     const required = ["DATABASE_URL", "SESSION_SECRET", "TOKEN_PEPPER", "DESKTOP_GATEWAY_KEY", "OIDC_ISSUER", "OIDC_CLIENT_SECRET", "OIDC_CLIENT_ID", "OIDC_REDIRECT_URL", "OIDC_STEP_UP_ACR", "ORIGIN_ALLOWLIST"] as const;
     for (const key of required) {
       if (!env[key]?.trim()) {
         throw new Error(`refusing to start: missing production config ${key}`);
       }
     }
+    const named: [string, string | undefined][] = [
+      ["SESSION_SECRET", cfg.SESSION_SECRET], ["TOKEN_PEPPER", cfg.TOKEN_PEPPER], ["DESKTOP_GATEWAY_KEY", cfg.DESKTOP_GATEWAY_KEY],
+      ["OIDC_CLIENT_SECRET", cfg.OIDC_CLIENT_SECRET], ["METRICS_TOKEN", cfg.METRICS_TOKEN],
+    ];
+    for (const [key, value] of named) {
+      if (value !== undefined && KNOWN_DEFAULT_SECRETS.has(value.trim().toLowerCase())) {
+        throw new Error(`refusing to start: ${key} uses a known development default value`);
+      }
+    }
+    // Server-generated secrets must be long and random. The OIDC client secret is issued by the
+    // identity provider, so it gets the known-default check above and a 16-character floor instead.
+    for (const [key, value] of named) {
+      if (key !== "OIDC_CLIENT_SECRET" && value !== undefined && value.trim().length < 32) {
+        throw new Error(`refusing to start: ${key} must be at least 32 characters in production`);
+      }
+    }
+    if ((cfg.OIDC_CLIENT_SECRET || "").trim().length < 16) {
+      throw new Error("refusing to start: OIDC_CLIENT_SECRET must be at least 16 characters in production");
+    }
     const secrets = [cfg.SESSION_SECRET, cfg.TOKEN_PEPPER, cfg.DESKTOP_GATEWAY_KEY!];
-    if (secrets.some((secret) => secret.trim().length < 32) || new Set(secrets).size !== secrets.length || cfg.OIDC_CLIENT_SECRET === "dev-secret") {
-      throw new Error("refusing to start: production needs distinct session, token and desktop gateway secrets of at least 32 characters and a non-default OIDC secret");
+    if (new Set(secrets).size !== secrets.length) {
+      throw new Error("refusing to start: production needs distinct SESSION_SECRET, TOKEN_PEPPER and DESKTOP_GATEWAY_KEY values");
     }
     for (const value of [cfg.OIDC_ISSUER, cfg.OIDC_REDIRECT_URL, ...cfg.ORIGIN_ALLOWLIST.split(",")]) {
       if (new URL(value.trim()).protocol !== "https:") throw new Error("refusing to start: production browser and identity endpoints require HTTPS");
     }
+  } else if (cfg.ALLOW_INSECURE_DEV !== "1") {
+    // Non-production runs with development secrets and may allow development login: keep every listener off the network.
+    for (const key of ["API_HOST", "GATEWAY_HOST", "WORKER_HOST"] as const) {
+      if (!isLoopbackHost(cfg[key])) {
+        throw new Error(`refusing to start: ${key}=${cfg[key]} is not a loopback address while NODE_ENV=${cfg.NODE_ENV}; use NODE_ENV=production with real secrets, or set ALLOW_INSECURE_DEV=1 only on an isolated lab network`);
+      }
+    }
   }
+  if (cfg.DEV_LOGIN_SECRET && cfg.DEV_LOGIN_SECRET.length < 16) {
+    throw new Error("refusing to start: DEV_LOGIN_SECRET must be at least 16 characters");
+  }
+  const oidcEnabled = [cfg.OIDC_ISSUER, cfg.OIDC_CLIENT_ID, cfg.OIDC_REDIRECT_URL, cfg.OIDC_CLIENT_SECRET].every((value) => !!value?.trim());
   return {
     ...cfg,
     production,
+    oidcEnabled,
+    trustProxy,
     origins: cfg.ORIGIN_ALLOWLIST.split(",").map((s) => s.trim()).filter(Boolean),
   };
 }
