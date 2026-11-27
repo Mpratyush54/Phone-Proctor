@@ -1,6 +1,8 @@
 import React from "react";
 import { ConfirmDialog, Icon } from "../components/ui";
-import { CandidateStatusReads } from "../candidate-status";
+import { CandidateStatusReads, shouldFlushDraft, type DraftTarget } from "../candidate-status";
+import { candidateMessage, CONNECTION_LOST } from "../candidate-errors";
+import { plural, shortReference } from "../labels";
 import "./candidate.css";
 
 type View = {
@@ -13,27 +15,33 @@ type View = {
   warnings?: { id: string; at: number; message: string }[];
 };
 const guidance: Record<string, [string, string]> = {
-  setup: ["Connect the exam app", "Keep the installed Phone-Proctor app connected and review the required camera and screen permissions before observation can start."],
-  waiting: ["Waiting for your invigilator", "Keep this page and the laptop agent open. The exam appears when your invigilator starts your session and the laptop confirms it."],
-  paused: ["Your exam is paused", "Saved answers are kept. The exam clock is stopped while your exam is paused. Your invigilator will resume your exam."],
-  awaiting_supervision: ["Waiting for your invigilator", "Saved answers are kept. The exam clock keeps running. Ask your invigilator to start watching your exam again."],
-  reconnecting: ["Waiting for your laptop", "Keep the Phone-Proctor app open and connected. Your invigilator will let you continue. Saved answers are kept, and the time you lose while disconnected is added back."],
-  blocked: ["Your exam needs attention", "The laptop camera or its consent check is unavailable. Contact your invigilator for help."],
-  ended: ["Your exam ended", "There was no started exam to submit. Contact your invigilator for help."],
-  closing: ["Finalizing your answers", "Saved answers are being locked. Keep this page open for your receipt."],
+  setup: ["Connect the exam app", "Keep the installed Phone-Proctor app open and allow the camera and screen permissions it asks for."],
+  waiting: ["Waiting for your invigilator", "Keep this page and the Phone-Proctor app open. Your exam appears here as soon as your invigilator starts it."],
+  paused: ["Your exam is paused", "Your answers are saved and the clock is stopped. Your invigilator will resume your exam."],
+  awaiting_supervision: ["Waiting for your invigilator", "Your answers are saved, but the clock keeps running. Let your invigilator know you are waiting."],
+  reconnecting: ["Reconnecting your laptop", "Keep the Phone-Proctor app open. Your answers are saved, and any time lost while disconnected is added back. Your invigilator will let you continue."],
+  blocked: ["Your exam can't start yet", "The laptop camera isn't available or camera consent is missing. Ask your invigilator for help."],
+  ended: ["Your exam has ended", "There were no answers to submit. Ask your invigilator if you think this is wrong."],
+  closing: ["Submitting your answers", "Time is up. Keep this page open — your receipt appears in a moment."],
 };
 
 class CandidateError extends Error {
-  constructor(readonly status: number, message: string) { super(message); }
+  constructor(readonly status: number, message: string, readonly code?: string, readonly network = false) { super(message); }
+}
+function describe(err: unknown, context: "join" | "exam" = "exam") {
+  return err instanceof CandidateError ? candidateMessage(err, context) : CONNECTION_LOST;
 }
 async function request<T>(route: string, method = "GET", body?: unknown, csrf = ""): Promise<T> {
-  const response = await fetch("/api/v1/candidate/" + route, {
-    method, credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(8_000),
-    headers: { "content-type": "application/json", "x-candidate-csrf": csrf },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  const result = response.status === 204 ? null : await response.json();
-  if (!response.ok) throw new CandidateError(response.status, result?.error || "The exam service could not complete this request.");
+  let response: Response;
+  try {
+    response = await fetch("/api/v1/candidate/" + route, {
+      method, credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(8_000),
+      headers: { "content-type": "application/json", "x-candidate-csrf": csrf },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch { throw new CandidateError(0, CONNECTION_LOST, "NETWORK", true); }
+  const result = response.status === 204 ? null : await response.json().catch(() => null);
+  if (!response.ok) throw new CandidateError(response.status, result?.error || "The exam service could not complete this request.", result?.code);
   return result as T;
 }
 
@@ -53,7 +61,8 @@ export function Candidate() {
   const pending = React.useRef(false);
   const loaded = React.useRef(false);
   const statusReads = React.useRef(new CandidateStatusReads());
-  const draftVersion = React.useRef<number>();
+  /** Question and version the pending draft belongs to; survives responses (like `closing`) that omit the question. */
+  const draftTarget = React.useRef<DraftTarget>();
 
   function receive(next: View) {
     if (next.csrf) current.current.csrf = next.csrf;
@@ -72,7 +81,7 @@ export function Candidate() {
     } catch (err) {
       if (!statusReads.current.isCurrent(ticket)) return;
       if (err instanceof CandidateError && err.status === 401) {
-        if (loaded.current) setError(err.message);
+        if (loaded.current) setError(describe(err));
         setView(undefined);
         loaded.current = false;
       } else {
@@ -137,7 +146,9 @@ export function Candidate() {
     setError("");
     try { await work(); }
     catch (err) {
-      setError(err instanceof CandidateError ? err.message : "The connection was interrupted. Check the latest saved answer before continuing.");
+      // Network failures reconnect on their own: polling continues and autosave resumes once a response arrives.
+      if (!(err instanceof CandidateError) || err.network) setConnectionLost(true);
+      else setError(describe(err, view ? "exam" : "join"));
     } finally { pending.current = false; setBusy(false); }
   }
   async function join(event: React.FormEvent) {
@@ -156,9 +167,11 @@ export function Candidate() {
 
   async function save(): Promise<View | undefined> {
     if (draft === undefined) return view;
-    const next = await request<View>("answer", "PATCH", { number: current.current.number, value: draft, version: draftVersion.current }, current.current.csrf);
+    const target = draftTarget.current ?? { number: current.current.number, version: view?.version };
+    const next = await request<View>("answer", "PATCH", { number: target.number, value: draft, version: target.version }, current.current.csrf);
     receive(next);
     setDraft(undefined);
+    draftTarget.current = undefined;
     return next;
   }
   function changeQuestion(number: number) {
@@ -182,8 +195,7 @@ export function Candidate() {
   const remaining = view?.deadline === undefined ? undefined : Math.max(0, Math.ceil((view.deadline - clockNow - current.current.offset) / 1000));
   // A draft waiting on autosave when time runs out is sent at once; the server accepts it for a few seconds.
   React.useEffect(() => {
-    if (draft === undefined || busy || connectionLost || error || !view?.question || view.receipt) return;
-    if (view.state !== "closing" && remaining !== 0) return;
+    if (!shouldFlushDraft({ hasDraft: draft !== undefined, busy, connectionLost, error: !!error, receipt: !!view?.receipt, state: view?.state, remaining })) return;
     void act(async () => { await save(); });
   }, [draft, busy, connectionLost, error, view?.state, view?.receipt, remaining === 0]);
   const warnings = (view?.warnings || []).filter((w) => !dismissed.includes(w.id));
@@ -192,54 +204,54 @@ export function Candidate() {
   const writable = view?.state === "active" && !connectionLost && remaining !== 0;
   const message = view && guidance[view.state];
   function editAnswer(value: string) {
-    if (draft === undefined) draftVersion.current = view?.version;
+    if (draft === undefined) draftTarget.current = { number: current.current.number, version: view?.version };
     setDraft(value);
   }
   return <div className="candidate-shell">
-    <header className="candidate-header"><span><Icon name="shield"/> <b>Phone-Proctor</b></span><span>Candidate workspace</span></header>
+    <header className="candidate-header"><span><span className="brand-mark"><Icon name="shield" size={16}/></span><b>Phone-Proctor</b></span>{view && time && !view.receipt && <span className="candidate-clock" aria-hidden="true">{view.clockStopped ? `Paused at ${time}` : time}</span>}</header>
     <main className="candidate-main" id="main-content">
-      {booting ? <p role="status">Checking your exam access…</p> : !view ? <>
-        <section className="candidate-intro"><div className="eyebrow">Candidate access</div><h1>Join your exam</h1><p>Enter the candidate code issued by your invigilator.</p></section>
-        <form className="candidate-card" onSubmit={join}><label htmlFor="candidate-code">Candidate access code</label>
+      {booting ? <p role="status" className="candidate-status">Checking your exam access…</p> : !view ? <>
+        <section className="candidate-intro"><h1>Join your exam</h1><p>Enter the candidate code your invigilator gave you.</p></section>
+        <form className="candidate-card" onSubmit={join}><label htmlFor="candidate-code">Candidate code</label>
           <input id="candidate-code" value={code} type="password" autoComplete="off" onChange={(event) => setCode(event.target.value)} required maxLength={64}/>
           <button className="button-primary" disabled={busy || !code.trim()}>{busy ? "Joining…" : "Join exam"}</button>
         </form>
       </> : <>
-        {warnings.map((w) => <div key={w.id} className="notice notice-warning" role="alert"><strong>Message from your invigilator:</strong> {w.message} <span className="muted">({new Date(w.at).toLocaleTimeString()})</span> <button onClick={() => setDismissed((list) => [...list, w.id])}>I understand</button></div>)}
-        <section className="candidate-intro"><div className="eyebrow">Exam</div><h1>{view.title}</h1>
+        {warnings.map((w) => <div key={w.id} className="notice notice-warning" role="alert"><span><strong>Message from your invigilator</strong> · {new Date(w.at).toLocaleTimeString()}<br/>{w.message}</span><button onClick={() => setDismissed((list) => [...list, w.id])}>I understand</button></div>)}
+        <section className="candidate-intro"><h1>{view.title}</h1>
           {view.instructions && view.state !== "submitted" && <p className="candidate-instructions">{view.instructions}</p>}</section>
-        {(time && !view.receipt) && <div className="candidate-meter"><span>{view.completed.length} of {view.total} answered</span>
-          {writable && <span className="candidate-observation"><Icon name="shield"/> Laptop observation active</span>}
-          <span aria-label="Time remaining">{view.clockStopped ? `Clock stopped at ${time}` : `${time} remaining`}</span>
-          {!!view.creditedMinutes && <span>{view.creditedMinutes} minute{view.creditedMinutes === 1 ? "" : "s"} added back for interruptions</span>}</div>}
-        {connectionLost && !view.receipt && <div className="notice notice-warning" role="status">Connection lost. Editing is paused; only acknowledged answers are saved. <button onClick={() => void load()}>Reconnect</button></div>}
-        {view.receipt ? <section className="candidate-card"><Icon name="check"/><h2>Submission received</h2>
-          <p>{view.completed.length} of {view.total} answers were saved. {view.receipt.reason === "time_limit" ? "The time limit submitted your saved answers." : view.receipt.reason === "session_ended" ? "Ending the session submitted your saved answers." : "Your answers are now locked."}</p>
-          <p>Receipt <code>{view.receipt.id}</code></p><p>{new Date(view.receipt.at).toLocaleString()}</p></section>
+        {(time && !view.receipt) && <div className="candidate-meter"><span>{view.completed.length} of {plural(view.total, "question")} answered</span>
+          <span role="timer" aria-label="Time remaining"><strong>{view.clockStopped ? `Clock paused at ${time}` : `${time} left`}</strong></span>
+          {writable && <span className="candidate-observation"><Icon name="shield" size={14}/> Your laptop is being observed</span>}
+          {!!view.creditedMinutes && <span>{plural(view.creditedMinutes, "minute")} added back for interruptions</span>}</div>}
+        {connectionLost && !view.receipt && <div className="notice notice-warning" role="status"><span>{CONNECTION_LOST}</span><button onClick={() => void load()}>Reconnect now</button></div>}
+        {view.receipt ? <section className="candidate-card candidate-done"><span className="candidate-done-icon"><Icon name="check" size={22}/></span><h2>Your exam has been submitted</h2>
+          <p>{view.completed.length} of {plural(view.total, "answer")} saved. {view.receipt.reason === "time_limit" ? "Time ran out, so your saved answers were submitted for you." : view.receipt.reason === "session_ended" ? "Your invigilator ended the exam, so your saved answers were submitted." : "Your answers are now locked."}</p>
+          <p className="candidate-reference">Receipt <code title={view.receipt.id}>{shortReference(view.receipt.id)}</code> · {new Date(view.receipt.at).toLocaleString()}</p><p className="field-help">You can close this page.</p></section>
           : message ? <section className="candidate-card"><h2>{message[0]}</h2><p>{message[1]}</p>
-            <p>Time allowed: {view.durationMinutes} minutes. Your candidate page reports when it is hidden or leaves fullscreen while the exam is active. Your phone is optional unless your institution requires it.</p>
-            {view.sessionId && <p>Session ID <code>{view.sessionId}</code></p>}
-            <button onClick={() => void load()}>Check status</button></section>
+            <p>Time allowed: {plural(view.durationMinutes, "minute")}. During the exam, this page lets your invigilator know if it is hidden or leaves full screen.</p>
+            {view.sessionId && <p className="candidate-reference">Reference for your invigilator: <code title={view.sessionId}>{shortReference(view.sessionId)}</code></p>}
+            <button onClick={() => void load()}>Check again</button></section>
             : q && writable ? <section className="candidate-card">
               <div className="candidate-question-head"><span>Question {q.number + 1} of {view.total}</span>
-                {document.fullscreenEnabled && <button onClick={() => void document.documentElement.requestFullscreen().catch(() => setError("Fullscreen is unavailable in this browser."))}>Enter fullscreen</button>}</div>
+                {document.fullscreenEnabled && <button className="button-small" onClick={() => void document.documentElement.requestFullscreen().catch(() => setError("Full screen isn't available in this browser."))}>Full screen</button>}</div>
               <h2 data-assessment-copy>{q.prompt}</h2>
               {q.type === "choice" ? <fieldset className="candidate-options"><legend className="candidate-sr">Choose one answer</legend>
                 {q.options?.map((option) => <label key={option.id}><input type="radio" name="choice" disabled={busy} checked={(draft ?? q.answer) === option.id} onChange={() => editAnswer(option.id)}/><span data-assessment-copy>{option.text}</span></label>)}</fieldset>
                 : <label>Your answer<textarea value={draft ?? q.answer} disabled={busy} maxLength={8000} rows={7} onChange={(event) => editAnswer(event.target.value)}/></label>}
-              <div className="candidate-question-head"><span role="status">{busy ? "Working…" : draft !== undefined ? "Answer has unsaved changes" : q.answer ? "Answer saved" : "Unanswered"}</span>
+              <div className="candidate-question-head"><span role="status" className="candidate-save-state">{busy ? "Saving…" : draft !== undefined ? "Not saved yet" : q.answer ? <><Icon name="check" size={14}/> Saved</> : "Not answered"}</span>
               {q.answer && q.type === "choice" && <button disabled={busy} onClick={() => editAnswer("")}>Clear answer</button>}</div>
-              {draft !== undefined && draftVersion.current !== view.version && <div className="notice notice-warning" role="alert">The server has a newer answer. <button onClick={() => { setError(""); setDraft(undefined); }}>Use saved answer</button> <button onClick={() => { draftVersion.current = view.version; setError(""); }}>Keep my draft</button></div>}
+              {draft !== undefined && draftTarget.current?.number === q.number && draftTarget.current.version !== view.version && <div className="notice notice-warning" role="alert"><span>A newer answer to this question was saved from another window.</span><button onClick={() => { setError(""); setDraft(undefined); draftTarget.current = undefined; }}>Use saved answer</button><button onClick={() => { draftTarget.current = { number: q.number, version: view.version }; setError(""); }}>Keep this answer</button></div>}
               <div className="candidate-buttons"><button disabled={busy || q.number === 0} onClick={() => changeQuestion(q.number - 1)}>Previous</button>
                 <button disabled={busy || draft === undefined} onClick={() => void act(async () => { await save(); })}>Save answer</button>
-                <button disabled={busy || q.number + 1 >= view.total} onClick={() => changeQuestion(q.number + 1)}>Next question</button></div>
-              {clipboard && <p className="field-help" role="status">Copying question text is restricted for this exam.</p>}
-            </section> : !connectionLost && <p role="status">Checking whether the exam has ended…</p>}
-        {!view.receipt && view.deadline && <div className="candidate-buttons"><button className="button-primary" disabled={busy || connectionLost || (!writable && draft !== undefined)} onClick={() => setConfirm(true)}>Submit exam</button></div>}
+                <button className="button-primary" disabled={busy || q.number + 1 >= view.total} onClick={() => changeQuestion(q.number + 1)}>Next question</button></div>
+              {clipboard && <p className="field-help" role="status">Copying question text isn't allowed in this exam.</p>}
+            </section> : !connectionLost && <p role="status" className="candidate-status">Checking your exam status…</p>}
+        {!view.receipt && view.deadline && <div className="candidate-buttons candidate-submit"><button disabled={busy || connectionLost || (!writable && draft !== undefined)} onClick={() => setConfirm(true)}>Submit exam</button></div>}
       </>}
-      {error && <div className="notice notice-warning" role="alert">{error} {view && <button onClick={() => { setError(""); void load(); }}>Check server state</button>}</div>}
-      {!view && connectionLost && <div className="notice notice-warning" role="alert">The exam service is unreachable. <button onClick={() => void load()}>Try again</button></div>}
-      {confirm && <ConfirmDialog title="Submit your exam?" description="Your saved answers will be locked and observation will end. You cannot change them after submitting." confirmLabel="Submit exam" busy={busy} onCancel={() => setConfirm(false)} onConfirm={finish}/>}
+      {error && <div className="notice notice-warning" role="alert"><span>{error}</span>{view && <button onClick={() => { setError(""); void load(); }}>Try again</button>}</div>}
+      {!view && connectionLost && <div className="notice notice-warning" role="alert"><span>Can't reach the exam service. Check your internet connection.</span><button onClick={() => void load()}>Try again</button></div>}
+      {confirm && <ConfirmDialog title="Submit your exam?" description={`You have answered ${view?.completed.length ?? 0} of ${plural(view?.total ?? 0, "question")}. After submitting you can't change your answers.`} confirmLabel="Submit exam" busyLabel="Submitting…" busy={busy} onCancel={() => setConfirm(false)} onConfirm={finish}/>}
     </main>
   </div>;
 }
