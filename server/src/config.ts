@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { KEY_ENV, KEY_PURPOSES } from "./keyring.js";
 
 const schema = z.object({
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
@@ -28,6 +29,15 @@ const schema = z.object({
   SESSION_SECRET: z.string().default("dev-session-secret-change-me"),
   DESKTOP_GATEWAY_KEY: z.string().optional(),
   TOKEN_PEPPER: z.string().default("dev-pepper"),
+  // Optional dedicated per-purpose keys (see keyring.ts). Unset: derived from SESSION_SECRET.
+  CHECKPOINT_KEY: z.string().optional(),
+  CHECKPOINT_KEY_PREVIOUS: z.string().optional(),
+  EVIDENCE_KEY: z.string().optional(),
+  EVIDENCE_KEY_PREVIOUS: z.string().optional(),
+  DESKTOP_PROOF_KEY: z.string().optional(),
+  DESKTOP_PROOF_KEY_PREVIOUS: z.string().optional(),
+  RECEIPT_KEY: z.string().optional(),
+  RECEIPT_KEY_PREVIOUS: z.string().optional(),
   ORIGIN_ALLOWLIST: z.string().default("http://127.0.0.1:8080,http://localhost:5173"),
   LIVEKIT_URL: z.string().optional(),
   LIVEKIT_API_KEY: z.string().optional(),
@@ -63,6 +73,29 @@ function parseTrustProxy(raw: string): boolean | number | string {
   return value;
 }
 
+/** Dedicated per-purpose keys: long, distinct, and never a shipped default. */
+function checkDedicatedKeys(cfg: z.infer<typeof schema>, production: boolean) {
+  const values = cfg as unknown as Record<string, string | undefined>;
+  const seen = new Map<string, string>();
+  for (const purpose of KEY_PURPOSES) {
+    const name = KEY_ENV[purpose];
+    const value = values[name];
+    const previous = values[name + "_PREVIOUS"];
+    if (previous !== undefined && value !== undefined && previous === value) {
+      throw new Error(`refusing to start: ${name}_PREVIOUS must differ from ${name}`);
+    }
+    if (value === undefined) continue;
+    if (value.trim().length < 32) throw new Error(`refusing to start: ${name} must be at least 32 characters`);
+    if (!production) continue;
+    if (KNOWN_DEFAULT_SECRETS.has(value.trim().toLowerCase())) throw new Error(`refusing to start: ${name} uses a known development default value`);
+    for (const [other, otherValue] of [["SESSION_SECRET", cfg.SESSION_SECRET], ["TOKEN_PEPPER", cfg.TOKEN_PEPPER],
+      ["DESKTOP_GATEWAY_KEY", cfg.DESKTOP_GATEWAY_KEY], ...seen] as [string, string | undefined][]) {
+      if (otherValue !== undefined && otherValue === value) throw new Error(`refusing to start: ${name} must differ from ${other}`);
+    }
+    seen.set(name, value);
+  }
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const parsed = schema.safeParse(env);
   if (!parsed.success) {
@@ -71,6 +104,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const cfg = parsed.data;
   const production = cfg.NODE_ENV === "production";
   const trustProxy = parseTrustProxy(cfg.TRUST_PROXY);
+  checkDedicatedKeys(cfg, production);
   if (production) {
     if (cfg.DEV_LOGIN_ENABLED === "true") {
       throw new Error("refusing to start: DEV_LOGIN_ENABLED=true is not allowed when NODE_ENV=production");

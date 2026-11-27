@@ -13,6 +13,7 @@ import { installDesktop, managedFingerprint, readDesktop, requireDesktop, safeEq
 import { AttemptLimiter } from "./rate-limit.js";
 import { installLiveDesk, LiveDesk } from "./live-desk.js";
 import { ping as pingPostgres, listSessionEvents } from "./db/persist.js";
+import { Keyring } from "./keyring.js";
 
 const OPENAPI = {
   openapi: "3.1.0",
@@ -84,6 +85,8 @@ export interface AppOptions {
 export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(store), opts: AppOptions = {}): Express {
   const log = createLogger("api", cfg.LOG_LEVEL);
   const mutate = opts.mutate || (async <T>(work: () => T | Promise<T>) => work());
+  // Per-purpose keys from SESSION_SECRET and the optional dedicated keys (see keyring.ts).
+  store.keyring = Keyring.fromEnv(cfg as unknown as Parameters<typeof Keyring.fromEnv>[0]);
   const app = express();
   const oidc = new OidcLogin(cfg, store);
   const developmentLogin = !cfg.production && cfg.DEV_LOGIN_ENABLED === "true";

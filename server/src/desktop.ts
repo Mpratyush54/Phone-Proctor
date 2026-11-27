@@ -2,6 +2,7 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Express, Request } from "express";
 import type { AppConfig } from "./config.js";
 import { ApiError, type Store } from "./store.js";
+import { KEY_ID } from "./keyring.js";
 
 const UUID = /^[a-f0-9-]{36}$/;
 /** Absolute lifetime of a signed proof. */
@@ -20,7 +21,18 @@ export const safeEqual = (a: string, b: string) => {
 };
 const equal = safeEqual;
 
-const sign = (store: Store, body: string) => createHmac("sha256", store.pepper).update("desktop.v1:" + body).digest("base64url");
+/** Proofs signed before the keyring used TOKEN_PEPPER and carry no key id; accepted until they expire. */
+const signLegacy = (store: Store, body: string) => createHmac("sha256", store.pepper).update("desktop.v1:" + body).digest("base64url");
+const signWith = (key: Buffer, keyId: string, body: string) => createHmac("sha256", key).update(`desktop.v2:${keyId}:` + body).digest("base64url");
+function sign(store: Store, body: string) {
+  const { id, key } = store.keyring.current("desktop-proof");
+  return `${id}.${signWith(key, id, body)}`;
+}
+function proofValid(store: Store, body: string, keyId: string | undefined, proof: string) {
+  if (keyId === undefined) return equal(signLegacy(store, body), proof);
+  const key = KEY_ID.test(keyId) ? store.keyring.find("desktop-proof", keyId) : undefined;
+  return !!key && equal(signWith(key, keyId, body), proof);
+}
 
 // Last use per proof nonce, per store. Kept in memory: after a restart (or on another API
 // instance) the first valid use re-seeds the entry, so the absolute expiry and the session and
@@ -45,24 +57,33 @@ function touch(store: Store, nonce: string, until: number, now: number) {
 
 const CLOSED_STATES = new Set(["ENDED", "BLOCKED"]);
 
-export function readDesktop(store: Store, raw: unknown, now = Date.now()) {
-  if (typeof raw !== "string" || raw.length > 180) return;
-  const [sessionId, deviceId, until, nonce, proof, extra] = raw.split(".");
-  if (extra !== undefined || !UUID.test(sessionId || "") || !UUID.test(deviceId || "") ||
+/**
+ * Verify a desktop proof. `allowClosed` admits a proof for an ended or blocked
+ * session; callers use it only for the read-only receipt view.
+ */
+export function readDesktop(store: Store, raw: unknown, now = Date.now(), opts: { allowClosed?: boolean } = {}) {
+  if (typeof raw !== "string" || raw.length > 200) return;
+  const parts = raw.split(".");
+  if (parts.length !== 5 && parts.length !== 6) return;
+  const [sessionId, deviceId, until, nonce] = parts;
+  const keyId = parts.length === 6 ? parts[4] : undefined;
+  const proof = parts[parts.length - 1];
+  if (!UUID.test(sessionId || "") || !UUID.test(deviceId || "") ||
       !/^\d{13}$/.test(until || "") || Number(until) <= now || !/^[a-f0-9]{24}$/.test(nonce || "") ||
-      !proof || !equal(sign(store, `${sessionId}.${deviceId}.${until}.${nonce}`), proof)) return;
+      !proof || !proofValid(store, `${sessionId}.${deviceId}.${until}.${nonce}`, keyId, proof)) return;
   const session = store.sessions.get(sessionId);
   const device = store.devices.get(deviceId);
   if (!session || !device || device.revoked || device.kind !== "laptop" || session.enrollmentId !== device.enrollmentId) return;
-  if (CLOSED_STATES.has(session.desired) || CLOSED_STATES.has(session.observed)) return;
+  const closed = CLOSED_STATES.has(session.desired) || CLOSED_STATES.has(session.observed);
+  if (closed && !opts.allowClosed) return;
   const last = usage(store).get(nonce);
   if (last && now - last.seen > DESKTOP_PROOF_IDLE_MS) return;
   touch(store, nonce, Number(until), now);
-  return { session, deviceId };
+  return { session, deviceId, closed };
 }
 
-export function requireDesktop(store: Store, req: Request, cfg: AppConfig) {
-  const access = readDesktop(store, req.get("X-Exam-Desktop"));
+export function requireDesktop(store: Store, req: Request, cfg: AppConfig, opts: { allowClosed?: boolean } = {}) {
+  const access = readDesktop(store, req.get("X-Exam-Desktop"), Date.now(), opts);
   if (!access) throw new ApiError("DESKTOP_REQUIRED", "Open the installed Phone-Proctor app to enter your exam.", 403);
   const fingerprint = managedFingerprint(cfg, req);
   if (fingerprint && fingerprint !== store.devices.get(access.deviceId)?.managedFingerprint) {

@@ -11,14 +11,16 @@ import { createLogger } from "./log.js";
 import { isMain } from "./entrypoint.js";
 import { LiveDesk } from "./live-desk.js";
 import { admitMutation } from "./admission.js";
+import { Keyring } from "./keyring.js";
 
 export async function startRuntime() {
   const cfg = loadConfig();
   const log = createLogger("runtime", cfg.LOG_LEVEL);
   if (!cfg.DATABASE_URL) throw new Error("DATABASE_URL is required. Run the local setup script first.");
-  const store = new Store(cfg.TOKEN_PEPPER);
+  const keyring = Keyring.fromEnv(cfg as unknown as Parameters<typeof Keyring.fromEnv>[0]);
+  const store = new Store(cfg.TOKEN_PEPPER, keyring);
   const live = new LiveDesk(store);
-  const durable = new DurableStore(store, cfg.DATABASE_URL, cfg.SESSION_SECRET);
+  const durable = new DurableStore(store, cfg.DATABASE_URL, keyring);
   const mutate = <T>(work: () => T | Promise<T>) => durable.run(work);
   const inspect = <T>(work: () => T) => durable.read(work);
   const application = createApp(cfg, store, live, { mutate });

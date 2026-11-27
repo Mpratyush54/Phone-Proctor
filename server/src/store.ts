@@ -13,6 +13,7 @@ import {
   upsertSession,
 } from "./db/persist.js";
 import type { Assessment, CandidateAccess, ExamAttempt } from "./assessment.js";
+import { Keyring } from "./keyring.js";
 
 export type Role = "invigilator" | "lead_invigilator" | "exam_admin" | "reviewer" | "platform_ops";
 
@@ -187,11 +188,14 @@ export class Store {
   /** Audit rows already copied into audit_action by the durable checkpoint. */
   auditFlushed = 0;
   declare private ix: Indexes;
+  /** Per-purpose keys (receipts, evidence, desktop proofs). Never checkpointed. */
+  declare keyring: Keyring;
 
-  constructor(pepper = "dev-pepper") {
+  constructor(pepper = "dev-pepper", keyring?: Keyring) {
     this.pepper = pepper;
     // Non-enumerable: excluded from checkpoints and structured clones.
     Object.defineProperty(this, "ix", { value: {}, enumerable: false, writable: true });
+    Object.defineProperty(this, "keyring", { value: keyring ?? Keyring.fromSecret("dev-session-secret-change-me", pepper), enumerable: false, writable: true });
   }
 
   /** Called after a checkpoint restore replaces collections. */

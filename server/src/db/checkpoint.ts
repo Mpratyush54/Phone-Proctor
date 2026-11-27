@@ -1,4 +1,5 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { asKeyring, type Keyring } from "../keyring.js";
 import pg from "pg";
 import type { Request, RequestHandler } from "express";
 import { Store } from "../store.js";
@@ -53,21 +54,44 @@ export function restoreStore(store: Store, state: State): void {
   store.afterRestore();
 }
 
-export function sealState(state: State, secret: string): string {
-  const key = createHash("sha256").update("phone-proctor/checkpoint/v1:" + secret).digest();
+/** Seal with the current checkpoint key: `v2.<key id>.<iv>.<tag>.<data>`. */
+export function sealState(state: State, keys: Keyring | string): string {
+  const { id, key } = asKeyring(keys).current("checkpoint");
   const iv = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", key, iv);
+  cipher.setAAD(Buffer.from("checkpoint:" + id));
   const data = Buffer.concat([cipher.update(JSON.stringify(state), "utf8"), cipher.final()]);
-  return ["v1", iv.toString("base64"), cipher.getAuthTag().toString("base64"), data.toString("base64")].join(".");
+  return ["v2", id, iv.toString("base64"), cipher.getAuthTag().toString("base64"), data.toString("base64")].join(".");
 }
 
-export function openState(encoded: string, secret: string): State {
-  const [version, iv, tag, data] = encoded.split(".");
-  if (version !== "v1" || !iv || !tag || !data) throw new Error("unsupported checkpoint format");
-  const key = createHash("sha256").update("phone-proctor/checkpoint/v1:" + secret).digest();
+function decrypt(key: Buffer, iv: string, tag: string, data: string, aad?: string): State {
   const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(iv, "base64"));
+  if (aad) decipher.setAAD(Buffer.from(aad));
   decipher.setAuthTag(Buffer.from(tag, "base64"));
   return JSON.parse(Buffer.concat([decipher.update(Buffer.from(data, "base64")), decipher.final()]).toString("utf8"));
+}
+
+/**
+ * Open a checkpoint. `v2` names its key; `v1` (no key id) predates the keyring
+ * and is opened with the legacy SESSION_SECRET derivation. The next write
+ * always re-seals with the current key.
+ */
+export function openState(encoded: string, keys: Keyring | string): State {
+  const ring = asKeyring(keys);
+  const parts = encoded.split(".");
+  if (parts[0] === "v2" && parts.length === 5) {
+    const [, id, iv, tag, data] = parts;
+    const key = ring.find("checkpoint", id);
+    if (!key) throw new Error(`checkpoint key ${id} is not configured (set CHECKPOINT_KEY_PREVIOUS)`);
+    return decrypt(key, iv, tag, data, "checkpoint:" + id);
+  }
+  const [version, iv, tag, data] = parts;
+  if (version !== "v1" || parts.length !== 4 || !iv || !tag || !data) throw new Error("unsupported checkpoint format");
+  let failure: unknown;
+  for (const key of ring.legacy("checkpoint")) {
+    try { return decrypt(key, iv, tag, data); } catch (error) { failure = error; }
+  }
+  throw failure ?? new Error("legacy checkpoint could not be opened");
 }
 
 /** Single-instance coordinator. Refuses a second writer instead of splitting state. */
@@ -80,7 +104,9 @@ export class DurableStore {
   private publicQueued = 0;
   private writing = false;
   private readers: Array<() => void> = [];
-  constructor(private store: Store, private databaseUrl: string, private secret: string) {
+  private secret: Keyring;
+  constructor(private store: Store, private databaseUrl: string, secret: Keyring | string) {
+    this.secret = asKeyring(secret);
     this.client = new pg.Client({ connectionString: databaseUrl, connectionTimeoutMillis: 5000,
       statement_timeout: 15_000, query_timeout: 20_000 });
     this.client.on("error", () => { this.unavailable = true; });
