@@ -66,7 +66,7 @@ export async function flushPersist(): Promise<void> {
   }
 }
 
-async function withOrg<T>(orgId: string, fn: (client: PoolClient) => Promise<T>): Promise<T | undefined> {
+export async function withOrg<T>(orgId: string, fn: (client: PoolClient) => Promise<T>): Promise<T | undefined> {
   const context = mutationContext.getStore();
   if (context) {
     await context.client.query("SELECT set_config('app.org_id', $1, true)", [orgId]);

@@ -64,6 +64,10 @@ const schema = z.object({
   WORKER_SERVICE_TOKEN: z.string().optional(),
   /** Minutes between random spot checks of quiet candidates in each live exam (0 turns them off). */
   TRIAGE_SPOT_CHECK_MINUTES: z.coerce.number().min(0).max(240).default(5),
+  /** Automatic deletion of expired evidence (retention.ts, #104). "false" leaves only the preview and manual runs. */
+  RETENTION_JOB_ENABLED: z.enum(["true", "false"]).default("true"),
+  /** Grace period before an evidence file with no database row is treated as orphaned and deleted. */
+  RETENTION_ORPHAN_GRACE_MINUTES: z.coerce.number().int().min(10).max(10080).default(60),
   GATEWAY_MAX_CONNECTIONS: z.coerce.number().int().min(1).max(10000).default(256),
   COMMAND_POLL_MS: z.coerce.number().int().min(10).max(60000).default(500),
 });

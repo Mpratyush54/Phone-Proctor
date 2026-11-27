@@ -1,0 +1,160 @@
+# Privacy, consent and retention
+
+A plain-language summary for institutions that run exams on Phone-Proctor. It describes what the
+software does today. It is not legal advice: your data protection officer or counsel should review
+it, your consent notices and your retention choices before a live exam (see "Needs legal review").
+
+## Roles
+
+Under India's Digital Personal Data Protection Act, 2023 (DPDP Act):
+
+| Role | Who | Responsible for |
+| --- | --- | --- |
+| Data fiduciary | Your institution | Deciding why and how candidate data is processed, the consent notice, retention periods, answering candidates' requests, notifying the Data Protection Board and affected people of a breach |
+| Data processor | Phone-Proctor (hosted service) | Processing only on your instructions, keeping data in the India cloud region, security safeguards, telling you about a breach without delay, deleting data on your schedule |
+| Data principal | The candidate (and the parent or guardian of a candidate under 18) | Giving or refusing consent, asking for their data or its erasure |
+
+## What is collected
+
+| Device | Data | Stored? | Who sees it |
+| --- | --- | --- | --- |
+| Laptop (installed app) | Camera analysis and live camera view (with consent) | Live view: never stored. Flag evidence (stills, short clips around a flagged moment): yes | Invigilators assigned to the exam; reviewers |
+| Laptop | Whole-screen share (with consent, if the exam policy asks) | Live only; never stored | Invigilators assigned to the exam |
+| Laptop | Microphone (with consent, if the policy asks) | Live only; short clips only around a flagged moment | Invigilators assigned to the exam |
+| Laptop | Connection, lifecycle and integrity events (disconnects, window focus, clipboard blocks) | Yes, as the session timeline | Exam staff |
+| Laptop / browser | Answers, every saved revision (as hashes) and the submission receipt | Yes | Exam staff, reviewers |
+| Phone (paired) | Still photos of the desk and screen (with consent) | Yes, encrypted (AES-256-GCM) | Invigilators, reviewers |
+| Phone | Live desk video (with consent) | Never stored | Invigilators assigned to the exam |
+| Server (AI worker) | AI findings: type, confidence, time, pointers to the media moment | Yes | Exam staff (findings are reasons to look, never decisions) |
+| Staff | Triage queue items, review findings, appeals and their notes | Yes | Exam staff, reviewers |
+| Everyone | Access log: who viewed, exported or deleted what | Yes (hash-chained) | Exam admins |
+
+Face and voice templates are not collected. If a future feature needs one, it is deleted when the exam closes.
+
+## Where it is stored
+
+The hosted service runs in an India cloud region: the PostgreSQL database, the encrypted evidence
+store and the backups stay in that region. Evidence files are encrypted at rest with a key the
+operator manages separately from the database. Live video passes through the media server in the
+same region and is not recorded.
+
+## Consent
+
+Each device shows a notice before it starts collecting, and the server keeps a consent record:
+notice id and version, the SHA-256 of the exact text shown, the capabilities it covers, the answer,
+the time and the device. The texts live in one versioned file, `server/consent/notices.v1.json`
+(English). Translations can be added there under the same notice id with a new locale; changing a
+text needs a new notice id. The server refuses a notice text it did not publish.
+
+- **Laptop:** camera and screen notices on the connect screen, the microphone notice when the exam asks for audio.
+- **Phone:** snapshot and live-video notices (API below).
+- **Candidates under 18:** mark the roster row `minor: true`. The exam cannot start for that candidate
+  until staff record the parent or guardian consent reference (`guardian_consent_ref` in the roster
+  import, or *Record guardian consent* via `POST /api/v1/enrollments/:id/guardian-consent`). The
+  recording is audited; the reference itself is kept on the roster entry, not in the access log.
+
+### Phone consent API (for the phone app)
+
+`GET /api/v1/consent/notices` (no authentication) returns every notice with its text per locale and
+the SHA-256 of each text. After the candidate answers:
+
+```
+POST /api/v1/sessions/{session_id}/consent
+Authorization: Bearer <phone refresh token>
+X-Device-Credential-Id: <phone device credential id>
+Content-Type: application/json
+
+{ "consents": [ { "notice_id": "phone.snapshot.v1", "notice_sha256": "<hex sha256 of the text shown>",
+                  "granted": true, "locale": "en", "answered_at": 1764300000000 } ] }
+```
+
+201 returns the stored records. 401: bad credential. 400: unknown notice, or a notice for another
+device kind. 409 `NOTICE_MISMATCH`: the text shown is not the published text (update the app's copy).
+
+## Retention
+
+Periods count from when the exam closes. Evidence of an exam that is still open never expires.
+
+| Data | Default | Configurable |
+| --- | --- | --- |
+| Evidence of a flagged candidate (stills, clips, AI findings, queue items) | 365 days | 30-1095 days per organisation; per exam with the policy's `retention_days`, clamped to the organisation's per-exam bounds (default 30-730) |
+| Check evidence of a cleared (never flagged) candidate | 90 days | 7-365 days, never longer than the flagged period |
+| Live views | Never stored | No |
+| Face / voice templates | Not collected; deleted at exam close | No |
+| Access log | 7 years | 365-3650 days, never shorter than the longest evidence period |
+| Answers, receipt, consent records, roster | Until the candidate's data is erased | Erase per candidate (below) |
+
+A candidate is *flagged* when a human finding about them is not cleared, or a triage alert was
+escalated or resolved with an action other than dismissing it. Nothing is deleted while the session
+is under legal hold or one of its findings has an undecided appeal.
+
+The retention job runs in the worker at most once an hour (`RETENTION_JOB_ENABLED`, default `true`).
+It deletes in batches; each batch is one database transaction and one access-log entry listing the
+counts and opaque ids (no names). Evidence files are deleted only after their rows are committed;
+files left behind by a crash are removed by an orphan sweep after `RETENTION_ORPHAN_GRACE_MINUTES`
+(default 60). Expired access-log entries are removed from the oldest end and the chain stays
+verifiable from a recorded anchor. Exam admins can see the settings, the last run and a dry-run
+preview on **Settings → Privacy** (`/settings/privacy`) or `GET /api/v1/retention/preview`.
+
+## Candidates' rights
+
+Exam admins handle requests on **Settings → Privacy** (recent identity verification required):
+
+- **Access / export:** a ZIP with the session timeline, consent records, answers and receipt, flags
+  and queue items, and the list of evidence files with their SHA-256. Evidence images are included
+  only when you tick the option. Every export is in the access log.
+- **Erasure:** after the retention period, or on a verified request (enter your request reference;
+  only its fingerprint is logged). You first review what will be removed, then confirm within 10
+  minutes. Blocked while a legal hold or an undecided appeal exists, or while the candidate is still
+  taking the exam. Erasure removes evidence files, AI findings, queue items, findings, consent
+  records, answers, events and commands; the roster keeps an anonymous entry and the access log keeps
+  id-only entries.
+- **Correction and grievance:** handled by your institution outside the product; record outcomes as
+  review notes or appeals where relevant.
+
+## Access logging
+
+Every evidence view (thumbnail and full), export, erasure, retention change and retention batch is
+written to the hash-chained access log. Exam admins can page it with
+`GET /api/v1/audit?exam_id=&action=&cursor=` (`action` may end in `*` for a prefix).
+
+## Breach runbook
+
+1. **Contain (hour 0):** the on-call engineer isolates the affected component, rotates exposed keys
+   (`EVIDENCE_KEY`, `CHECKPOINT_KEY`, `SESSION_SECRET`, device credentials) and preserves logs and the
+   access log. Do not delete evidence that may be needed for the investigation; place legal holds.
+2. **Assess (within 24 hours):** what data, which institutions, how many candidates, whether minors
+   are affected, whether data left the India region, likely harm.
+3. **Notify the institution (without delay, target within 24 hours of awareness):** Phone-Proctor
+   tells each affected institution's named privacy contact what happened, the data and people
+   affected, what has been done, and the contact for follow-up. Updates follow as facts are confirmed.
+4. **Institution notifies:** the institution, as data fiduciary, informs the Data Protection Board of
+   India and each affected candidate (or guardian) as the DPDP Act and its rules require; the DPDP
+   Rules set an initial intimation without delay and a detailed report within 72 hours. Phone-Proctor
+   supplies the facts, timeline and access-log extracts the institution needs.
+5. **CERT-In:** reportable cyber incidents are reported to CERT-In within 6 hours of noticing them,
+   per the CERT-In directions of April 2022.
+6. **Review (within 2 weeks):** root cause, fixes, and an update to this runbook.
+
+## Sub-processors to list
+
+The institution's notice should name the sub-processors in use for its deployment, for example:
+
+- Cloud hosting provider and region (compute, PostgreSQL, encrypted evidence storage, backups)
+- Live media server (LiveKit, self-hosted or cloud) and its region
+- Identity provider used for staff sign-in (usually the institution's own)
+- Email or SMS provider, if notifications are enabled
+- Error monitoring or log storage service, if used
+
+## Needs legal review
+
+- The consent notice texts in `server/consent/notices.v1.json`, their translations, and whether
+  consent or another lawful use applies to each processing purpose.
+- Retention defaults (365 / 90 days, access log 7 years) against the institution's statutory and
+  examination-board record-keeping duties.
+- Verifiable parental consent for candidates under 18: what evidence the guardian reference must
+  point to, and any exemption notified for educational institutions.
+- The breach notification timelines above against the final DPDP Rules and the contract between
+  the institution and Phone-Proctor.
+- What may be withheld from an export (for example, other candidates or staff visible in evidence).
+- Cross-border transfer: confirm that no sub-processor processes data outside India.

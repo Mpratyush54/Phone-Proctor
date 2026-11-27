@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import { asKeyring, KEY_ID, type Keyring } from "./keyring.js";
-import { mkdir, readFile, rename, writeFile, stat, statfs, unlink } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, writeFile, stat, statfs, unlink } from "node:fs/promises";
 import path from "node:path";
 import sharp from "sharp";
 import type { Request, Express } from "express";
@@ -63,6 +63,30 @@ export class EvidenceStorage {
   async keyId(id: string): Promise<string | undefined> {
     const encrypted = await readFile(this.file(id));
     return encrypted.subarray(0, 4).equals(MAGIC) ? encrypted.subarray(5, 5 + encrypted[4]).toString() : undefined;
+  }
+  /** Delete one evidence file (retention, erasure). True when a file was removed; a missing file is not an error. */
+  async delete(id: string): Promise<boolean> {
+    try { await unlink(this.file(id)); return true; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+  }
+  /** Files in the evidence directory (evidence and abandoned temporary writes), for the orphan sweep. */
+  async list(): Promise<{ name: string; id: string; temporary: boolean; mtimeMs: number }[]> {
+    let names: string[];
+    try { names = await readdir(this.directory); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
+    const out: { name: string; id: string; temporary: boolean; mtimeMs: number }[] = [];
+    for (const name of names) {
+      const match = /^([0-9a-f-]{36})\.bin(\.[0-9a-f]{12}\.tmp)?$/i.exec(name);
+      if (!match || !UUID.test(match[1])) continue;
+      const info = await stat(path.join(this.directory, name)).catch(() => undefined);
+      if (info?.isFile()) out.push({ name, id: match[1], temporary: !!match[2], mtimeMs: info.mtimeMs });
+    }
+    return out;
+  }
+  /** Remove a listed file by name (only names `list` returns). */
+  async deleteListed(name: string): Promise<void> {
+    if (!/^[0-9a-f-]{36}\.bin(\.[0-9a-f]{12}\.tmp)?$/i.test(name)) throw new ApiError("VALIDATION", "invalid evidence file name", 400);
+    await unlink(path.join(this.directory, name)).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; });
   }
   private open(id: string, encrypted: Buffer): { blob: Buffer; legacy: boolean } {
     const decrypt = (key: Buffer, body: Buffer, aad: string) => {
@@ -275,7 +299,8 @@ export function installPhoneEvidence(app: Express, cfg: AppConfig, store: Store)
         }
       }
       // Thumbnails are served on the read path: the row waits for the next durable transaction.
-      store.auditAccess({ orgId: req.staff!.orgId, actorId: req.staff!.userId, action: thumbnail ? "evidence.thumbnail" : "evidence.view", payload: { asset_id: asset.id } });
+      store.auditAccess({ orgId: req.staff!.orgId, actorId: req.staff!.userId, action: thumbnail ? "evidence.thumbnail" : "evidence.view",
+        payload: { asset_id: asset.id, session_id: asset.sessionId, exam_id: store.sessions.get(asset.sessionId)?.examId } });
       res.setHeader("Content-Disposition", `inline; filename="${asset.id}.jpg"`);
       res.type("image/jpeg").send(blob);
     } catch (error) { next(error); }

@@ -12,7 +12,7 @@ const EXCLUDED = new Set(["pepper", "healthSnap", "redisDown", "presence", "live
 // State added after checkpoints already existed: older checkpoints keep the defaults.
 const ADDITIVE_MAPS = new Set(["agentCapabilities", "assessments", "candidateAccess", "examAttempts",
   "eventsIngested", "cameraFlags", "auditFlushed", "triageItems", "triageSampledAt",
-  "mediaGrants", "mediaRevocations"]);
+  "mediaGrants", "mediaRevocations", "privacy"]);
 /** Audit rows kept in memory after they are committed to audit_action. */
 export const AUDIT_RETAIN = 2000;
 const QUEUE_LIMIT = 128;
@@ -439,14 +439,24 @@ export async function verifyAuditChain(client: Pick<pg.Client, "query">, orgId: 
   const { rows } = await client.query(`SELECT id, org_id, actor_id, action, payload, chain_seq, prev_hash, entry_hash
     FROM audit_action WHERE org_id = $1 AND chain_seq IS NOT NULL ORDER BY chain_seq`, [orgId]);
   let prev = auditGenesis(orgId);
+  // The retention job may prune the oldest entries (retention.ts). The chain then starts at the first
+  // kept entry, anchored by a later, itself chained, `retention.audit_pruned` entry naming that boundary.
+  let start = 1;
+  const first = rows[0];
+  if (first && Number(first.chain_seq) !== 1) {
+    const boundary = Number(first.chain_seq) - 1;
+    const anchored = rows.some((row) => row.action === "retention.audit_pruned" && Number(row.payload?.through_seq) === boundary
+      && row.payload?.anchor_hash === first.prev_hash);
+    if (anchored) { start = Number(first.chain_seq); prev = first.prev_hash; }
+  }
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
     const bad = (reason: string) => ({ ok: false as const, length: rows.length, firstBad: { id: String(row.id), chainSeq: Number(row.chain_seq), reason } });
-    if (Number(row.chain_seq) !== i + 1) return bad(`expected chain_seq ${i + 1}`);
+    if (Number(row.chain_seq) !== start + i) return bad(`expected chain_seq ${start + i}`);
     if (row.prev_hash !== prev) return bad("prev_hash does not link to the previous entry");
     const expected = auditEntryHash({ orgId, seq: Number(row.chain_seq), actorId: row.actor_id, action: row.action, payload: row.payload, prevHash: row.prev_hash });
     if (expected !== row.entry_hash) return bad("entry_hash does not match the entry contents");
     prev = row.entry_hash;
   }
-  return { ok: true as const, length: rows.length, head: prev };
+  return { ok: true as const, length: rows.length, head: prev, ...(start > 1 ? { prunedThrough: start - 1 } : {}) };
 }

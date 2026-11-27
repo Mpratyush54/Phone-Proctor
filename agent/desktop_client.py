@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import ctypes
+import hashlib
 import json
 import os
 import sys
@@ -63,6 +64,13 @@ MICROPHONE_CONSENT_TEXT = (
     "Who hears it: only the invigilators assigned to this exam, live, while they watch your exam.\n"
     "What is kept: nothing is recorded, except short clips around a moment the system flags for review.\n"
     "When it stops: as soon as your exam ends, is paused or you close this app.")
+# Consent notices (#104). The texts must match server/consent/notices.v1.json exactly: the
+# server stores the SHA-256 of the text shown and refuses a notice it did not publish.
+CAMERA_CONSENT_NOTICE = "laptop.camera.v1"
+CAMERA_CONSENT_TEXT = "I agree to camera analysis and live camera viewing while the exam is active."
+SCREEN_CONSENT_NOTICE = "laptop.screen.v1"
+SCREEN_CONSENT_TEXT = "I agree to share the whole display with authorized invigilators while the exam is active."
+MICROPHONE_CONSENT_NOTICE = "laptop.microphone.v1"
 MICROPHONE_CONSENT_DECLINED = ("Without the microphone your invigilator cannot start this exam for you. "
                                "Select Review microphone to change your answer.")
 
@@ -196,6 +204,28 @@ class PasteBlocker(QObject):
             event.accept()
             return True
         return super().eventFilter(obj, event)
+
+
+def consent_item(notice_id: str, text: str, granted: bool) -> dict:
+    """One consent answer: the notice id and the hash of the exact text the candidate saw."""
+    return {"notice_id": notice_id, "notice_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            "granted": bool(granted), "locale": "en", "answered_at": int(time.time() * 1000)}
+
+
+def microphone_notice_text() -> str:
+    return MICROPHONE_CONSENT_TITLE + "\n\n" + MICROPHONE_CONSENT_TEXT
+
+
+def post_consent(origin: str, credentials: dict, items: list[dict], cert=None) -> bool:
+    """Record the candidate's consent answers with the exam service (device credential). Never raises."""
+    try:
+        response = requests.post(origin + f"/api/v1/sessions/{credentials['session_id']}/consent", headers={
+            "Authorization": "Bearer " + credentials["refresh_token"],
+            "X-Device-Credential-Id": credentials["device_credential_id"],
+        }, json={"consents": items}, timeout=(5, 10), allow_redirects=False, cert=cert)
+        return response.status_code == 201
+    except (OSError, requests.RequestException, KeyError, TypeError, ValueError):
+        return False
 
 
 def open_desktop(origin: str, credentials: dict, cert=None) -> str:
@@ -342,6 +372,8 @@ class DesktopWindow(QMainWindow):
         except Exception:  # Qt Multimedia missing: no live microphone; beacon falls back to winsound.
             pass
         self.microphone_box: QMessageBox | None = None
+        # Device credential and client certificate of the connected exam, for consent records.
+        self.consent_target: tuple[dict, object] | None = None
         self.microphone_answer: bool | None = None
         self.microphone_consent_requested.connect(self.ask_microphone_consent)
         # Screen code window for capture-protected exams (#98).
@@ -366,8 +398,8 @@ class DesktopWindow(QMainWindow):
         self.token.setPlaceholderText("Laptop enrollment token")
         self.token.setAccessibleName("Laptop enrollment token")
         layout.addWidget(self.token)
-        self.camera = QCheckBox("I agree to camera analysis and live camera viewing while the exam is active.")
-        self.screen = QCheckBox("I agree to share the whole display with authorized invigilators while the exam is active.")
+        self.camera = QCheckBox(CAMERA_CONSENT_TEXT)
+        self.screen = QCheckBox(SCREEN_CONSENT_TEXT)
         for control in (self.camera, self.screen):
             layout.addWidget(control)
         self.notice = QLabel("Live sharing follows the exam policy. Use one display for a screen-sharing exam.")
@@ -426,6 +458,12 @@ class DesktopWindow(QMainWindow):
             credentials = load_credentials(runtime, self.origin, CredentialStore(root / "credentials.json"),
                                            lambda api, code, fingerprint: enroll(api, code, fingerprint, cert=cert))
             proof = open_desktop(self.origin, credentials, cert)
+            # Record what the candidate agreed to on the connect screen (best effort; retried once).
+            self.consent_target = (credentials, cert)
+            answers = [consent_item(CAMERA_CONSENT_NOTICE, CAMERA_CONSENT_TEXT, True),
+                       consent_item(SCREEN_CONSENT_NOTICE, SCREEN_CONSENT_TEXT, screen)]
+            if not post_consent(self.origin, credentials, answers, cert):
+                post_consent(self.origin, credentials, answers, cert)
             if self.cancel.is_set():
                 return
             microphone = self.microphone_capture
@@ -543,6 +581,11 @@ class DesktopWindow(QMainWindow):
 
     def answer_microphone(self, granted: bool):
         self.microphone_answer = granted
+        target = self.consent_target
+        if target is not None:
+            credentials, cert = target
+            threading.Thread(target=post_consent, daemon=True, args=(
+                self.origin, credentials, [consent_item(MICROPHONE_CONSENT_NOTICE, microphone_notice_text(), granted)], cert)).start()
         agent, loop = self.agent, self.loop
         if agent is not None and loop is not None:
             try:

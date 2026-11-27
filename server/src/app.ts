@@ -14,6 +14,7 @@ import { AttemptLimiter } from "./rate-limit.js";
 import { installLiveDesk, LiveDesk } from "./live-desk.js";
 import { installMedia } from "./media.js";
 import { installTriage } from "./triage.js";
+import { installPrivacy } from "./privacy.js";
 import { ping as pingPostgres, listSessionEvents } from "./db/persist.js";
 import { examCreateSchema, parseBody, policySchema } from "./validation.js";
 import { routeKey } from "./db/checkpoint.js";
@@ -358,6 +359,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   installLiveDesk(app, store, live, staffFrom);
   installMedia(app, store, cfg, staffFrom, { staffMedia: (identity, examId, joined) => live.staffMedia(identity, examId, joined) });
   installTriage(app, store, cfg, staffFrom);
+  installPrivacy(app, store, cfg, staffFrom);
 
   // All remaining API routes default to staff authentication.
   app.use("/api", (req, _res, next) => {

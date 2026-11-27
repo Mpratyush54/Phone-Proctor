@@ -5,6 +5,7 @@ import { globalStore, type Store } from "./store.js";
 import { isMain } from "./entrypoint.js";
 import { clockDue, settleAssessments } from "./assessment.js";
 import { triageDue, triageTick } from "./triage.js";
+import { evidenceStorage, retentionDue, runRetention } from "./retention.js";
 import { grantsDue, liveKitRoomService, processRevocations, reconcileGrants, revocationsDue, type RoomService } from "./media-revoke.js";
 
 export interface WorkerOptions {
@@ -124,6 +125,27 @@ export function startWorker(store = globalStore, opts?: WorkerOptions) {
   }, 1000);
   if (revoker) revoker.unref?.();
 
+  // Evidence retention (#104): at most hourly, beside the tick. Each batch is its own durable
+  // transaction with one audit entry; files are deleted only after their rows are committed.
+  let retaining = false;
+  const retention = cfg.RETENTION_JOB_ENABLED === "true" && setInterval(() => {
+    if (retaining || (opts?.available && !opts.available())) return;
+    const inspect = opts?.inspect || (async <T>(work: () => T) => work());
+    retaining = true;
+    Promise.resolve().then(() => inspect(() => retentionDue(store)))
+      .then((due) => due ? runRetention(store, { mutate: opts?.mutate, inspect, storage: evidenceStorage(store),
+        orphanGraceMs: cfg.RETENTION_ORPHAN_GRACE_MINUTES * 60_000 }) : undefined)
+      .then((run) => {
+        if (!run) return;
+        const { id, batches, sessions, media_assets, files_deleted, file_errors, orphans_deleted, audit_rows, error } = run;
+        (error ? log.error.bind(log) : log.info.bind(log))({ run: id, batches, sessions, media_assets, files_deleted, file_errors, orphans_deleted, audit_rows, error },
+          "retention run finished");
+      })
+      .catch((error) => log.warn({ error }, "retention run failed"))
+      .finally(() => { retaining = false; });
+  }, 60_000);
+  if (retention) retention.unref?.();
+
   if (opts?.listen !== false) {
     server.listen(cfg.WORKER_PORT, cfg.WORKER_HOST, () => {
       log.info({ host: cfg.WORKER_HOST, port: cfg.WORKER_PORT }, "worker listening");
@@ -133,6 +155,7 @@ export function startWorker(store = globalStore, opts?: WorkerOptions) {
   server.close = ((callback?: (error?: Error) => void) => {
     clearInterval(timer);
     if (revoker) clearInterval(revoker);
+    if (retention) clearInterval(retention);
     return close(callback);
   }) as typeof server.close;
   return Object.assign(server, { isReady });

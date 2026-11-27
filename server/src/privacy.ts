@@ -1,0 +1,396 @@
+import { createHash, randomBytes } from "node:crypto";
+import type { Express, Request, RequestHandler, Response } from "express";
+import { z } from "zod";
+import type { AppConfig } from "./config.js";
+import { consentBody, consentSchema, consentsFor, publishedNotices, recordConsent } from "./consent.js";
+import { listAnswerRevisions } from "./db/persist.js";
+import { eraseCandidateRows, listAiFindings, listAuditRows, listConsentRows } from "./db/privacy.js";
+import { assertPolicyChange, evidenceStorage, policyView, retentionPlan, retentionPolicySchema, setOrgPolicy } from "./retention.js";
+import type { ErasureToken } from "./privacy-state.js";
+import { ApiError, guardianRef, type StaffContext, type Store } from "./store.js";
+import { parseBody } from "./validation.js";
+import { buildZip } from "./zip.js";
+
+/**
+ * Privacy routes (#104): retention settings and preview, consent records from devices, guardian
+ * consent for minors, candidate data export and erasure, and the access log.
+ */
+
+const ERASURE_TTL_MS = 10 * 60_000;
+const sha = (value: Buffer | string) => createHash("sha256").update(value).digest("hex");
+
+
+type Enrollment = NonNullable<ReturnType<Store["enrollments"]["get"]>>;
+
+function candidateSessions(store: Store, enrollmentId: string) {
+  return [...store.sessions.values()].filter((session) => session.enrollmentId === enrollmentId);
+}
+
+/** Why a candidate's data cannot be erased right now (undefined when it can). */
+export function erasureBlock(store: Store, enrollment: Enrollment, reason: ErasureToken["reason"], now = Date.now()) {
+  if (enrollment.erasedAt) return { code: "CONFLICT", message: "This candidate's data was already erased." };
+  const sessions = candidateSessions(store, enrollment.id);
+  const ids = new Set(sessions.map((s) => s.id));
+  if (sessions.some((s) => store.legalHold.has(s.id))) return { code: "LEGAL_HOLD", message: "This candidate's evidence is under legal hold." };
+  for (const appeal of store.appeals.values()) {
+    if (!appeal.outcome && ids.has(store.findings.get(appeal.findingId)?.sessionId ?? "")) {
+      return { code: "OPEN_APPEAL", message: "An appeal for this candidate is still undecided." };
+    }
+  }
+  const active = new Set(["IN_EXAM", "PAUSED"]);
+  if (sessions.some((s) => s.desired !== "ENDED" && s.observed !== "ENDED" && (active.has(s.desired) || active.has(s.observed)))) {
+    return { code: "CONFLICT", message: "This candidate is still taking the exam." };
+  }
+  if (reason === "retention_expired") {
+    const exam = store.exams.get(enrollment.examId);
+    if (exam?.status !== "CLOSED") return { code: "RETENTION_NOT_EXPIRED", message: "The exam is still open, so its retention period has not started." };
+    const plan = retentionPlan(store, now, { examId: exam.id });
+    const due = new Set([...plan.due, ...plan.blocked].map((row) => row.session_id));
+    if (sessions.some((s) => !due.has(s.id) && !store.privacy.purged[s.id])) {
+      return { code: "RETENTION_NOT_EXPIRED", message: "The retention period for this candidate has not ended. Use a verified request instead." };
+    }
+  }
+  return undefined;
+}
+
+/** Everything the erasure would remove, as counts (shown before confirming). */
+function erasureSummary(store: Store, enrollment: Enrollment) {
+  const sessions = candidateSessions(store, enrollment.id);
+  const ids = new Set(sessions.map((s) => s.id));
+  return {
+    enrollment_id: enrollment.id,
+    exam_id: enrollment.examId,
+    sessions: sessions.length,
+    evidence_files: [...store.media.values()].filter((m) => ids.has(m.sessionId)).length,
+    ai_episodes: sessions.reduce((sum, s) => sum + (s.ai?.episodes.length ?? 0), 0),
+    triage_items: [...store.triageItems.values()].filter((t) => ids.has(t.sessionId)).length,
+    findings: [...store.findings.values()].filter((f) => ids.has(f.sessionId)).length,
+    consent_records: consentsFor(store, enrollment.id).length,
+    answers: store.examAttempts.has(enrollment.id) ? 1 : 0,
+    kept: ["anonymous roster tombstone (ids only)", "access log entries (ids, no personal data)"],
+  };
+}
+
+/** Erase one candidate inside the current write transaction. Returns evidence files to delete after commit. */
+export async function eraseCandidate(store: Store, ctx: StaffContext, enrollment: Enrollment, token: ErasureToken, now = Date.now()) {
+  const sessions = candidateSessions(store, enrollment.id);
+  const ids = new Set(sessions.map((s) => s.id));
+  const files: string[] = [];
+  for (const asset of [...store.media.values()]) if (ids.has(asset.sessionId)) { files.push(asset.id); store.media.delete(asset.id); }
+  let triage = 0;
+  for (const item of [...store.triageItems.values()]) if (ids.has(item.sessionId)) { store.triageItems.delete(item.id); triage += 1; }
+  const findingIds = new Set([...store.findings.values()].filter((f) => ids.has(f.sessionId)).map((f) => f.id));
+  for (const id of findingIds) store.findings.delete(id);
+  for (const [id, appeal] of store.appeals) if (findingIds.has(appeal.findingId)) store.appeals.delete(id);
+  store.revisions = store.revisions.filter((row) => !findingIds.has(row.findingId));
+  store.reviewAssign = store.reviewAssign.filter((row) => !findingIds.has(row.findingId));
+  for (const [id, manifest] of store.manifests) if (ids.has(manifest.sessionId)) store.manifests.delete(id);
+  store.events = store.events.filter((event) => !ids.has(event.sessionId));
+  store.shadows = store.shadows.filter((row) => !ids.has(row.sessionId));
+  store.windows = store.windows.filter((row) => !ids.has(row.sessionId));
+  for (const [id, command] of store.commands) if (ids.has(command.sessionId)) store.commands.delete(id);
+  for (const [id, pairing] of store.pairingTokens) if (ids.has(pairing.sessionId)) store.pairingTokens.delete(id);
+  for (const session of sessions) {
+    store.cameraFlags.delete(session.id);
+    store.agentCapabilities.delete(session.id);
+    for (const key of ["timeline", "ai", "risk", "beacon", "media", "observationSignal", "connectionSignal", "phoneSignal", "streamSignal", "placementAcceptedAt", "phoneSeenAt"] as const) {
+      delete session[key];
+    }
+    store.privacy.purged[session.id] = { at: now, batchId: "erasure" };
+  }
+  const attempt = store.examAttempts.get(enrollment.id);
+  if (attempt?.id) store.answerRevisions.delete(attempt.id);
+  store.examAttempts.delete(enrollment.id);
+  store.candidateAccess.delete(enrollment.id);
+  let consents = 0;
+  for (const record of consentsFor(store, enrollment.id)) { store.consents.delete(record.id); consents += 1; }
+  for (const [id, tok] of store.tokens) if (tok.enrollmentId === enrollment.id) store.tokens.delete(id);
+  for (const device of store.devices.values()) if (device.enrollmentId === enrollment.id) device.revoked = true;
+  const tombstone = { displayName: "Erased candidate", externalId: "erased-" + enrollment.id };
+  enrollment.displayName = tombstone.displayName;
+  enrollment.studentExternalId = tombstone.externalId;
+  delete enrollment.minor;
+  delete enrollment.guardianConsentRef;
+  delete enrollment.guardianConsentAt;
+  enrollment.erasedAt = now;
+  const durable = await eraseCandidateRows(enrollment.orgId, enrollment.id, [...ids], tombstone);
+  store.audit.push({ orgId: enrollment.orgId, actorId: ctx.userId, action: "candidate.erased", payload: {
+    enrollment_id: enrollment.id, exam_id: enrollment.examId, session_ids: [...ids], reason: token.reason,
+    ...(token.requestRefSha256 ? { request_ref_sha256: token.requestRefSha256 } : {}),
+    counts: { evidence_files: files.length, triage_items: triage, findings: findingIds.size, consent_records: consents, ...durable },
+    asset_ids: files } });
+  return { files, counts: { evidence_files: files.length, triage_items: triage, findings: findingIds.size, consent_records: consents, ...durable } };
+}
+
+/** The candidate's data as a ZIP of JSON files, plus evidence images only when asked. */
+export async function buildCandidateExport(store: Store, enrollment: Enrollment, includeImages: boolean, storage = evidenceStorage(store), now = Date.now()) {
+  const exam = store.exams.get(enrollment.examId);
+  const sessions = candidateSessions(store, enrollment.id);
+  const ids = new Set(sessions.map((s) => s.id));
+  const files: { name: string; data: Buffer }[] = [];
+  const json = (name: string, value: unknown) => files.push({ name, data: Buffer.from(JSON.stringify(value, null, 2) + "\n", "utf8") });
+  json("candidate.json", {
+    enrollment_id: enrollment.id, student_external_id: enrollment.studentExternalId, display_name: enrollment.displayName,
+    minor: !!enrollment.minor, guardian_consent_ref: enrollment.guardianConsentRef ?? null,
+    exam: exam && { id: exam.id, code: exam.code, title: exam.title, status: exam.status, closed_at: exam.closedAt ? new Date(exam.closedAt).toISOString() : null },
+    erased_at: enrollment.erasedAt ? new Date(enrollment.erasedAt).toISOString() : null,
+  });
+  json("sessions.json", sessions.map((s) => ({ session_id: s.id, lifecycle: s.observed, desired: s.desired,
+    timeline: (s.timeline ?? []).map((e) => ({ ...e, at: new Date(e.at).toISOString() })),
+    legal_hold: store.legalHold.has(s.id), evidence_deleted_at: store.privacy.purged[s.id] ? new Date(store.privacy.purged[s.id].at).toISOString() : null })));
+  const memoryConsents = consentsFor(store, enrollment.id).map(consentBody);
+  const durableConsents = (await listConsentRows(enrollment.orgId, enrollment.id)) ?? [];
+  const seen = new Set(memoryConsents.map((row) => row.id));
+  json("consent.json", [...memoryConsents, ...durableConsents.filter((row) => !seen.has(row.id)).map((row) => ({ ...row.body, id: row.id }))]);
+  const attempt = store.examAttempts.get(enrollment.id);
+  const revisions = attempt?.id ? (await listAnswerRevisions(enrollment.orgId, attempt.id)) ?? store.answerRevisions.get(attempt.id) ?? [] : [];
+  json("answers.json", attempt ? {
+    attempt_id: attempt.id ?? null, started_at: new Date(attempt.startedAt).toISOString(), answers: attempt.answers,
+    receipt: attempt.receipt ? { ...attempt.receipt, at: new Date(attempt.receipt.at).toISOString() } : null,
+    chain: attempt.chain ?? null,
+    answer_revisions: revisions.map((r) => ({ version: r.version, question_index: r.questionIndex, recorded_at: new Date(r.recordedAt).toISOString(),
+      value_sha256: r.valueSha256, entry_hash: r.entryHash })),
+  } : null);
+  const findings = [...store.findings.values()].filter((f) => ids.has(f.sessionId));
+  const durableAi = (await listAiFindings(enrollment.orgId, [...ids])) ?? undefined;
+  json("flags.json", {
+    findings: findings.map((f) => ({ id: f.id, session_id: f.sessionId, note: f.label, status: f.status,
+      created_at: f.createdAt ? new Date(f.createdAt).toISOString() : null, decided_at: f.decidedAt ? new Date(f.decidedAt).toISOString() : null,
+      decision_note: f.decisionNote ?? null,
+      appeals: [...store.appeals.values()].filter((a) => a.findingId === f.id).map((a) => ({ id: a.id, outcome: a.outcome ?? null, rationale: a.rationale ?? null })) })),
+    queue_items: [...store.triageItems.values()].filter((t) => ids.has(t.sessionId)).map((t) => ({ id: t.id, session_id: t.sessionId, kind: t.kind,
+      severity: t.severity, reason: t.reason, types: t.types, status: t.status, action: t.action ?? null, note: t.note ?? null,
+      created_at: new Date(t.createdAt).toISOString(), resolved_at: t.resolvedAt ? new Date(t.resolvedAt).toISOString() : null })),
+    ai_findings: durableAi ?? sessions.flatMap((s) => (s.ai?.episodes ?? []).map((e) => ({ session_id: s.id, ...e }))),
+  });
+  const assets = [...store.media.values()].filter((m) => ids.has(m.sessionId));
+  const included: string[] = [];
+  if (includeImages && storage) {
+    for (const asset of assets) {
+      if (asset.status !== "verified") continue;
+      try {
+        const blob = await storage.get(asset.id);
+        if (sha(blob) !== asset.sha256) continue;
+        files.push({ name: `evidence/${asset.id}.jpg`, data: blob });
+        included.push(asset.id);
+      } catch { /* listed below as not included */ }
+    }
+  }
+  json("evidence.json", assets.map((m) => ({ asset_id: m.id, session_id: m.sessionId, content_type: m.type, bytes: m.bytes, sha256: m.sha256,
+    status: m.status, received_at: (m as typeof m & { receivedAt?: string }).receivedAt ?? null, included_in_export: included.includes(m.id) })));
+  json("manifest.json", { format: "phone-proctor-candidate-export/v1", generated_at: new Date(now).toISOString(), include_images: includeImages,
+    files: files.map((f) => ({ name: f.name, bytes: f.data.length, sha256: sha(f.data) })) });
+  return { zip: buildZip(files, new Date(now)), included, fileCount: files.length };
+}
+
+const retentionQuery = z.strictObject({ exam_id: z.string().uuid().optional() });
+const exportSchema = z.strictObject({ include_images: z.boolean().default(false) });
+const erasurePreviewSchema = z.strictObject({
+  reason: z.enum(["retention_expired", "verified_request"]),
+  request_ref: z.string().trim().min(1).max(200).optional(),
+}).refine((v) => v.reason !== "verified_request" || !!v.request_ref, { message: "request_ref is required for a verified request", path: ["request_ref"] });
+const erasureConfirmSchema = z.strictObject({ token: z.string().regex(/^[0-9a-f]{64}$/) });
+const guardianSchema = z.strictObject({ guardian_consent_ref: z.string().min(1).max(200) });
+const auditQuery = z.strictObject({
+  exam_id: z.string().uuid().optional(),
+  action: z.string().regex(/^[A-Za-z0-9_.:-]{1,80}\*?$/).optional(),
+  cursor: z.string().regex(/^\d{1,18}$/).optional(),
+  limit: z.string().regex(/^\d{1,3}$/).optional(),
+});
+
+export function installPrivacy(app: Express, store: Store, _cfg: AppConfig, staffFrom: (req: Request) => StaffContext) {
+  const handle = (fn: (req: Request, res: Response) => unknown): RequestHandler => (req, res, next) => {
+    try { Promise.resolve(fn(req, res)).catch(next); } catch (error) { next(error); }
+  };
+  const staff = (req: Request, permission: string) => {
+    const ctx = staffFrom(req);
+    store.require(ctx, permission);
+    return ctx;
+  };
+  const enrollmentFor = (req: Request, ctx: StaffContext) => {
+    const enrollment = store.enrollments.get(String(req.params.id));
+    if (!enrollment) throw new ApiError("NOT_FOUND", "not found", 404);
+    store.assertOrg(ctx, enrollment.orgId);
+    store.assertExamScope(ctx, enrollment.examId);
+    return enrollment;
+  };
+  const deleteAfterCommit = (res: Response, files: string[]) => {
+    const storage = evidenceStorage(store);
+    if (!storage || !files.length) return;
+    // `finish` fires after the checkpoint committed and the response was sent. A crash before
+    // this leaves orphaned files, which the retention job's orphan sweep removes.
+    res.once("finish", () => {
+      if (res.statusCode >= 300) return;
+      void Promise.allSettled(files.map((id) => storage.delete(id)));
+    });
+  };
+
+  // ------------------------------------------------------------------ consent (devices)
+
+  app.get("/api/v1/consent/notices", (_req, res) => { res.json(publishedNotices()); });
+
+  /**
+   * Device consent record. Authorization: Bearer <refresh token>, X-Device-Credential-Id (laptop or phone).
+   * Body: { consents: [{ notice_id, notice_sha256, granted, locale?, answered_at? }] }. 201 with the stored records.
+   */
+  app.post("/api/v1/sessions/:id/consent", handle((req, res) => {
+    const secret = /^Bearer (\S{1,256})$/.exec(String(req.headers.authorization))?.[1];
+    const deviceId = req.headers["x-device-credential-id"];
+    const sessionId = String(req.params.id);
+    if (!secret || typeof deviceId !== "string" || !store.authenticateDevice(sessionId, deviceId, secret)) {
+      throw new ApiError("AUTH_DENIED", "device authentication required", 401);
+    }
+    const body = parseBody(consentSchema, req.body, "consent");
+    res.status(201).json({ records: recordConsent(store, sessionId, deviceId, body) });
+  }));
+
+  app.get("/api/v1/enrollments/:id/consents", handle((req, res) => {
+    const ctx = staff(req, "exam.read");
+    const enrollment = enrollmentFor(req, ctx);
+    res.json({ items: consentsFor(store, enrollment.id).map(consentBody), minor: !!enrollment.minor,
+      guardian_consent_recorded: !!enrollment.guardianConsentRef });
+  }));
+
+  /** Staff record a parent or guardian consent reference for a candidate under 18 (audited). */
+  app.post("/api/v1/enrollments/:id/guardian-consent", handle((req, res) => {
+    const ctx = staff(req, "roster.import");
+    const enrollment = enrollmentFor(req, ctx);
+    const ref = guardianRef(parseBody(guardianSchema, req.body, "guardian consent").guardian_consent_ref)!;
+    if (enrollment.erasedAt) throw new ApiError("CONFLICT", "This candidate's data was erased.", 409);
+    enrollment.minor = true;
+    enrollment.guardianConsentRef = ref;
+    enrollment.guardianConsentAt = Date.now();
+    store.audit.push({ orgId: enrollment.orgId, actorId: ctx.userId, action: "guardian_consent.recorded", payload: {
+      enrollment_id: enrollment.id, exam_id: enrollment.examId, source: "staff", ref_sha256: sha(ref) } });
+    res.json({ enrollment_id: enrollment.id, minor: true, guardian_consent_recorded: true });
+  }));
+
+  // ------------------------------------------------------------------ retention
+
+  app.get("/api/v1/retention", handle((req, res) => {
+    const ctx = staff(req, "privacy.read");
+    const runs = store.privacy.runs;
+    res.json({ ...policyView(store, ctx.orgId), last_run: runs.at(-1) ?? null, recent_runs: runs.slice(-10).reverse(),
+      job_enabled: process.env.RETENTION_JOB_ENABLED !== "false" });
+  }));
+
+  app.put("/api/v1/retention", handle((req, res) => {
+    const ctx = staff(req, "privacy.manage");
+    const body = parseBody(retentionPolicySchema, req.body, "retention policy");
+    assertPolicyChange(store, ctx.orgId, body);
+    setOrgPolicy(store, ctx, body);
+    res.json(policyView(store, ctx.orgId));
+  }));
+
+  /** Dry run: what the retention job would delete now (nothing is changed). */
+  app.get("/api/v1/retention/preview", handle((req, res) => {
+    const ctx = staff(req, "privacy.read");
+    const query = parseBody(retentionQuery, req.query, "query");
+    if (query.exam_id) {
+      const exam = store.exams.get(query.exam_id);
+      if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
+      store.assertOrg(ctx, exam.orgId);
+    }
+    const plan = retentionPlan(store, Date.now(), { orgId: ctx.orgId, examId: query.exam_id });
+    const total = (key: "media_assets" | "media_bytes" | "ai_episodes" | "triage_items") => plan.due.reduce((sum, row) => sum + row[key], 0);
+    res.json({
+      dry_run: true, at: new Date(plan.now).toISOString(),
+      totals: { sessions: plan.due.length, media_assets: total("media_assets"), media_bytes: total("media_bytes"),
+        ai_episodes: total("ai_episodes"), triage_items: total("triage_items") },
+      due: plan.due.slice(0, 500).map((row) => ({ ...row, due_at: new Date(row.due_at).toISOString() })),
+      blocked: plan.blocked.slice(0, 500).map((row) => ({ ...row, due_at: new Date(row.due_at).toISOString() })),
+      upcoming_sessions: plan.upcoming, next_due_at: plan.next_due_at ? new Date(plan.next_due_at).toISOString() : null,
+      open_exams: plan.open_exams, truncated: plan.due.length > 500 || plan.blocked.length > 500,
+    });
+  }));
+
+  // ------------------------------------------------------------------ data rights
+
+  app.post("/api/v1/enrollments/:id/export", handle(async (req, res) => {
+    const ctx = staff(req, "privacy.manage");
+    const enrollment = enrollmentFor(req, ctx);
+    const body = parseBody(exportSchema, req.body ?? {}, "export");
+    const result = await buildCandidateExport(store, enrollment, body.include_images);
+    store.audit.push({ orgId: enrollment.orgId, actorId: ctx.userId, action: "privacy.export", payload: {
+      enrollment_id: enrollment.id, exam_id: enrollment.examId, include_images: body.include_images, files: result.fileCount,
+      asset_ids_included: result.included, zip_sha256: sha(result.zip) } });
+    res.setHeader("Content-Disposition", `attachment; filename="candidate-${enrollment.id}.zip"`);
+    res.type("application/zip").send(result.zip);
+  }));
+
+  app.post("/api/v1/enrollments/:id/erasure/preview", handle((req, res) => {
+    const ctx = staff(req, "privacy.manage");
+    const enrollment = enrollmentFor(req, ctx);
+    const body = parseBody(erasurePreviewSchema, req.body, "erasure request");
+    const now = Date.now();
+    for (const [hash, pending] of Object.entries(store.privacy.erasures)) if (pending.expires <= now) delete store.privacy.erasures[hash];
+    const block = erasureBlock(store, enrollment, body.reason, now);
+    if (block) throw new ApiError(block.code, block.message, 409);
+    const token = randomBytes(32).toString("hex");
+    store.privacy.erasures[sha(token)] = { enrollmentId: enrollment.id, orgId: enrollment.orgId, actorId: ctx.userId, expires: now + ERASURE_TTL_MS,
+      reason: body.reason, ...(body.request_ref ? { requestRefSha256: sha(body.request_ref) } : {}) };
+    store.audit.push({ orgId: enrollment.orgId, actorId: ctx.userId, action: "candidate.erasure_requested", payload: {
+      enrollment_id: enrollment.id, exam_id: enrollment.examId, reason: body.reason } });
+    res.json({ token, expires_at: new Date(now + ERASURE_TTL_MS).toISOString(), irreversible: true, summary: erasureSummary(store, enrollment) });
+  }));
+
+  app.post("/api/v1/enrollments/:id/erasure/confirm", handle(async (req, res) => {
+    const ctx = staff(req, "privacy.manage");
+    const enrollment = enrollmentFor(req, ctx);
+    const { token } = parseBody(erasureConfirmSchema, req.body, "erasure confirmation");
+    const hash = sha(token);
+    const pending = store.privacy.erasures[hash];
+    if (!pending || pending.enrollmentId !== enrollment.id || pending.actorId !== ctx.userId || pending.orgId !== ctx.orgId) {
+      throw new ApiError("AUTH_DENIED", "This confirmation is not valid. Start the erasure again.", 403);
+    }
+    delete store.privacy.erasures[hash];
+    if (pending.expires <= Date.now()) throw new ApiError("CONFLICT", "This confirmation expired. Start the erasure again.", 409);
+    const block = erasureBlock(store, enrollment, pending.reason);
+    if (block) throw new ApiError(block.code, block.message, 409);
+    const result = await eraseCandidate(store, ctx, enrollment, pending);
+    deleteAfterCommit(res, result.files);
+    res.json({ erased: true, enrollment_id: enrollment.id, counts: result.counts });
+  }));
+
+  // ------------------------------------------------------------------ access log
+
+  app.get("/api/v1/audit", handle(async (req, res) => {
+    const ctx = staff(req, "audit.read");
+    const query = parseBody(auditQuery, req.query, "query");
+    const limit = Math.min(Math.max(Number(query.limit ?? 100), 1), 200);
+    const prefix = query.action?.endsWith("*") ? query.action.slice(0, -1) : undefined;
+    const exact = query.action && !prefix ? query.action : undefined;
+    let sessionIds: string[] = [], enrollmentIds: string[] = [];
+    if (query.exam_id) {
+      const exam = store.exams.get(query.exam_id);
+      if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
+      store.assertOrg(ctx, exam.orgId);
+      store.assertExamScope(ctx, exam.id);
+      sessionIds = [...store.sessions.values()].filter((s) => s.examId === exam.id).map((s) => s.id);
+      enrollmentIds = [...store.enrollments.values()].filter((e) => e.examId === exam.id).map((e) => e.id);
+    }
+    const before = query.cursor ? Number(query.cursor) : undefined;
+    const rows = await listAuditRows(ctx.orgId, { action: exact, actionPrefix: prefix, examId: query.exam_id, sessionIds, enrollmentIds, before, limit });
+    if (rows) {
+      const page = rows.slice(0, limit);
+      res.json({ items: page.map((row) => ({ id: String(row.id), at: new Date(row.created_at).toISOString(), actor_id: row.actor_id, action: row.action,
+        payload: row.payload, chain_seq: row.chain_seq === null ? null : Number(row.chain_seq) })),
+        next_cursor: rows.length > limit ? String(page.at(-1)!.id) : null });
+      return;
+    }
+    // No database (development): the in-memory window, newest first, keyed by position.
+    const sessions = new Set(sessionIds), enrollments = new Set(enrollmentIds);
+    const matches = (payload: Record<string, unknown>) => !query.exam_id || payload.examId === query.exam_id || payload.exam_id === query.exam_id
+      || sessions.has(String(payload.sessionId)) || sessions.has(String(payload.session_id)) || enrollments.has(String(payload.enrollment_id));
+    const items: unknown[] = [];
+    let next: string | null = null;
+    for (let i = Math.min(store.audit.length, before ?? store.audit.length) - 1; i >= 0; i--) {
+      const row = store.audit[i];
+      if (row.orgId !== ctx.orgId || (exact && row.action !== exact) || (prefix && !row.action.startsWith(prefix))) continue;
+      if (!matches((row.payload ?? {}) as Record<string, unknown>)) continue;
+      if (items.length === limit) { next = String(i + 1); break; }
+      items.push({ id: String(i + 1), at: null, actor_id: row.actorId ?? null, action: row.action, payload: row.payload, chain_seq: null });
+    }
+    res.json({ items, next_cursor: next });
+  }));
+}
