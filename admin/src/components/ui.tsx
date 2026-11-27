@@ -48,18 +48,23 @@ export function useResource<T>(load: () => Promise<T>, dependencies: React.Depen
   const [error, setError] = React.useState<unknown>(null);
   const [loading, setLoading] = React.useState(true);
   const [revision, setRevision] = React.useState(0);
-  const retry = React.useCallback(() => setRevision((n) => n + 1), []);
+  const silent = React.useRef(false);
+  const retry = React.useCallback(() => { silent.current = false; setRevision((n) => n + 1); }, []);
+  /** Background reload: keeps the current data, loading state and buttons steady. */
+  const refresh = React.useCallback(() => { silent.current = true; setRevision((n) => n + 1); }, []);
   React.useEffect(() => {
-    if (previousKey.current !== resourceKey) { previousKey.current = resourceKey; setData(null); }
-    let active = true; setLoading(true); setError(null);
-    load().then((result) => { if (active) setData(result); }).catch((e) => { if (active) setError(e); }).finally(() => { if (active) setLoading(false); });
+    if (previousKey.current !== resourceKey) { previousKey.current = resourceKey; setData(null); silent.current = false; }
+    const background = silent.current; silent.current = false;
+    let active = true;
+    if (!background) { setLoading(true); setError(null); }
+    load().then((result) => { if (active) { setData(result); setError(null); } }).catch((e) => { if (active) setError(e); }).finally(() => { if (active && !background) setLoading(false); });
     return () => { active = false; };
   }, [...dependencies, revision]);
   const current = previousKey.current === resourceKey;
-  return { data: current ? data : null, error: current ? error : null, loading: loading || !current, retry, setData };
+  return { data: current ? data : null, error: current ? error : null, loading: loading || !current, retry, refresh, setData };
 }
-export function ConfirmDialog({ title, description, confirmLabel, busy, onConfirm, onCancel, danger = false }: { title: string; description: string; confirmLabel: string; busy?: boolean; onConfirm: () => void; onCancel: () => void; danger?: boolean }) {
+export function ConfirmDialog({ title, description, confirmLabel, busy, onConfirm, onCancel, danger = false, children, confirmDisabled = false }: { title: string; description: string; confirmLabel: string; busy?: boolean; onConfirm: () => void; onCancel: () => void; danger?: boolean; children?: React.ReactNode; confirmDisabled?: boolean }) {
   const ref = React.useRef<HTMLDialogElement>(null);
   React.useEffect(() => { ref.current?.showModal(); }, []);
-  return <dialog className="confirm-dialog" ref={ref} onCancel={(e) => { e.preventDefault(); if (!busy) onCancel(); }} aria-labelledby="confirm-title"><h2 id="confirm-title">{title}</h2><p>{description}</p><div className="dialog-actions"><button disabled={busy} onClick={onCancel}>Cancel</button><button className={danger ? "button-danger" : "button-primary"} disabled={busy} onClick={onConfirm}>{busy ? "Please wait…" : confirmLabel}</button></div></dialog>;
+  return <dialog className="confirm-dialog" ref={ref} onCancel={(e) => { e.preventDefault(); if (!busy) onCancel(); }} aria-labelledby="confirm-title"><h2 id="confirm-title">{title}</h2><p>{description}</p>{children}<div className="dialog-actions"><button disabled={busy} onClick={onCancel}>Cancel</button><button className={danger ? "button-danger" : "button-primary"} disabled={busy || confirmDisabled} onClick={onConfirm}>{busy ? "Please wait…" : confirmLabel}</button></div></dialog>;
 }
