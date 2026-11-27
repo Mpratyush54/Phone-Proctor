@@ -101,6 +101,8 @@ export async function eraseCandidate(store: Store, ctx: StaffContext, enrollment
   const attempt = store.examAttempts.get(enrollment.id);
   if (attempt?.id) store.answerRevisions.delete(attempt.id);
   store.examAttempts.delete(enrollment.id);
+  store.resultMarks.delete(enrollment.id);
+  store.resultReleases.delete(enrollment.id);
   store.candidateAccess.delete(enrollment.id);
   let consents = 0;
   for (const record of consentsFor(store, enrollment.id)) { store.consents.delete(record.id); consents += 1; }
@@ -150,6 +152,10 @@ export async function buildCandidateExport(store: Store, enrollment: Enrollment,
     chain: attempt.chain ?? null,
     answer_revisions: revisions.map((r) => ({ version: r.version, question_index: r.questionIndex, recorded_at: new Date(r.recordedAt).toISOString(),
       value_sha256: r.valueSha256, entry_hash: r.entryHash })),
+    marks: Object.entries(store.resultMarks.get(enrollment.id) ?? {}).map(([question, m]) => ({ question_index: Number(question), points: m.points,
+      comment: m.comment, marked_at: new Date(m.markedAt).toISOString() })),
+    released_result: store.resultReleases.has(enrollment.id) ? { points: store.resultReleases.get(enrollment.id)!.points,
+      total: store.resultReleases.get(enrollment.id)!.total } : null,
   } : null);
   const findings = [...store.findings.values()].filter((f) => ids.has(f.sessionId));
   const durableAi = (await listAiFindings(enrollment.orgId, [...ids])) ?? undefined;
