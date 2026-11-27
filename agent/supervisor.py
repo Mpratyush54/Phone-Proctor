@@ -7,6 +7,8 @@ lifecycle plus control_generation are persisted so reconnect cannot skip gates.
 from __future__ import annotations
 
 import logging
+import json
+import sqlite3
 import threading
 import time
 from enum import Enum
@@ -77,6 +79,23 @@ class AgentSupervisor:
         self._command_results: dict[str, dict[str, Any]] = {}
         self._now = now or time.time
         self.ai_started = False
+        self.on_start: Callable[[], None] | None = None
+        self.on_stop: Callable[[], None] | None = None
+        self.display_ready: Callable[[], bool] | None = None
+        self.workspace_ready: Callable[[], bool] | None = None
+        self._receipt_db = sqlite3.connect(str(wal.path), timeout=10, check_same_thread=False)
+        self._receipt_db.execute("PRAGMA journal_mode=WAL")
+        self._receipt_db.execute("PRAGMA synchronous=FULL")
+        self._receipt_db.executescript("""
+            CREATE TABLE IF NOT EXISTS supervisor_snapshot (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS supervisor_receipt (idempotency_key TEXT PRIMARY KEY, command TEXT NOT NULL, result TEXT);
+        """)
+        saved = self._receipt_db.execute("SELECT body FROM supervisor_snapshot WHERE id=1").fetchone()
+        if saved:
+            self.restore(json.loads(saved[0]))
+        for key, result in self._receipt_db.execute("SELECT idempotency_key,result FROM supervisor_receipt"):
+            self._command_results[key] = json.loads(result) if result is not None else {"ok": False, "error": "command outcome unknown after interruption; operator review required", "observed": self.observed_lifecycle_state.value}
+        self.shutdown.register("supervisor receipts", self._receipt_db.close)
 
     def persist_snapshot(self) -> dict[str, Any]:
         return {
@@ -92,23 +111,44 @@ class AgentSupervisor:
         self.observed_lifecycle_state = LifecycleState(snap["observed_lifecycle_state"])
         self.control_generation = int(snap["control_generation"])
         self.connection_generation = int(snap.get("connection_generation", 0))
-        self.scoring_enabled = bool(snap.get("scoring_enabled", False))
+        if type(snap["control_generation"]) is not int or self.control_generation < 0:
+            raise ValueError("invalid control generation")
+        # Recovery never grants permission to activate sensors. Consent and a new
+        # authenticated controller command must be evaluated in this process.
+        self.scoring_enabled = False
+        self.ai_started = False
+        self.consent_decision = None
+        if self.observed_lifecycle_state is LifecycleState.ENDED:
+            self.desired_lifecycle_state = LifecycleState.ENDED
 
     def apply_consent(self, policy_enabled: list[Capability] | None = None) -> ConsentDecision:
         decision = self.gate.evaluate(self.consent, policy_enabled)
         self.consent_decision = decision
+        if self.observed_lifecycle_state is LifecycleState.ENDED:
+            self.scoring_enabled = False
+            return decision
         if decision.readiness is Readiness.BLOCKED:
+            self.scoring_enabled = False
+            self.desired_lifecycle_state = LifecycleState.BLOCKED
             self._set_observed(LifecycleState.BLOCKED)
-        elif decision.readiness is Readiness.DEGRADED:
-            if self.observed_lifecycle_state in {LifecycleState.NEW, LifecycleState.ENROLLING, LifecycleState.PRECHECK}:
-                self._set_observed(LifecycleState.DEGRADED)
-        else:
-            if self.observed_lifecycle_state in {LifecycleState.NEW, LifecycleState.ENROLLING, LifecycleState.PRECHECK}:
-                self._set_observed(LifecycleState.READY)
+        elif self.observed_lifecycle_state in {LifecycleState.NEW, LifecycleState.ENROLLING, LifecycleState.PRECHECK}:
+            if self.desired_lifecycle_state is LifecycleState.NEW:
+                self._transition_desired(LifecycleState.ENROLLING)
+            if self.desired_lifecycle_state is LifecycleState.ENROLLING:
+                self._transition_desired(LifecycleState.PRECHECK)
+            target = LifecycleState.DEGRADED if decision.readiness is Readiness.DEGRADED else LifecycleState.READY
+            self._transition_desired(target)
+            self._set_observed(target)
+        self._save_snapshot()
         return decision
 
     def may_start_ai(self) -> bool:
-        return self.scoring_enabled and self.desired_lifecycle_state is LifecycleState.IN_EXAM
+        return (self.scoring_enabled and self.desired_lifecycle_state is LifecycleState.IN_EXAM
+                and self.observed_lifecycle_state is LifecycleState.IN_EXAM
+                and self.consent_decision is not None
+                and self.consent_decision.readiness is not Readiness.BLOCKED
+                and self.consent_decision.may_start(Capability.CAMERA)
+                and self.consent.granted(Capability.CAMERA))
 
     def start_ai_if_authorized(self, starter: Callable[[], None]) -> bool:
         with self._lock:
@@ -125,8 +165,17 @@ class AgentSupervisor:
         """Persist-before-execute. Duplicate idempotency_key returns prior result."""
         key = command.get("idempotency_key")
         with self._lock:
+            if not isinstance(key, str) or not key.strip() or len(key) > 200:
+                return {"ok": False, "error": "idempotency_key is required", "observed": self.observed_lifecycle_state.value}
             if key and key in self._command_results:
+                prior_command = self._receipt_db.execute("SELECT command FROM supervisor_receipt WHERE idempotency_key=?", (key,)).fetchone()
+                if prior_command:
+                    original = json.loads(prior_command[0])
+                    if original.get("type") != command.get("type") or original.get("body", {}) != command.get("body", {}):
+                        return {"ok": False, "error": "idempotency key reused for another command", "observed": self.observed_lifecycle_state.value}
                 raise DuplicateCommand(self._command_results[key])
+            self._receipt_db.execute("INSERT INTO supervisor_receipt (idempotency_key,command,result) VALUES (?,?,NULL)", (key, json.dumps(command, sort_keys=True)))
+            self._receipt_db.commit()
             seq = self.wal.append(
                 "COMMAND_RECEIPT",
                 {"command_id": command.get("command_id"), "type": command.get("type")},
@@ -142,50 +191,114 @@ class AgentSupervisor:
                     "observed": self.observed_lifecycle_state.value,
                 }
             except Exception as exc:  # noqa: BLE001
-                result = {"ok": False, "error": str(exc), "seq": seq}
+                self.scoring_enabled = False
+                self.desired_lifecycle_state = LifecycleState.BLOCKED
+                self.observed_lifecycle_state = LifecycleState.BLOCKED
+                result = {"ok": False, "error": str(exc), "seq": seq, "observed": "BLOCKED"}
+            if result.get("ok") is True and type(command.get("control_generation")) is int:
+                self.control_generation = command["control_generation"]
+                result["control_generation"] = self.control_generation
             if key:
                 self._command_results[key] = result
+                with self._receipt_db:
+                    self._receipt_db.execute("UPDATE supervisor_receipt SET result=? WHERE idempotency_key=?", (json.dumps(result), key))
+                    self._receipt_db.execute("INSERT INTO supervisor_snapshot(id,body) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body", (json.dumps(self.persist_snapshot()),))
             return result
 
     def _execute_command(self, command: dict[str, Any]) -> dict[str, Any]:
         ctype = (command.get("type") or "").upper()
+        if self.desired_lifecycle_state is LifecycleState.ENDED:
+            raise CommandDenied("ended session is terminal")
+        generation = command.get("control_generation")
+        lifecycle_command = ctype in {"EXAM_START", "START", "EXAM_PAUSE", "PAUSE", "EXAM_RESUME", "RESUME", "EXAM_END", "END", "KICK"}
+        if generation is not None and (type(generation) is not int or generation < self.control_generation or (lifecycle_command and generation == self.control_generation)):
+            raise CommandDenied("stale or invalid control generation")
         if ctype in {"EXAM_START", "START"}:
+            self._require_consent()
+            if self.desired_lifecycle_state not in {LifecycleState.READY, LifecycleState.DEGRADED}:
+                raise CommandDenied("session has not passed precheck")
             self._transition_desired(LifecycleState.IN_EXAM)
+            if self.on_start is not None:
+                self.on_start()
+                self.ai_started = True
             self.scoring_enabled = True
             self.control_generation += 1
             self._set_observed(LifecycleState.IN_EXAM)
             return {"ok": True, "state": "IN_EXAM", "control_generation": self.control_generation}
         if ctype in {"EXAM_PAUSE", "PAUSE"}:
+            if self.desired_lifecycle_state is not LifecycleState.IN_EXAM:
+                raise CommandDenied("only an active exam can pause")
+            self._stop_observation()
             self._transition_desired(LifecycleState.PAUSED)
             self.scoring_enabled = False
             self.control_generation += 1
             self._set_observed(LifecycleState.PAUSED)
             return {"ok": True, "state": "PAUSED", "control_generation": self.control_generation}
         if ctype in {"EXAM_RESUME", "RESUME"}:
+            self._require_consent()
+            if self.desired_lifecycle_state not in {LifecycleState.PAUSED, LifecycleState.IN_EXAM}:
+                raise CommandDenied("session is not paused or awaiting recovery")
             self._transition_desired(LifecycleState.IN_EXAM)
+            if self.on_start is not None:
+                self.on_start()
+                self.ai_started = True
             self.scoring_enabled = True
             self.control_generation += 1
             self._set_observed(LifecycleState.IN_EXAM)
             return {"ok": True, "state": "IN_EXAM", "control_generation": self.control_generation}
         if ctype in {"EXAM_END", "END"}:
+            self._stop_observation()
             self._transition_desired(LifecycleState.ENDED)
             self.scoring_enabled = False
             self.control_generation += 1
             self._set_observed(LifecycleState.ENDED)
             return {"ok": True, "state": "ENDED", "control_generation": self.control_generation}
-        if ctype in {"WARN", "REQUEST_CLIP", "UPDATE_POLICY", "KICK"}:
+        if ctype == "WARN":
             return {"ok": True, "type": ctype, "accepted": True}
+        if ctype == "KICK":
+            self._stop_observation()
+            self._transition_desired(LifecycleState.BLOCKED)
+            self.scoring_enabled = False
+            self.control_generation += 1
+            self._set_observed(LifecycleState.BLOCKED)
+            return {"ok": True, "state": "BLOCKED", "control_generation": self.control_generation}
+        if ctype in {"REQUEST_CLIP", "UPDATE_POLICY", "STOP_LIVE"}:
+            raise CommandDenied(f"{ctype} integration is unavailable")
         raise CommandDenied(f"unknown command {ctype}")
 
     def _transition_desired(self, nxt: LifecycleState) -> None:
         cur = self.desired_lifecycle_state.value
         if nxt.value not in ALLOWED_TRANSITIONS.get(cur, set()) and nxt is not self.desired_lifecycle_state:
-            # START from READY/DEGRADED is the happy path; also allow from NEW in tests
-            if not (nxt is LifecycleState.IN_EXAM and cur in {"NEW", "READY", "DEGRADED", "PAUSED"}):
-                if not (nxt is LifecycleState.PAUSED and cur in {"IN_EXAM"}):
-                    if not (nxt is LifecycleState.ENDED and cur in {"IN_EXAM", "PAUSED", "READY", "DEGRADED", "BLOCKED", "NEW"}):
-                        raise CommandDenied(f"illegal transition {cur} -> {nxt.value}")
+            raise CommandDenied(f"illegal transition {cur} -> {nxt.value}")
         self.desired_lifecycle_state = nxt
+
+    def _require_consent(self) -> None:
+        if self.workspace_ready is not None and not self.workspace_ready():
+            raise CommandDenied("the secure exam window must be in the foreground and full screen")
+        if (self.consent_decision is None or self.consent_decision.readiness is Readiness.BLOCKED
+                or not self.consent_decision.may_start(Capability.CAMERA)
+                or not self.consent.granted(Capability.CAMERA)):
+            raise CommandDenied("explicit camera consent and successful precheck are required")
+        if self.display_ready is not None and not self.display_ready():
+            raise CommandDenied("the required single-display setup is unavailable")
+
+    def _stop_observation(self) -> None:
+        self.scoring_enabled = False
+        if self.on_stop is not None:
+            self.on_stop()
+        self.ai_started = False
+
+    def suspend_observation(self) -> None:
+        """A lost authenticated connection requires a fresh controller resume."""
+        with self._lock:
+            self._stop_observation()
+            if self.desired_lifecycle_state is LifecycleState.IN_EXAM:
+                self.observed_lifecycle_state = LifecycleState.DEGRADED
+            self._save_snapshot()
+
+    def _save_snapshot(self) -> None:
+        with self._receipt_db:
+            self._receipt_db.execute("INSERT INTO supervisor_snapshot(id,body) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body", (json.dumps(self.persist_snapshot()),))
 
     def _set_observed(self, state: LifecycleState) -> None:
         self.observed_lifecycle_state = state

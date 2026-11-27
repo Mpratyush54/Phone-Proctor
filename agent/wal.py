@@ -135,6 +135,10 @@ class EventWal:
             self._conn.commit()
             return seq_no
 
+    def acked_through(self) -> int:
+        with self._lock:
+            return int(self._conn.execute("SELECT v FROM wal_meta WHERE k='acked_through'").fetchone()[0])
+
     def reject(self, seq_no: int, reason: str) -> None:
         with self._lock:
             self._conn.execute(

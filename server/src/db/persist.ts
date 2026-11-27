@@ -2,11 +2,13 @@ import type { PoolClient } from "pg";
 import { createLogger } from "../log.js";
 import { getPool } from "./pool.js";
 import { withTransaction } from "./transaction.js";
+import { mutationContext, drainMutationWrites } from "./context.js";
 
 const log = createLogger("persist");
 
 let lastStatus: "ok" | "down" | "memory" = process.env.DATABASE_URL ? "down" : "memory";
 let persistChain: Promise<void> = Promise.resolve();
+let persistFailure: unknown;
 
 export type PostgresHealth = "ok" | "down" | "memory";
 
@@ -37,20 +39,38 @@ export async function ping(): Promise<PostgresHealth> {
 
 /** Fire-and-forget persist; no-op unless DATABASE_URL is set and a pool exists. */
 export function enqueuePersist(work: () => Promise<void>): void {
+  const context = mutationContext.getStore();
+  if (context) {
+    context.pending.push(work);
+    return;
+  }
   if (!process.env.DATABASE_URL) return;
   if (!getPool()) return;
   persistChain = persistChain
     .then(work)
     .catch((err: unknown) => {
+      persistFailure = err;
+      lastStatus = "down";
       log.warn({ err }, "postgres persist failed");
     });
 }
 
-export function flushPersist(): Promise<void> {
-  return persistChain;
+export async function flushPersist(): Promise<void> {
+  if (mutationContext.getStore()) return drainMutationWrites();
+  await persistChain;
+  if (persistFailure) {
+    const failure = persistFailure;
+    persistFailure = undefined;
+    throw failure;
+  }
 }
 
 async function withOrg<T>(orgId: string, fn: (client: PoolClient) => Promise<T>): Promise<T | undefined> {
+  const context = mutationContext.getStore();
+  if (context) {
+    await context.client.query("SELECT set_config('app.org_id', $1, true)", [orgId]);
+    return fn(context.client as unknown as PoolClient);
+  }
   const pool = getPool();
   if (!pool) return undefined;
   const client = await pool.connect();
@@ -100,6 +120,7 @@ export async function upsertExam(
          VALUES ($1, $2, $3, $4, $5::jsonb, $6)
          ON CONFLICT (id) DO UPDATE SET
            body = EXCLUDED.body,
+           version = EXCLUDED.version,
            immutable = EXCLUDED.immutable`,
         [policy.id, exam.orgId, policy.examId, policy.version, JSON.stringify(policy.body ?? {}), policy.immutable],
       );
@@ -173,6 +194,7 @@ export async function upsertEvent(row: {
   hash: string;
   payload: unknown;
   orgId: string;
+  ackedThrough?: number;
 }): Promise<void> {
   await withOrg(row.orgId, async (c) => {
     await c.query(
@@ -185,7 +207,7 @@ export async function upsertEvent(row: {
       `INSERT INTO ingest_cursor (session_id, acked_through)
        VALUES ($1, $2)
        ON CONFLICT (session_id) DO UPDATE SET acked_through = GREATEST(ingest_cursor.acked_through, EXCLUDED.acked_through)`,
-      [row.sessionId, row.seq],
+      [row.sessionId, row.ackedThrough ?? 0],
     );
     await c.query(
       `INSERT INTO outbox (topic, payload) VALUES ('event.ingested', $1::jsonb)`,

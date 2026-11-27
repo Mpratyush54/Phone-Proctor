@@ -35,11 +35,13 @@ def test_hello_then_resume_payloads(tmp_path):
     wal = EventWal(tmp_path / "w.sqlite")
     mgr = ConnectionManager(
         "ws://127.0.0.1/agent",
-        {"device_credential_id": "d", "session_id": "s"},
+        {"device_credential_id": "d", "session_id": "s", "refresh_token": "private-secret"},
         wal,
     )
     hello = mgr.hello_payload()
     resume = mgr.resume_payload(0)
     assert hello["type"] == "hello"
     assert resume["type"] == "resume"
+    assert resume["payload"]["refresh_token"] == "private-secret"
+    assert "refresh_token" not in hello["payload"]
     wal.close()

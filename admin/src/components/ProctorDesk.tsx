@@ -1,0 +1,133 @@
+import React from "react";
+import { api } from "../api/client";
+import type { Snapshot } from "../stream";
+import { ProctorWall, type WallFeed, type WallSeat } from "./ProctorWall";
+import { ErrorNotice } from "./ui";
+
+export const LIVE_ROOM_LIMIT = 100;
+type Feed = { state: "unavailable" | "waiting" | "live"; at?: number; data?: string };
+type Phone = { state: "disabled" | "unavailable" | "not_paired" | "waiting" | "snapshot" | "stale"; url?: string; at?: number; stale_after_s?: number };
+type Feeds = { sessionId: string; screen: Feed; camera: Feed; phone?: Phone };
+type Candidate = Snapshot["sessions"][number];
+const observationLabels: Record<string, string> = {
+  FACE_ABSENT: "Face absent", MULTIPLE_FACES: "Multiple faces visible", OBSERVATION_UNAVAILABLE: "Observation interrupted",
+};
+
+export function rosterOrder(sessions: Candidate[]) {
+  return [...sessions].sort((a, b) => String(a.display_name || "").localeCompare(String(b.display_name || ""), undefined, { numeric: true }) || a.session_id.localeCompare(b.session_id));
+}
+
+function frame(feed?: Feed): WallFeed {
+  if (feed?.state === "live" && feed.data) return { image: `data:image/jpeg;base64,${feed.data}`, message: "Frame unavailable", badge: "Preview", tone: "good" };
+  return { message: feed?.state === "unavailable" ? "Unavailable" : "Waiting for preview" };
+}
+
+function phoneSnapshot(feed: Phone | undefined, now?: number): WallFeed {
+  const messages = { disabled: "Disabled by policy", unavailable: "Unavailable", not_paired: "Phone unpaired", waiting: "Waiting for snapshot", snapshot: "Waiting for snapshot", stale: "Snapshot stale" };
+  if ((feed?.state === "snapshot" || feed?.state === "stale") && feed.url) {
+    const age = now != null && feed.at != null ? Math.max(0, Math.floor((now - feed.at) / 1000)) : 0;
+    const time = age < 60 ? `${age}s ago` : `${Math.floor(age / 60)}m ago`;
+    return { image: feed.url, message: "Snapshot unavailable", badge: feed.state === "stale" ? `Stale · ${time}` : time, tone: feed.state === "stale" ? "attention" : undefined };
+  }
+  return { message: feed ? messages[feed.state] : "Waiting for snapshot" };
+}
+
+export function ProctorDesk({ examId, sessions, canWatch }: { examId: string; sessions: Candidate[]; canWatch: boolean }) {
+  const [watching, setWatching] = React.useState(false);
+  const [feeds, setFeeds] = React.useState<Record<string, Feeds>>({});
+  const [clock, setClock] = React.useState<{ serverTime: number; receivedAt: number }>();
+  const [status, setStatus] = React.useState("Viewing off");
+  const [error, setError] = React.useState<unknown>();
+  const activeLease = React.useRef<{ route: string; id: string }>();
+  const sorted = rosterOrder(sessions);
+  const ids = sorted.slice(0, LIVE_ROOM_LIMIT).map((row) => row.session_id).join(",");
+  const serverTime = clock && clock.serverTime + (performance.now() - clock.receivedAt);
+
+  function stopActiveLease() {
+    const lease = activeLease.current;
+    activeLease.current = undefined;
+    if (lease) void api(lease.route, { method: "DELETE", headers: { "X-Live-Desk": lease.id }, keepalive: true }).catch(() => undefined);
+  }
+
+  React.useEffect(() => {
+    const hidden = () => { if (document.hidden) setWatching(false); };
+    document.addEventListener("visibilitychange", hidden);
+    return () => { document.removeEventListener("visibilitychange", hidden); stopActiveLease(); };
+  }, []);
+
+  React.useEffect(() => {
+    if (!watching || !canWatch || !ids) {
+      stopActiveLease();
+      setFeeds({});
+      setStatus("Viewing off");
+      return;
+    }
+    const route = `/api/v1/exams/${examId}/live-desk`;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    let after = 0;
+    const failed = (err: unknown) => {
+      if (controller.signal.aborted) return;
+      setError(err);
+      setWatching(false);
+    };
+
+    async function poll(lease: string) {
+      try {
+        const next: { items: Feeds[]; serverTime: number } = await api(`${route}?after=${after}`, {
+          headers: { "X-Live-Desk": lease }, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(4800)]),
+        });
+        if (controller.signal.aborted) return;
+        // A short overlap allows frames decoded concurrently to arrive out of order.
+        after = Math.max(0, next.serverTime - 2000);
+        setClock({ serverTime: next.serverTime, receivedAt: performance.now() });
+        setFeeds((previous) => Object.fromEntries(next.items.map((item) => {
+          const old = previous[item.sessionId];
+          const merge = (fresh: Feed, saved?: Feed) => fresh.state === "live" && fresh.at === saved?.at && !fresh.data ? { ...fresh, data: saved?.data } : fresh;
+          return [item.sessionId, { ...item, screen: merge(item.screen, old?.screen), camera: merge(item.camera, old?.camera) }];
+        })));
+        setStatus("Viewing on");
+        timer = setTimeout(() => void poll(lease), 1250);
+      } catch (err) { failed(err); }
+    }
+
+    setError(undefined);
+    setStatus(activeLease.current ? "Updating roster…" : "Connecting previews…");
+    void api(route, { method: "POST", body: JSON.stringify({ sessionIds: ids.split(","), mode: "room" }), signal: AbortSignal.timeout(5000) })
+      .then((row: { lease: string }) => {
+        if (controller.signal.aborted) {
+          void api(route, { method: "DELETE", headers: { "X-Live-Desk": row.lease }, keepalive: true }).catch(() => undefined);
+          return;
+        }
+        activeLease.current = { route, id: row.lease };
+        void poll(row.lease);
+      }).catch(failed);
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [examId, ids, canWatch, watching]);
+
+  const seats: WallSeat[] = sorted.map((row, index) => {
+    const observation = row.observation_signal as { kind: string; at: number } | undefined;
+    const item = feeds[row.session_id];
+    const isActive = watching && canWatch && index < LIVE_ROOM_LIMIT && row.desired === "IN_EXAM" && row.lifecycle === "IN_EXAM" && row.connectivity === "online";
+    const phone = item?.phone;
+    const staleAt = isActive && phone?.state === "stale" && phone.at != null ? phone.at + (phone.stale_after_s ?? 20) * 1000 : undefined;
+    const observations = [];
+    if (observation) observations.push({ label: observationLabels[observation.kind] || "Observation received", at: observation.at });
+    if (staleAt != null) observations.push({ label: "Phone snapshot has stopped updating", at: staleAt });
+    const placeholder = { message: !canWatch ? "Invigilator access required" : !watching ? "Viewing off" : index >= LIVE_ROOM_LIMIT ? "Outside live coverage" : row.connectivity !== "online" ? "Offline" : row.desired === "PAUSED" || row.lifecycle === "PAUSED" ? "Paused" : row.desired === "ENDED" || row.lifecycle === "ENDED" ? "Session ended" : "Waiting for session" };
+    return {
+      id: row.session_id, name: String(row.display_name || "Candidate"), connection: String(row.connectivity || "unknown"),
+      state: String(row.lifecycle || "Waiting").replaceAll("_", " "),
+      screen: isActive ? frame(item?.screen) : placeholder, webcam: isActive ? frame(item?.camera) : placeholder,
+      phone: isActive ? phoneSnapshot(phone, serverTime) : placeholder,
+      observations,
+      details: `/sessions/${row.session_id}`,
+    };
+  });
+  return <><ErrorNotice error={error}/>
+    {sorted.length > LIVE_ROOM_LIMIT && <p className="notice notice-warning">Live previews cover the first {LIVE_ROOM_LIMIT} candidates in roster order.</p>}
+    <ProctorWall seats={seats} status={canWatch ? status : "Invigilator access required"} referenceTime={serverTime}
+      description="Screen, webcam, and the latest consented phone snapshot for each candidate."
+      actions={canWatch && !!ids && <button className={watching ? "button-danger-quiet" : "button-primary"} onClick={() => setWatching(!watching)}>{watching ? "Stop live viewing" : "Start live viewing"}</button>}/>
+  </>;
+}

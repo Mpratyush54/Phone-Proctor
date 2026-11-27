@@ -1,0 +1,91 @@
+import React from "react";
+import { Link } from "react-router-dom";
+import { EmptyState, Icon, Status } from "./ui";
+import "./proctor-desk.css";
+
+export type WallFeed = {
+  image?: string;
+  preview?: React.ReactNode;
+  message: string;
+  badge?: string;
+  tone?: "good" | "attention";
+};
+type Observation = { label: string; at: number };
+export type WallSeat = {
+  id: string;
+  name: string;
+  state: string;
+  connection?: string;
+  screen: WallFeed;
+  webcam: WallFeed;
+  phone: WallFeed;
+  observations?: Observation[];
+  details?: string;
+};
+
+function Feed({ label, feed }: { label: string; feed: WallFeed }) {
+  const [failedImage, setFailedImage] = React.useState<string>();
+  const image = feed.image !== failedImage ? feed.image : undefined;
+  return <div className="wall-feed">
+    <div className="wall-feed-header"><span>{label}</span>{feed.badge && <span className={`wall-feed-badge ${feed.tone ? `is-${feed.tone}` : ""}`}>{feed.badge}</span>}</div>
+    <div className="wall-feed-scene">
+      {image ? <img src={image} loading="lazy" decoding="async" draggable={false} alt={`${label} preview`} onError={() => setFailedImage(image)}/>
+        : feed.preview || <div className="wall-feed-empty"><Icon name={label === "Screen" ? "exams" : label === "Phone" ? "lock" : "people"} size={17}/><span>{feed.image ? "Image unavailable" : feed.message}</span></div>}
+    </div>
+  </div>;
+}
+
+export function ProctorWall({ seats, actions, status, description, referenceTime }: { seats: WallSeat[]; actions?: React.ReactNode; status: string; description: string; referenceTime?: number }) {
+  const [focused, setFocused] = React.useState<string>();
+  const [showAlerts, setShowAlerts] = React.useState(false);
+  const [dismissed, setDismissed] = React.useState<Record<string, number>>({});
+  const seatRefs = React.useRef(new Map<string, HTMLElement>());
+  const alerts = seats.flatMap((seat) => (seat.observations ?? []).map((observation) => ({
+    seat, observation, key: `${seat.id}:${observation.label}`,
+  }))).sort((a, b) => b.observation.at - a.observation.at);
+  const pending = alerts.filter(({ observation, key }) => (referenceTime == null || observation.at >= referenceTime - 2 * 60_000) && dismissed[key] !== observation.at);
+  const latest = pending[0];
+  const dismiss = (alert: (typeof alerts)[number]) => setDismissed((current) => ({ ...current, [alert.key]: alert.observation.at }));
+  const focusSeat = (id: string) => {
+    setFocused(id);
+    requestAnimationFrame(() => {
+      seatRefs.current.get(id)?.focus({ preventScroll: true });
+      seatRefs.current.get(id)?.scrollIntoView({ block: "nearest" });
+    });
+  };
+
+  return <section className="proctor-wall" aria-label="Candidate observation wall">
+    <header className="wall-toolbar">
+      <div><div className="wall-title"><h2>Candidate wall</h2><span className="wall-count">{seats.length}</span></div><p>{description}</p></div>
+      <div className="wall-tools"><span role="status" className="wall-status">{status}</span>
+        <button onClick={() => setShowAlerts(!showAlerts)} aria-expanded={showAlerts} aria-controls="wall-review-alerts"><Icon name="alert" size={16}/> Review alerts <span className="wall-count">{alerts.length}</span></button>{actions}
+      </div>
+    </header>
+    <div className="wall-alert-area">
+      {latest && !showAlerts && <aside className="wall-popup" aria-label="Latest review alert">
+        <span className="wall-alert-icon"><Icon name="alert" size={17}/></span>
+        <div role="status"><strong>{latest.seat.name}</strong><p>{latest.observation.label}</p>{pending.length > 1 && <p>{pending.length - 1} more review {pending.length === 2 ? "alert" : "alerts"}</p>}</div>
+        <button className="button-small" onClick={() => { dismiss(latest); focusSeat(latest.seat.id); }}>View candidate</button>
+        <button className="icon-button" aria-label="Dismiss latest alert" onClick={() => dismiss(latest)}><Icon name="close" size={16}/></button>
+      </aside>}
+      {showAlerts && <section id="wall-review-alerts" className="wall-alert-list" aria-label="Review alerts">
+        <div className="wall-alert-list-heading"><strong>Review alerts</strong><button className="icon-button" aria-label="Close review alerts" onClick={() => setShowAlerts(false)}><Icon name="close" size={16}/></button></div>
+        {alerts.length ? <ul>{alerts.map((alert) => <li key={alert.key}><div><strong>{alert.seat.name}</strong><p>{alert.observation.label}</p></div><button className="button-small" onClick={() => { setShowAlerts(false); dismiss(alert); focusSeat(alert.seat.id); }}>View candidate</button></li>)}</ul>
+          : <p>No observations to review.</p>}
+      </section>}
+    </div>
+    {seats.length ? <ol className="wall-grid">{seats.map((seat, index) => {
+      const expanded = focused === seat.id;
+      const hasObservations = !!seat.observations?.length;
+      return <li key={seat.id} className={`wall-seat ${expanded ? "is-focused" : ""} ${hasObservations ? "has-observation" : ""}`}>
+        <article ref={(node) => { if (node) seatRefs.current.set(seat.id, node); else seatRefs.current.delete(seat.id); }} tabIndex={-1} aria-label={seat.name}>
+          <header className="wall-seat-header"><span className="wall-seat-number">{String(index + 1).padStart(2, "0")}</span><h3>{seat.name}</h3>{seat.connection && <Status value={seat.connection}/>}</header>
+          <div className="wall-feeds"><Feed label="Screen" feed={seat.screen}/><Feed label="Webcam" feed={seat.webcam}/><Feed label="Phone" feed={seat.phone}/></div>
+          <footer className="wall-seat-footer"><span className="wall-seat-state">{hasObservations ? seat.observations!.map(({ label }) => <span key={label} className="wall-observation"><Icon name="alert" size={14}/> {label}</span>) : seat.state}</span>
+            {expanded && seat.details && <Link className="wall-details" to={seat.details}>Session record</Link>}
+            <button className="button-small" aria-expanded={expanded} onClick={() => expanded ? setFocused(undefined) : focusSeat(seat.id)} aria-label={`${expanded ? "Collapse" : "Enlarge"} ${seat.name}`}>{expanded ? "Collapse" : "Enlarge"}</button></footer>
+        </article>
+      </li>;
+    })}</ol> : <EmptyState icon="people" title="Waiting for candidates" description="Candidates appear as they enroll for this exam."/>}
+  </section>;
+}

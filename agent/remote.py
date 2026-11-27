@@ -1,0 +1,485 @@
+"""Authenticated camera-only candidate runtime with durable replay and explicit recovery.
+
+Camera access starts inside an authenticated, durably received controller command.
+Observations describe face presence; they never assign guilt or a cheating score.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+import logging
+import os
+import random
+import sqlite3
+import threading
+import time
+import uuid
+from collections import deque
+from pathlib import Path
+from typing import Any, Callable, TYPE_CHECKING
+from urllib.parse import urlparse
+
+from agent.consent import Capability, Readiness
+from agent.credential_store import CredentialStore
+from agent.product_mode import ProductMode, current_mode
+from agent.protocol_client import ConnectionManager
+from agent.supervisor import DuplicateCommand, LifecycleState
+
+if TYPE_CHECKING:
+    from agent.bootstrap import AgentRuntime
+
+log = logging.getLogger("agent.remote")
+
+
+def validate_endpoints(api: str, gateway: str) -> None:
+    secure = current_mode() is ProductMode.PRODUCT
+    for value, protocols in [(api, {"https"} if secure else {"http", "https"}),
+                             (gateway, {"wss"} if secure else {"ws", "wss"})]:
+        parsed = urlparse(value)
+        if parsed.scheme not in protocols or not parsed.hostname or parsed.username or parsed.password or parsed.fragment or parsed.query:
+            raise PermissionError("Invalid control-plane endpoint; product mode requires HTTPS and WSS without embedded credentials")
+        if not secure and parsed.scheme in {"http", "ws"} and parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
+            raise PermissionError("Plaintext transport is permitted only for loopback development")
+    if urlparse(api).path not in {"", "/"}:
+        raise ValueError("--api must be an origin without an API path")
+
+
+def enroll(api: str, token: str, fingerprint: str, *, cert=None) -> dict[str, Any]:
+    import requests
+    response = requests.post(api.rstrip("/") + "/api/v1/enroll", json={"token": token, "fingerprint": fingerprint, "kind": "laptop"},
+                             timeout=(5, 10), allow_redirects=False, cert=cert)
+    if response.status_code != 200:
+        raise PermissionError(f"Enrollment was denied (HTTP {response.status_code}); no credentials were stored")
+    return response.json()
+
+
+def load_credentials(runtime: AgentRuntime, api: str, store: CredentialStore,
+                     enrollment: Callable[[str, str, str], dict[str, Any]] = enroll) -> dict[str, Any]:
+    validate_endpoints(api, runtime.gateway)
+    record = store.load()
+    if record is None:
+        if not runtime.enroll_token:
+            raise PermissionError("An enrollment token is required on this device's first connection")
+        record = enrollment(api, runtime.enroll_token, str(uuid.uuid4()))
+        record.update({"api_origin": api.rstrip("/"), "gateway_url": runtime.gateway})
+        for key in ("session_id", "device_credential_id", "refresh_token"):
+            if not isinstance(record.get(key), str) or not record[key]:
+                raise PermissionError("Enrollment response omitted a required device credential")
+        uuid.UUID(record["session_id"])
+        uuid.UUID(record["device_credential_id"])
+        store.save(record)
+        runtime.enroll_token = None
+    if record.get("api_origin") != api.rstrip("/") or record.get("gateway_url") != runtime.gateway:
+        raise PermissionError("Saved device credentials belong to different endpoints; use a separate data directory for a new enrollment")
+    if any(not isinstance(record.get(key), str) or not record[key] for key in ("session_id", "device_credential_id", "refresh_token")):
+        raise PermissionError("Saved device credentials are incomplete; operator action is required")
+    with sqlite3.connect(runtime.wal.path) as database:
+        binding = database.execute("SELECT v FROM wal_meta WHERE k='remote_session_id'").fetchone()
+        if binding and binding[0] != record["session_id"]:
+            raise PermissionError("The local event journal belongs to another session; use a separate data directory")
+        if not binding and database.execute("SELECT count(*) FROM wal_event").fetchone()[0]:
+            raise PermissionError("An unbound legacy journal cannot be replayed into this enrollment")
+        database.execute("INSERT INTO wal_meta(k,v) VALUES('remote_session_id',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (record["session_id"],))
+    return record
+
+
+class HaarFaceSensor:
+    """No camera or OpenCV initialization until start()."""
+    def __init__(self) -> None:
+        self.camera = None
+        self.detector = None
+        self.frame = None
+
+    def start(self) -> None:
+        if self.camera is not None:
+            return
+        import cv2
+        detector = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+        if detector.empty():
+            raise RuntimeError("Face presence detector is unavailable")
+        camera = cv2.VideoCapture(0)
+        if not camera.isOpened():
+            camera.release()
+            raise RuntimeError("Consented camera is unavailable; observation was blocked")
+        camera.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        self.detector = detector
+        self.camera = camera
+
+    def sample(self) -> dict[str, Any]:
+        import cv2
+        if self.camera is None:
+            raise RuntimeError("Camera is stopped")
+        ok, frame = self.camera.read()
+        if not ok or frame is None:
+            raise RuntimeError("Camera frame could not be read")
+        if frame.shape[1] > 640:
+            frame = cv2.resize(frame, (640, max(1, round(frame.shape[0] * 640 / frame.shape[1]))))
+        self.frame = frame
+        faces = self.detector.detectMultiScale(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), scaleFactor=1.1, minNeighbors=5)
+        return {"event_type": "CAMERA_OBSERVATION", "face_count": len(faces), "observed_at": time.time(), "method": "haar-face-presence"}
+
+    def preview(self) -> bytes | None:
+        import cv2
+        if self.frame is None:
+            return None
+        ok, jpeg = cv2.imencode(".jpg", self.frame, [cv2.IMWRITE_JPEG_QUALITY, 48])
+        return jpeg.tobytes() if ok else None
+
+    def stop(self) -> None:
+        if self.camera is not None:
+            self.camera.release()
+            self.camera = None
+        self.detector = None
+        self.frame = None
+
+
+def websocket_connector(gateway: str, *, cert=None):
+    from websockets.asyncio.client import connect
+    class NoRedirectConnect(connect):
+        def process_redirect(self, exc):
+            return PermissionError("Gateway redirects are denied to protect device credentials")
+    settings = {}
+    if cert:
+        import ssl
+        context = ssl.create_default_context()
+        context.load_cert_chain(*cert)
+        settings["ssl"] = context
+    return NoRedirectConnect(gateway, proxy=None, open_timeout=10, ping_interval=5, ping_timeout=5,
+                             close_timeout=5, max_size=256 * 1024, max_queue=16, **settings)
+
+
+def wire_event(row: dict[str, Any]) -> dict[str, Any]:
+    payload = json.loads(row["payload_json"])
+    payload.setdefault("event_type", row["event_type"])
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return {"v": 1, "type": "event", "seq_no": row["seq_no"], "batch_id": row["batch_id"], "payload_hash": digest, "payload": payload}
+
+
+class WorkspacePresence:
+    """Track foreground losses even if the candidate returns between agent checks."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._present = False
+        self._revision = 0
+        self._confirmed = 0
+
+    def update(self, present: bool) -> None:
+        with self._lock:
+            if self._present and not present:
+                self._revision += 1
+            self._present = present
+
+    def snapshot(self) -> tuple[bool, int]:
+        with self._lock:
+            return self._present, self._revision
+
+    def interrupt(self) -> None:
+        with self._lock:
+            self._revision += 1
+
+    def confirm(self, revision: int) -> None:
+        with self._lock:
+            self._confirmed = max(self._confirmed, revision)
+
+    def ready(self) -> bool:
+        with self._lock:
+            return self._present and self._confirmed == self._revision
+
+
+class RemoteAgent:
+    def __init__(self, runtime: AgentRuntime, credentials: dict[str, Any], *,
+                 sensor_factory: Callable[[], Any] = HaarFaceSensor, connector: Callable = websocket_connector,
+                 sample_interval: float = 1.0, desktop: bool = False,
+                 screen_capture: Callable[[bool], bytes | None] | None = None,
+                 single_display: Callable[[], bool] | None = None,
+                 workspace: WorkspacePresence | None = None,
+                 workspace_updated: Callable[[], None] | None = None,
+                 sharing_changed: Callable[[bool], None] | None = None) -> None:
+        self.runtime = runtime
+        self.credentials = credentials
+        self.sensor = sensor_factory()
+        self.connector = connector
+        self.interval = max(0.05, sample_interval)
+        self.desktop = desktop
+        self.screen_capture = screen_capture
+        self.single_display = single_display or (lambda: True)
+        self.workspace = workspace
+        self.workspace_updated = workspace_updated or (lambda: None)
+        self.screen_capture_failed = False
+        self.sharing_changed = sharing_changed or (lambda _active: None)
+        self.screen_ready = screen_capture is not None
+        self.stopped = asyncio.Event()
+        self.connected = False
+        self.runtime.supervisor.on_start = self.sensor.start
+        self.runtime.supervisor.on_stop = self.sensor.stop
+        self.runtime.supervisor.workspace_ready = workspace.ready if workspace else None
+        self.manager = ConnectionManager(runtime.gateway, credentials, runtime.wal)
+        self._face_condition: str | None = None
+        self._condition_since = 0.0
+        self._condition_reported = False
+        self._highest_sent = 0
+        self._receipts_sent: dict[str, dict[str, Any]] = {}
+
+    def status(self, workspace_present: bool | None = None) -> dict[str, Any]:
+        supervisor = self.runtime.supervisor
+        decision = supervisor.consent_decision
+        allowed = ["camera"] if decision and decision.may_start(Capability.CAMERA) and supervisor.consent.granted(Capability.CAMERA) else []
+        if decision and decision.may_start(Capability.SCREEN) and self.screen_ready:
+            allowed.append("screen")
+        if self.workspace and not (self.workspace.snapshot()[0] if workspace_present is None else workspace_present):
+            allowed.clear()
+        state = supervisor.observed_lifecycle_state.value
+        if supervisor.desired_lifecycle_state is LifecycleState.IN_EXAM and not supervisor.may_start_ai():
+            state = "BLOCKED" if state == "BLOCKED" else "DEGRADED"
+        return {"v": 1, "type": "agent-status", "payload": {"observed_lifecycle_state": state,
+                "allowed_capabilities": allowed, "observation_mode": "desktop-v1" if self.desktop else "camera-face-presence"}}
+
+    def screen_operational(self) -> bool:
+        return self.screen_capture is not None and not self.screen_capture_failed and self.single_display()
+
+    def workspace_ready(self) -> bool:
+        return self.workspace is None or self.workspace.ready()
+
+    async def run(self, *, max_connections: int | None = None) -> None:
+        attempts = 0
+        try:
+            while not self.stopped.is_set():
+                attempts += 1
+                try:
+                    async with self.connector(self.runtime.gateway) as websocket:
+                        await self.connection(websocket)
+                        if self.runtime.supervisor.desired_lifecycle_state is LifecycleState.ENDED:
+                            return
+                except PermissionError:
+                    raise
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    # Deliberately avoid logging credentials, URLs with secrets, or payloads.
+                    log.warning("Connection unavailable (%s); camera stopped; awaiting reconnect", type(error).__name__)
+                finally:
+                    if self.connected and self.workspace and self.runtime.supervisor.desired_lifecycle_state is not LifecycleState.ENDED:
+                        self.workspace.interrupt()
+                        self.workspace_updated()
+                    self.connected = False
+                    self.sharing_changed(False)
+                    await asyncio.to_thread(self.runtime.supervisor.suspend_observation)
+                    self.runtime.shell.set_lifecycle(self.runtime.supervisor.observed_lifecycle_state)
+                if max_connections is not None and attempts >= max_connections:
+                    return
+                try:
+                    await asyncio.wait_for(self.stopped.wait(), min(30, 2 ** min(attempts - 1, 5)) + random.random())
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            self.sensor.stop()
+
+    async def connection(self, websocket) -> None:
+        status_revisions: deque[int | None] = deque()
+
+        async def send(message: dict[str, Any], *, workspace_revision: int | None = None) -> None:
+            if message["type"] == "agent-status":
+                status_revisions.append(workspace_revision)
+            await websocket.send(json.dumps(message, separators=(",", ":")))
+        async def handshake(expected: str) -> dict[str, Any]:
+            message = json.loads(await asyncio.wait_for(websocket.recv(), 10))
+            if message.get("type") == "nack":
+                raise PermissionError("Gateway rejected device authentication")
+            if message.get("v") != 1 or message.get("type") != expected:
+                raise PermissionError("Unexpected gateway authentication response")
+            return message
+        await send(self.manager.hello_payload())
+        await handshake("hello-ok")
+        await send(self.manager.resume_payload(self.runtime.wal.acked_through()))
+        resumed = await handshake("resumed")
+        server_state = resumed.get("payload", {})
+        if server_state.get("session_id") != self.credentials["session_id"]:
+            raise PermissionError("Gateway resumed a different session")
+        self.connected = True
+        self.manager.connection_generation = server_state.get("connection_generation", 0)
+        policy = [cap for cap in (Capability.CAMERA, Capability.SCREEN) if server_state.get(cap.value + "_enabled") is True]
+        self.runtime.supervisor.apply_consent(policy)
+        requires_screen = Capability.SCREEN in policy and self.desktop
+        self.runtime.supervisor.display_ready = self.screen_operational if requires_screen else None
+        self.screen_ready = self.screen_operational()
+        # Pre-exam readiness and recovery are explicit, never a free-form active-state claim.
+        workspace = self.workspace.snapshot() if self.workspace else (True, 0)
+        status = self.status(workspace[0])
+        local_state = status["payload"]["observed_lifecycle_state"]
+        if server_state.get("desired_lifecycle_state") != "ENDED" and (local_state in {"READY", "DEGRADED", "BLOCKED"}
+                                                                       or local_state == server_state.get("observed_lifecycle_state") == "PAUSED"):
+            await send(status, workspace_revision=workspace[1])
+        next_flush = next_heartbeat = time.monotonic()
+        next_sample = time.monotonic() + self.interval
+        self._highest_sent = self.runtime.wal.acked_through()
+        self._receipts_sent.clear()
+        self._face_condition = None
+        next_summary = 0.0
+        sent: set[int] = set()
+        terminal_deadline: float | None = None
+        kinds: list[str] = []
+        preview_mode = "room"
+        demand_until = next_preview = 0.0
+        sharing = False
+        while not self.stopped.is_set():
+            now = time.monotonic()
+            supervisor = self.runtime.supervisor
+            current_workspace = self.workspace.snapshot() if self.workspace else workspace
+            if current_workspace != workspace:
+                present, revision = current_workspace
+                if revision != workspace[1] and supervisor.may_start_ai():
+                    await asyncio.to_thread(supervisor.suspend_observation)
+                    self.runtime.wal.append("OBSERVATION_UNAVAILABLE", {"capability": "workspace", "observed_at": time.time()}, priority="high")
+                workspace = current_workspace
+                status = self.status(present)
+                if status["payload"]["observed_lifecycle_state"] in {"READY", "PAUSED", "DEGRADED", "BLOCKED"}:
+                    await send(status, workspace_revision=revision)
+            screen_ready = self.screen_operational()
+            if requires_screen and screen_ready != self.screen_ready:
+                self.screen_ready = screen_ready
+                if not screen_ready and supervisor.may_start_ai():
+                    await asyncio.to_thread(supervisor.suspend_observation)
+                    self.runtime.wal.append("OBSERVATION_UNAVAILABLE", {"capability": "screen", "observed_at": time.time()}, priority="high")
+                status = self.status()
+                if status["payload"]["observed_lifecycle_state"] in {"READY", "PAUSED", "DEGRADED", "BLOCKED"}:
+                    await send(status)
+            if now >= next_heartbeat:
+                await send(self.manager.heartbeat_payload())
+                next_heartbeat = now + 5
+            if now >= next_flush:
+                for row in self.runtime.wal.pending(limit=20):
+                    if row["seq_no"] in sent:
+                        continue
+                    await send(wire_event(row))
+                    sent.add(row["seq_no"])
+                    self._highest_sent = max(self._highest_sent, row["seq_no"])
+                    if len(sent) >= 20:
+                        break
+                next_flush = now + 1
+            if supervisor.may_start_ai() and self.workspace_ready() and now >= next_sample:
+                try:
+                    observation = await asyncio.to_thread(self.sensor.sample)
+                    if now >= next_summary:
+                        self.runtime.wal.append("CAMERA_OBSERVATION", observation)
+                        next_summary = now + 60
+                    faces = observation.get("face_count")
+                    condition = "FACE_ABSENT" if faces == 0 else "MULTIPLE_FACES" if isinstance(faces, int) and faces > 1 else None
+                    if condition != self._face_condition:
+                        self._face_condition = condition
+                        self._condition_since = now
+                        self._condition_reported = False
+                    duration = now - self._condition_since
+                    if condition and not self._condition_reported and duration >= 5:
+                        self.runtime.wal.append(condition, {"event_type": condition, "duration_s": round(duration, 1), "observed_at": time.time()}, priority="high")
+                        self._condition_reported = True
+                except Exception:
+                    await asyncio.to_thread(self.runtime.supervisor.suspend_observation)
+                    self.runtime.wal.append("OBSERVATION_UNAVAILABLE", {"event_type": "OBSERVATION_UNAVAILABLE", "capability": "camera", "observed_at": time.time()}, priority="high")
+                    await send(self.status())
+                next_sample = now + self.interval
+            active = supervisor.may_start_ai() and self.workspace_ready() and demand_until > now and bool(kinds)
+            if active != sharing:
+                sharing = active
+                self.sharing_changed(sharing)
+            if active and now >= next_preview:
+                next_preview = now + (1.2 if preview_mode == "detail" else 6.0)
+                if "screen" in kinds and self.screen_capture and self.screen_ready:
+                    try:
+                        frame = await asyncio.to_thread(self.screen_capture, preview_mode == "detail")
+                        if not self.workspace_ready():
+                            continue
+                        if not frame:
+                            raise RuntimeError("Display unavailable")
+                    except Exception:
+                        self.screen_capture_failed = True
+                        self.screen_ready = False
+                        self.runtime.wal.append("OBSERVATION_UNAVAILABLE", {"capability": "screen", "observed_at": time.time()}, priority="high")
+                        await asyncio.to_thread(self.runtime.supervisor.suspend_observation)
+                        await send(self.status())
+                        continue
+                    if len(frame) <= 60_000:
+                        await send({"v": 1, "type": "live-frame", "payload": {"kind": "screen", "data": base64.b64encode(frame).decode()}})
+                if "camera" in kinds and (preview := getattr(self.sensor, "preview", None)):
+                    frame = await asyncio.to_thread(preview)
+                    if self.workspace_ready() and frame and len(frame) <= 60_000:
+                        await send({"v": 1, "type": "live-frame", "payload": {"kind": "camera", "data": base64.b64encode(frame).decode()}})
+            if self.runtime.supervisor.desired_lifecycle_state is LifecycleState.ENDED:
+                terminal_deadline = terminal_deadline or now + 15
+                if not self._receipts_sent and not self.runtime.wal.pending(limit=1) or now >= terminal_deadline:
+                    return
+            try:
+                message = json.loads(await asyncio.wait_for(websocket.recv(), 0.2))
+            except asyncio.TimeoutError:
+                continue
+            if not isinstance(message, dict) or message.get("v") != 1:
+                raise PermissionError("Gateway sent an unsupported protocol message")
+            kind = message.get("type")
+            if kind == "live-demand" and self.desktop:
+                allowed = self.status()["payload"]["allowed_capabilities"]
+                demand = message.get("payload", {})
+                requested = [value for value in ("camera", "screen") if value in demand.get("kinds", []) and value in allowed]
+                mode = "detail" if demand.get("mode") == "detail" else "room"
+                if requested and (not kinds or mode != preview_mode):
+                    next_preview = time.monotonic() + (0.1 if mode == "detail" else random.random() * 4.0)
+                kinds = requested
+                preview_mode = mode
+                demand_until = time.monotonic() + 3.5
+            elif kind == "ack":
+                ack = message.get("payload", {}).get("acked_through")
+                if type(ack) is not int or ack < 0 or ack > self._highest_sent:
+                    raise PermissionError("Gateway acknowledgment is outside the sent event range")
+                await asyncio.to_thread(self.runtime.wal.ack_through, ack)
+                sent = {seq for seq in sent if seq > ack}
+            elif kind == "nack":
+                payload = message.get("payload", {})
+                if payload.get("terminal") or payload.get("code") in {"AUTH_DENIED", "SCHEMA_REJECT"}:
+                    raise PermissionError("Gateway rejected data; local evidence was retained for operator review")
+                raise ConnectionError("Gateway could not save data; reconnect will replay the local journal")
+            elif kind == "command":
+                command = message.get("payload", {})
+                if command.get("session_id") != self.credentials["session_id"]:
+                    raise PermissionError("Controller command belongs to another session")
+                try:
+                    if type(command.get("control_generation")) is not int:
+                        raise PermissionError("Controller command is missing its control generation")
+                    result = await asyncio.to_thread(self.runtime.supervisor.handle_command, command)
+                except DuplicateCommand as duplicate:
+                    result = duplicate.prior
+                observed = result.get("state", result.get("observed", self.runtime.supervisor.observed_lifecycle_state.value))
+                receipt = {"v": 1, "type": "command-result", "payload": {"command_id": command.get("command_id"), "ok": result.get("ok") is True,
+                           "observed_lifecycle_state": observed, "error": result.get("error")}}
+                self._receipts_sent[str(command.get("command_id"))] = receipt
+                await send(receipt)
+                self.runtime.shell.set_lifecycle(self.runtime.supervisor.observed_lifecycle_state)
+                if not self.runtime.supervisor.may_start_ai():
+                    self._face_condition = None
+                    next_summary = 0.0
+                status = self.status()
+                if status["payload"]["observed_lifecycle_state"] in {"DEGRADED", "BLOCKED"}:
+                    await send(status)
+            elif kind == "command-result-ok":
+                self._receipts_sent.pop(str(message.get("payload", {}).get("command_id")), None)
+            elif kind == "agent-status-ok":
+                if status_revisions:
+                    revision = status_revisions.popleft()
+                    if self.workspace and revision is not None:
+                        self.workspace.confirm(revision)
+                        self.workspace_updated()
+            elif kind != "heartbeat-ok":
+                raise PermissionError("Gateway sent an unknown message type")
+
+
+def run_remote(runtime: AgentRuntime, api: str) -> None:
+    try:
+        store = CredentialStore(runtime.wal.path.parent.parent / "credentials.json")
+        credentials = load_credentials(runtime, api, store)
+        agent = RemoteAgent(runtime, credentials)
+        asyncio.run(agent.run())
+    except KeyboardInterrupt:
+        pass
+    finally:
+        runtime.close()

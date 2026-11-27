@@ -1,0 +1,44 @@
+# Replace certificate paths, public hostname and the private ingress key.
+# Include under nginx's http block. Keep both Node listeners private.
+map $http_upgrade $phone_proctor_connection {
+    default upgrade;
+    '' close;
+}
+
+server {
+    listen 443 ssl;
+    server_name exam.example.edu;
+    ssl_certificate /etc/nginx/tls/public-chain.pem;
+    ssl_certificate_key /etc/nginx/tls/public-key.pem;
+    ssl_client_certificate /etc/nginx/tls/institution-device-ca.pem;
+    ssl_verify_client optional;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    # Configure the institution's certificate revocation checks before use.
+
+    location ~ ^/(candidate/?$|api/v1/(enroll/?$|desktop/|candidate/)) {
+        if ($ssl_client_verify != SUCCESS) { return 403; }
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Desktop-Client-Fingerprint $ssl_client_fingerprint;
+        proxy_set_header X-Desktop-Gateway-Key "REPLACE_WITH_PRIVATE_DESKTOP_GATEWAY_KEY";
+        proxy_pass http://127.0.0.1:8080;
+    }
+
+    location = /agent {
+        if ($ssl_client_verify != SUCCESS) { return 403; }
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $phone_proctor_connection;
+        proxy_set_header X-Desktop-Client-Fingerprint $ssl_client_fingerprint;
+        proxy_set_header X-Desktop-Gateway-Key "REPLACE_WITH_PRIVATE_DESKTOP_GATEWAY_KEY";
+        proxy_pass http://127.0.0.1:8081;
+    }
+
+    location / {
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Desktop-Client-Fingerprint "";
+        proxy_set_header X-Desktop-Gateway-Key "";
+        proxy_pass http://127.0.0.1:8080;
+    }
+}

@@ -6,6 +6,12 @@ import { fileURLToPath } from "node:url";
 import { ApiError, Store, type StaffContext } from "./store.js";
 import type { AppConfig } from "./config.js";
 import { createLogger, requestId } from "./log.js";
+import { OidcLogin } from "./oidc.js";
+import { installPhoneEvidence } from "./evidence.js";
+import { installAssessments } from "./assessment.js";
+import { installDesktop, managedFingerprint, requireDesktop } from "./desktop.js";
+import { installLiveDesk, LiveDesk } from "./live-desk.js";
+import { ping as pingPostgres } from "./db/persist.js";
 
 const OPENAPI = {
   openapi: "3.1.0",
@@ -65,15 +71,26 @@ declare global {
   }
 }
 
-export function createApp(cfg: AppConfig, store: Store): Express {
+export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(store)): Express {
   const log = createLogger("api", cfg.LOG_LEVEL);
   const app = express();
+  const oidc = new OidcLogin(cfg, store);
+  const developmentLogin = !cfg.production && cfg.DEV_LOGIN_ENABLED === "true";
   app.disable("x-powered-by");
   app.use(express.json({ limit: "512kb" }));
+  app.use((req, _res, next) => {
+    if (["POST", "PUT", "PATCH", "DELETE"].includes(req.method) && req.body === undefined) req.body = {};
+    next();
+  });
   app.use(cookieParser());
   app.use((req, res, next) => {
     req.requestId = requestId();
     res.setHeader("x-request-id", req.requestId);
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "same-origin");
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'");
+    res.setHeader("Cache-Control", "no-store");
     const origin = req.headers.origin;
     if (origin && !cfg.origins.includes(origin)) {
       if (req.headers.upgrade === "websocket" || req.path.startsWith("/api") || req.path.startsWith("/console")) {
@@ -83,7 +100,39 @@ export function createApp(cfg: AppConfig, store: Store): Express {
     if (origin && cfg.origins.includes(origin)) {
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader("Access-Control-Allow-Credentials", "true");
+      res.setHeader("Vary", "Origin");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-CSRF-Token, X-Candidate-CSRF, Authorization, X-Device-Credential-Id, Idempotency-Key, If-Match");
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
     }
+    if (req.method === "OPTIONS") return res.sendStatus(204);
+    next();
+  });
+
+  const authAttempts = new Map<string, { count: number; until: number }>();
+  let sweepAuthAt = 0;
+  app.use((req, res, next) => {
+    const staffAuth = req.path.startsWith("/api/v1/auth/") && req.path !== "/api/v1/auth/config";
+    const deviceAuth = req.path === "/api/v1/enroll" || req.path === "/api/v1/candidate/join" || req.path.endsWith("/phone-pair");
+    if (!staffAuth && !deviceAuth) return next();
+    const now = Date.now();
+    if (now >= sweepAuthAt) {
+      for (const [key, value] of authAttempts) if (value.until <= now) authAttempts.delete(key);
+      sweepAuthAt = now + 60_000;
+    }
+    const route = staffAuth ? "staff" : req.path.endsWith("/phone-pair") ? "phone" : req.path;
+    const key = `${req.socket.remoteAddress || "unknown"}:${route}`;
+    const attempts = authAttempts.get(key);
+    if ((attempts && attempts.until > now && attempts.count >= 60) || authAttempts.size >= 10000) {
+      return next(new ApiError("QUOTA", "too many authentication attempts; retry later", 429));
+    }
+    res.once("finish", () => {
+      if (!staffAuth && ![400, 401, 403, 409].includes(res.statusCode)) return;
+      const now = Date.now();
+      const existing = authAttempts.get(key);
+      const current = existing && existing.until > now ? existing : { count: 0, until: now + 60_000 };
+      current.count++;
+      authAttempts.set(key, current);
+    });
     next();
   });
   app.use((req, _res, next) => {
@@ -93,7 +142,7 @@ export function createApp(cfg: AppConfig, store: Store): Express {
 
   const insecureLegacy = ["/api/exams", "/exam"];
   app.use((req, res, next) => {
-    if (cfg.production && insecureLegacy.some((p) => req.path.startsWith(p))) {
+    if (cfg.production && insecureLegacy.some((p) => req.path === p || req.path.startsWith(p + "/"))) {
       return res.status(404).json({ code: "NOT_FOUND" });
     }
     next();
@@ -113,55 +162,123 @@ export function createApp(cfg: AppConfig, store: Store): Express {
   }
 
   app.get("/health/live", (_req, res) => res.json({ status: "live", service: "api" }));
-  app.get("/health/ready", (_req, res) => res.json({ status: "ready", service: "api", checks: store.health() }));
+  app.get("/health/ready", async (_req, res) => {
+    const database = await pingPostgres();
+    const ready = !cfg.DATABASE_URL || database === "ok";
+    res.status(ready ? 200 : 503).json({ status: ready ? "ready" : "unavailable", service: "api", checks: store.health() });
+  });
   app.get("/api/v1/openapi.json", (_req, res) => res.json(OPENAPI));
 
-  app.get("/api/v1/auth/login", (req, res) => {
-    const state = randomBytes(16).toString("hex");
-    const nonce = randomBytes(16).toString("hex");
-    const verifier = randomBytes(32).toString("hex");
-    store.startOidc(state, nonce, verifier);
-    res.cookie("pp_oidc", JSON.stringify({ state, nonce, verifier }), { httpOnly: true, sameSite: "lax", secure: cfg.production });
-    const url = `${cfg.OIDC_ISSUER}/auth?client_id=${cfg.OIDC_CLIENT_ID}&redirect_uri=${encodeURIComponent(cfg.OIDC_REDIRECT_URL)}&state=${state}&nonce=${nonce}&code_challenge=dev&code_challenge_method=S256&response_type=code&scope=openid%20email`;
-    res.json({ url, state });
+  app.get("/api/v1/auth/config", (_req, res) => res.json({ developmentLogin, oidcEnabled: true }));
+
+  app.get("/api/v1/auth/login", async (req, res, next) => {
+    try {
+      if (req.query.step_up === "true") staffFrom(req);
+      const tx = await oidc.begin(req.query.step_up === "true" ? req.rawSession : undefined, req.query.return_to);
+      res.cookie("pp_oidc", tx.binding, { httpOnly: true, sameSite: "lax", secure: cfg.production, maxAge: 300_000, path: "/api/v1/auth" });
+      res.json({ url: tx.url, state: tx.state });
+    } catch (err) { next(err instanceof ApiError ? err : new ApiError("UNAVAILABLE", "identity provider unavailable", 503)); }
   });
 
-  app.get("/api/v1/auth/callback", (req, res) => {
-    const cookie = req.cookies?.pp_oidc;
-    const parsed = cookie ? JSON.parse(cookie) : {};
-    const state = String(req.query.state || parsed.state);
-    const nonce = String(req.query.nonce || parsed.nonce);
-    const verifier = String(parsed.verifier || "dev-verifier");
-    store.consumeOidc(state, nonce, verifier);
-    const { orgId, userId } = [...store.memberships.values()][0] || store.seedDev();
-    const sess = store.createStaffSession(orgId, userId);
-    res.cookie("pp_session", sess.raw, { httpOnly: true, sameSite: "lax", secure: cfg.production });
-    res.json({ ok: true, csrf: sess.csrf, org_id: orgId });
+  app.get("/api/v1/auth/callback", async (req, res, next) => {
+    try {
+      const callback = new URL(cfg.OIDC_REDIRECT_URL);
+      callback.search = new URL(req.originalUrl, "http://local").search;
+      const result = await oidc.complete(callback, req.cookies?.pp_oidc, req.cookies?.pp_session);
+      res.clearCookie("pp_oidc", { path: "/api/v1/auth", secure: cfg.production, sameSite: "lax" });
+      if (!result.stepUp) {
+        if (req.cookies?.pp_session) store.logout(req.cookies.pp_session);
+        res.cookie("pp_session", result.session.raw, { httpOnly: true, sameSite: "lax", secure: cfg.production, maxAge: 8 * 3600_000, path: "/" });
+      }
+      res.redirect(303, result.stepUp ? "/exams" : result.destination);
+    } catch (err) { next(err instanceof ApiError ? err : new ApiError("AUTH_DENIED", "identity verification failed", 401)); }
   });
 
   app.post("/api/v1/auth/dev-login", (req, res) => {
-    if (cfg.production) throw new ApiError("AUTH_DENIED", "dev login disabled", 401);
-    const seeded = [...store.memberships.values()][0] || store.seedDev();
-    const orgId = "orgId" in seeded ? seeded.orgId : seeded.orgId;
-    const userId = "userId" in seeded ? seeded.userId : seeded.userId;
+    if (!developmentLogin || !["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress || "")) throw new ApiError("AUTH_DENIED", "local development login disabled", 401);
+    const { orgId, userId } = store.seedDev();
     const sess = store.createStaffSession(orgId, userId);
     res.cookie("pp_session", sess.raw, { httpOnly: true, sameSite: "lax", secure: false });
     res.json({ ok: true, csrf: sess.csrf, org_id: orgId });
   });
 
   app.post("/api/v1/auth/logout", (req, res) => {
+    staffFrom(req);
     const raw = req.cookies?.pp_session;
     if (raw) store.logout(raw);
     res.clearCookie("pp_session");
     res.json({ ok: true });
   });
 
-  app.post("/api/v1/auth/step-up", (req, res) => {
-    const raw = req.cookies?.pp_session;
-    if (!raw) throw new ApiError("AUTH_DENIED", "no session", 401);
-    store.markStepUp(raw);
-    res.json({ ok: true, acr: "step-up" });
+  app.post("/api/v1/auth/step-up", async (req, res, next) => {
+    try {
+      staffFrom(req);
+      if (developmentLogin) {
+        store.markStepUp(req.rawSession!);
+        return res.json({ ok: true, acr: "development-only" });
+      }
+      const tx = await oidc.begin(req.rawSession);
+      res.cookie("pp_oidc", tx.binding, { httpOnly: true, sameSite: "lax", secure: cfg.production, maxAge: 300_000, path: "/api/v1/auth" });
+      res.json({ url: tx.url });
+    } catch (err) { next(err instanceof ApiError ? err : new ApiError("UNAVAILABLE", "identity provider unavailable", 503)); }
   });
+
+  installDesktop(app, store, cfg);
+  installAssessments(app, store, cfg, staffFrom, (id) => !cfg.production || live.hasCoverage(id));
+  installLiveDesk(app, store, live, staffFrom);
+
+  // All remaining API routes default to staff authentication.
+  app.use("/api", (req, _res, next) => {
+    try {
+      const publicTokenRoute = (req.method === "POST" && (req.path === "/v1/enroll" || /^\/v1\/sessions\/[^/]+\/phone-pair$/.test(req.path)));
+      const deviceUpload = req.method === "POST" && /^\/v1\/sessions\/[^/]+\/(?:media\/uploads|phone-snapshots)$/.test(req.path);
+      const phoneStatus = req.method === "GET" && /^\/v1\/sessions\/[^/]+\/phone-status$/.test(req.path);
+      if (!publicTokenRoute && !deviceUpload && !phoneStatus) req.staff = staffFrom(req);
+      for (const key of ["cursor", "after_seq", "limit"]) {
+        if (req.query[key] !== undefined && (typeof req.query[key] !== "string" || !/^\d+$/.test(req.query[key] as string) || !Number.isSafeInteger(Number(req.query[key])) || (key === "limit" && (Number(req.query[key]) < 1 || Number(req.query[key]) > 500)))) throw new ApiError("VALIDATION", `invalid ${key}`, 400);
+      }
+      next();
+    } catch (err) { next(err); }
+  });
+
+  installPhoneEvidence(app, cfg, store);
+
+  function examFrom(req: Request, id: string, permission = "exam.read") {
+    const ctx = req.staff || staffFrom(req);
+    store.require(ctx, permission);
+    const exam = store.exams.get(id);
+    if (!exam) throw new ApiError("NOT_FOUND", "exam", 404);
+    store.assertOrg(ctx, exam.orgId);
+    return exam;
+  }
+
+  function sessionFrom(req: Request, id: string, permission = "session.read") {
+    const ctx = req.staff || staffFrom(req);
+    store.require(ctx, permission);
+    const session = store.sessions.get(id);
+    if (!session) throw new ApiError("NOT_FOUND", "session", 404);
+    store.assertOrg(ctx, session.orgId);
+    return session;
+  }
+
+  function requireLiveProctor(type: unknown, sessionIds: string[]) {
+    if (!cfg.production || !["EXAM_START", "START", "EXAM_RESUME", "RESUME"].includes(String(type))) return;
+    for (const id of sessionIds) {
+      const session = store.sessions.get(id);
+      if (session && store.assessments.has(session.examId) && !live.hasCoverage(id)) {
+        throw new ApiError("CONFLICT", "Start live viewing for the selected candidates before starting or resuming their assessments.", 409);
+      }
+    }
+  }
+
+  function findingFrom(req: Request, id: string) {
+    const ctx = req.staff || staffFrom(req);
+    store.require(ctx, "review.annotate");
+    const finding = store.findings.get(id);
+    if (!finding) throw new ApiError("NOT_FOUND", "finding", 404);
+    store.assertOrg(ctx, finding.orgId);
+    return finding;
+  }
 
   app.get("/api/v1/me", (req, res) => {
     const ctx = staffFrom(req);
@@ -193,14 +310,34 @@ export function createApp(cfg: AppConfig, store: Store): Express {
     const exam = store.exams.get(req.params.id);
     if (!exam) throw new ApiError("NOT_FOUND", "exam", 404);
     store.assertOrg(ctx, exam.orgId);
-    res.json(exam);
+    res.json({ ...exam, policy: [...store.policies.values()].find((p) => p.examId === exam.id) });
+  });
+
+  app.get("/api/v1/exams/:id/enrollments", (req, res) => {
+    examFrom(req, req.params.id);
+    res.json({ items: [...store.enrollments.values()].filter((e) => e.examId === req.params.id) });
   });
 
   app.post("/api/v1/exams/:id/open", (req, res) => {
-    res.json(store.openExam(staffFrom(req), req.params.id));
+    const exam = examFrom(req, req.params.id, "exam.write");
+    const policy = store.capturePolicy(exam.id);
+    if (store.assessments.has(exam.id) && !policy.camera) {
+      throw new ApiError("CONFLICT", "Enable camera observation before opening this assessment.", 409);
+    }
+    if (cfg.production && policy.phoneEvidence && !process.env.EVIDENCE_DIR) {
+      throw new ApiError("UNAVAILABLE", "Private phone evidence storage must be configured before opening enrollment.", 503);
+    }
+    res.json(store.openExam(req.staff!, exam.id));
   });
 
   app.patch("/api/v1/exams/:id/policy", (req, res) => {
+    const exam = examFrom(req, req.params.id, "exam.write");
+    if (exam.status === "DRAFT") {
+      const version = req.headers["if-match"];
+      if (typeof version !== "string") throw new ApiError("PRECONDITION_REQUIRED", "policy version is required", 428);
+      const policy = [...store.policies.values()].find((p) => p.examId === exam.id);
+      if (!policy || version.replace(/^"|"$/g, "") !== String(policy.version)) throw new ApiError("CONFLICT", "policy has changed; reload before saving", 409);
+    }
     res.json(store.updatePolicy(staffFrom(req), req.params.id, req.body));
   });
 
@@ -214,13 +351,17 @@ export function createApp(cfg: AppConfig, store: Store): Express {
   });
 
   app.post("/api/v1/enroll", (req, res) => {
-    const key = req.headers["idempotency-key"];
-    res.json(store.redeemEnrollment(req.body.token, req.body.fingerprint || "fp", req.body.kind || "laptop"));
-    void key;
+    const fingerprint = managedFingerprint(cfg, req);
+    const credentials = store.redeemEnrollment(req.body.token, req.body.fingerprint || "fp", req.body.kind || "laptop");
+    if (fingerprint) store.devices.get(credentials.device_credential_id)!.managedFingerprint = fingerprint;
+    res.json(credentials);
   });
 
   app.post("/api/v1/sessions/:id/pairing-token", (req, res) => {
-    res.json(store.issuePairingToken(staffFrom(req), req.params.id));
+    const session = sessionFrom(req, req.params.id, "session.command");
+    const policy = store.capturePolicy(session.examId);
+    if (!policy.open || !policy.camera || !policy.phoneEvidence) throw new ApiError("CONFLICT", "phone evidence is disabled by the exam policy", 409);
+    res.json(store.issuePairingToken(req.staff!, req.params.id));
   });
 
   app.post("/api/v1/sessions/:id/phone-pair", (req, res) => {
@@ -232,12 +373,14 @@ export function createApp(cfg: AppConfig, store: Store): Express {
   });
 
   app.get("/api/v1/exams/:id/readiness", (req, res) => {
+    examFrom(req, req.params.id);
     const ctx = staffFrom(req);
     store.require(ctx, "exam.read");
     res.json({ exam_id: req.params.id, readiness: store.readiness(req.params.id), causes: [] });
   });
 
   app.get("/api/v1/exams/:id/sessions", (req, res) => {
+    examFrom(req, req.params.id, "session.read");
     const ctx = staffFrom(req);
     store.require(ctx, "session.read");
     const cursor = Number(req.query.cursor || 0);
@@ -262,15 +405,20 @@ export function createApp(cfg: AppConfig, store: Store): Express {
     store.require(ctx, "session.read");
     const cmd = store.commands.get(req.params.id);
     if (!cmd) throw new ApiError("NOT_FOUND", "command", 404);
+    store.assertOrg(ctx, cmd.orgId);
     res.json(cmd);
   });
 
   app.post("/api/v1/exams/:id/commands", (req, res) => {
+    examFrom(req, req.params.id);
     const ids = Array.isArray(req.body.session_ids) ? req.body.session_ids : [];
+    for (const id of ids) if (sessionFrom(req, id).examId !== req.params.id) throw new ApiError("TENANT_DENIED", "session outside exam", 403);
+    requireLiveProctor(req.body.type, ids);
     res.json(store.bulkCommands(staffFrom(req), ids, req.body.type, req.body.idempotency_key || randomUUID()));
   });
 
   app.get("/api/v1/console/snapshot", (req, res) => {
+    examFrom(req, String(req.query.exam_id), "session.read");
     const ctx = staffFrom(req);
     store.require(ctx, "session.read");
     res.json(store.snapshot(String(req.query.exam_id), {
@@ -280,6 +428,7 @@ export function createApp(cfg: AppConfig, store: Store): Express {
   });
 
   app.get("/api/v1/console/deltas", (req, res) => {
+    examFrom(req, String(req.query.exam_id), "session.read");
     const ctx = staffFrom(req);
     store.require(ctx, "session.read");
     res.json({ items: store.deltas(String(req.query.exam_id), Number(req.query.after_seq || 0)) });
@@ -287,6 +436,8 @@ export function createApp(cfg: AppConfig, store: Store): Express {
 
   app.post("/api/v1/sessions/:id/commands", (req, res) => {
     const ctx = staffFrom(req);
+    sessionFrom(req, req.params.id);
+    requireLiveProctor(req.body.type, [req.params.id]);
     const cmd = store.acceptCommand(ctx, req.params.id, req.body.type, req.body.idempotency_key, req.body.body || {});
     res.json(cmd);
   });
@@ -307,14 +458,29 @@ export function createApp(cfg: AppConfig, store: Store): Express {
     store.assertOrg(ctx, s.orgId);
     const cmds = [...store.commands.values()].filter((c) => c.sessionId === s.id);
     const events = store.events.filter((e) => e.sessionId === s.id).slice(-50);
-    res.json({ session: s, commands: cmds, events, health: { connectivity: s.connectivity, attention: s.attention } });
+    const policy = store.capturePolicy(s.examId);
+    res.json({ session: s, commands: cmds, events, assessment_ready: store.assessmentReady(s.id),
+      phone_evidence_enabled: policy.open && policy.camera && policy.phoneEvidence,
+      health: { connectivity: s.connectivity, attention: s.attention } });
   });
 
   app.post("/api/v1/sessions/:id/media/uploads", (req, res) => {
+    if (req.headers.authorization) {
+      const credential = req.headers["x-device-credential-id"];
+      const secret = /^Bearer (\S+)$/.exec(String(req.headers.authorization))?.[1];
+      if (typeof credential !== "string" || !secret || !store.authenticateDevice(req.params.id, credential, secret)) throw new ApiError("AUTH_DENIED", "invalid device credential", 401);
+    } else sessionFrom(req, req.params.id, "session.command");
+    if (cfg.production) throw new ApiError("UNAVAILABLE", "object storage upload integration is not configured", 503);
     res.json(store.presignUpload(req.params.id, req.body.content_type, req.body.bytes, req.body.sha256, req.body.kind || "snapshot"));
   });
 
   app.post("/api/v1/media/:id/verify", (req, res) => {
+    const ctx = req.staff!;
+    store.require(ctx, "platform.ops");
+    const asset = store.media.get(req.params.id);
+    if (!asset) throw new ApiError("NOT_FOUND", "asset", 404);
+    store.assertOrg(ctx, asset.orgId);
+    if (cfg.production) throw new ApiError("UNAVAILABLE", "server-side object verification is not configured", 503);
     res.json(store.verifyMedia(req.params.id, !!req.body.head_ok, req.body.sha256, !!req.body.decodable));
   });
 
@@ -323,10 +489,12 @@ export function createApp(cfg: AppConfig, store: Store): Express {
   });
 
   app.post("/api/v1/sessions/:id/livekit", (req, res) => {
+    if (cfg.production) throw new ApiError("UNAVAILABLE", "live media integration is not configured", 503);
     res.json(store.livekitToken(staffFrom(req), req.params.id, req.body.role || "subscribe"));
   });
 
   app.post("/api/v1/sessions/:id/live-token", (req, res) => {
+    if (cfg.production) throw new ApiError("UNAVAILABLE", "live media integration is not configured", 503);
     res.json(store.livekitToken(staffFrom(req), req.params.id, req.body.role || "subscribe"));
   });
 
@@ -334,12 +502,29 @@ export function createApp(cfg: AppConfig, store: Store): Express {
     res.json(store.addFinding(staffFrom(req), req.params.id, req.body.label, req.body.event_seq));
   });
 
+  app.get("/api/v1/findings", (req, res) => {
+    store.require(req.staff!, "review.annotate");
+    res.json({ items: [...store.findings.values()].filter((f) => f.orgId === req.staff!.orgId) });
+  });
+
+  app.get("/api/v1/appeals", (req, res) => {
+    store.require(req.staff!, "review.annotate");
+    res.json({ items: [...store.appeals.values()].filter((a) => store.findings.get(a.findingId)?.orgId === req.staff!.orgId) });
+  });
+
   app.post("/api/v1/findings/:id/reviewers", (req, res) => {
+    const finding = findingFrom(req, req.params.id);
+    for (const user of [req.body.a, req.body.b]) {
+      if (!store.roles.some((r) => r.orgId === finding.orgId && r.userId === user && r.role === "reviewer")) throw new ApiError("TENANT_DENIED", "reviewer must belong to organization", 403);
+    }
     store.assignReviewers(req.params.id, req.body.a, req.body.b);
     res.json({ ok: true });
   });
 
   app.post("/api/v1/findings/:id/appeal", (req, res) => {
+    const finding = findingFrom(req, req.params.id);
+    if (!store.reviewAssign.some((a) => a.findingId === finding.id && a.reviewerId === req.body.original_reviewer_id)) throw new ApiError("VALIDATION", "original reviewer is not assigned to finding", 400);
+    if (!store.roles.some((r) => r.orgId === finding.orgId && r.userId === req.body.appeal_reviewer_id && r.role === "reviewer")) throw new ApiError("TENANT_DENIED", "appeal reviewer must belong to organization", 403);
     res.json(store.appeal(req.params.id, req.body.original_reviewer_id, req.body.appeal_reviewer_id));
   });
 
@@ -355,11 +540,27 @@ export function createApp(cfg: AppConfig, store: Store): Express {
   });
 
   app.post("/api/v1/exams/:id/commands/bulk", (req, res) => {
+    examFrom(req, req.params.id);
     const ids = Array.isArray(req.body.session_ids) ? req.body.session_ids : [];
+    if (ids.length === 0 || ids.length > 200 || new Set(ids).size !== ids.length) {
+      throw new ApiError("VALIDATION", "Provide 1 to 200 distinct candidate sessions.", 400);
+    }
+    for (const id of ids) if (sessionFrom(req, id).examId !== req.params.id) throw new ApiError("TENANT_DENIED", "session outside exam", 403);
+    requireLiveProctor(req.body.type, ids);
+    if (["EXAM_START", "START"].includes(req.body.type)) {
+      for (const id of ids) {
+        const session = store.sessions.get(id)!;
+        if (session.connectivity !== "online" || !["READY", "DEGRADED"].includes(session.observed) ||
+          !store.agentCapabilities.get(id)?.allowed.includes("camera") || !store.assessmentReady(id)) {
+          throw new ApiError("CONFLICT", "A candidate is no longer ready. Refresh and select a new batch.", 409);
+        }
+      }
+    }
     res.json(store.bulkCommands(staffFrom(req), ids, req.body.type, req.body.idempotency_key || randomUUID()));
   });
 
   app.post("/api/v1/sessions/:id/legal-hold", (req, res) => {
+    sessionFrom(req, req.params.id, "exam.end");
     const ctx = staffFrom(req);
     store.require(ctx, "exam.end");
     store.freezeLegalHold(req.params.id);
@@ -373,21 +574,26 @@ export function createApp(cfg: AppConfig, store: Store): Express {
   });
 
   app.post("/api/v1/sessions/:id/live/start", (req, res) => {
+    sessionFrom(req, req.params.id, "session.live_view");
+    if (cfg.production) throw new ApiError("UNAVAILABLE", "live media integration is not configured", 503);
     const ctx = staffFrom(req);
     store.require(ctx, "session.live_view");
     res.json(store.startLive(req.params.id, ctx.userId));
   });
 
   app.post("/api/v1/sessions/:id/live/stop", (req, res) => {
+    sessionFrom(req, req.params.id, "session.live_view");
     const ctx = staffFrom(req);
     res.json(store.stopLive(req.params.id, ctx.userId));
   });
 
-  app.get("/api/v1/health/aggregate", (_req, res) => {
+  app.get("/api/v1/health/aggregate", (req, res) => {
+    store.require(req.staff!, "platform.ops");
     res.json(store.pollHealth());
   });
 
   app.get("/api/v1/health/exams/:id", (req, res) => {
+    examFrom(req, req.params.id);
     const ctx = staffFrom(req);
     store.require(ctx, "exam.read");
     res.json({ exam_id: req.params.id, readiness: store.readiness(req.params.id), checks: store.pollHealth() });
@@ -407,7 +613,7 @@ export function createApp(cfg: AppConfig, store: Store): Express {
 
   app.post("/api/v1/dev/ingest", (req, res) => {
     if (cfg.production) throw new ApiError("NOT_FOUND", "not found", 404);
-    staffFrom(req);
+    sessionFrom(req, req.body.session_id, "session.command");
     res.json(
       store.ingestEvent(
         req.body.session_id,
@@ -439,12 +645,29 @@ export function createApp(cfg: AppConfig, store: Store): Express {
   });
 
   const adminDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../public");
+  app.get("/candidate", (req, res, next) => {
+    try { requireDesktop(store, req, cfg); }
+    catch {
+      res.status(403).type("text").send("Open your exam in the installed Phone-Proctor app. Ask your invigilator for the desktop installer and your enrollment details.");
+      return;
+    }
+    res.sendFile(path.join(adminDir, "index.html"), (error) => { if (error) next(error); });
+  });
   app.use(express.static(adminDir));
+  app.use(["/api", "/health", "/metrics"], (_req, res) => res.status(404).json({ code: "NOT_FOUND", error: "route not found" }));
+  app.get("*", (req, res, next) => {
+    if (!req.accepts("html")) return next();
+    res.sendFile(path.join(adminDir, "index.html"), (error) => { if (error) next(); });
+  });
+  app.use((_req, res) => res.status(404).json({ code: "NOT_FOUND", error: "route not found" }));
 
   app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof ApiError) {
       log.warn({ requestId: req.requestId, code: err.code }, err.message);
       return res.status(err.status).json({ code: err.code, error: err.message });
+    }
+    if (err && typeof err === "object" && "type" in err && (err.type === "entity.parse.failed" || err.type === "entity.too.large")) {
+      return res.status(err.type === "entity.too.large" ? 413 : 400).json({ code: "VALIDATION", error: "invalid JSON request body" });
     }
     log.error({ err, requestId: req.requestId }, "unhandled");
     res.status(500).json({ code: "UNAVAILABLE", error: "internal" });

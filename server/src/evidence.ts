@@ -1,0 +1,150 @@
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import { mkdir, readFile, rename, writeFile, stat, statfs, unlink } from "node:fs/promises";
+import path from "node:path";
+import sharp from "sharp";
+import type { Request, Express } from "express";
+import { ApiError, type Store } from "./store.js";
+import type { AppConfig } from "./config.js";
+import { mutationContext } from "./db/context.js";
+
+const MAX_BYTES = 300_000;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export class EvidenceStorage {
+  private key: Buffer;
+  constructor(private directory: string, secret: string) {
+    if (!path.isAbsolute(directory)) throw new Error("EVIDENCE_DIR must be an absolute private directory");
+    this.key = createHash("sha256").update("phone-proctor/evidence/v1:" + secret).digest();
+  }
+  private file(id: string): string {
+    if (!UUID.test(id)) throw new ApiError("VALIDATION", "invalid asset identifier", 400);
+    return path.join(this.directory, id + ".bin");
+  }
+  async put(id: string, blob: Buffer): Promise<void> {
+    await mkdir(this.directory, { recursive: true, mode: 0o700 });
+    const volume = await statfs(this.directory, { bigint: true });
+    if (volume.bavail * volume.bsize < 128n * 1024n * 1024n + BigInt(blob.length)) {
+      throw new ApiError("QUOTA", "evidence volume is below its free space reserve", 507);
+    }
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", this.key, iv);
+    cipher.setAAD(Buffer.from(id));
+    const encrypted = Buffer.concat([cipher.update(blob), cipher.final()]);
+    const temporary = this.file(id) + "." + randomBytes(6).toString("hex") + ".tmp";
+    try {
+      await writeFile(temporary, Buffer.concat([iv, cipher.getAuthTag(), encrypted]), { flag: "wx", mode: 0o600, flush: true });
+      await rename(temporary, this.file(id));
+      mutationContext.getStore()?.rollback.push(() => unlink(this.file(id)));
+    } finally { await unlink(temporary).catch(() => undefined); }
+  }
+  async get(id: string): Promise<Buffer> {
+    const file = this.file(id);
+    if ((await stat(file)).size > MAX_BYTES + 28) throw new Error("oversized evidence object");
+    const encrypted = await readFile(file);
+    if (encrypted.length < 29) throw new Error("truncated evidence object");
+    const decipher = createDecipheriv("aes-256-gcm", this.key, encrypted.subarray(0, 12));
+    decipher.setAAD(Buffer.from(id));
+    decipher.setAuthTag(encrypted.subarray(12, 28));
+    return Buffer.concat([decipher.update(encrypted.subarray(28)), decipher.final()]);
+  }
+}
+
+export async function validateSnapshot(body: unknown): Promise<{ blob: Buffer; hash: string }> {
+  const value = body as { content_type?: unknown; data_base64?: unknown; sha256?: unknown } | undefined;
+  if (!value || value.content_type !== "image/jpeg" || typeof value.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(value.sha256)
+    || typeof value.data_base64 !== "string" || !value.data_base64.length || value.data_base64.length % 4 !== 0
+    || !/^[A-Za-z0-9+/]*={0,2}$/.test(value.data_base64)) throw new ApiError("VALIDATION", "a JPEG snapshot, base64 data and SHA-256 digest are required", 400);
+  if (value.data_base64.length > Math.ceil(MAX_BYTES / 3) * 4) throw new ApiError("VALIDATION", "snapshot exceeds 300 KB", 413);
+  const blob = Buffer.from(value.data_base64, "base64");
+  if (!blob.length || blob.length > MAX_BYTES || blob.toString("base64") !== value.data_base64) throw new ApiError("VALIDATION", "invalid snapshot encoding", 400);
+  const hash = createHash("sha256").update(blob).digest("hex");
+  if (hash !== value.sha256) throw new ApiError("HASH_MISMATCH", "snapshot digest does not match its bytes", 400);
+  try {
+    const image = sharp(blob, { limitInputPixels: 8_000_000, failOn: "warning" });
+    const metadata = await image.metadata();
+    if (metadata.format !== "jpeg" || !metadata.width || !metadata.height || metadata.pages && metadata.pages > 1) throw new Error("not a single JPEG");
+    // Force decoding before evidence can be marked verified.
+    await image.resize({ width: 32, height: 32, fit: "inside" }).raw().toBuffer();
+  } catch { throw new ApiError("VALIDATION", "snapshot is not a decodable JPEG of at most 8 megapixels", 400); }
+  return { blob, hash };
+}
+
+export function installPhoneEvidence(app: Express, cfg: AppConfig, store: Store): void {
+  const directory = process.env.EVIDENCE_DIR;
+  const storage = directory ? new EvidenceStorage(directory, cfg.SESSION_SECRET) : undefined;
+  const quota = Number(process.env.EVIDENCE_QUOTA_BYTES || 2 * 1024 ** 3);
+  if (!Number.isSafeInteger(quota) || quota < MAX_BYTES) throw new Error("EVIDENCE_QUOTA_BYTES must be an integer at least 300000");
+  const uploaded = new Map<string, number>();
+  function phone(req: Request) {
+    const secret = /^Bearer (\S+)$/.exec(String(req.headers.authorization))?.[1];
+    const id = req.headers["x-device-credential-id"];
+    if (!secret || typeof id !== "string") throw new ApiError("AUTH_DENIED", "phone authentication required", 401);
+    const sessionId = req.params.id;
+    if (typeof sessionId !== "string") throw new ApiError("VALIDATION", "invalid session identifier", 400);
+    if (!store.authenticateDevice(sessionId, id, secret, "phone")) throw new ApiError("AUTH_DENIED", "invalid phone credential", 401);
+    const session = store.sessions.get(sessionId)!;
+    return { id, session };
+  }
+  app.get("/api/v1/sessions/:id/phone-status", (req, res, next) => {
+    try {
+      const { session } = phone(req);
+      const policy = store.capturePolicy(session.examId);
+      const enabled = policy.open && policy.camera && policy.phoneEvidence;
+      const deviceReady = session.connectivity === "online" && store.agentCapabilities.get(session.id)?.allowed.includes("camera") === true;
+      res.json({ desired: session.desired, observed: session.observed, camera_enabled: enabled,
+        laptop_ready: deviceReady, storage_configured: !!storage,
+        may_capture: !!storage && enabled && deviceReady && session.desired === "IN_EXAM" && session.observed === "IN_EXAM" });
+    } catch (error) { next(error); }
+  });
+  app.post("/api/v1/sessions/:id/phone-snapshots", async (req, res, next) => {
+    try {
+      const { id, session } = phone(req);
+      const policy = store.capturePolicy(session.examId);
+      if (session.connectivity !== "online" || session.desired !== "IN_EXAM" || session.observed !== "IN_EXAM"
+        || !store.agentCapabilities.get(session.id)?.allowed.includes("camera") || !policy.open || !policy.camera || !policy.phoneEvidence) {
+        throw new ApiError("CONFLICT", "camera capture requires an active exam and enabled camera policy", 409);
+      }
+      if (!storage) throw new ApiError("UNAVAILABLE", "private evidence storage is not configured", 503);
+      const now = Date.now();
+      for (const [device, timestamp] of uploaded) if (now - timestamp > 60_000) uploaded.delete(device);
+      if (now - (uploaded.get(id) || 0) < 3000) throw new ApiError("QUOTA", "send at most one snapshot every three seconds", 429);
+      const { blob, hash } = await validateSnapshot(req.body);
+      const used = [...store.media.values()].reduce((sum, asset) => sum + asset.bytes + 28, 0);
+      if (used + blob.length + 28 > quota) throw new ApiError("QUOTA", "evidence storage quota reached", 507);
+      const receipt = store.presignUpload(session.id, "image/jpeg", blob.length, hash, "snapshot");
+      try { await storage.put(receipt.asset_id, blob); }
+      catch (error) {
+        store.media.delete(receipt.asset_id);
+        if (error instanceof ApiError) throw error;
+        throw new ApiError("UNAVAILABLE", "snapshot storage is unavailable; retry later", 503);
+      }
+      const asset = store.verifyMedia(receipt.asset_id, true, hash, true);
+      const receivedAt = new Date(now).toISOString();
+      (asset as typeof asset & { receivedAt?: string }).receivedAt = receivedAt;
+      uploaded.set(id, now);
+      store.audit.push({ orgId: session.orgId, action: "phone.snapshot", payload: { session_id: session.id, asset_id: asset.id } });
+      store.appendStream(session.examId, { op: "upsert", session_id: session.id, patch: { thumbnail_available: true } });
+      res.status(201).json({ asset_id: asset.id, stored: true, received_at: receivedAt });
+    } catch (error) { next(error); }
+  });
+  app.get(["/api/v1/media/:id/content", "/api/v1/media/:id/thumbnail"], async (req, res, next) => {
+    try {
+      const assetId = req.params.id;
+      if (typeof assetId !== "string") throw new ApiError("VALIDATION", "invalid asset identifier", 400);
+      const asset = store.media.get(assetId);
+      if (!asset || asset.status !== "verified") throw new ApiError("NOT_FOUND", "verified evidence unavailable", 404);
+      const thumbnail = req.path.endsWith("/thumbnail");
+      store.require(req.staff!, thumbnail ? "session.read" : "media.read");
+      store.assertOrg(req.staff!, asset.orgId);
+      if (!storage) throw new ApiError("UNAVAILABLE", "private evidence storage is not configured", 503);
+      let blob: Buffer;
+      try { blob = await storage.get(asset.id); }
+      catch { throw new ApiError("UNAVAILABLE", "evidence could not be read or its integrity could not be verified", 503); }
+      if (createHash("sha256").update(blob).digest("hex") !== asset.sha256) throw new ApiError("UNAVAILABLE", "evidence digest mismatch", 503);
+      if (thumbnail) blob = await sharp(blob, { limitInputPixels: 8_000_000 }).resize({ width: 320, height: 320, fit: "inside", withoutEnlargement: true }).jpeg({ quality: 65 }).toBuffer();
+      store.audit.push({ orgId: req.staff!.orgId, actorId: req.staff!.userId, action: thumbnail ? "evidence.thumbnail" : "evidence.view", payload: { asset_id: asset.id } });
+      res.setHeader("Content-Disposition", `inline; filename="${asset.id}.jpg"`);
+      res.type("image/jpeg").send(blob);
+    } catch (error) { next(error); }
+  });
+}

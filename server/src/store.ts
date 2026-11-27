@@ -12,13 +12,14 @@ import {
   upsertOrganization,
   upsertSession,
 } from "./db/persist.js";
+import type { Assessment, CandidateAccess, ExamAttempt } from "./assessment.js";
 
 export type Role = "invigilator" | "lead_invigilator" | "exam_admin" | "reviewer" | "platform_ops";
 
 export const ROLE_PERMS: Record<Role, string[]> = {
-  invigilator: ["exam.read", "session.read", "session.warn", "assignment.claim"],
+  invigilator: ["exam.read", "session.read", "session.live_view", "session.warn", "assignment.claim"],
   lead_invigilator: ["exam.read", "exam.write", "session.read", "session.warn", "session.terminate", "session.live_view", "session.command", "assignment.claim"],
-  exam_admin: ["exam.read", "exam.write", "exam.end", "roster.import", "session.read", "session.command"],
+  exam_admin: ["exam.read", "exam.write", "exam.end", "roster.import", "session.read", "session.command", "session.live_view"],
   reviewer: ["exam.read", "session.read", "review.annotate", "media.read"],
   platform_ops: ["platform.ops"],
 };
@@ -46,6 +47,7 @@ export interface StaffContext {
   permissions: Set<string>;
   stepUpUntil?: number;
   csrf?: string;
+  staffSessionId?: string;
 }
 
 export class Store {
@@ -62,20 +64,22 @@ export class Store {
   groups = new Map<string, { id: string; orgId: string; examId: string; name: string }>();
   enrollments = new Map<string, { id: string; orgId: string; examId: string; studentExternalId: string; displayName: string }>();
   tokens = new Map<string, { id: string; enrollmentId: string; hash: string; expires: number; redeemed?: boolean }>();
-  devices = new Map<string, { id: string; enrollmentId: string; kind: "laptop" | "phone"; familyId: string; revoked?: boolean }>();
+  devices = new Map<string, { id: string; enrollmentId: string; kind: "laptop" | "phone"; familyId: string; revoked?: boolean; managedFingerprint?: string }>();
   refreshTokens = new Map<string, { hash: string; familyId: string; used?: boolean }>();
   consents = new Map<string, unknown>();
   sessions = new Map<string, {
     id: string; orgId: string; examId: string; enrollmentId: string;
     desired: string; observed: string; controlGen: number; connGen: number;
     connectivity: string; attention: string; claimOwner?: string; claimUntil?: number;
+    observationSignal?: { kind: string; at: number };
   }>();
   attempts = new Map<string, { enrollmentId: string; terminal: boolean }>();
   events: { sessionId: string; seq: number; batchId: string; hash: string; payload: unknown; orgId: string }[] = [];
   rejections: { sessionId: string; seq: number; code: string }[] = [];
   cursors = new Map<string, number>();
-  commands = new Map<string, { id: string; sessionId: string; type: string; idempotencyKey: string; status: string; result?: unknown; orgId: string; createdAt: number }>();
+  commands = new Map<string, { id: string; sessionId: string; type: string; idempotencyKey: string; status: string; result?: unknown; orgId: string; createdAt: number; body?: unknown; controlGen?: number; expectedObserved?: string }>();
   examStream: { examId: string; seq: number; payload: unknown }[] = [];
+  streamCursors = new Map<string, number>();
   media = new Map<string, { id: string; orgId: string; sessionId: string; key: string; type: string; bytes: number; sha256: string; status: string; attempts: number }>();
   deadLetter: { assetId: string; reason: string }[] = [];
   manifests = new Map<string, { id: string; sessionId: string; frozen: boolean; body: unknown }>();
@@ -88,6 +92,10 @@ export class Store {
   redisDown = false;
   leases = new Map<string, { owner: string; until: number }>();
   presence = new Map<string, { online: boolean; ts: number }>();
+  agentCapabilities = new Map<string, { allowed: string[]; observationMode: string; deviceId?: string }>();
+  assessments = new Map<string, Assessment>();
+  candidateAccess = new Map<string, CandidateAccess>();
+  examAttempts = new Map<string, ExamAttempt>();
   legalHold = new Set<string>();
   pairingTokens = new Map<string, { sessionId: string; hash: string; expires: number; redeemed?: boolean; canRegisterAgent: false }>();
   staffAssignments: { examId: string; userId: string; role: string }[] = [];
@@ -113,9 +121,9 @@ export class Store {
     this.orgs.set(orgId, { id: orgId, name: "Demo Org", slug: "demo" });
     this.users.set(userId, { id: userId, email: "staff@example.com", issuer: "http://127.0.0.1:5556", subject: "staff-1", name: "Demo Staff" });
     this.memberships.set(this.memKey(orgId, userId), { orgId, userId });
-    this.roles.push({ orgId, userId, role: "exam_admin" });
-    this.roles.push({ orgId, userId, role: "lead_invigilator" });
-    this.roles.push({ orgId, userId, role: "platform_ops" });
+    for (const role of ["exam_admin", "lead_invigilator", "reviewer", "platform_ops"] as Role[]) {
+      if (!this.roles.some((r) => r.orgId === orgId && r.userId === userId && r.role === role)) this.roles.push({ orgId, userId, role });
+    }
     this.persist(() => upsertOrganization({ id: orgId, name: "Demo Org", slug: "demo" }));
     return { orgId, userId };
   }
@@ -145,8 +153,13 @@ export class Store {
   expireStaleCommands(now = Date.now(), ttlMs = 120_000) {
     let n = 0;
     for (const cmd of this.commands.values()) {
-      if (cmd.status === "accepted" && now - cmd.createdAt > ttlMs) {
+      if (["EXAM_END", "END"].includes(cmd.type)) continue;
+      if (["accepted", "dispatched"].includes(cmd.status) && now - cmd.createdAt > ttlMs) {
         cmd.status = "expired";
+        cmd.result = { reason: "delivery deadline exceeded" };
+        this.persist(() => upsertCommand(cmd));
+        const session = this.sessions.get(cmd.sessionId);
+        if (session) this.appendStream(session.examId, { op: "upsert", session_id: session.id, patch: { last_command_status: "expired" } });
         n += 1;
       }
     }
@@ -208,14 +221,17 @@ export class Store {
 
   lookupStaff(raw: string): StaffContext | null {
     const hashed = pepperHash(raw, this.pepper);
-    for (const s of this.staffSessions.values()) {
-      if (s.revoked || Date.now() > s.expires) continue;
-      if (s.sessionHash !== hashed) continue;
-      const roles = this.roles.filter((r) => r.orgId === s.orgId && r.userId === s.userId).map((r) => r.role);
-      const permissions = new Set(roles.flatMap((r) => ROLE_PERMS[r] || []));
-      return { userId: s.userId, orgId: s.orgId, roles, permissions, stepUpUntil: s.stepUpUntil, csrf: s.csrf };
-    }
-    return null;
+    const session = [...this.staffSessions.values()].find((s) => s.sessionHash === hashed);
+    return session ? this.lookupStaffSession(session.id) : null;
+  }
+
+  lookupStaffSession(id: string): StaffContext | null {
+    const session = this.staffSessions.get(id);
+    if (!session || session.revoked || session.expires <= Date.now()) return null;
+    // Exam-scoped assignments must never become organization-wide privileges.
+    const roles = this.roles.filter((r) => r.orgId === session.orgId && r.userId === session.userId && !r.examId).map((r) => r.role);
+    const permissions = new Set(roles.flatMap((r) => ROLE_PERMS[r] || []));
+    return { staffSessionId: id, userId: session.userId, orgId: session.orgId, roles, permissions, stepUpUntil: session.stepUpUntil, csrf: session.csrf };
   }
 
   logout(raw: string) {
@@ -233,7 +249,7 @@ export class Store {
   }
 
   require(ctx: StaffContext, perm: string, examId?: string) {
-    if (!ctx.permissions.has(perm) && !ctx.permissions.has("platform.ops")) {
+    if (!ctx.permissions.has(perm)) {
       this.audit.push({ orgId: ctx.orgId, actorId: ctx.userId, action: "deny:" + perm, payload: { examId } });
       throw new ApiError("TENANT_DENIED", "missing permission " + perm, 403);
     }
@@ -248,6 +264,8 @@ export class Store {
 
   createExam(ctx: StaffContext, code: string, title: string, policyBody: unknown) {
     this.require(ctx, "exam.write");
+    if (typeof code !== "string" || !code.trim() || code.length > 64 || typeof title !== "string" || !title.trim() || title.length > 200) throw new ApiError("VALIDATION", "exam code and title are required", 400);
+    code = code.trim(); title = title.trim();
     if ([...this.exams.values()].some((e) => e.orgId === ctx.orgId && e.code === code)) {
       throw new ApiError("CONFLICT", "exam code exists", 409);
     }
@@ -267,22 +285,27 @@ export class Store {
     if (!exam) throw new ApiError("NOT_FOUND", "exam", 404);
     this.assertOrg(ctx, exam.orgId);
     this.require(ctx, "exam.write");
+    if (exam.status !== "DRAFT") throw new ApiError("CONFLICT", "only a draft exam can be opened", 409);
     exam.status = "OPEN";
     exam.version += 1;
     const pol = [...this.policies.values()].find((p) => p.examId === examId);
     if (pol) pol.immutable = true;
+    this.persist(() => upsertExam(exam, pol));
     return exam;
   }
 
   updatePolicy(ctx: StaffContext, examId: string, body: unknown) {
+    this.require(ctx, "exam.write");
     const exam = this.exams.get(examId);
     if (!exam) throw new ApiError("NOT_FOUND", "exam", 404);
     this.assertOrg(ctx, exam.orgId);
     const pol = [...this.policies.values()].find((p) => p.examId === examId);
-    if (exam.status === "OPEN" && pol?.immutable) {
+    if (exam.status !== "DRAFT" || pol?.immutable) {
       throw new ApiError("CONFLICT", "policy immutable after OPEN", 409);
     }
-    if (pol) pol.body = body;
+    if (!body || typeof body !== "object" || Array.isArray(body)) throw new ApiError("VALIDATION", "policy must be an object", 400);
+    if (pol) { pol.body = body; pol.version += 1; }
+    this.persist(() => upsertExam(exam, pol));
     return pol;
   }
 
@@ -294,6 +317,7 @@ export class Store {
     const results = [];
     for (const row of rows) {
       try {
+        if (typeof row?.student_external_id !== "string" || !row.student_external_id.trim() || row.student_external_id.length > 200 || typeof row?.display_name !== "string" || !row.display_name.trim() || row.display_name.length > 200) throw new ApiError("VALIDATION", "student identifier and name are required", 400);
         if ([...this.enrollments.values()].some((e) => e.examId === examId && e.studentExternalId === row.student_external_id)) {
           throw new ApiError("CONFLICT", "duplicate student", 409);
         }
@@ -315,20 +339,54 @@ export class Store {
     const en = this.enrollments.get(enrollmentId);
     if (!en) throw new ApiError("NOT_FOUND", "enrollment", 404);
     this.assertOrg(ctx, en.orgId);
+    const session = [...this.sessions.values()].find((s) => s.enrollmentId === en.id);
+    if (session?.desired === "ENDED" || session?.observed === "ENDED") throw new ApiError("CONFLICT", "ended enrollment cannot issue new credentials", 409);
     const raw = randomBytes(24).toString("hex");
     const id = uuid();
     this.tokens.set(id, { id, enrollmentId, hash: pepperHash(raw, this.pepper), expires: nowPlus(7 * 86400_000) });
-    return { id, token: raw };
+    return { id, token: raw, expires_s: 7 * 86400, expires_at: new Date(this.tokens.get(id)!.expires).toISOString() };
+  }
+
+  capturePolicy(examId: string) {
+    const exam = this.exams.get(examId);
+    const body = this.policies.get(exam?.policyId || "")?.body as Record<string, unknown> | undefined;
+    const nested = body?.capabilities;
+    const capabilities = nested && typeof nested === "object" && !Array.isArray(nested)
+      ? nested as Record<string, unknown> : body;
+    return {
+      open: exam?.status === "OPEN",
+      camera: capabilities?.camera === true,
+      screen: capabilities?.screen === true,
+      phoneEvidence: capabilities?.phone_evidence === true,
+    };
+  }
+
+  assessmentReady(sessionId: string) {
+    const session = this.sessions.get(sessionId);
+    if (!session) return false;
+    if (!this.assessments.has(session.examId)) return true;
+    const capabilities = this.agentCapabilities.get(sessionId);
+    const policy = this.capturePolicy(session.examId);
+    const access = this.candidateAccess.get(session.enrollmentId);
+    if (!policy.open || !policy.camera || session.connectivity !== "online" || capabilities?.observationMode !== "desktop-v1" ||
+        !capabilities.allowed.includes("camera") || (policy.screen && !capabilities.allowed.includes("screen")) ||
+        !access?.deviceId || access.deviceId !== capabilities.deviceId || !access.browserHash || (access.browserExpires ?? 0) <= Date.now()) return false;
+    const device = this.devices.get(access.deviceId);
+    return device?.kind === "laptop" && !device.revoked && device.enrollmentId === session.enrollmentId;
   }
 
   redeemEnrollment(token: string, fingerprint: string, kind: "laptop" | "phone" = "laptop") {
+    if (typeof token !== "string" || !token || typeof fingerprint !== "string" || !fingerprint || kind !== "laptop") throw new ApiError("VALIDATION", "laptop enrollment requires a token and fingerprint; use phone pairing for phones", 400);
     const hash = pepperHash(token, this.pepper);
     const tok = [...this.tokens.values()].find((t) => t.hash === hash);
     if (!tok) throw new ApiError("AUTH_DENIED", "bad token", 401);
     if (tok.redeemed) throw new ApiError("CONFLICT", "token already redeemed", 409);
     if (Date.now() > tok.expires) throw new ApiError("AUTH_DENIED", "expired", 401);
-    tok.redeemed = true;
     const en = this.enrollments.get(tok.enrollmentId)!;
+    const previous = [...this.sessions.values()].find((s) => s.enrollmentId === en.id);
+    if (previous?.desired === "ENDED" || previous?.observed === "ENDED") throw new ApiError("CONFLICT", "ended enrollment cannot be resumed", 409);
+    if (!previous && [...this.attempts.values()].some((a) => a.enrollmentId === en.id && !a.terminal)) throw new ApiError("CONFLICT", "active attempt exists", 409);
+    tok.redeemed = true;
     for (const d of this.devices.values()) {
       if (d.enrollmentId === en.id && d.kind === kind) d.revoked = true;
     }
@@ -352,6 +410,7 @@ export class Store {
       this.sessions.set(sid, session);
       this.attempts.set(sid, { enrollmentId: en.id, terminal: false });
       this.cursors.set(sid, 0);
+      this.appendStream(en.examId, { op: "upsert", session_id: sid });
     }
     void fingerprint;
     this.persist(() => upsertSession(session));
@@ -368,6 +427,7 @@ export class Store {
     const session = this.sessions.get(sessionId);
     if (!session) throw new ApiError("NOT_FOUND", "session", 404);
     this.assertOrg(ctx, session.orgId);
+    if (session.desired === "ENDED" || session.observed === "ENDED") throw new ApiError("CONFLICT", "ended sessions cannot pair devices", 409);
     const raw = randomBytes(16).toString("hex");
     const id = uuid();
     this.pairingTokens.set(id, {
@@ -398,6 +458,7 @@ export class Store {
   }
 
   redeemPhonePairing(sessionId: string, pairingToken: string) {
+    if (typeof pairingToken !== "string" || !pairingToken) throw new ApiError("VALIDATION", "pairing token is required", 400);
     const hash = pepperHash(pairingToken, this.pepper);
     const tok = [...this.pairingTokens.values()].find((t) => t.hash === hash);
     if (!tok) throw new ApiError("AUTH_DENIED", "bad pairing token", 401);
@@ -405,9 +466,10 @@ export class Store {
     if (Date.now() > tok.expires) throw new ApiError("AUTH_DENIED", "expired", 401);
     if (tok.sessionId !== sessionId) throw new ApiError("AUTH_DENIED", "session mismatch", 401);
     if (tok.canRegisterAgent) throw new ApiError("AUTH_DENIED", "pairing cannot register agent", 401);
-    tok.redeemed = true;
     const session = this.sessions.get(sessionId);
     if (!session) throw new ApiError("NOT_FOUND", "session", 404);
+    if (session.desired === "ENDED" || session.observed === "ENDED") throw new ApiError("CONFLICT", "ended sessions cannot pair devices", 409);
+    tok.redeemed = true;
     const deviceId = uuid();
     const familyId = uuid();
     this.devices.set(deviceId, { id: deviceId, enrollmentId: session.enrollmentId, kind: "phone", familyId });
@@ -431,9 +493,21 @@ export class Store {
     return next;
   }
 
+  authenticateDevice(sessionId: string, deviceId: string, secret: string, kind?: "laptop" | "phone"): boolean {
+    if (typeof secret !== "string" || !secret) return false;
+    const session = this.sessions.get(sessionId);
+    const device = this.devices.get(deviceId);
+    if (!session || !device || device.revoked || device.enrollmentId !== session.enrollmentId || (kind && device.kind !== kind)) return false;
+    const hash = pepperHash(secret, this.pepper);
+    return [...this.refreshTokens.values()].some((record) => !record.used && record.familyId === device.familyId &&
+      record.hash.length === hash.length && timingSafeEqual(Buffer.from(record.hash), Buffer.from(hash)));
+  }
+
   ingestEvent(sessionId: string, seq: number, batchId: string, hash: string, payload: unknown) {
     const session = this.sessions.get(sessionId);
     if (!session) throw new ApiError("NOT_FOUND", "session", 404);
+    if (!Number.isSafeInteger(seq) || seq < 1 || typeof batchId !== "string" || !batchId || batchId.length > 200 || typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash)) throw new ApiError("SCHEMA_REJECT", "invalid event envelope", 400);
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new ApiError("SCHEMA_REJECT", "event payload must be an object", 400);
     const dup = this.events.find((e) => e.sessionId === sessionId && e.seq === seq);
     if (dup) {
       if (dup.hash !== hash) {
@@ -445,13 +519,19 @@ export class Store {
     if (this.events.some((e) => e.batchId === batchId)) throw new ApiError("CONFLICT", "batch", 409);
     const event = { sessionId, seq, batchId, hash, payload, orgId: session.orgId };
     this.events.push(event);
-    if (this.events.length > 5000) this.events = this.events.slice(-4000);
     this.rawOutbox.push({ eventId: this.events.length, offset: this.rawOutbox.length + 1, payload });
     this.shadowScore(sessionId, seq, payload);
-    const expected = (this.cursors.get(sessionId) || 0) + 1;
-    if (seq === expected) this.cursors.set(sessionId, seq);
+    let cursor = this.cursors.get(sessionId) || 0;
+    const received = new Set(this.events.filter((e) => e.sessionId === sessionId).map((e) => e.seq));
+    while (received.has(cursor + 1)) cursor += 1;
+    this.cursors.set(sessionId, cursor);
     this.appendStream(session.examId, { op: "event", session_id: sessionId, seq });
-    this.persist(() => upsertEvent(event));
+    const kind = (payload as { event_type?: string }).event_type;
+    if (kind && ["FACE_ABSENT", "MULTIPLE_FACES", "OBSERVATION_UNAVAILABLE"].includes(kind)) {
+      session.observationSignal = { kind, at: Date.now() };
+      this.appendStream(session.examId, { op: "upsert", session_id: sessionId, patch: { observation_signal: session.observationSignal } });
+    }
+    this.persist(() => upsertEvent({ ...event, ackedThrough: this.cursors.get(sessionId) || 0 }));
     return { duplicate: false, acked_through: this.cursors.get(sessionId) || 0 };
   }
 
@@ -465,18 +545,63 @@ export class Store {
     this.assertOrg(ctx, session.orgId);
     const perm = type === "EXAM_END" || type === "END" ? "exam.end" : type === "WARN" ? "session.warn" : type === "KICK" ? "session.terminate" : "session.command";
     this.require(ctx, perm);
+    if (typeof idempotencyKey !== "string" || !idempotencyKey.trim() || idempotencyKey.length > 200) throw new ApiError("VALIDATION", "idempotency key is required", 400);
+    const commandTypes = ["EXAM_START", "EXAM_PAUSE", "EXAM_RESUME", "EXAM_END", "WARN", "REQUEST_CLIP", "UPDATE_POLICY", "KICK", "STOP_LIVE", "START", "PAUSE", "RESUME", "END"];
+    if (!commandTypes.includes(type)) throw new ApiError("VALIDATION", "unknown command type", 400);
     const existing = [...this.commands.values()].find((c) => c.sessionId === sessionId && c.idempotencyKey === idempotencyKey);
-    if (existing) return { ...existing, replay: true };
+    if (existing) {
+      if (existing.type !== type || JSON.stringify(existing.body || {}) !== JSON.stringify(body || {})) throw new ApiError("CONFLICT", "idempotency key reused for another command", 409);
+      return { ...existing, replay: true };
+    }
+    if (["EXAM_START", "START", "EXAM_RESUME", "RESUME"].includes(type) && !this.assessmentReady(sessionId)) {
+      throw new ApiError("CONFLICT", "Verify that enrollment is open and the candidate has joined in the installed app with the required observation permissions.", 409);
+    }
+    if (session.desired === "ENDED" || session.observed === "ENDED") throw new ApiError("CONFLICT", "ended sessions cannot be changed", 409);
+    const lifecycleTypes = ["EXAM_START", "START", "EXAM_PAUSE", "PAUSE", "EXAM_RESUME", "RESUME", "EXAM_END", "END", "KICK"];
+    const lifecycleCommand = lifecycleTypes.includes(type);
+    const matching = [...this.commands.values()].filter((command) => command.sessionId === sessionId && command.expectedObserved === session.desired && lifecycleTypes.includes(command.type));
+    const retryable = matching.length > 0 && ["failed", "expired"].includes(matching.at(-1)!.status)
+      && !this.pendingCommands(sessionId).some((command) => lifecycleTypes.includes(command.type));
+    const startRetry = session.desired === "IN_EXAM" && ["READY", "DEGRADED"].includes(session.observed) && retryable;
+    const pauseRetry = session.desired === "PAUSED" && session.observed === "IN_EXAM" && retryable;
+    const resumeRetry = session.desired === "IN_EXAM" && session.observed === "PAUSED" && retryable;
+    const proof = body && typeof body === "object" ? (body as { expected_control_generation?: unknown }).expected_control_generation : undefined;
+    const recovery = session.desired === "IN_EXAM" && ["IN_EXAM", "DEGRADED"].includes(session.observed) && proof === session.controlGen;
+    if (["EXAM_START", "START"].includes(type) && !["READY", "DEGRADED"].includes(session.desired) && !startRetry) throw new ApiError("CONFLICT", "session is not ready to start; pending commands cannot be duplicated", 409);
+    if (["EXAM_PAUSE", "PAUSE"].includes(type) && session.desired !== "IN_EXAM" && !pauseRetry) throw new ApiError("CONFLICT", "only an active session can pause", 409);
+    if (["EXAM_RESUME", "RESUME"].includes(type) && session.desired !== "PAUSED" && !resumeRetry && !recovery) throw new ApiError("CONFLICT", "resume requires a paused session or the current control generation for explicit recovery", 409);
+    if (type === "UPDATE_POLICY") throw new ApiError("CONFLICT", "exam policy cannot be changed by session command", 409);
+    return this.enqueueControl(session, type, idempotencyKey, body, lifecycleCommand, ctx.userId);
+  }
+
+  endSubmittedSession(sessionId: string, receipt: string) {
+    const session = this.sessions.get(sessionId);
+    if (!session || session.desired === "ENDED" || session.observed === "ENDED") return;
+    this.enqueueControl(session, "EXAM_END", "submission:" + receipt, { source: "assessment_finalized" }, true);
+  }
+
+  private enqueueControl(session: NonNullable<ReturnType<Store["sessions"]["get"]>>, type: string,
+    idempotencyKey: string, body: unknown, lifecycleCommand: boolean, actorId?: string) {
+    const sessionId = session.id;
+    if (lifecycleCommand) {
+      for (const pending of this.pendingCommands(sessionId)) {
+        if (!["EXAM_START", "START", "EXAM_PAUSE", "PAUSE", "EXAM_RESUME", "RESUME", "EXAM_END", "END", "KICK"].includes(pending.type)) continue;
+        pending.status = "expired";
+        pending.result = { reason: "superseded by a newer authorized control command" };
+        this.persist(() => upsertCommand(pending));
+      }
+    }
     if (type === "EXAM_START" || type === "START") session.desired = "IN_EXAM";
-    if (type === "PAUSE") session.desired = "PAUSED";
-    if (type === "RESUME") session.desired = "IN_EXAM";
+    if (type === "PAUSE" || type === "EXAM_PAUSE") session.desired = "PAUSED";
+    if (type === "RESUME" || type === "EXAM_RESUME") session.desired = "IN_EXAM";
     if (type === "EXAM_END" || type === "END") session.desired = "ENDED";
-    session.controlGen += 1;
+    if (type === "KICK") session.desired = "BLOCKED";
+    if (lifecycleCommand) session.controlGen += 1;
     const id = uuid();
-    const cmd = { id, sessionId, type, idempotencyKey, status: "accepted", orgId: session.orgId, createdAt: Date.now() };
+    const cmd = { id, sessionId, type, idempotencyKey, status: "accepted", orgId: session.orgId, createdAt: Date.now(), body, controlGen: session.controlGen, expectedObserved: session.desired };
     this.commands.set(id, cmd);
     this.appendStream(session.examId, { op: "upsert", session_id: sessionId, patch: { last_command: type, desired: session.desired } });
-    this.audit.push({ orgId: ctx.orgId, actorId: ctx.userId, action: "command:" + type, payload: { sessionId, id } });
+    this.audit.push({ orgId: session.orgId, actorId, action: "command:" + type, payload: { sessionId, id, source: actorId ? "staff" : "assessment" } });
     this.persist(async () => {
       await upsertSession(session);
       await upsertCommand({ ...cmd, body });
@@ -487,16 +612,31 @@ export class Store {
   commandResult(sessionId: string, commandId: string, ok: boolean, observed: string) {
     const cmd = this.commands.get(commandId);
     if (!cmd || cmd.sessionId !== sessionId) throw new ApiError("NOT_FOUND", "command", 404);
+    if (typeof ok !== "boolean") throw new ApiError("VALIDATION", "command result must be boolean", 400);
+    const states = ["NEW", "ENROLLING", "PRECHECK", "READY", "DEGRADED", "IN_EXAM", "PAUSED", "BLOCKED", "ENDED"];
+    if (!states.includes(observed)) throw new ApiError("VALIDATION", "unknown observed lifecycle", 400);
+    if (cmd.status === "expired") throw new ApiError("CONFLICT", "expired command cannot be acknowledged", 409);
+    if (["acked", "failed"].includes(cmd.status)) {
+      const result = cmd.result as { ok: boolean; observed: string };
+      if (result.ok !== ok || result.observed !== observed) throw new ApiError("CONFLICT", "command result is terminal", 409);
+      return cmd;
+    }
+    const session = this.sessions.get(sessionId)!;
+    const lifecycleCommand = ["EXAM_START", "START", "EXAM_PAUSE", "PAUSE", "EXAM_RESUME", "RESUME", "EXAM_END", "END", "KICK"].includes(cmd.type);
+    if (ok && lifecycleCommand && observed !== (cmd.expectedObserved || session.desired)) throw new ApiError("CONFLICT", "observed lifecycle disagrees with command target", 409);
+    if (session.observed === "ENDED" && observed !== "ENDED") throw new ApiError("CONFLICT", "ended session is terminal", 409);
     cmd.status = ok ? "acked" : "failed";
     cmd.result = { ok, observed };
-    const session = this.sessions.get(sessionId)!;
-    if (ok) session.observed = observed;
+    if (ok && lifecycleCommand && (cmd.controlGen === undefined || cmd.controlGen === session.controlGen)) session.observed = observed;
     this.appendStream(session.examId, { op: "upsert", session_id: sessionId, patch: { last_command_status: cmd.status, lifecycle: session.observed } });
+    this.persist(async () => { await upsertSession(session); await upsertCommand(cmd); });
     return cmd;
   }
 
   appendStream(examId: string, payload: unknown) {
-    const seq = this.examStream.filter((r) => r.examId === examId).length + 1;
+    const retainedMaximum = this.examStream.filter((r) => r.examId === examId).reduce((maximum, row) => Math.max(maximum, row.seq), 0);
+    const seq = Math.max(this.streamCursors.get(examId) || 0, retainedMaximum) + 1;
+    this.streamCursors.set(examId, seq);
     this.examStream.push({ examId, seq, payload });
     if (this.examStream.length > 20_000) this.examStream = this.examStream.slice(-16_000);
     return seq;
@@ -509,9 +649,12 @@ export class Store {
         session_id: s.id,
         display_name: en?.displayName,
         lifecycle: s.observed,
+        desired: s.desired,
         connectivity: s.connectivity,
         attention: s.attention,
-        claim_owner: s.claimOwner ?? null,
+        observation_signal: s.observationSignal,
+        desktop_ready: this.assessmentReady(s.id),
+        claim_owner: (s.claimUntil ?? 0) > Date.now() ? s.claimOwner ?? null : null,
         thumbnail_available: [...this.media.values()].some((m) => m.sessionId === s.id && m.status === "verified"),
       };
     });
@@ -519,7 +662,7 @@ export class Store {
     const cursor = Math.max(0, opts?.cursor || 0);
     const limit = Math.min(Math.max(opts?.limit || 200, 1), 500);
     const page = sessions.slice(cursor, cursor + limit);
-    const seq = this.examStream.filter((r) => r.examId === examId).reduce((m, r) => Math.max(m, r.seq), 0);
+    const seq = this.streamCursors.get(examId) || this.examStream.filter((r) => r.examId === examId).reduce((m, r) => Math.max(m, r.seq), 0);
     return {
       exam_id: examId,
       stream_seq: seq,
@@ -531,6 +674,10 @@ export class Store {
   }
 
   deltas(examId: string, afterSeq: number) {
+    if (!Number.isSafeInteger(afterSeq) || afterSeq < 0) throw new ApiError("VALIDATION", "invalid stream cursor", 400);
+    const first = this.examStream.find((row) => row.examId === examId)?.seq;
+    const current = this.streamCursors.get(examId) || 0;
+    if (afterSeq > current || (current > afterSeq && (first === undefined || afterSeq < first - 1))) throw new ApiError("SNAPSHOT_REQUIRED", "stream history is no longer retained; reload the snapshot", 409);
     return this.examStream
       .filter((r) => r.examId === examId && r.seq > afterSeq)
       .map((r) => {
@@ -548,9 +695,11 @@ export class Store {
 
   readiness(examId: string): "Incident" | "Blocked" | "Degraded" | "Ready" {
     const sess = [...this.sessions.values()].filter((s) => s.examId === examId);
+    if (!sess.length) return "Blocked";
     if (sess.some((s) => s.observed === "BLOCKED")) return "Blocked";
     if (this.findings.size && [...this.findings.values()].some((f) => sess.some((s) => s.id === f.sessionId))) return "Incident";
-    if (sess.some((s) => s.connectivity !== "online" || s.observed === "DEGRADED")) return "Degraded";
+    if (sess.some((s) => s.desired !== "ENDED" && s.observed !== "ENDED" &&
+        (s.connectivity !== "online" || s.observed === "DEGRADED" || !this.assessmentReady(s.id)))) return "Degraded";
     return "Ready";
   }
 
@@ -573,6 +722,9 @@ export class Store {
     this.require(ctx, "assignment.claim");
     const s = this.sessions.get(sessionId);
     if (!s) throw new ApiError("NOT_FOUND", "session", 404);
+    this.assertOrg(ctx, s.orgId);
+    if (!this.memberships.has(this.memKey(s.orgId, toUserId))) throw new ApiError("TENANT_DENIED", "handoff target is outside organization", 403);
+    if (s.claimOwner !== ctx.userId || (s.claimUntil || 0) < Date.now()) throw new ApiError("CONFLICT", "an active claim is required for handoff", 409);
     s.claimOwner = toUserId;
     s.claimUntil = Date.now() + 30_000;
     this.audit.push({ orgId: ctx.orgId, actorId: ctx.userId, action: "handoff", payload: { sessionId, toUserId } });
@@ -603,15 +755,21 @@ export class Store {
 
   signedThumbnail(ctx: StaffContext, sessionId: string) {
     this.require(ctx, "session.read");
-    const asset = [...this.media.values()].find((m) => m.sessionId === sessionId && m.status === "verified");
+    const session = this.sessions.get(sessionId);
+    if (!session) throw new ApiError("NOT_FOUND", "session", 404);
+    this.assertOrg(ctx, session.orgId);
+    const asset = [...this.media.values()].reverse().find((m) => m.sessionId === sessionId && m.status === "verified");
     if (!asset) return { available: false };
-    return { available: true, url: `/api/v1/media/${asset.id}/thumb?sig=short`, expires_s: 60 };
+    return { available: true, url: `/api/v1/media/${asset.id}/thumbnail`, expires_s: 0,
+      received_at: (asset as typeof asset & { receivedAt?: string }).receivedAt };
   }
 
   livekitToken(ctx: StaffContext, sessionId: string, role: "publish" | "subscribe") {
-    if (role === "subscribe") this.require(ctx, "session.live_view");
+    if (role !== "subscribe") throw new ApiError("AUTH_DENIED", "staff can only subscribe", 403);
+    this.require(ctx, "session.live_view");
     const session = this.sessions.get(sessionId);
     if (!session) throw new ApiError("NOT_FOUND", "session", 404);
+    this.assertOrg(ctx, session.orgId);
     const watched = [...this.sessions.values()].filter((s) => s.claimOwner === ctx.userId).length;
     if (role === "subscribe" && watched > 1) throw new ApiError("QUOTA", "one watched student", 507);
     this.audit.push({ orgId: ctx.orgId, actorId: ctx.userId, action: "livekit:" + role, payload: { sessionId } });
@@ -622,6 +780,8 @@ export class Store {
     this.require(ctx, "review.annotate");
     const session = this.sessions.get(sessionId);
     if (!session) throw new ApiError("NOT_FOUND", "session", 404);
+    this.assertOrg(ctx, session.orgId);
+    if (typeof label !== "string" || !label.trim() || label.length > 2000) throw new ApiError("VALIDATION", "finding note is required", 400);
     const id = uuid();
     this.findings.set(id, { id, sessionId, orgId: session.orgId, label, status: "provisional", actorId: ctx.userId });
     this.revisions.push({ findingId: id, actorId: ctx.userId, label });
@@ -751,10 +911,10 @@ export class Store {
     if (process.env.DATABASE_URL) void pingPostgres();
     return {
       postgres: postgresStatus(),
-      redis: this.redisDown ? "down" : "ok",
-      object: "ok",
-      livekit: process.env.LIVEKIT_URL ? "ok" : "unconfigured",
-      fanout: this.redisDown ? "degraded" : "ok",
+      redis: this.redisDown ? "down" : process.env.REDIS_URL ? "unverified" : "disabled",
+      object: process.env.EVIDENCE_DIR ? "configured" : "unconfigured",
+      livekit: process.env.LIVEKIT_URL ? "unverified" : "unconfigured",
+      fanout: this.redisDown ? "degraded" : "local",
     };
   }
 
@@ -772,4 +932,3 @@ export class Store {
 }
 
 export const globalStore = new Store(process.env.TOKEN_PEPPER || "dev-pepper");
-globalStore.seedDev();

@@ -1,151 +1,44 @@
-# Phone-Proctor 🎯
+# Phone-Proctor
 
-Control-plane + laptop agent for multi-modal exam proctoring. GitHub issues #1–#66 (tracks A–G) are implemented in this tree.
+Phone-Proctor provides a staff console, an installed candidate exam app, and an Android companion. The candidate app loads the paper in its restricted exam window. An authorized invigilator can view consented display and camera feeds alongside local AI observations. A paired Android phone can submit verified camera snapshots while the session is active.
 
-## Quick start
+## Local preview
 
-Laptop agent (existing local mode):
+On Windows with Node.js 22 and PowerShell 7:
 
-```bash
-pip install -r requirements.txt
-python main.py
+```powershell
+npm run dev
 ```
 
-Control plane (API, gateway, worker, console). Postgres is required from the first vertical slice:
+Open the [product landing page](http://127.0.0.1:8080/) for the workflow and workspace links. Open the [observation demo](http://127.0.0.1:8080/demo/observation) to try the live desk with simulated sessions. For the [staff console](http://127.0.0.1:8080/exams), select **Open development workspace** on the sign-in page. The command starts a private PostgreSQL instance on loopback and applies migrations. Stop the preview with `npm run stop`. The database and evidence stay under `.local/`. Keep `server/.env` available to decrypt this workspace after a restart.
 
-```bash
-./dev.sh                          # Docker Postgres/MinIO/Dex, or local Postgres
-export DATABASE_URL=postgres://proctor:proctor@127.0.0.1:5432/proctor
-cd server && npm install && npm test && npm run api
-# other terminals:
-cd server && npm run gateway
-cd server && npm run worker
-cd admin && npm install && npm run dev
+Staff configure the paper under **Exam setup → Assessment** and issue a laptop enrollment token and a separate candidate code. Students enter both in the installed app. Open the exam and select **Start live viewing** on the candidate wall. See [assessment operations](docs/assessment-operations.md) for the workflow and [desktop deployment](docs/managed-desktop.md) for installers and managed-device setup.
+
+On Linux or macOS, start PostgreSQL with `docker compose -f infra/docker-compose.yml up -d postgres`, set `DATABASE_URL`, then run `npm --prefix server ci`, `npm --prefix admin ci`, `npm run build`, and `npm --prefix server start`.
+
+The development account is for synthetic data. Real exam use requires institutional sign-in and the controls in [release readiness](docs/release-readiness.md).
+
+## Candidate laptop
+
+Students use a Windows setup executable or a macOS disk image supplied by the institution. For a source preview on the development workstation, run the following after starting the control plane.
+
+```powershell
+python -m pip install -r requirements-desktop.txt
+python -m agent.desktop_client --development
 ```
 
-The first demonstrable milestone is one authenticated controller starting one
-authenticated agent, receiving one durably acknowledged event, and ending the
-session after both processes have been restarted once
-(`docs/controller-implementation-plan.md` §17).
+The desktop app opens the camera after an authorized start and releases it on pause, end, or disconnect. An invigilator starts or stops live viewing independently. The app offers **Reconnect to last enrollment**, and staff authorize recovery after an interrupted active session.
 
-Product mode (`PHONE_PROCTOR_MODE=product`) requires `wss://`, binds leftover LAN sockets to localhost, disables Google STT, and ignores Escape / `CMD:KILL`. Session reports are observable evidence only — never `CHEAT DETECTED`.
+Production mode requires HTTPS, WSS, and an institution-issued device certificate. The [Android companion repository](https://github.com/Mpratyush54/exam-protector-mobile) contains its native build and setup instructions.
 
-See `docs/controller-implementation-plan.md`, `docs/feature-flags.md`, and `docs/runbooks/`.
+## Verification
 
----
-
-A distributed AI-powered exam proctoring backend that ingests multi-modal data from mobile clients in real time, runs computer vision and sensor fusion analysis, and triggers automated supervision events when anomalous behavior is detected.
-
-Built as the core analysis pipeline for a phone-based proctoring system where the mobile device *is* the sensor — no dedicated webcam or hardware required.
-
----
-
-## The Problem
-
-Traditional proctoring tools require dedicated webcams and run on desktops. This locks out students in low-resource environments. Phone-Proctor turns a standard Android/iOS device into a full monitoring station by fusing its camera, accelerometer, and gyroscope into a unified behavioral analysis pipeline.
-
----
-
-## Architecture
-
-```
-Mobile Client (exam-protector-mobile)
-        │
-        │  WebSocket / HTTP stream
-        ▼
-┌─────────────────────────┐
-│   Ingestion Layer       │  Receives camera frames + sensor telemetry
-└────────────┬────────────┘
-             │
-             ▼
-┌─────────────────────────┐
-│   Sensor Fusion Engine  │  Correlates motion data with visual events
-└────────────┬────────────┘
-             │
-             ▼
-┌─────────────────────────┐
-│   Vision Pipeline       │  Real-time frame analysis (face, gaze, motion)
-└────────────┬────────────┘
-             │
-             ▼
-┌─────────────────────────┐
-│   Rule-Based Decision   │  Flags violations, triggers supervision events
-│   Engine                │
-└─────────────────────────┘
+```powershell
+npm test
+npm run build
+$env:PROCTOR_TEST_PYTHON = (Get-Command python).Source
+npm run test:integration
+python -m pytest
 ```
 
----
-
-## Core Features
-
-### Multi-Modal Sensing
-- Ingests live camera frames from connected mobile clients
-- Receives accelerometer and gyroscope telemetry in real time
-- Synchronizes visual and motion streams by timestamp for accurate correlation
-
-### Computer Vision Pipeline
-- Real-time face detection and presence validation
-- Gaze and head pose estimation to detect looking away
-- Motion classification using frame differencing and optical flow
-
-### Sensor Fusion
-- Correlates sudden device motion (accelerometer spike) with visual anomalies
-- Reduces false positives by requiring multi-signal agreement before flagging
-
-### Rule-Based Decision Engine
-- Configurable rule set: face absent > N seconds, repeated head turns, device movement, etc.
-- Emits structured supervision events with timestamp, session ID, and evidence snapshot
-- Designed for human-in-the-loop review — flags incidents, does not auto-fail candidates
-
-### Session Management
-- Tracks multiple concurrent exam sessions
-- Per-session event log with severity levels
-
----
-
-## Tech Stack
-
-| Layer | Technology |
-|---|---|
-| Language | Python |
-| Computer Vision | OpenCV |
-| Real-time Communication | WebSocket |
-| Sensor Processing | NumPy |
-| Mobile Client | [exam-protector-mobile](https://github.com/Mpratyush54/exam-protector-mobile) |
-
----
-
-## Getting Started
-
-### Prerequisites
-- Python 3.9+
-- OpenCV (`pip install opencv-python`)
-- NumPy (`pip install numpy`)
-
-### Installation
-
-```bash
-git clone https://github.com/Mpratyush54/Phone-Proctor.git
-cd Phone-Proctor
-pip install -r requirements.txt
-```
-
-### Run
-
-```bash
-python main.py
-```
-
-Connect the mobile client (exam-protector-mobile) to the server address shown in the terminal.
-
----
-
-## Related
-
-- **Mobile Client:** [exam-protector-mobile](https://github.com/Mpratyush54/exam-protector-mobile) — Flutter app that streams camera and sensor data to this backend
-
----
-
-## License
-
-ISC
+The integration command uses a disposable PostgreSQL database. With `PROCTOR_TEST_PYTHON`, it runs the real laptop transport with injected camera and display frames and checks live viewing, phone snapshots, pause, restart, recovery, and end. See the [console design language](admin/DESIGN.md) and [release readiness](docs/release-readiness.md).
