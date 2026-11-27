@@ -29,7 +29,14 @@ Under India's Digital Personal Data Protection Act, 2023 (DPDP Act):
 | Staff | Triage queue items, review findings, appeals and their notes | Yes | Exam staff, reviewers |
 | Everyone | Access log: who viewed, exported or deleted what | Yes (hash-chained) | Exam admins |
 
-Face and voice templates are not collected. If a future feature needs one, it is deleted when the exam closes.
+Face template (identity check, #100): the AI worker turns the check-in selfie into a face embedding
+(a list of 128 numbers) to compare it with the ID card photo and, during the exam, with the live
+webcam face every 10-20 minutes. The embedding is biometric data: it exists only in the AI
+worker's memory, keyed by session; it is never written to disk or logs, never sent to the control
+plane or stored in the database, and it is deleted when the candidate's exam ends, when the exam
+closes and when the worker stops. The control plane keeps only the result (a similarity number and
+a short one-way hash of the ID-photo embedding) as reasons on the check, and IDENTITY_MISMATCH
+findings. Voice templates are not collected.
 
 ## Where it is stored
 
@@ -80,7 +87,8 @@ Periods count from when the exam closes. Evidence of an exam that is still open 
 | Evidence of a flagged candidate (stills, clips, AI findings, queue items) | 365 days | 30-1095 days per organisation; per exam with the policy's `retention_days`, clamped to the organisation's per-exam bounds (default 30-730) |
 | Check evidence of a cleared (never flagged) candidate | 90 days | 7-365 days, never longer than the flagged period |
 | Live views | Never stored | No |
-| Face / voice templates | Not collected; deleted at exam close | No |
+| Face template (identity check) | AI worker memory only; deleted when the candidate's exam ends or the exam closes | No |
+| Voice templates | Not collected | No |
 | Access log | 7 years | 365-3650 days, never shorter than the longest evidence period |
 | Answers, receipt, consent records, roster | Until the candidate's data is erased | Erase per candidate (below) |
 

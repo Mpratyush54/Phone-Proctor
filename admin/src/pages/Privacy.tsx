@@ -52,7 +52,7 @@ function RetentionSettings({ view, onSaved }: { view: RetentionView; onSaved: ()
         <span className="field-help" id={`${key}-help`}>{problems[key] || `${help} Default ${daysLabel(view.defaults[key])}.`}</span></label>)}
       <ul className="dialog-list">
         <li>Live views are watched as they happen and never stored.</li>
-        <li>Face and voice templates are not collected; any future template is deleted when the exam closes.</li>
+        <li>The identity check keeps a face template (embedding) only in the AI worker's memory, never stored, and deletes it when the candidate's exam ends or the exam closes. Voice templates are not collected.</li>
         <li>Nothing is deleted while a session is under legal hold or an appeal is undecided.</li>
       </ul>
       {stepUp.notice}<ErrorNotice error={error}/>

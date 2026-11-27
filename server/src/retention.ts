@@ -339,7 +339,7 @@ export function policyView(store: Store, orgId: string) {
     updated_at: policy.updated_at ? new Date(policy.updated_at).toISOString() : null,
     fixed: {
       live_views_stored: false,
-      biometric_templates: "not collected; any future face or voice template is deleted when the exam closes",
+      biometric_templates: "face embedding for the identity check: AI worker memory only, never stored; deleted when the candidate's exam ends or the exam closes. Voice templates are not collected",
       retention_starts: "when the exam closes",
     },
   };

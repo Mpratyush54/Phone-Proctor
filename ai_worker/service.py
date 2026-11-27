@@ -33,6 +33,7 @@ from ai_worker.findings import Finding, now_ms
 from ai_worker.placement import PlacementMonitor, ViewComparator
 from ai_worker.prechecks import CHECK_DETECTOR, CheckTracker, Observation, PanEstimator, evaluate
 from ai_worker.screen_code import Check, QrReader, ScreenCodeMonitor
+from ai_worker.tier1 import Tier1Config, Tier1Runtime, TrackTier1
 from ai_worker.vad import SpeechMonitor
 
 log = logging.getLogger("ai_worker.service")
@@ -86,6 +87,18 @@ class PhoneView:
     #: Pre-exam checks only: camera panning and a face counter, created on first use.
     pan: PanEstimator | None = None
     faces: Any = None
+    #: Tier 1 detectors for this track (None when Tier 1 is off).
+    tier1: TrackTier1 | None = None
+
+
+@dataclass
+class LaptopView:
+    """Everything the worker keeps for one session's laptop camera."""
+    session_id: str
+    track_sid: str
+    monitor: FacePresenceMonitor
+    counter: FaceCounter
+    tier1: TrackTier1 | None = None
 
 
 @dataclass
@@ -102,6 +115,7 @@ class TrackWork:
     inflight: asyncio.Future | None = None
     failures: int = 0
     retired: bool = False
+    tier1: TrackTier1 | None = None
 
 
 class AiWorker:
@@ -123,6 +137,14 @@ class AiWorker:
         self.prechecks = CheckTracker()
         #: Some session is still before its exam: poll the state more often.
         self.pre_exam = False
+        #: Tier 1: triggered, budgeted detectors (tier1.py). None when switched off.
+        self.tier1: Tier1Runtime | None = None
+        self._identity_cache: dict[tuple[str, str, int], Any] = {}
+        if config.tier1:
+            self.tier1 = Tier1Runtime(
+                Tier1Config(fps_budget=config.tier1_fps, risk_threshold=config.tier1_risk, audit_rate=config.audit_rate,
+                            audit_period_s=config.audit_period_s, audit_duration_s=config.audit_duration_s),
+                model_dir=config.model_dir, object_model=config.object_model, counters=self.counters)
 
     @property
     def rtc(self):
@@ -133,6 +155,8 @@ class AiWorker:
 
     def emit(self, findings: list[Finding]) -> None:
         if findings:
+            if self.tier1 is not None:
+                self.tier1.note(findings)
             self.counters["findings"] += len(findings)
             for finding in findings:
                 self.counters[f"finding.{finding.type}.{finding.phase}"] += 1
@@ -148,14 +172,20 @@ class AiWorker:
         if self.exam_closed:
             return
         self.exam_closed = True
+        if self.tier1 is not None:
+            self.tier1.clear()  # biometric templates are deleted at exam close
         log.info("exam closed: worker stopping")
         if self.halt is not None and self._loop is not None:
             self._loop.call_soon_threadsafe(self.halt.set)
 
     def stats(self) -> dict[str, Any]:
+        extra = {}
+        if self.tier1 is not None:
+            extra = {"tier1_admitted": self.tier1.scheduler.admitted, "tier1_skipped": self.tier1.scheduler.skipped,
+                     "tier1_templates": len(self.tier1.templates), "tier1_audits": len(self.tier1.scheduler.audits)}
         return {**self.counters, "tracks": len(self.tasks), "sessions_in_exam": len(self.in_exam),
                 "outbox_pending": len(self.outbox), "outbox_sent": self.outbox.sent, "outbox_dropped": self.outbox.dropped,
-                "outbox_rejected": self.outbox.rejected}
+                "outbox_rejected": self.outbox.rejected, **extra}
 
     # ------------------------------------------------------------ main loop
 
@@ -184,6 +214,8 @@ class AiWorker:
                 await asyncio.wait_for(outbox, timeout=5.0)
             except asyncio.TimeoutError:
                 log.warning("outbox not drained at shutdown", extra={"pending": len(self.outbox)})
+            if self.tier1 is not None:
+                self.tier1.clear()
             log.info("stopped", extra=self.stats())
 
     @staticmethod
@@ -259,8 +291,15 @@ class AiWorker:
     async def post_checks(self) -> None:
         """Evaluate submitted check windows and post their verdicts. Refusals that retrying
         cannot fix (already decided, redone, unknown) are dropped; other failures retry."""
+        if self.tier1 is not None:
+            for window in self.prechecks.calibrations_due(now_ms()):
+                assert window.ended_at is not None
+                self.tier1.calibrate(window.session_id, window.started_at, window.ended_at)
+                self.prechecks.mark_posted(window)
         for window, observations in self.prechecks.due(now_ms()):
             verdict, reasons = evaluate(window.step, observations)
+            if window.step == "id_face" and self.tier1 is not None:
+                verdict, reasons = await self._identity_verdict(window, verdict, reasons)
             try:
                 await asyncio.to_thread(self.control.post_check_result, window.session_id, window.step, verdict, reasons, CHECK_DETECTOR)
                 self.counters[f"check.{window.step}.{verdict}"] += 1
@@ -276,6 +315,33 @@ class AiWorker:
             except Exception as error:
                 self.counters["check_post_failures"] += 1
                 log.debug("check verdict failed", extra={"error": type(error).__name__})
+
+    async def _identity_verdict(self, window, verdict: str, reasons: list[str]) -> tuple[str, list[str]]:
+        """Fold the ID-photo comparison into the id_face verdict: it can turn a pass into review,
+        never into fail. Computed once per window (the selfie embeddings are consumed)."""
+        cached = self._identity_cache.get(window.key)
+        if cached is None:
+            still = None
+            try:
+                still = await asyncio.to_thread(self.control.check_still, window.session_id, "id_face")
+            except ExamClosed:
+                self._close_exam()
+            except Exception as error:
+                self.counters["check_still_failures"] += 1
+                log.debug("check still unavailable", extra={"error": type(error).__name__})
+            try:
+                cached = await asyncio.to_thread(self.tier1.id_face, window.session_id, window.started_at, window.ended_at, still)
+            except Exception as error:  # a broken model must not block the verdict
+                self.counters["identity_failures"] += 1
+                log.warning("identity check failed", extra={"error": type(error).__name__})
+                cached = None
+            self._identity_cache = {k: v for k, v in self._identity_cache.items() if k in self.prechecks.windows}
+            self._identity_cache[window.key] = cached if cached is not None else False
+        if not cached:
+            return verdict, (reasons + ["identity_unchecked"])[:10]
+        if verdict == "pass" and cached.verdict != "pass":
+            verdict = "review"
+        return verdict, (reasons + cached.reasons)[:10]
 
     def apply_state(self, state: dict[str, Any]) -> None:
         if state.get("status") != "OPEN":
@@ -296,6 +362,11 @@ class AiWorker:
                 current.add(session_id)
         sessions = [row for row in state.get("sessions", []) if isinstance(row, dict)]
         self.prechecks.apply(sessions, state.get("server_time"), now_ms())
+        if self.tier1 is not None:
+            risks = {row["session_id"]: float(row["risk"]) for row in sessions
+                     if isinstance(row.get("session_id"), str) and isinstance(row.get("risk"), (int, float))}
+            listed = {row["session_id"] for row in sessions if isinstance(row.get("session_id"), str)}
+            self.tier1.update(risks, current, listed)
         self.pre_exam = any(row.get("in_exam") is False for row in sessions)
         left = self.in_exam - current
         self.in_exam = current
@@ -330,24 +401,21 @@ class AiWorker:
         rtc = self.rtc
         source = publication.source
         if kind == "laptop" and source == rtc.TrackSource.SOURCE_CAMERA:
-            monitor = FacePresenceMonitor(session_id, publication.sid)
-            counter = FaceCounter(self.config.model_dir)
-            log.debug("watching laptop camera", extra={"session_id": session_id, "backend": counter.backend})
-
-            def faces(frame: np.ndarray, at: int) -> list[Finding]:
-                count, score = counter.count(frame)
-                if self.prechecks.watching(session_id, "laptop:camera"):
-                    self.prechecks.record(session_id, "laptop:camera", Observation(at, count))
-                return monitor.observe(at, count, score) if self.authorized(session_id) else []
-            self._start(publication.sid, session_id, "laptop:camera", lambda work: self._video(work, track, faces),
-                        lambda at: monitor.close(at))
+            laptop = LaptopView(session_id, publication.sid, FacePresenceMonitor(session_id, publication.sid), FaceCounter(self.config.model_dir))
+            laptop.tier1 = TrackTier1(self.tier1, session_id, publication.sid, "laptop:camera") if self.tier1 is not None else None
+            log.debug("watching laptop camera", extra={"session_id": session_id, "backend": laptop.counter.backend})
+            self._start(publication.sid, session_id, "laptop:camera",
+                        lambda work: self._video(work, track, lambda frame, at, tier0=True: self.laptop_frame(laptop, frame, at, tier0)),
+                        lambda at: laptop.monitor.close(at) + (laptop.tier1.close(at) if laptop.tier1 else []), laptop.tier1)
         elif kind == "phone" and source == rtc.TrackSource.SOURCE_CAMERA:
             view = PhoneView(session_id, publication.sid, ScreenCodeMonitor(session_id, publication.sid), PlacementMonitor(session_id, publication.sid))
             view.placement.baseline_at = self.placements.get(session_id, 0)
+            view.tier1 = TrackTier1(self.tier1, session_id, publication.sid, "phone:camera") if self.tier1 is not None else None
             log.debug("watching phone camera", extra={"session_id": session_id})
             self._start(publication.sid, session_id, "phone:camera",
-                        lambda work: self._video(work, track, lambda frame, at: self.phone_frame(view, frame, at)),
-                        lambda at: view.code.close(at) + view.placement.close(at))
+                        lambda work: self._video(work, track, lambda frame, at, tier0=True: self.phone_frame(view, frame, at, tier0)),
+                        lambda at: view.code.close(at) + view.placement.close(at) + (view.tier1.close(at) if view.tier1 else []),
+                        view.tier1)
         elif kind == "laptop" and source == rtc.TrackSource.SOURCE_MICROPHONE:
             monitor = SpeechMonitor(session_id, AUDIO_RATE, publication.sid)
             log.debug("listening to laptop microphone", extra={"session_id": session_id})
@@ -357,11 +425,35 @@ class AiWorker:
             return
         self.counters[f"tracks.{kind}"] += 1
 
-    def phone_frame(self, view: PhoneView, frame: np.ndarray, at: int) -> list[Finding]:
+    def laptop_frame(self, view: LaptopView, frame: np.ndarray, at: int, tier0: bool = True) -> list[Finding]:
+        """One webcam frame: Tier 0 face count (sampled frames), Tier 1 when triggered (tier1.py),
+        and check observations while a window is open."""
+        session_id = view.session_id
+        authorized = self.authorized(session_id)
+        watching = self.prechecks.watching(session_id, "laptop:camera")
+        out: list[Finding] = []
+        live = None
+        if view.tier1 is not None:
+            steps = self.prechecks.open_steps(session_id, "laptop:camera") if watching else set()
+            found, live = view.tier1.frame(frame, at, authorized, steps)
+            out += found
+        if tier0:
+            count, score = view.counter.count(frame)
+            if watching:
+                # With Tier 1, the ID card's printed photo is not a second person.
+                self.prechecks.record(session_id, "laptop:camera", Observation(at, live if live is not None else count))
+            if authorized:
+                out = view.monitor.observe(at, count, score) + out
+        return out
+
+    def phone_frame(self, view: PhoneView, frame: np.ndarray, at: int, tier0: bool = True) -> list[Finding]:
         """One phone frame: exam findings while in the exam, check observations while a window is open."""
-        out = self.phone_sample(view, frame, at) if self.authorized(view.session_id) else []
-        if self.prechecks.watching(view.session_id, "phone:camera"):
+        authorized = self.authorized(view.session_id)
+        out = self.phone_sample(view, frame, at) if authorized and tier0 else []
+        if tier0 and self.prechecks.watching(view.session_id, "phone:camera"):
             self.phone_check_sample(view, frame, at)
+        if view.tier1 is not None:
+            out += view.tier1.frame(frame, at, authorized, set())[0]
         return out
 
     def phone_check_sample(self, view: PhoneView, frame: np.ndarray, at: int) -> None:
@@ -424,8 +516,8 @@ class AiWorker:
         return out
 
     def _start(self, key: str, session_id: str, kind: str, run: Callable[[TrackWork], Awaitable[None]],
-               closer: Callable[[int], list[Finding]]) -> TrackWork:
-        work = TrackWork(key, session_id, kind, run, closer)
+               closer: Callable[[int], list[Finding]], tier1: TrackTier1 | None = None) -> TrackWork:
+        work = TrackWork(key, session_id, kind, run, closer, tier1=tier1)
         self.tasks[key] = work
         work.task = asyncio.create_task(self._supervise(work))
         return work
@@ -495,30 +587,44 @@ class AiWorker:
             work.inflight = None
             self.emit(findings)
 
-    async def _video(self, work: TrackWork, track, process: Callable[[np.ndarray, int], list[Finding]]) -> None:
+    def _tier1_due(self, work: TrackWork, started: float, last: float) -> bool:
+        """A triggered Tier 1 track samples at its fair share of the Tier 1 budget, between Tier 0 samples."""
+        if work.tier1 is None:
+            return False
+        steps = self.prechecks.open_steps(work.session_id, work.kind)
+        if not work.tier1.wanted(self.authorized(work.session_id), steps, now_ms()):
+            return False
+        return started - last >= work.tier1.interval()
+
+    async def _video(self, work: TrackWork, track, process: Callable[..., list[Finding]]) -> None:
         import cv2
         rtc = self.rtc
         pacer = Pacer(self.config.sample_fps, self.config.cpu_budget_ms)
         fast = 1.0 / max(self.config.check_fps, 0.1)
-        last = 0.0
+        last = last1 = 0.0
         stream = rtc.VideoStream(track, format=rtc.VideoBufferType.RGB24, capacity=2)
         try:
             async for event in stream:
                 started = time.monotonic()
                 checking = self.prechecks.watching(work.session_id, work.kind)
-                if not (pacer.due(started) or (checking and started - last >= fast)):
+                tier0 = pacer.due(started) or (checking and started - last >= fast)
+                tier1 = not tier0 and self._tier1_due(work, started, last1)
+                if not (tier0 or tier1):
                     continue
                 if not self.authorized(work.session_id) and not checking:
                     # Before the exam without an open check window, paused or ended: not analysed.
                     pacer.done(started, 0.0)
                     continue
-                last = started
+                last1 = started
+                if tier0:
+                    last = started
                 frame = event.frame
                 rgb = np.frombuffer(frame.data, dtype=np.uint8).reshape(frame.height, frame.width, 3)
                 bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-                self.counters["samples"] += 1
-                await self._process(work, process, bgr, now_ms())
-                pacer.done(started, time.monotonic() - started)
+                self.counters["samples" if tier0 else "tier1_samples"] += 1
+                await self._process(work, process, bgr, now_ms(), tier0)
+                if tier0:
+                    pacer.done(started, time.monotonic() - started)
         finally:
             try:
                 await stream.aclose()
