@@ -315,6 +315,21 @@ export async function insertAiFinding(row: {
       [row.id, row.orgId, row.examId, row.sessionId, row.findingKey, row.episodeId, row.type, row.phase, row.confidence,
         toTimestamp(row.startedAt), toTimestamp(row.endedAt), JSON.stringify(row.evidence ?? []), row.detector,
         row.detectorVersion, toTimestamp(row.receivedAt)],
+      );
+    });
+  }
+
+/** Append one mark to the marking history (append-only; the newest version per question is current). */
+export async function insertAnswerMark(row: {
+  orgId: string; examId: string; enrollmentId: string; attemptId?: string; questionIndex: number; version: number;
+  points: number; comment: string; markerId: string; markedAt: number;
+}): Promise<void> {
+  await withOrg(row.orgId, async (c) => {
+    await c.query(
+      `INSERT INTO answer_mark (org_id, exam_id, enrollment_id, attempt_id, question_index, version, points, comment, marker_id, marked_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, to_timestamp($10::double precision / 1000))`,
+      [row.orgId, row.examId, row.enrollmentId, row.attemptId ?? null, row.questionIndex, row.version, row.points, row.comment,
+        row.markerId, row.markedAt],
     );
   });
 }
@@ -340,6 +355,19 @@ export async function upsertTriageItem(row: {
         JSON.stringify(row.episodeIds), JSON.stringify(row.evidence ?? []), row.riskAtCreation, row.status, !!row.escalated,
         toTimestamp(row.createdAt), toTimestamp(row.updatedAt), row.claimedBy ?? null, toTimestamp(row.claimUntil),
         row.resolvedBy ?? null, toTimestamp(row.resolvedAt), row.action ?? null, row.note ?? null],
+      );
+    });
+  }
+
+/** Record that one candidate's result was released to them. */
+export async function insertResultRelease(row: {
+  orgId: string; examId: string; enrollmentId: string; points: number; total: number; by: string; at: number;
+}): Promise<void> {
+  await withOrg(row.orgId, async (c) => {
+    await c.query(
+      `INSERT INTO result_release (org_id, exam_id, enrollment_id, points, total, released_by, released_at)
+       VALUES ($1, $2, $3, $4, $5, $6, to_timestamp($7::double precision / 1000))`,
+      [row.orgId, row.examId, row.enrollmentId, row.points, row.total, row.by, row.at],
     );
   });
 }

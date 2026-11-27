@@ -7,6 +7,7 @@ import { requireDesktop } from "./desktop.js";
 import { describeIssues } from "./validation.js";
 import { answerEntryHash, answerGenesis, answerValueHash, computeReceipt, walkAnswerChain, type AnswerRevision } from "./integrity.js";
 import { listAnswerRevisions } from "./db/persist.js";
+import { releasedResult } from "./results.js";
 
 const questionSchema = z.discriminatedUnion("type", [
   z.object({
@@ -14,9 +15,18 @@ const questionSchema = z.discriminatedUnion("type", [
     prompt: z.string().trim().min(1).max(3000),
     options: z.array(z.string().trim().min(1).max(600)).min(2).max(8),
     correct: z.number().int().min(0).max(7),
+    /** Marks for a correct choice. Optional: papers saved before #88 count 1 per question. */
+    points: z.number().int().min(1).max(100).optional(),
   }).strict().refine((question) => question.correct < question.options.length && new Set(question.options).size === question.options.length),
-  z.object({ type: z.literal("written"), prompt: z.string().trim().min(1).max(3000) }).strict(),
+  z.object({
+    type: z.literal("written"), prompt: z.string().trim().min(1).max(3000),
+    points: z.number().int().min(1).max(100).optional(),
+    /** Short marking guide shown to markers, never to candidates. */
+    rubric: z.string().trim().max(2000).optional(),
+  }).strict(),
 ]);
+/** Marks available for a question (default 1). */
+export const questionPoints = (question: { points?: number }) => question.points ?? 1;
 const paperSchema = z.object({
   durationMinutes: z.number().int().min(1).max(480),
   instructions: z.string().trim().max(4000),
@@ -465,11 +475,12 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
       res.json({ state: attempt?.receipt ? "submitted" : "ended", title: exam?.title ?? "", instructions: "", durationMinutes: paper?.durationMinutes ?? 0,
         sessionId: attempt?.sessionId, serverTime: Date.now(), restrictClipboard: false, warnings: [],
         total: paper?.questions.length ?? 0, completed: attempt?.receipt ? attempt.order.flatMap((id, index) => attempt.answers[id] ? [index] : []) : [],
-        receipt: attempt?.receipt });
+        receipt: attempt?.receipt, result: releasedResult(store, enrollmentId) });
       return;
     }
     const number = req.query.number === undefined ? undefined : position(Number(req.query.number));
-    res.json({ ...assessmentView(enrollmentId, number).payload, csrf: access.csrf });
+    // A released result is shown only to this candidate, and only after staff release it (#88).
+    res.json({ ...assessmentView(enrollmentId, number).payload, result: releasedResult(store, enrollmentId), csrf: access.csrf });
   }));
   app.patch("/api/v1/candidate/answer", handle((req, res) => {
     const { enrollmentId } = candidate(req, true);
