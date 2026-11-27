@@ -43,6 +43,15 @@ export const RETENTION = {
   eventsLow: 16_000,
   /** Out-of-order lookahead accepted beyond the contiguous cursor. */
   maxSeqAhead: 1024,
+  /**
+   * Global budget for out-of-order events held behind a gap (all sessions). Beyond it an
+   * out-of-order event is refused with QUOTA (agents replay in order); in-order events are
+   * always accepted because they only ever shrink the backlog.
+   */
+  pendingEvents: 8192,
+  pendingBytes: 16 * 1024 * 1024,
+  /** Compaction runs at most once per this many retained rows of growth. */
+  compactEvery: 1024,
   /** Serialized event payload limit. Live frames use their own message type. */
   eventPayloadBytes: 16 * 1024,
   rawOutbox: 1000,
@@ -67,7 +76,11 @@ export type CameraFlags = { absence: number; multipleFaces: number; unavailable:
  * they never need to be checkpointed.
  */
 interface Indexes {
-  events?: { ref: EventRow[]; len: number; bySession: Map<string, Map<number, EventRow>>; byBatch: Map<string, EventRow> };
+  events?: { ref: EventRow[]; len: number; bySession: Map<string, Map<number, EventRow>>; byBatch: Map<string, EventRow>;
+    /** Out-of-order rows above each session's contiguous cursor, and their serialized bytes. */
+    pending: number; pendingBytes: number; sizes: WeakMap<EventRow, number> };
+  /** Retained event count right after the last compaction (rate-limits compaction). */
+  compactedLen?: number;
   commands?: { ref: Map<string, CommandRow>; size: number; bySession: Map<string, CommandRow[]> };
   refresh?: { ref: Map<string, { hash: string; familyId: string; used?: boolean }>; size: number; byFamily: Map<string, string[]> };
   staff?: { ref: Map<string, StaffSessionRow>; size: number; byHash: Map<string, StaffSessionRow> };
@@ -84,6 +97,10 @@ export function onCommandQueued(store: Store, listener: (sessionId: string) => v
   if (!set) commandListeners.set(store, set = new Set());
   set.add(listener);
   return () => set!.delete(listener);
+}
+
+function eventBytes(payload: unknown) {
+  try { return Buffer.byteLength(JSON.stringify(payload) ?? ""); } catch { return 0; }
 }
 
 function trimFront<T>(rows: T[], keep: number) {
@@ -155,11 +172,15 @@ export class Store {
   deadLetter: { assetId: string; reason: string }[] = [];
   manifests = new Map<string, { id: string; sessionId: string; frozen: boolean; body: unknown }>();
   findings = new Map<string, { id: string; sessionId: string; orgId: string; label: string; status: string; actorId?: string;
-    createdAt?: number; decidedBy?: string; decidedAt?: number; decisionNote?: string }>();
+    createdAt?: number; decidedBy?: string; decidedAt?: number; decisionNote?: string;
+    /** Increments on every decision (review or appeal outcome); appeals bind to one revision. */
+    revision?: number }>();
   revisions: { findingId: string; actorId: string; label: string }[] = [];
   reviewAssign: { findingId: string; reviewerId: string; role?: "original" | "reviewer" }[] = [];
   appeals = new Map<string, { id: string; findingId: string; original: string; appealReviewer?: string; outcome?: string;
-    rationale?: string; decidedBy?: string; decidedAt?: number; requestedAt?: number }>();
+    rationale?: string; decidedBy?: string; decidedAt?: number; requestedAt?: number;
+    /** Server-derived people who authored or decided the finding; never the appeal reviewer. */
+    excluded?: string[]; findingRevision?: number; findingStatus?: string }>();
   modelRegistry = new Map<string, { version: string; body: unknown }>();
   rawOutbox: { eventId: number; offset: number; payload: unknown }[] = [];
   redisDown = false;
@@ -205,13 +226,26 @@ export class Store {
     if (cur && cur.ref === this.events && cur.len === this.events.length) return cur;
     const bySession = new Map<string, Map<number, EventRow>>();
     const byBatch = new Map<string, EventRow>();
+    const sizes = new WeakMap<EventRow, number>();
+    let pending = 0, pendingBytes = 0;
     for (const event of this.events) {
       let seqs = bySession.get(event.sessionId);
       if (!seqs) bySession.set(event.sessionId, seqs = new Map());
       seqs.set(event.seq, event);
       byBatch.set(event.batchId, event);
+      if (event.seq > (this.cursors.get(event.sessionId) || 0)) {
+        const bytes = eventBytes(event.payload);
+        sizes.set(event, bytes);
+        pending += 1;
+        pendingBytes += bytes;
+      }
     }
-    return this.ix.events = { ref: this.events, len: this.events.length, bySession, byBatch };
+    return this.ix.events = { ref: this.events, len: this.events.length, bySession, byBatch, pending, pendingBytes, sizes };
+  }
+
+  /** Out-of-order events currently held behind a gap, across all sessions. */
+  pendingEventCount() {
+    return this.eventIndex().pending;
   }
 
   private commandIndex() {
@@ -742,13 +776,22 @@ export class Store {
     }
     const acked = this.cursors.get(sessionId) || 0;
     // Everything at or below the contiguous cursor was received. Rows older than the
-    // in-memory window live only in PostgreSQL, which keeps the original bytes.
-    if (seq <= acked) return { duplicate: true, acked_through: acked };
+    // in-memory window live only in PostgreSQL, which keeps the original bytes: the
+    // replay is checked against that durable row inside the same transaction, so a
+    // different payload under a compacted seq is refused (EVENT_CONFLICT) before any ACK.
+    if (seq <= acked) {
+      this.persist(() => upsertEvent({ sessionId, seq, batchId, hash, payload, orgId: session.orgId, ackedThrough: acked }));
+      return { duplicate: true, acked_through: acked };
+    }
     if (seq > acked + RETENTION.maxSeqAhead) throw new ApiError("SEQ_GAP", "sequence is too far ahead of the acknowledged cursor; resend from the cursor", 409);
     if (index.byBatch.has(batchId)) throw new ApiError("CONFLICT", "batch", 409);
     let bytes: number;
     try { bytes = Buffer.byteLength(JSON.stringify(payload)); } catch { throw new ApiError("SCHEMA_REJECT", "event payload must be JSON", 400); }
     if (bytes > RETENTION.eventPayloadBytes) throw new ApiError("SCHEMA_REJECT", `event payload exceeds ${RETENTION.eventPayloadBytes} bytes`, 413);
+    // Out-of-order rows are retained until their gap closes; bound them across all sessions.
+    if (seq > acked + 1 && (index.pending + 1 > RETENTION.pendingEvents || index.pendingBytes + bytes > RETENTION.pendingBytes)) {
+      throw new ApiError("QUOTA", "too many out-of-order events are waiting; resend from the acknowledged cursor in order", 429);
+    }
     const event = { sessionId, seq, batchId, hash, payload, orgId: session.orgId };
     this.events.push(event);
     index.len = this.events.length;
@@ -763,8 +806,23 @@ export class Store {
     let cursor = acked;
     while (seqs.has(cursor + 1)) cursor += 1;
     this.cursors.set(sessionId, cursor);
+    if (seq > cursor) {
+      index.pending += 1;
+      index.pendingBytes += bytes;
+      index.sizes.set(event, bytes);
+    } else {
+      // The gap closed: rows between the old and new cursor are no longer pending.
+      for (let s = acked + 1; s <= cursor; s++) {
+        const row = seqs.get(s);
+        if (!row || row === event) continue;
+        index.pending -= 1;
+        index.pendingBytes -= index.sizes.get(row) ?? eventBytes(row.payload);
+      }
+    }
     this.countCamera(sessionId, payload);
-    if (this.events.length > RETENTION.eventsHigh) this.compactEvents();
+    // Rate limited: if compaction cannot get below eventsHigh (many sessions at the
+    // per-session floor), it must not run again for every new event.
+    if (this.events.length > Math.max(RETENTION.eventsHigh, (this.ix.compactedLen ?? 0) + RETENTION.compactEvery)) this.compactEvents();
     this.appendStream(session.examId, { op: "event", session_id: sessionId, seq });
     const kind = (payload as { event_type?: string }).event_type;
     if (kind && ["FACE_ABSENT", "MULTIPLE_FACES", "OBSERVATION_UNAVAILABLE"].includes(kind)) {
@@ -814,6 +872,7 @@ export class Store {
       for (const event of rows) if (event.seq > cursor) keep.add(event);
     }
     this.events = this.events.filter((event) => keep.has(event));
+    this.ix.compactedLen = this.events.length;
   }
 
   /** Camera-signal totals for review, maintained on ingest. */
@@ -1142,6 +1201,7 @@ export class Store {
     finding.decidedBy = ctx.userId;
     finding.decidedAt = Date.now();
     finding.decisionNote = typeof note === "string" && note.trim() ? note.trim() : undefined;
+    finding.revision = (finding.revision ?? 0) + 1;
     this.revisions.push({ findingId, actorId: ctx.userId, label: "decision:" + decision });
     this.audit.push({ orgId: ctx.orgId, actorId: ctx.userId, action: "finding." + decision, payload: { findingId } });
     return finding;
@@ -1157,13 +1217,20 @@ export class Store {
     if (outcome !== "upheld" && outcome !== "overturned" && outcome !== "modified") throw new ApiError("VALIDATION", "Choose upheld, overturned or modified.", 400);
     if (typeof rationale !== "string" || !rationale.trim() || rationale.length > 4000) throw new ApiError("VALIDATION", "Explain the decision in at most 4000 characters.", 400);
     if (!appeal.appealReviewer || appeal.appealReviewer !== ctx.userId) throw new ApiError("TENANT_DENIED", "Only the assigned appeal reviewer can record this decision.", 403);
-    if (appeal.appealReviewer === appeal.original) throw new ApiError("TENANT_DENIED", "The original reviewer cannot decide the appeal.", 403);
+    // Independence is re-derived from server records at decision time, not trusted from the appeal row.
     if (appeal.outcome) throw new ApiError("CONFLICT", "This appeal already has a decision.", 409);
+    const excluded = new Set([...this.findingDecisionMakers(finding.id), ...(appeal.excluded || []), appeal.original]);
+    if (excluded.has(ctx.userId)) throw new ApiError("TENANT_DENIED", "The original reviewer cannot decide the appeal.", 403);
+    if ((finding.revision ?? 0) !== (appeal.findingRevision ?? 0) || (appeal.findingStatus !== undefined && finding.status !== appeal.findingStatus)
+        || !Store.APPEALABLE.has(finding.status)) {
+      throw new ApiError("CONFLICT", "The finding changed after this appeal was opened. Open a new appeal for the current decision.", 409);
+    }
     appeal.outcome = outcome;
     appeal.rationale = rationale.trim();
     appeal.decidedBy = ctx.userId;
     appeal.decidedAt = Date.now();
     finding.status = outcome;
+    finding.revision = (finding.revision ?? 0) + 1;
     this.revisions.push({ findingId: finding.id, actorId: ctx.userId, label: "appeal:" + outcome });
     this.audit.push({ orgId: ctx.orgId, actorId: ctx.userId, action: "appeal." + outcome, payload: { appealId, findingId: finding.id } });
     return appeal;
@@ -1178,14 +1245,45 @@ export class Store {
     }).sort((a, b) => a.name.localeCompare(b.name));
   }
 
-  appeal(findingId: string, original: string, appealReviewer: string) {
-    if (original === appealReviewer) throw new ApiError("VALIDATION", "appeal reviewer cannot be original", 400);
+  /** Decided states an appeal may contest. Appeal outcomes are final. */
+  static readonly APPEALABLE = new Set(["confirmed", "cleared"]);
+
+  /** Everyone who authored or decided a finding, from server records only. */
+  findingDecisionMakers(findingId: string): Set<string> {
+    const finding = this.findings.get(findingId);
+    const people = new Set<string>();
+    if (finding?.actorId) people.add(finding.actorId);
+    if (finding?.decidedBy) people.add(finding.decidedBy);
+    for (const row of this.reviewAssign) if (row.findingId === findingId && row.role === "original") people.add(row.reviewerId);
+    for (const row of this.revisions) if (row.findingId === findingId) people.add(row.actorId);
+    return people;
+  }
+
+  /**
+   * Open an appeal against the finding's current decision. `original` is an optional
+   * client hint; it must name someone the server already records as author or decider.
+   */
+  appeal(findingId: string, original: string | undefined, appealReviewer: string) {
     const f = this.findings.get(findingId);
     if (!f) throw new ApiError("NOT_FOUND", "not found", 404);
+    if (typeof appealReviewer !== "string" || !appealReviewer) throw new ApiError("VALIDATION", "Choose an appeal reviewer.", 400);
+    const excluded = this.findingDecisionMakers(findingId);
+    if (original !== undefined && original !== null && !excluded.has(original)) {
+      throw new ApiError("VALIDATION", "The original reviewer does not match the finding's recorded author or decision.", 400);
+    }
+    if (excluded.has(appealReviewer)) throw new ApiError("VALIDATION", "appeal reviewer cannot be the original reviewer or a decider of this finding", 400);
+    if (!Store.APPEALABLE.has(f.status)) throw new ApiError("CONFLICT", "Only a confirmed or cleared finding can be appealed.", 409);
+    const revision = f.revision ?? 0;
+    for (const other of this.appeals.values()) {
+      if (other.findingId === findingId && (!other.outcome || (other.findingRevision ?? 0) === revision)) {
+        throw new ApiError("CONFLICT", "This finding decision already has an appeal.", 409);
+      }
+    }
     const man = [...this.manifests.values()].find((m) => m.sessionId === f.sessionId);
     if (man) man.frozen = true;
     const id = uuid();
-    this.appeals.set(id, { id, findingId, original, appealReviewer, requestedAt: Date.now() });
+    this.appeals.set(id, { id, findingId, original: f.actorId ?? [...excluded][0] ?? "", appealReviewer, requestedAt: Date.now(),
+      excluded: [...excluded], findingRevision: revision, findingStatus: f.status });
     return this.appeals.get(id)!;
   }
 
