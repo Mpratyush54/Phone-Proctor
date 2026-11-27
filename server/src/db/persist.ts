@@ -216,6 +216,15 @@ export async function upsertEvent(row: {
   });
 }
 
+/** Durable event history for one session, ordered by sequence (offset pagination). */
+export async function listSessionEvents(orgId: string, sessionId: string, offset: number, limit: number) {
+  const rows = await withOrg(orgId, async (c) => (await c.query(
+    `SELECT session_id, seq_no, batch_id, payload_hash, payload, org_id FROM event
+     WHERE session_id = $1 ORDER BY seq_no OFFSET $2 LIMIT $3`, [sessionId, offset, limit])).rows);
+  return rows?.map((row) => ({ sessionId: row.session_id as string, seq: Number(row.seq_no), batchId: row.batch_id as string,
+    hash: row.payload_hash as string, payload: row.payload as unknown, orgId: row.org_id as string }));
+}
+
 export async function upsertCommand(row: {
   id: string;
   sessionId: string;

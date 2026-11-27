@@ -305,23 +305,18 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
     const flagsBySession = new Map<string, CapabilityFlags>();
     const flagsFor = (sessionId: string) => {
       let row = flagsBySession.get(sessionId);
-      if (!row) flagsBySession.set(sessionId, row = emptyFlags());
+      if (!row) {
+        // Signal totals are running counters kept on ingest; the in-memory event list is bounded.
+        const c = store.cameraSummary(sessionId);
+        row = emptyFlags();
+        row.camera = { absence: c.absence, multipleFaces: c.multipleFaces, unavailable: c.unavailable };
+        row.screen.unavailable = c.screenUnavailable || 0;
+        row.workspace.unavailable = c.workspaceUnavailable || 0;
+        row.connection.interrupted = c.connectionInterrupted || 0;
+        flagsBySession.set(sessionId, row);
+      }
       return row;
     };
-    for (const entry of store.events) {
-      if (entry.orgId !== exam.orgId || store.sessions.get(entry.sessionId)?.examId !== exam.id) continue;
-      const payload = (entry.payload || {}) as { event_type?: string; capability?: string };
-      const event = payload.event_type;
-      if (event === "FACE_ABSENT") flagsFor(entry.sessionId).camera.absence++;
-      else if (event === "MULTIPLE_FACES") flagsFor(entry.sessionId).camera.multipleFaces++;
-      else if (event === "OBSERVATION_UNAVAILABLE") {
-        const flags = flagsFor(entry.sessionId);
-        if (payload.capability === "screen") flags.screen.unavailable++;
-        else if (payload.capability === "workspace") flags.workspace.unavailable++;
-        else if (payload.capability === "connection") flags.connection.interrupted++;
-        else flags.camera.unavailable++;
-      }
-    }
     for (const session of store.sessions.values()) {
       if (session.examId !== exam.id) continue;
       for (const event of session.timeline || []) {
@@ -338,8 +333,8 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
       return { id: row.id, displayName: row.displayName, sessionId: attempt?.sessionId,
         state: attempt?.receipt ? "Submitted" : attempt ? "In progress" : "Waiting",
         answered: Object.keys(attempt?.answers || {}).length, receipt: attempt?.receipt, signals: attempt?.signals,
-        camera: ((attempt && flagsBySession.get(attempt.sessionId)) || emptyFlags()).camera,
-        capabilities: (attempt && flagsBySession.get(attempt.sessionId)) || emptyFlags(),
+        camera: (attempt ? flagsFor(attempt.sessionId) : emptyFlags()).camera,
+        capabilities: attempt ? flagsFor(attempt.sessionId) : emptyFlags(),
         clock: attempt ? { creditedMinutes: Math.floor((attempt.creditedMs || 0) / 60_000), adjustments: attempt.adjustments?.length || 0 } : undefined,
         score: attempt?.receipt ? { correct: marked.reduce((a, b) => a + b, 0), total: marked.length } : undefined };
     });

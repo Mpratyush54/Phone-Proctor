@@ -34,6 +34,63 @@ function nowPlus(ms: number) {
   return Date.now() + ms;
 }
 
+/** Retention bounds for checkpointed in-memory history. PostgreSQL is the system of record. */
+export const RETENTION = {
+  /** Acknowledged events kept in memory per session (dedup window and drawer history). */
+  eventsPerSession: 50,
+  /** Compaction starts above this many retained events and aims for eventsLow. */
+  eventsHigh: 24_000,
+  eventsLow: 16_000,
+  /** Out-of-order lookahead accepted beyond the contiguous cursor. */
+  maxSeqAhead: 1024,
+  /** Serialized event payload limit. Live frames use their own message type. */
+  eventPayloadBytes: 16 * 1024,
+  rawOutbox: 1000,
+  shadows: 2000,
+  rejections: 1000,
+  windows: 2000,
+  deadLetter: 1000,
+  /** Settled commands older than this are pruned (pending and the last lifecycle command stay). */
+  settledCommandMs: 3600_000,
+};
+
+type EventRow = { sessionId: string; seq: number; batchId: string; hash: string; payload: unknown; orgId: string };
+type CommandRow = { id: string; sessionId: string; type: string; idempotencyKey: string; status: string; result?: unknown; orgId: string; createdAt: number; body?: unknown; controlGen?: number; expectedObserved?: string };
+type StreamRow = { examId: string; seq: number; payload: unknown };
+type StaffSessionRow = { id: string; orgId: string; userId: string; sessionHash: string; refreshHash: string; expires: number; revoked?: boolean; replay?: boolean; stepUpUntil?: number; csrf: string };
+export type CameraFlags = { absence: number; multipleFaces: number; unavailable: number;
+  screenUnavailable?: number; workspaceUnavailable?: number; connectionInterrupted?: number };
+
+/**
+ * Derived lookup indexes. They are rebuilt whenever the underlying collection is
+ * replaced (checkpoint restore, rollback, tests) or changes size unexpectedly, so
+ * they never need to be checkpointed.
+ */
+interface Indexes {
+  events?: { ref: EventRow[]; len: number; bySession: Map<string, Map<number, EventRow>>; byBatch: Map<string, EventRow> };
+  commands?: { ref: Map<string, CommandRow>; size: number; bySession: Map<string, CommandRow[]> };
+  refresh?: { ref: Map<string, { hash: string; familyId: string; used?: boolean }>; size: number; byFamily: Map<string, string[]> };
+  staff?: { ref: Map<string, StaffSessionRow>; size: number; byHash: Map<string, StaffSessionRow> };
+  stream?: { ref: StreamRow[]; len: number; byExam: Map<string, StreamRow[]> };
+  staffSweepAt?: number;
+}
+
+const LIFECYCLE_TYPES = new Set(["EXAM_START", "START", "EXAM_PAUSE", "PAUSE", "EXAM_RESUME", "RESUME", "EXAM_END", "END", "KICK"]);
+const commandListeners = new WeakMap<Store, Set<(sessionId: string) => void>>();
+
+/** Subscribe to newly queued commands. Delivery must still read committed state. */
+export function onCommandQueued(store: Store, listener: (sessionId: string) => void): () => void {
+  let set = commandListeners.get(store);
+  if (!set) commandListeners.set(store, set = new Set());
+  set.add(listener);
+  return () => set!.delete(listener);
+}
+
+function trimFront<T>(rows: T[], keep: number) {
+  // Amortized: trim in chunks so steady-state appends stay O(1).
+  if (rows.length > keep + Math.max(1, keep >> 2)) rows.splice(0, rows.length - keep);
+}
+
 export class ApiError extends Error {
   constructor(public code: string, message: string, public status = 400) {
     super(message);
@@ -123,8 +180,140 @@ export class Store {
   eventPartitioning = false;
   kafkaEnabled = false;
 
+  /** Total events accepted since creation (monotonic; the in-memory list is bounded). */
+  eventsIngested = 0;
+  /** Running camera-signal counters per session, so review never needs full history in memory. */
+  cameraFlags = new Map<string, CameraFlags>();
+  /** Audit rows already copied into audit_action by the durable checkpoint. */
+  auditFlushed = 0;
+  declare private ix: Indexes;
+
   constructor(pepper = "dev-pepper") {
     this.pepper = pepper;
+    // Non-enumerable: excluded from checkpoints and structured clones.
+    Object.defineProperty(this, "ix", { value: {}, enumerable: false, writable: true });
+  }
+
+  /** Called after a checkpoint restore replaces collections. */
+  afterRestore() {
+    this.ix = {};
+    if (!this.cameraFlags.size) for (const event of this.events) this.countCamera(event.sessionId, event.payload);
+  }
+
+  private eventIndex() {
+    const cur = this.ix.events;
+    if (cur && cur.ref === this.events && cur.len === this.events.length) return cur;
+    const bySession = new Map<string, Map<number, EventRow>>();
+    const byBatch = new Map<string, EventRow>();
+    for (const event of this.events) {
+      let seqs = bySession.get(event.sessionId);
+      if (!seqs) bySession.set(event.sessionId, seqs = new Map());
+      seqs.set(event.seq, event);
+      byBatch.set(event.batchId, event);
+    }
+    return this.ix.events = { ref: this.events, len: this.events.length, bySession, byBatch };
+  }
+
+  private commandIndex() {
+    const cur = this.ix.commands;
+    if (cur && cur.ref === this.commands && cur.size === this.commands.size) return cur;
+    const bySession = new Map<string, CommandRow[]>();
+    for (const command of this.commands.values()) {
+      let rows = bySession.get(command.sessionId);
+      if (!rows) bySession.set(command.sessionId, rows = []);
+      rows.push(command);
+    }
+    return this.ix.commands = { ref: this.commands, size: this.commands.size, bySession };
+  }
+
+  /** Commands for one session in creation order. */
+  sessionCommands(sessionId: string): CommandRow[] {
+    return this.commandIndex().bySession.get(sessionId) || [];
+  }
+
+  private refreshIndex() {
+    const cur = this.ix.refresh;
+    if (cur && cur.ref === this.refreshTokens && cur.size === this.refreshTokens.size) return cur;
+    // Keys, not records: an overwritten key is re-read from the live map.
+    const byFamily = new Map<string, string[]>();
+    for (const [key, record] of this.refreshTokens) {
+      let keys = byFamily.get(record.familyId);
+      if (!keys) byFamily.set(record.familyId, keys = []);
+      keys.push(key);
+    }
+    return this.ix.refresh = { ref: this.refreshTokens, size: this.refreshTokens.size, byFamily };
+  }
+
+  private staffIndex() {
+    const cur = this.ix.staff;
+    if (cur && cur.ref === this.staffSessions && cur.size === this.staffSessions.size) return cur;
+    const byHash = new Map<string, StaffSessionRow>();
+    for (const session of this.staffSessions.values()) byHash.set(session.sessionHash, session);
+    return this.ix.staff = { ref: this.staffSessions, size: this.staffSessions.size, byHash };
+  }
+
+  private streamIndex() {
+    const cur = this.ix.stream;
+    if (cur && cur.ref === this.examStream && cur.len === this.examStream.length) return cur;
+    const byExam = new Map<string, StreamRow[]>();
+    for (const row of this.examStream) {
+      let rows = byExam.get(row.examId);
+      if (!rows) byExam.set(row.examId, rows = []);
+      rows.push(row);
+    }
+    return this.ix.stream = { ref: this.examStream, len: this.examStream.length, byExam };
+  }
+
+  /** Remove expired staff sessions and sign-in transactions. Returns removed count. */
+  pruneStaffSessions(now = Date.now()) {
+    let removed = 0;
+    for (const [id, session] of this.staffSessions) {
+      if (session.expires <= now) { this.staffSessions.delete(id); removed++; }
+    }
+    for (const [state, tx] of this.oidcTx) {
+      if (tx.expires <= now) { this.oidcTx.delete(state); removed++; }
+    }
+    this.ix.staffSweepAt = now;
+    return removed;
+  }
+
+  /**
+   * Drop settled commands older than the retention window. Pending commands and the
+   * newest lifecycle command of each session (used for retry decisions) are kept.
+   */
+  pruneSettledCommands(now = Date.now(), maxAgeMs = RETENTION.settledCommandMs) {
+    const prunable = this.prunableCommands(now, maxAgeMs);
+    for (const command of prunable) this.commands.delete(command.id);
+    return prunable.length;
+  }
+
+  private prunableCommands(now: number, maxAgeMs: number) {
+    const out: CommandRow[] = [];
+    for (const rows of this.commandIndex().bySession.values()) {
+      let lastLifecycle: CommandRow | undefined;
+      for (const command of rows) if (LIFECYCLE_TYPES.has(command.type)) lastLifecycle = command;
+      for (const command of rows) {
+        if (command === lastLifecycle || command.status === "accepted" || command.status === "dispatched") continue;
+        if (now - command.createdAt > maxAgeMs) out.push(command);
+      }
+    }
+    return out;
+  }
+
+  /** True when a worker tick would change durable state. Pure read. */
+  maintenanceDue(now = Date.now(), ttlMs = 120_000) {
+    for (const rows of this.commandIndex().bySession.values()) {
+      for (const cmd of rows) {
+        if (["accepted", "dispatched"].includes(cmd.status) && !["EXAM_END", "END"].includes(cmd.type) && now - cmd.createdAt > ttlMs) return true;
+      }
+    }
+    if ((this.ix.staffSweepAt ?? 0) + 60_000 <= now) {
+      for (const session of this.staffSessions.values()) if (session.expires <= now) return true;
+      for (const tx of this.oidcTx.values()) if (tx.expires <= now) return true;
+      if (this.prunableCommands(now, RETENTION.settledCommandMs).length) return true;
+      this.ix.staffSweepAt = now;
+    }
+    return false;
   }
 
   private memKey(orgId: string, userId: string) {
@@ -155,9 +344,7 @@ export class Store {
   }
 
   pendingCommands(sessionId: string) {
-    return [...this.commands.values()].filter(
-      (c) => c.sessionId === sessionId && (c.status === "accepted" || c.status === "dispatched"),
-    );
+    return this.sessionCommands(sessionId).filter((c) => c.status === "accepted" || c.status === "dispatched");
   }
 
   markDispatched(commandId: string) {
@@ -168,7 +355,7 @@ export class Store {
 
   expireStaleCommands(now = Date.now(), ttlMs = 120_000) {
     let n = 0;
-    for (const cmd of this.commands.values()) {
+    for (const cmd of [...this.commands.values()]) {
       if (["EXAM_END", "END"].includes(cmd.type)) continue;
       if (["accepted", "dispatched"].includes(cmd.status) && now - cmd.createdAt > ttlMs) {
         cmd.status = "expired";
@@ -225,6 +412,7 @@ export class Store {
     const refresh = randomBytes(32).toString("hex");
     const id = uuid();
     const csrf = randomBytes(16).toString("hex");
+    if ((this.ix.staffSweepAt ?? 0) + 60_000 <= Date.now()) this.pruneStaffSessions();
     this.staffSessions.set(id, {
       id, orgId, userId,
       sessionHash: pepperHash(raw, this.pepper),
@@ -237,7 +425,7 @@ export class Store {
 
   lookupStaff(raw: string): StaffContext | null {
     const hashed = pepperHash(raw, this.pepper);
-    const session = [...this.staffSessions.values()].find((s) => s.sessionHash === hashed);
+    const session = this.staffIndex().byHash.get(hashed);
     return session ? this.lookupStaffSession(session.id) : null;
   }
 
@@ -533,7 +721,7 @@ export class Store {
     const device = this.devices.get(deviceId);
     if (!session || !device || device.revoked || device.enrollmentId !== session.enrollmentId || (kind && device.kind !== kind)) return false;
     const hash = pepperHash(secret, this.pepper);
-    return [...this.refreshTokens.values()].some((record) => !record.used && record.familyId === device.familyId &&
+    return (this.refreshIndex().byFamily.get(device.familyId) || []).map((key) => this.refreshTokens.get(key)).some((record) => !!record && !record.used && record.familyId === device.familyId &&
       record.hash.length === hash.length && timingSafeEqual(Buffer.from(record.hash), Buffer.from(hash)));
   }
 
@@ -542,23 +730,41 @@ export class Store {
     if (!session) throw new ApiError("NOT_FOUND", "session", 404);
     if (!Number.isSafeInteger(seq) || seq < 1 || typeof batchId !== "string" || !batchId || batchId.length > 200 || typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash)) throw new ApiError("SCHEMA_REJECT", "invalid event envelope", 400);
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new ApiError("SCHEMA_REJECT", "event payload must be an object", 400);
-    const dup = this.events.find((e) => e.sessionId === sessionId && e.seq === seq);
+    const index = this.eventIndex();
+    const seen = index.bySession.get(sessionId);
+    const dup = seen?.get(seq);
     if (dup) {
       if (dup.hash !== hash) {
-        this.rejections.push({ sessionId, seq, code: "HASH_MISMATCH" });
+        this.nack(sessionId, seq, "HASH_MISMATCH");
         throw new ApiError("HASH_MISMATCH", "same seq different hash", 409);
       }
       return { duplicate: true, acked_through: this.cursors.get(sessionId) || 0 };
     }
-    if (this.events.some((e) => e.batchId === batchId)) throw new ApiError("CONFLICT", "batch", 409);
+    const acked = this.cursors.get(sessionId) || 0;
+    // Everything at or below the contiguous cursor was received. Rows older than the
+    // in-memory window live only in PostgreSQL, which keeps the original bytes.
+    if (seq <= acked) return { duplicate: true, acked_through: acked };
+    if (seq > acked + RETENTION.maxSeqAhead) throw new ApiError("SEQ_GAP", "sequence is too far ahead of the acknowledged cursor; resend from the cursor", 409);
+    if (index.byBatch.has(batchId)) throw new ApiError("CONFLICT", "batch", 409);
+    let bytes: number;
+    try { bytes = Buffer.byteLength(JSON.stringify(payload)); } catch { throw new ApiError("SCHEMA_REJECT", "event payload must be JSON", 400); }
+    if (bytes > RETENTION.eventPayloadBytes) throw new ApiError("SCHEMA_REJECT", `event payload exceeds ${RETENTION.eventPayloadBytes} bytes`, 413);
     const event = { sessionId, seq, batchId, hash, payload, orgId: session.orgId };
     this.events.push(event);
-    this.rawOutbox.push({ eventId: this.events.length, offset: this.rawOutbox.length + 1, payload });
+    index.len = this.events.length;
+    let seqs = seen;
+    if (!seqs) index.bySession.set(sessionId, seqs = new Map());
+    seqs.set(seq, event);
+    index.byBatch.set(batchId, event);
+    this.eventsIngested += 1;
+    this.rawOutbox.push({ eventId: this.eventsIngested, offset: this.eventsIngested, payload });
+    trimFront(this.rawOutbox, RETENTION.rawOutbox);
     this.shadowScore(sessionId, seq, payload);
-    let cursor = this.cursors.get(sessionId) || 0;
-    const received = new Set(this.events.filter((e) => e.sessionId === sessionId).map((e) => e.seq));
-    while (received.has(cursor + 1)) cursor += 1;
+    let cursor = acked;
+    while (seqs.has(cursor + 1)) cursor += 1;
     this.cursors.set(sessionId, cursor);
+    this.countCamera(sessionId, payload);
+    if (this.events.length > RETENTION.eventsHigh) this.compactEvents();
     this.appendStream(session.examId, { op: "event", session_id: sessionId, seq });
     const kind = (payload as { event_type?: string }).event_type;
     if (kind && ["FACE_ABSENT", "MULTIPLE_FACES", "OBSERVATION_UNAVAILABLE"].includes(kind)) {
@@ -569,8 +775,61 @@ export class Store {
     return { duplicate: false, acked_through: this.cursors.get(sessionId) || 0 };
   }
 
+  private countCamera(sessionId: string, payload: unknown) {
+    const row = payload as { event_type?: unknown; capability?: unknown } | null;
+    const type = row?.event_type;
+    const capability = row?.capability;
+    const kind: keyof CameraFlags | undefined = type === "FACE_ABSENT" ? "absence" : type === "MULTIPLE_FACES" ? "multipleFaces"
+      : type !== "OBSERVATION_UNAVAILABLE" ? undefined
+      : capability === "screen" ? "screenUnavailable" : capability === "workspace" ? "workspaceUnavailable"
+      : capability === "connection" ? "connectionInterrupted" : "unavailable";
+    if (!kind) return;
+    let flags = this.cameraFlags.get(sessionId);
+    if (!flags) this.cameraFlags.set(sessionId, flags = { absence: 0, multipleFaces: 0, unavailable: 0 });
+    flags[kind] = (flags[kind] || 0) + 1;
+  }
+
+  /**
+   * Bound the checkpointed event list. Unacknowledged rows (above the contiguous
+   * cursor) are always kept so gaps can still close; acknowledged rows are already
+   * committed to PostgreSQL and only a recent window per session stays in memory.
+   */
+  compactEvents() {
+    const bySession = new Map<string, EventRow[]>();
+    for (const event of this.events) {
+      let rows = bySession.get(event.sessionId);
+      if (!rows) bySession.set(event.sessionId, rows = []);
+      rows.push(event);
+    }
+    let keepAcked = RETENTION.eventsPerSession;
+    const unacked = this.events.filter((event) => event.seq > (this.cursors.get(event.sessionId) || 0)).length;
+    if (unacked + bySession.size * keepAcked > RETENTION.eventsLow) {
+      keepAcked = Math.max(4, Math.floor(Math.max(0, RETENTION.eventsLow - unacked) / Math.max(1, bySession.size)));
+    }
+    const keep = new Set<EventRow>();
+    for (const [sessionId, rows] of bySession) {
+      const cursor = this.cursors.get(sessionId) || 0;
+      const ackedRows = rows.filter((event) => event.seq <= cursor).sort((a, b) => a.seq - b.seq);
+      for (const event of ackedRows.slice(-keepAcked)) keep.add(event);
+      for (const event of rows) if (event.seq > cursor) keep.add(event);
+    }
+    this.events = this.events.filter((event) => keep.has(event));
+  }
+
+  /** Camera-signal totals for review, maintained on ingest. */
+  cameraSummary(sessionId: string): CameraFlags {
+    return { absence: 0, multipleFaces: 0, unavailable: 0, ...this.cameraFlags.get(sessionId) };
+  }
+
+  /** Recent in-memory events for one session (newest last). */
+  recentEvents(sessionId: string, limit = RETENTION.eventsPerSession) {
+    const rows = [...(this.eventIndex().bySession.get(sessionId)?.values() || [])].sort((a, b) => a.seq - b.seq);
+    return rows.slice(-limit);
+  }
+
   nack(sessionId: string, seq: number, code: string) {
     this.rejections.push({ sessionId, seq, code });
+    trimFront(this.rejections, RETENTION.rejections);
   }
 
   acceptCommand(ctx: StaffContext, sessionId: string, type: string, idempotencyKey: string, body: unknown) {
@@ -582,7 +841,7 @@ export class Store {
     if (typeof idempotencyKey !== "string" || !idempotencyKey.trim() || idempotencyKey.length > 200) throw new ApiError("VALIDATION", "idempotency key is required", 400);
     const commandTypes = ["EXAM_START", "EXAM_PAUSE", "EXAM_RESUME", "EXAM_END", "WARN", "REQUEST_CLIP", "UPDATE_POLICY", "KICK", "STOP_LIVE", "START", "PAUSE", "RESUME", "END"];
     if (!commandTypes.includes(type)) throw new ApiError("VALIDATION", "unknown command type", 400);
-    const existing = [...this.commands.values()].find((c) => c.sessionId === sessionId && c.idempotencyKey === idempotencyKey);
+    const existing = this.sessionCommands(sessionId).find((c) => c.idempotencyKey === idempotencyKey);
     if (existing) {
       if (existing.type !== type || JSON.stringify(existing.body || {}) !== JSON.stringify(body || {})) throw new ApiError("CONFLICT", "idempotency key reused for another command", 409);
       return { ...existing, replay: true };
@@ -593,7 +852,7 @@ export class Store {
     if (session.desired === "ENDED" || session.observed === "ENDED") throw new ApiError("CONFLICT", "ended sessions cannot be changed", 409);
     const lifecycleTypes = ["EXAM_START", "START", "EXAM_PAUSE", "PAUSE", "EXAM_RESUME", "RESUME", "EXAM_END", "END", "KICK"];
     const lifecycleCommand = lifecycleTypes.includes(type);
-    const matching = [...this.commands.values()].filter((command) => command.sessionId === sessionId && command.expectedObserved === session.desired && lifecycleTypes.includes(command.type));
+    const matching = this.sessionCommands(sessionId).filter((command) => command.expectedObserved === session.desired && lifecycleTypes.includes(command.type));
     const retryable = matching.length > 0 && ["failed", "expired"].includes(matching.at(-1)!.status)
       && !this.pendingCommands(sessionId).some((command) => lifecycleTypes.includes(command.type));
     const startRetry = session.desired === "IN_EXAM" && ["READY", "DEGRADED"].includes(session.observed) && retryable;
@@ -637,7 +896,15 @@ export class Store {
     if (lifecycleCommand) session.controlGen += 1;
     const id = uuid();
     const cmd = { id, sessionId, type, idempotencyKey, status: "accepted", orgId: session.orgId, createdAt: Date.now(), body, controlGen: session.controlGen, expectedObserved: session.desired };
+    const index = this.commandIndex();
     this.commands.set(id, cmd);
+    let rows = index.bySession.get(sessionId);
+    if (!rows) index.bySession.set(sessionId, rows = []);
+    rows.push(cmd);
+    index.size = this.commands.size;
+    for (const listener of commandListeners.get(this) || []) {
+      try { listener(sessionId); } catch { /* delivery hints must never fail a command */ }
+    }
     this.appendStream(session.examId, { op: "upsert", session_id: sessionId, patch: { last_command: type, desired: session.desired } });
     this.audit.push({ orgId: session.orgId, actorId, action: "command:" + type, payload: { sessionId, id, source: actorId ? "staff" : "assessment" } });
     this.persist(async () => {
@@ -677,15 +944,23 @@ export class Store {
   }
 
   appendStream(examId: string, payload: unknown) {
-    const retainedMaximum = this.examStream.filter((r) => r.examId === examId).reduce((maximum, row) => Math.max(maximum, row.seq), 0);
+    const index = this.streamIndex();
+    let rows = index.byExam.get(examId);
+    const retainedMaximum = rows?.length ? rows[rows.length - 1].seq : 0;
     const seq = Math.max(this.streamCursors.get(examId) || 0, retainedMaximum) + 1;
     this.streamCursors.set(examId, seq);
-    this.examStream.push({ examId, seq, payload });
+    const row = { examId, seq, payload };
+    this.examStream.push(row);
+    if (!rows) index.byExam.set(examId, rows = []);
+    rows.push(row);
+    index.len = this.examStream.length;
     if (this.examStream.length > 20_000) this.examStream = this.examStream.slice(-16_000);
     return seq;
   }
 
   snapshot(examId: string, opts?: { cursor?: number; limit?: number }) {
+    const withThumbnail = new Set<string>();
+    for (const m of this.media.values()) if (m.status === "verified") withThumbnail.add(m.sessionId);
     const sessions = [...this.sessions.values()].filter((s) => s.examId === examId).map((s) => {
       const en = this.enrollments.get(s.enrollmentId);
       return {
@@ -700,14 +975,14 @@ export class Store {
         phone_signal: s.phoneSignal,
         desktop_ready: this.assessmentReady(s.id),
         claim_owner: (s.claimUntil ?? 0) > Date.now() ? s.claimOwner ?? null : null,
-        thumbnail_available: [...this.media.values()].some((m) => m.sessionId === s.id && m.status === "verified"),
+        thumbnail_available: withThumbnail.has(s.id),
       };
     });
     sessions.sort((a, b) => Number(b.lifecycle === "BLOCKED") - Number(a.lifecycle === "BLOCKED"));
     const cursor = Math.max(0, opts?.cursor || 0);
     const limit = Math.min(Math.max(opts?.limit || 200, 1), 500);
     const page = sessions.slice(cursor, cursor + limit);
-    const seq = this.streamCursors.get(examId) || this.examStream.filter((r) => r.examId === examId).reduce((m, r) => Math.max(m, r.seq), 0);
+    const seq = this.streamCursors.get(examId) || (this.streamIndex().byExam.get(examId)?.at(-1)?.seq ?? 0);
     return {
       exam_id: examId,
       stream_seq: seq,
@@ -720,11 +995,14 @@ export class Store {
 
   deltas(examId: string, afterSeq: number) {
     if (!Number.isSafeInteger(afterSeq) || afterSeq < 0) throw new ApiError("VALIDATION", "invalid stream cursor", 400);
-    const first = this.examStream.find((row) => row.examId === examId)?.seq;
+    const rows = this.streamIndex().byExam.get(examId) || [];
+    const first = rows[0]?.seq;
     const current = this.streamCursors.get(examId) || 0;
     if (afterSeq > current || (current > afterSeq && (first === undefined || afterSeq < first - 1))) throw new ApiError("SNAPSHOT_REQUIRED", "stream history is no longer retained; reload the snapshot", 409);
-    return this.examStream
-      .filter((r) => r.examId === examId && r.seq > afterSeq)
+    // Rows are in ascending seq order: binary search for the first newer row.
+    let lo = 0, hi = rows.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (rows[mid].seq > afterSeq) hi = mid; else lo = mid + 1; }
+    return rows.slice(lo)
       .map((r) => {
         const p = (r.payload || {}) as { op?: string; session_id?: string; patch?: Record<string, unknown>; seq?: number };
         const op = p.op === "remove" || p.op === "heartbeat" || p.op === "event" || p.op === "upsert" ? p.op : "upsert";
@@ -792,6 +1070,7 @@ export class Store {
     if (!headOk || hash !== m.sha256 || !decodable) {
       m.status = "quarantined";
       this.deadLetter.push({ assetId, reason: "verification failed" });
+      trimFront(this.deadLetter, RETENTION.deadLetter);
       return m;
     }
     m.status = "verified";
@@ -953,6 +1232,7 @@ export class Store {
         multi_face: Number((p.face_count || 1) > 1),
       };
       this.shadows.push({ sessionId, seq, scores });
+      trimFront(this.shadows, RETENTION.shadows);
       return scores;
     } catch {
       return null;
@@ -971,6 +1251,7 @@ export class Store {
       };
       if ("fused_score" in features) throw new Error("leakage");
       this.windows.push({ sessionId, start, features });
+      trimFront(this.windows, RETENTION.windows);
       out.push({ start, features });
     }
     return out;
@@ -1014,16 +1295,22 @@ export class Store {
     }
   }
 
-  /** Emit PHONE_LOST for active exams whose paired phone stopped polling. */
-  sweepPhones(now = Date.now()) {
+  /** Active exam sessions whose paired phone has stopped polling and is not yet flagged. */
+  *phonesLost(now = Date.now()) {
     for (const session of this.sessions.values()) {
       if (session.phoneSeenAt === undefined || session.phoneLost) continue;
       if (session.desired !== "IN_EXAM" || session.observed !== "IN_EXAM") continue;
       if (now - session.phoneSeenAt < PHONE_LOST_AFTER_MS) continue;
       const paired = [...this.devices.values()].some((d) => d.kind === "phone" && !d.revoked && d.enrollmentId === session.enrollmentId);
-      if (!paired) continue;
+      if (paired) yield session;
+    }
+  }
+
+  /** Emit PHONE_LOST for active exams whose paired phone stopped polling. */
+  sweepPhones(now = Date.now()) {
+    for (const session of this.phonesLost(now)) {
       session.phoneLost = true;
-      this.recordServerEvent(session.id, "PHONE_LOST", { last_seen_at: session.phoneSeenAt, silent_ms: now - session.phoneSeenAt }, now);
+      this.recordServerEvent(session.id, "PHONE_LOST", { last_seen_at: session.phoneSeenAt, silent_ms: now - (session.phoneSeenAt ?? now) }, now);
     }
   }
 

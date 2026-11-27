@@ -10,6 +10,7 @@ import { startWorker } from "./worker.js";
 import { createLogger } from "./log.js";
 import { isMain } from "./entrypoint.js";
 import { LiveDesk } from "./live-desk.js";
+import { admitMutation } from "./admission.js";
 
 export async function startRuntime() {
   const cfg = loadConfig();
@@ -17,10 +18,11 @@ export async function startRuntime() {
   if (!cfg.DATABASE_URL) throw new Error("DATABASE_URL is required. Run the local setup script first.");
   const store = new Store(cfg.TOKEN_PEPPER);
   const live = new LiveDesk(store);
-  const application = createApp(cfg, store, live);
   const durable = new DurableStore(store, cfg.DATABASE_URL, cfg.SESSION_SECRET);
-  await durable.initialize();
   const mutate = <T>(work: () => T | Promise<T>) => durable.run(work);
+  const inspect = <T>(work: () => T) => durable.read(work);
+  const application = createApp(cfg, store, live, { mutate });
+  await durable.initialize();
   const app = express();
   app.use(express.json({ limit: "512kb" }), (error: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
     const kind = (error as { type?: string }).type;
@@ -41,12 +43,12 @@ export async function startRuntime() {
     }
     next();
   });
-  app.use(durable.middleware());
+  app.use(durable.middleware(admitMutation(store)));
   app.use(application);
   const api = http.createServer(app);
   const available = () => durable.available;
-  const gateway = startGateway(store, { listen: false, live, mutate, available, inspect: <T>(work: () => T) => durable.read(work) });
-  const worker = startWorker(store, { listen: false, mutate, available });
+  const gateway = startGateway(store, { listen: false, live, mutate, available, inspect });
+  const worker = startWorker(store, { listen: false, mutate, inspect, available, pending: () => durable.auditPending });
   api.requestTimeout = 30_000;
   api.headersTimeout = 15_000;
   const listen = (server: http.Server, port: number, host: string) => new Promise<void>((resolve, reject) => {

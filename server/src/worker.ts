@@ -1,11 +1,35 @@
 import http from "node:http";
 import { loadConfig } from "./config.js";
 import { createLogger } from "./log.js";
-import { globalStore } from "./store.js";
+import { globalStore, type Store } from "./store.js";
 import { isMain } from "./entrypoint.js";
 import { settleAssessments } from "./assessment.js";
 
-export function startWorker(store = globalStore, opts?: { listen?: boolean; available?: () => boolean; mutate?: <T>(work: () => T | Promise<T>) => Promise<T> }) {
+export interface WorkerOptions {
+  listen?: boolean;
+  available?: () => boolean;
+  mutate?: <T>(work: () => T | Promise<T>) => Promise<T>;
+  /** Consistent read used to decide whether a tick has anything to change. */
+  inspect?: <T>(work: () => T) => Promise<T>;
+  /** Extra durable work outside the store (for example audit rows awaiting their checkpoint). */
+  pending?: () => boolean;
+}
+
+/** True when tick() would change durable state. Must not mutate anything. */
+export function tickDue(store: Store, now = Date.now()): boolean {
+  for (const attempt of store.examAttempts.values()) {
+    if (attempt.receipt) continue;
+    const session = store.sessions.get(attempt.sessionId);
+    if (now >= attempt.deadline || session?.desired === "ENDED" || session?.observed === "ENDED") return true;
+  }
+  for (const p of store.presence.values()) if (p.online && now - p.ts > 30_000) return true;
+  for (const m of store.media.values()) if (m.status === "pending_verification") return true;
+  // A paired phone that stopped polling must be flagged even when nothing else is due.
+  if (!store.phonesLost(now).next().done) return true;
+  return store.maintenanceDue(now);
+}
+
+export function startWorker(store = globalStore, opts?: WorkerOptions) {
   const cfg = loadConfig();
   const log = createLogger("worker", cfg.LOG_LEVEL);
   let lastSuccessfulTick = 0;
@@ -31,6 +55,8 @@ export function startWorker(store = globalStore, opts?: { listen?: boolean; avai
   const tick = () => {
     settleAssessments(store);
     store.expireStaleCommands();
+    store.pruneSettledCommands();
+    store.pruneStaffSessions();
     for (const [id, p] of store.presence) {
       if (p.online && Date.now() - p.ts > 30_000) {
         p.online = false;
@@ -57,7 +83,10 @@ export function startWorker(store = globalStore, opts?: { listen?: boolean; avai
   const timer = setInterval(() => {
     if (working) return;
     working = true;
-    Promise.resolve().then(() => opts?.mutate ? opts.mutate(tick) : tick())
+    // Idle ticks are reads: only a tick with due work enters the checkpoint queue.
+    const inspect = opts?.inspect || (async <T>(work: () => T) => work());
+    Promise.resolve().then(() => inspect(() => tickDue(store) || opts?.pending?.() === true))
+      .then((due) => { if (due) return opts?.mutate ? opts.mutate(tick) : tick(); })
       .then(() => { lastSuccessfulTick = Date.now(); })
       .catch((error) => { lastSuccessfulTick = 0; log.error({ error }, "worker mutation failed"); })
       .finally(() => { working = false; });

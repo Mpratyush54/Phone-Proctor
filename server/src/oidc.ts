@@ -51,6 +51,11 @@ export class OidcLogin {
   }
 
   async complete(url: URL, binding: unknown, currentSession?: string) {
+    return this.finish(await this.verify(url, binding), currentSession);
+  }
+
+  /** Network half of the callback: token exchange with the identity provider. Does not touch the store. */
+  async verify(url: URL, binding: unknown) {
     const state = url.searchParams.get("state");
     const tx = state ? this.pending.get(state) : undefined;
     if (!tx || tx.expires < Date.now() || typeof binding !== "string" ||
@@ -65,6 +70,11 @@ export class OidcLogin {
     });
     const claims = tokens.claims();
     if (!claims?.sub || claims.iss !== this.cfg.OIDC_ISSUER) throw new ApiError("AUTH_DENIED", "identity missing", 401);
+    return { tx, claims };
+  }
+
+  /** State half of the callback: runs inside the durable write transaction. */
+  finish({ tx, claims }: Awaited<ReturnType<OidcLogin["verify"]>>, currentSession?: string) {
     const user = [...this.store.users.values()].find((u) => u.issuer === claims.iss && u.subject === claims.sub);
     if (!user) throw new ApiError("AUTH_DENIED", "identity has not been granted access", 403);
     if (tx.session) {

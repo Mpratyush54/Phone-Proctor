@@ -46,5 +46,6 @@ test("stale commands expire via worker owner; gateway max connections configured
   assert.equal(store.commands.get(cmd.id)?.status, "expired");
   const cfg = loadConfig({ NODE_ENV: "development" } as NodeJS.ProcessEnv);
   assert.equal(cfg.GATEWAY_MAX_CONNECTIONS, 256);
-  assert.ok(cfg.COMMAND_POLL_MS <= 100);
+  // Commands are delivered on enqueue; the poll is only a fallback sweep (Phase 0: 100 ms -> 500 ms).
+  assert.ok(cfg.COMMAND_POLL_MS <= 500);
 });

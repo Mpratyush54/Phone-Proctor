@@ -12,7 +12,7 @@ import { installAssessments } from "./assessment.js";
 import { installDesktop, managedFingerprint, readDesktop, requireDesktop, safeEqual } from "./desktop.js";
 import { AttemptLimiter } from "./rate-limit.js";
 import { installLiveDesk, LiveDesk } from "./live-desk.js";
-import { ping as pingPostgres } from "./db/persist.js";
+import { ping as pingPostgres, listSessionEvents } from "./db/persist.js";
 
 const OPENAPI = {
   openapi: "3.1.0",
@@ -76,8 +76,14 @@ declare global {
   }
 }
 
-export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(store)): Express {
+export interface AppOptions {
+  /** Durable write path for routes that perform network I/O before changing state. */
+  mutate?: <T>(work: () => T | Promise<T>) => Promise<T>;
+}
+
+export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(store), opts: AppOptions = {}): Express {
   const log = createLogger("api", cfg.LOG_LEVEL);
+  const mutate = opts.mutate || (async <T>(work: () => T | Promise<T>) => work());
   const app = express();
   const oidc = new OidcLogin(cfg, store);
   const developmentLogin = !cfg.production && cfg.DEV_LOGIN_ENABLED === "true";
@@ -216,10 +222,15 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     try {
       const callback = new URL(cfg.OIDC_REDIRECT_URL);
       callback.search = new URL(req.originalUrl, "http://local").search;
-      const result = await oidc.complete(callback, req.cookies?.pp_oidc, req.cookies?.pp_session);
+      // The identity provider exchange runs outside the serialized write queue.
+      const verified = await oidc.verify(callback, req.cookies?.pp_oidc);
+      const result = await mutate(() => {
+        const outcome = oidc.finish(verified, req.cookies?.pp_session);
+        if (!outcome.stepUp && req.cookies?.pp_session) store.logout(req.cookies.pp_session);
+        return outcome;
+      });
       res.clearCookie("pp_oidc", { path: "/api/v1/auth", secure: cfg.production, sameSite: "lax" });
       if (!result.stepUp) {
-        if (req.cookies?.pp_session) store.logout(req.cookies.pp_session);
         res.cookie("pp_session", result.session.raw, { httpOnly: true, sameSite: "lax", secure: cfg.production, maxAge: 8 * 3600_000, path: "/" });
       }
       res.redirect(303, result.stepUp ? "/exams" : result.destination);
@@ -253,7 +264,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     try {
       staffFrom(req);
       if (developmentLogin) {
-        store.markStepUp(req.rawSession!);
+        await mutate(() => store.markStepUp(req.rawSession!));
         return res.json({ ok: true, acr: "development-only" });
       }
       if (!cfg.oidcEnabled) throw new ApiError("UNAVAILABLE", "Institution sign-in is not configured.", 503);
@@ -430,15 +441,19 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     res.json({ items: snap.sessions, next_cursor: snap.next_cursor, total: snap.total });
   });
 
-  app.get("/api/v1/sessions/:id/events", (req, res) => {
-    const ctx = staffFrom(req);
-    store.require(ctx, "session.read");
-    const s = store.sessions.get(req.params.id);
-    if (!s) throw new ApiError("NOT_FOUND", "not found", 404);
-    store.assertOrg(ctx, s.orgId);
-    const cursor = Number(req.query.cursor || 0);
-    const items = store.events.filter((e) => e.sessionId === s.id).slice(cursor, cursor + 100);
-    res.json({ items, next_cursor: cursor + items.length });
+  app.get("/api/v1/sessions/:id/events", async (req, res, next) => {
+    try {
+      const ctx = staffFrom(req);
+      store.require(ctx, "session.read");
+      const s = store.sessions.get(req.params.id);
+      if (!s) throw new ApiError("NOT_FOUND", "not found", 404);
+      store.assertOrg(ctx, s.orgId);
+      const cursor = Number(req.query.cursor || 0);
+      // Memory keeps a recent window only; PostgreSQL holds the full history.
+      const items = (process.env.DATABASE_URL ? await listSessionEvents(s.orgId, s.id, cursor, 100) : undefined)
+        ?? store.recentEvents(s.id, Number.MAX_SAFE_INTEGER).slice(cursor, cursor + 100);
+      res.json({ items, next_cursor: cursor + items.length });
+    } catch (error) { next(error instanceof ApiError ? error : new ApiError("UNAVAILABLE", "event history is unavailable", 503)); }
   });
 
   app.get("/api/v1/commands/:id", (req, res) => {
@@ -497,8 +512,8 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     const s = store.sessions.get(req.params.id);
     if (!s) throw new ApiError("NOT_FOUND", "not found", 404);
     store.assertOrg(ctx, s.orgId);
-    const cmds = [...store.commands.values()].filter((c) => c.sessionId === s.id);
-    const events = store.events.filter((e) => e.sessionId === s.id).slice(-50);
+    const cmds = store.sessionCommands(s.id);
+    const events = store.recentEvents(s.id, 50);
     const policy = store.capturePolicy(s.examId);
     const enrollment = store.enrollments.get(s.enrollmentId);
     const { timeline, ...session } = s;
@@ -707,7 +722,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
       [
         "# HELP phoneproctor_events_ingested_total Events ingested",
         "# TYPE phoneproctor_events_ingested_total counter",
-        `phoneproctor_events_ingested_total ${store.events.length}`,
+        `phoneproctor_events_ingested_total ${store.eventsIngested}`,
         "# HELP phoneproctor_commands_total Commands accepted",
         "# TYPE phoneproctor_commands_total counter",
         `phoneproctor_commands_total ${store.commands.size}`,
