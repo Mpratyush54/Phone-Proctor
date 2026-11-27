@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { CandidateStatusReads } from "./candidate-status.ts";
+import { CandidateStatusReads, shouldFlushDraft } from "./candidate-status.ts";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -70,4 +70,14 @@ test("effect cleanup invalidates old reads and allows a fresh setup or native re
   const nativeReload = newPage.begin();
   assert.equal(reads.isCurrent(strictModeSetup), false);
   assert.equal(newPage.isCurrent(nativeReload), true);
+});
+
+test("a draft is flushed when a closing response arrives without a question", () => {
+  const base = { hasDraft: true, busy: false, connectionLost: false, error: false, receipt: false };
+  assert.equal(shouldFlushDraft({ ...base, state: "closing", remaining: 3 }), true);
+  assert.equal(shouldFlushDraft({ ...base, state: "active", remaining: 0 }), true);
+  assert.equal(shouldFlushDraft({ ...base, state: "active", remaining: 40 }), false);
+  assert.equal(shouldFlushDraft({ ...base, hasDraft: false, state: "closing" }), false);
+  assert.equal(shouldFlushDraft({ ...base, receipt: true, state: "closing" }), false);
+  assert.equal(shouldFlushDraft({ ...base, busy: true, state: "closing" }), false);
 });
