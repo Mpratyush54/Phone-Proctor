@@ -17,15 +17,16 @@ import { mutationContext } from "./db/context.js";
 import { Keyring } from "./keyring.js";
 import type { AnswerRevision } from "./integrity.js";
 import { accrueClock } from "./assessment.js";
+import { assertPrechecksPassed, checksSummary, noteBeaconPlayed } from "./prechecks.js";
 import type { Assessment, CandidateAccess, ExamAttempt } from "./assessment.js";
 import type { SessionAi, SessionRisk, TriageItem } from "./triage.js";
 
 export type Role = "invigilator" | "lead_invigilator" | "exam_admin" | "reviewer" | "platform_ops";
 
 export const ROLE_PERMS: Record<Role, string[]> = {
-  invigilator: ["exam.read", "session.read", "session.live_view", "session.warn", "assignment.claim", "queue.handle"],
-  lead_invigilator: ["exam.read", "exam.write", "session.read", "session.warn", "session.terminate", "session.live_view", "session.command", "assignment.claim", "queue.handle"],
-  exam_admin: ["exam.read", "exam.write", "exam.end", "roster.import", "session.read", "session.command", "session.live_view", "paper.read", "evidence.hold", "submission.verify", "queue.handle"],
+  invigilator: ["exam.read", "session.read", "session.live_view", "session.warn", "assignment.claim", "queue.handle", "checks.review"],
+  lead_invigilator: ["exam.read", "exam.write", "session.read", "session.warn", "session.terminate", "session.live_view", "session.command", "assignment.claim", "queue.handle", "checks.review"],
+  exam_admin: ["exam.read", "exam.write", "exam.end", "roster.import", "session.read", "session.command", "session.live_view", "paper.read", "evidence.hold", "submission.verify", "queue.handle", "checks.review"],
   reviewer: ["exam.read", "session.read", "review.annotate", "media.read", "evidence.hold", "submission.verify"],
   platform_ops: ["platform.ops"],
 };
@@ -979,6 +980,7 @@ export class Store {
     if (this.events.length > Math.max(RETENTION.eventsHigh, (this.ix.compactedLen ?? 0) + RETENTION.compactEvery)) this.compactEvents();
     this.appendStream(session.examId, { op: "event", session_id: sessionId, seq });
     const kind = (payload as { event_type?: string }).event_type;
+    if (kind === "BEACON_PLAYED") noteBeaconPlayed(this, sessionId);
     if (kind && ["FACE_ABSENT", "MULTIPLE_FACES", "OBSERVATION_UNAVAILABLE"].includes(kind)) {
       session.observationSignal = { kind, at: Date.now() };
       this.appendStream(session.examId, { op: "upsert", session_id: sessionId, patch: { observation_signal: session.observationSignal } });
@@ -1076,6 +1078,9 @@ export class Store {
     const resumeRetry = session.desired === "IN_EXAM" && session.observed === "PAUSED" && retryable;
     const proof = body && typeof body === "object" ? (body as { expected_control_generation?: unknown }).expected_control_generation : undefined;
     const recovery = session.desired === "IN_EXAM" && ["IN_EXAM", "DEGRADED"].includes(session.observed) && proof === session.controlGen;
+    // Pre-exam checks (#101): every required step must have passed before the exam starts or
+    // resumes. Recovering an interrupted, running session is not a new start and is not gated.
+    if (["EXAM_START", "START"].includes(type) || (["EXAM_RESUME", "RESUME"].includes(type) && !recovery)) assertPrechecksPassed(this, sessionId);
     if (["EXAM_START", "START"].includes(type) && !["READY", "DEGRADED"].includes(session.desired) && !startRetry) throw new ApiError("CONFLICT", "session is not ready to start; pending commands cannot be duplicated", 409);
     if (["EXAM_PAUSE", "PAUSE"].includes(type) && session.desired !== "IN_EXAM" && !pauseRetry) throw new ApiError("CONFLICT", "only an active session can pause", 409);
     if (["EXAM_RESUME", "RESUME"].includes(type) && session.desired !== "PAUSED" && !resumeRetry && !recovery) throw new ApiError("CONFLICT", "resume requires a paused session or the current control generation for explicit recovery", 409);
@@ -1179,7 +1184,8 @@ export class Store {
 
   snapshot(examId: string, opts?: { cursor?: number; limit?: number }) {
     const withThumbnail = new Set<string>();
-    for (const m of this.media.values()) if (m.status === "verified") withThumbnail.add(m.sessionId);
+    // Pre-exam check stills (ID card, placement) are never a live tile thumbnail.
+    for (const m of this.media.values()) if (m.status === "verified" && !(m as { purpose?: string }).purpose) withThumbnail.add(m.sessionId);
     const sessions = [...this.sessions.values()].filter((s) => s.examId === examId).map((s) => {
       const en = this.enrollments.get(s.enrollmentId);
       return {
@@ -1198,6 +1204,8 @@ export class Store {
         thumbnail_available: withThumbnail.has(s.id),
         /** Server-side risk score from AI findings (triage.ts); 0 when nothing was flagged. */
         risk: s.risk?.score ?? 0,
+        /** Pre-exam checks (prechecks.ts): required, passed, needing review, ready. */
+        checks: checksSummary(this, s),
       };
     });
     sessions.sort((a, b) => Number(b.lifecycle === "BLOCKED") - Number(a.lifecycle === "BLOCKED"));
@@ -1304,7 +1312,7 @@ export class Store {
     const session = this.sessions.get(sessionId);
     if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, session.orgId);
-    const asset = [...this.media.values()].reverse().find((m) => m.sessionId === sessionId && m.status === "verified");
+    const asset = [...this.media.values()].reverse().find((m) => m.sessionId === sessionId && m.status === "verified" && !(m as { purpose?: string }).purpose);
     if (!asset) return { available: false };
     return { available: true, url: `/api/v1/media/${asset.id}/thumbnail`, expires_s: 0,
       received_at: (asset as typeof asset & { receivedAt?: string }).receivedAt };
@@ -1550,8 +1558,8 @@ export class Store {
         const cmd = this.acceptCommand(ctx, id, recover ? "EXAM_RESUME" : type, `${idempotencyKey}:${i}`, commandBody);
         return { session_id: id, ok: true, status: cmd.status, replay: !!(cmd as { replay?: boolean }).replay, command_id: cmd.id };
       } catch (err) {
-        const e = err as ApiError;
-        return { session_id: id, ok: false, error: e.code || "UNAVAILABLE" };
+        const e = err as ApiError & { steps?: string[] };
+        return { session_id: id, ok: false, error: e.code || "UNAVAILABLE", ...(e.code ? { message: e.message } : {}), ...(e.steps ? { steps: e.steps } : {}) };
       }
     });
     return { results, all_ok: results.every((r) => r.ok) };

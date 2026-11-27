@@ -7,6 +7,7 @@ import { accessToken, mediaPolicy, roomName, screenCode, SCREEN_CODE_WINDOW_MS, 
 import { recordGrant } from "./media-revoke.js";
 import { ApiError, type StaffContext, type Store } from "./store.js";
 import { parseBody } from "./validation.js";
+import { workerChecks } from "./prechecks.js";
 
 /**
  * Server-side AI findings, risk score and the invigilator triage queue (#99, #102).
@@ -668,6 +669,8 @@ export function installTriage(app: Express, store: Store, cfg: AppConfig, staffF
     const policy = mediaPolicy(store, exam.id);
     const sessions = exam.status !== "OPEN" ? [] : [...store.sessions.values()].filter((s) => s.examId === exam.id && !ended(s)).map((s) => ({
       session_id: s.id, lifecycle: s.observed, desired: s.desired, in_exam: inExam(s), placement_accepted_at: s.placementAcceptedAt ?? null,
+      /** Pre-exam checks the worker verifies, with their evidence windows (server times). */
+      checks: workerChecks(s),
     }));
     res.json({ exam_id: exam.id, status: exam.status, server_time: Date.now(), screen_code_window_ms: SCREEN_CODE_WINDOW_MS,
       phone_camera: policy.camera && policy.phoneEvidence, microphone: policy.microphone, sessions });
