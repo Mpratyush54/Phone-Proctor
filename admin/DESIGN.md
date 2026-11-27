@@ -33,7 +33,7 @@ No interface text is smaller than 12px. The candidate exam page uses a 16px base
 
 **Contrast.** `node scripts/contrast.mjs` checks every text/background token pair in both themes against WCAG AA (4.5:1). All pairs pass; `--text-muted` is 5.3–6.2:1 in light and 5.8–7.8:1 in dark.
 
-**Font loading.** `index.html` loads Inter from Google Fonts. The server's Content-Security-Policy currently allows only `'self'` styles and fonts, so the deployed console falls back to the system UI font until `fonts.googleapis.com` (style-src) and `fonts.gstatic.com` (font-src) are allowed, or Inter is self-hosted.
+**Font loading.** Inter Variable is bundled with the console (`@fontsource-variable/inter`, imported in `src/main.tsx`) and served from the same origin, so it works under the server's `'self'`-only Content-Security-Policy and needs no third-party request during an exam.
 
 ## Shell
 
