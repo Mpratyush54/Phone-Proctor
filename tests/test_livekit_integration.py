@@ -116,9 +116,10 @@ def test_laptop_publishes_staff_subscribes_and_stream_loss_is_alerted(stack):
     async def scenario():
         active = {"on": True}
         stop = asyncio.Event()
+        tone = (np.sin(np.arange(480) / 48_000 * 2 * np.pi * 440) * 3000).astype("<i2").tobytes()
         publisher = LiveKitPublisher(token=lambda: fetch_media_token(info["api"], info["credentials"]), should_publish=lambda: active["on"],
-                                     allowed=lambda: {"camera", "screen_share"}, report_unavailable=lambda c, r: reports.append((c, r)),
-                                     camera_frame=camera, screen_frame=screen, camera_fps=10, screen_fps=2, cap_s=2.0)
+                                     allowed=lambda: {"camera", "screen_share", "microphone"}, report_unavailable=lambda c, r: reports.append((c, r)),
+                                     camera_frame=camera, screen_frame=screen, microphone=lambda: tone, camera_fps=10, screen_fps=2, cap_s=2.0)
         task = asyncio.create_task(publisher.run(stop))
 
         grant = requests.post(f"{info['api']}/api/v1/exams/{info['exam_id']}/media/token",
@@ -126,16 +127,24 @@ def test_laptop_publishes_staff_subscribes_and_stream_loss_is_alerted(stack):
         room = rtc.Room()
         received: dict[str, int] = {}
         identities: set[str] = set()
+        simulcast: dict[str, bool] = {}
         consumers = []
 
         async def consume(track, name):
             async for _event in rtc.VideoStream(track):
                 received[name] = received.get(name, 0) + 1
 
+        @room.on("track_published")
+        def _published(publication, participant):
+            publication.set_subscribed(True)
+
         @room.on("track_subscribed")
         def _subscribed(track, publication, participant):
             identities.add(participant.identity)
+            if track.kind == rtc.TrackKind.KIND_AUDIO:
+                received["microphone"] = received.get("microphone", 0) + 1
             if track.kind == rtc.TrackKind.KIND_VIDEO:
+                simulcast["screen" if publication.source == rtc.TrackSource.SOURCE_SCREENSHARE else "camera"] = publication.simulcasted
                 name = "screen" if publication.source == rtc.TrackSource.SOURCE_SCREENSHARE else "camera"
                 consumers.append(asyncio.create_task(consume(track, name)))
 
@@ -145,6 +154,9 @@ def test_laptop_publishes_staff_subscribes_and_stream_loss_is_alerted(stack):
             await asyncio.sleep(0.2)
         print("subscriber received frames:", received, "from", identities)
         assert received.get("camera", 0) >= 10 and received.get("screen", 0) >= 3, received
+        assert received.get("microphone") == 1, "the consented microphone is published"
+        print("simulcast:", simulcast)
+        assert simulcast.get("camera") is True, "camera published with simulcast layers"
         assert identities == {f"{info['session_id']}:{info['credentials']['device_credential_id']}:laptop"}
 
         # The laptop leaves (pause, crash or network loss): the media server's signed webhook raises the alert.
