@@ -20,6 +20,12 @@ SCREEN_CODE_MISSING = "SCREEN_CODE_MISSING"
 SCREEN_CODE_MISMATCH = "SCREEN_CODE_MISMATCH"
 PHONE_VIEW_CHANGED = "PHONE_VIEW_CHANGED"
 SPEECH_DETECTED = "SPEECH_DETECTED"
+# Tier 1 (triggered and budgeted, see tier1.py).
+SECOND_PERSON = "SECOND_PERSON"
+PHONE_ON_DESK = "PHONE_ON_DESK"
+BOOK_OR_PAPER = "BOOK_OR_PAPER"
+IDENTITY_MISMATCH = "IDENTITY_MISMATCH"
+LOOKING_AWAY_PATTERN = "LOOKING_AWAY_PATTERN"
 
 
 def now_ms() -> int:
@@ -50,26 +56,33 @@ class Finding:
     ended_at: int | None = None
     evidence: list[Evidence] = field(default_factory=list)
     finding_id: str = field(default_factory=lambda: "f-" + uuid.uuid4().hex)
+    #: Detector version when it is more specific than the worker's (Tier 1: worker version + model tag).
+    version: str | None = None
+    #: A few plain facts for the timeline (direction, counts, similarity). Never biometric data.
+    details: dict[str, Any] | None = None
 
     def to_json(self) -> dict[str, Any]:
         body: dict[str, Any] = {
             "finding_id": self.finding_id, "episode_id": self.episode_id, "session_id": self.session_id, "type": self.type,
             "phase": self.phase, "confidence": round(min(1.0, max(0.0, self.confidence)), 3), "started_at": int(self.started_at),
             "evidence": [e.to_json() for e in self.evidence[:10]],
-            "detector": {"name": self.detector, "version": DETECTOR_VERSION},
+            "detector": {"name": self.detector, "version": self.version or DETECTOR_VERSION},
         }
         if self.ended_at is not None:
             body["ended_at"] = int(max(self.ended_at, self.started_at))
+        if self.details:
+            body["details"] = dict(self.details)
         return body
 
 
 class Episode:
     """One open-or-closed occurrence of a condition for one session."""
 
-    def __init__(self, session_id: str, kind: str, detector: str) -> None:
+    def __init__(self, session_id: str, kind: str, detector: str, version: str | None = None) -> None:
         self.session_id = session_id
         self.kind = kind
         self.detector = detector
+        self.version = version
         self.id: str | None = None
         self.started_at = 0
         self.confidence = 0.0
@@ -78,19 +91,23 @@ class Episode:
     def open(self) -> bool:
         return self.id is not None
 
-    def start(self, at: int, confidence: float, evidence: list[Evidence]) -> Finding:
+    def start(self, at: int, confidence: float, evidence: list[Evidence], details: dict[str, Any] | None = None) -> Finding:
         self.id = f"ep-{self.kind.lower()}-{uuid.uuid4().hex[:16]}"
         self.started_at = at
         self.confidence = confidence
-        return Finding(self.session_id, self.kind, "start", confidence, at, self.id, self.detector, evidence=evidence)
+        return Finding(self.session_id, self.kind, "start", confidence, at, self.id, self.detector, evidence=evidence,
+                       version=self.version, details=details)
 
-    def end(self, at: int, evidence: list[Evidence], confidence: float | None = None) -> Finding:
+    def end(self, at: int, evidence: list[Evidence], confidence: float | None = None,
+            details: dict[str, Any] | None = None) -> Finding:
         assert self.id is not None, "episode is not open"
         finding = Finding(self.session_id, self.kind, "end", max(self.confidence, confidence or 0.0), self.started_at, self.id,
-                          self.detector, ended_at=max(at, self.started_at), evidence=evidence)
+                          self.detector, ended_at=max(at, self.started_at), evidence=evidence, version=self.version, details=details)
         self.id = None
         return finding
 
-    def instant(self, at: int, confidence: float, evidence: list[Evidence], ended_at: int | None = None) -> Finding:
+    def instant(self, at: int, confidence: float, evidence: list[Evidence], ended_at: int | None = None,
+                details: dict[str, Any] | None = None) -> Finding:
         episode = f"ep-{self.kind.lower()}-{uuid.uuid4().hex[:16]}"
-        return Finding(self.session_id, self.kind, "instant", confidence, at, episode, self.detector, ended_at=ended_at or at, evidence=evidence)
+        return Finding(self.session_id, self.kind, "instant", confidence, at, episode, self.detector, ended_at=ended_at or at,
+                       evidence=evidence, version=self.version, details=details)

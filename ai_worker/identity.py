@@ -1,0 +1,237 @@
+"""Identity (Tier 1): the ID-card photo against the live selfie, then random re-checks in the exam.
+
+``FaceAnalyzer`` finds faces with YuNet (box, five landmarks, score) and turns one into a
+128-d SFace feature (cv2.FaceRecognizerSF: align, crop, embed), L2-normalised.
+
+Pre-exam ``id_face``: the laptop app sends a still of the ID card held up to the webcam, and the
+evidence window holds the live selfie. ``id_face_verdict`` compares the face printed on the card
+(the smaller face in the still; a single small face also counts) with the candidate's face in the
+window frames (cosine similarity, median over frames). ``pass`` needs SFace's recommended cosine
+threshold (0.363) plus a margin; anything else is ``review``. It never answers ``fail``: a person
+decides. Reasons carry only the similarity and a short hash of the ID embedding.
+
+During the exam: the mean selfie embedding is the session's enrolled template. It lives only in
+this worker's memory, keyed by session, is never logged or sent to the control plane, and is
+dropped when the session's exam ends (DPDP: biometric templates are deleted at exam close). The
+``IdentityMonitor`` re-checks the live webcam face at random 10-20 minute intervals and reports
+IDENTITY_MISMATCH after 3 consecutive re-checks below the threshold; a later match ends it.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import random
+from typing import NamedTuple, Sequence
+
+import numpy as np
+
+from ai_worker import DETECTOR_VERSION
+from ai_worker.findings import IDENTITY_MISMATCH, Episode, Evidence, Finding
+from ai_worker.models import MODELS, find
+
+DETECTOR = "identity"
+#: SFace's recommended cosine-similarity threshold (opencv_zoo, LFW).
+COSINE_THRESHOLD = 0.363
+#: A pass needs this much above the threshold.
+PASS_MARGIN = 0.05
+MIN_LIVE_FRAMES = 2
+#: In the ID still, a face this much smaller (area) than the largest one is the card's photo.
+ID_FACE_AREA_RATIO = 0.5
+#: A single face in the still counts as the card's photo only if it is this small (height / frame height).
+ID_FACE_MAX_HEIGHT = 0.3
+RECHECK_MIN_S, RECHECK_MAX_S = 600.0, 1200.0
+MISMATCH_RUN = 3
+TEMPLATE_FRAMES = 10
+
+
+def cosine(a: np.ndarray, b: np.ndarray) -> float:
+    a = np.asarray(a, dtype=np.float32).reshape(-1)
+    b = np.asarray(b, dtype=np.float32).reshape(-1)
+    denom = float(np.linalg.norm(a) * np.linalg.norm(b)) or 1.0
+    return float(a @ b) / denom
+
+
+def embedding_hash(embedding: np.ndarray) -> str:
+    """A short, one-way tag of an embedding so reviewers can tell two runs apart. Not the embedding."""
+    return hashlib.sha256(np.asarray(embedding, dtype=np.float32).round(4).tobytes()).hexdigest()[:12]
+
+
+def normalise(vector: np.ndarray) -> np.ndarray:
+    v = np.asarray(vector, dtype=np.float32).reshape(-1)
+    return v / (float(np.linalg.norm(v)) or 1.0)
+
+
+def face_area(row: Sequence[float]) -> float:
+    return float(row[2]) * float(row[3])
+
+
+def split_id_faces(faces: Sequence[Sequence[float]], frame_height: int) -> tuple[list, list]:
+    """(card-photo faces, live faces) among a frame's YuNet rows: faces much smaller than the
+    largest one are printed photos; a lone face is a photo only when it is small."""
+    if not faces:
+        return [], []
+    rows = sorted(faces, key=face_area, reverse=True)
+    if len(rows) == 1:
+        small = float(rows[0][3]) <= ID_FACE_MAX_HEIGHT * frame_height
+        return (list(rows), []) if small else ([], list(rows))
+    largest = face_area(rows[0])
+    photos = [r for r in rows[1:] if face_area(r) <= ID_FACE_AREA_RATIO * largest]
+    live = [r for r in rows if not any(r is p for p in photos)]
+    return photos, live
+
+
+class IdVerdict(NamedTuple):
+    verdict: str  # "pass" | "review"
+    reasons: list[str]
+    similarity: float | None
+
+
+def id_face_verdict(id_embedding: np.ndarray | None, live: Sequence[np.ndarray], threshold: float = COSINE_THRESHOLD,
+                    margin: float = PASS_MARGIN) -> IdVerdict:
+    """Compare the ID photo with the selfie frames. Never 'fail'."""
+    if id_embedding is None:
+        return IdVerdict("review", ["id_photo_not_found"], None)
+    if len(live) < MIN_LIVE_FRAMES:
+        return IdVerdict("review", ["selfie_frames_low", f"id_emb:{embedding_hash(id_embedding)}"], None)
+    similarity = float(np.median([cosine(id_embedding, e) for e in live]))
+    reasons = [f"id_match:{similarity:.3f}", f"id_emb:{embedding_hash(id_embedding)}", f"selfie_frames:{len(live)}"]
+    if similarity >= threshold + margin:
+        return IdVerdict("pass", ["id_match_ok"] + reasons, similarity)
+    return IdVerdict("review", ["id_match_low" if similarity < threshold else "id_match_marginal"] + reasons, similarity)
+
+
+def template(embeddings: Sequence[np.ndarray]) -> np.ndarray | None:
+    """Enrolled template: the normalised mean of the selfie embeddings."""
+    if not embeddings:
+        return None
+    return normalise(np.mean([normalise(e) for e in embeddings[-TEMPLATE_FRAMES:]], axis=0))
+
+
+class FaceAnalyzer:
+    """YuNet detection with landmarks plus SFace features. Not thread-safe: one per track."""
+
+    def __init__(self, model_dir: str | None = None, score_threshold: float = 0.7, need_sface: bool = True) -> None:
+        import cv2
+        self._cv2 = cv2
+        yunet = find("yunet", model_dir)
+        if yunet is None:
+            raise FileNotFoundError(f"{MODELS['yunet'].file} is missing or does not match its pinned hash")
+        self._yunet = cv2.FaceDetectorYN.create(str(yunet), "", (320, 240), score_threshold, 0.3, 5000)
+        self._size: tuple[int, int] | None = None
+        self._sface = None
+        if need_sface:
+            sface = find("sface", model_dir)
+            if sface is None:
+                raise FileNotFoundError(f"{MODELS['sface'].file} is missing or does not match its pinned hash")
+            self._sface = cv2.FaceRecognizerSF.create(str(sface), "")
+        self.version = f"{DETECTOR_VERSION}+{MODELS['sface'].tag}"
+        #: Head pose uses only YuNet's landmarks (solvePnP).
+        self.pose_version = f"{DETECTOR_VERSION}+{MODELS['yunet'].tag}-pnp"
+
+    @property
+    def can_embed(self) -> bool:
+        return self._sface is not None
+
+    def faces(self, frame: np.ndarray) -> list[np.ndarray]:
+        """YuNet rows (x, y, w, h, 10 landmark coordinates, score) in source-frame pixels."""
+        h, w = frame.shape[:2]
+        if self._size != (w, h):
+            self._yunet.setInputSize((w, h))
+            self._size = (w, h)
+        _, found = self._yunet.detect(frame)
+        return [] if found is None else [row for row in found]
+
+    def embed(self, frame: np.ndarray, face_row: np.ndarray) -> np.ndarray:
+        if self._sface is None:
+            raise RuntimeError("SFace model not loaded")
+        aligned = self._sface.alignCrop(frame, np.asarray(face_row, dtype=np.float32).reshape(1, -1))
+        return normalise(self._sface.feature(aligned))
+
+
+class Recheck(NamedTuple):
+    at: int
+    similarity: float | None  # None: no face, the re-check is postponed
+
+
+class IdentityMonitor:
+    """Random identity re-checks for one session against its enrolled template (memory only)."""
+
+    def __init__(self, session_id: str, track_sid: str = "", stream: str = "laptop:camera", version: str | None = None,
+                 rng: random.Random | None = None, threshold: float = COSINE_THRESHOLD) -> None:
+        self.session_id = session_id
+        self.track_sid = track_sid
+        self.stream = stream
+        self.threshold = threshold
+        self.rng = rng or random.Random()
+        self.episode = Episode(session_id, IDENTITY_MISMATCH, DETECTOR, version)
+        self.next_at: int | None = None
+        self.misses: list[Recheck] = []
+        self.checks = 0
+
+    def schedule(self, now: int) -> None:
+        self.next_at = now + int(self.rng.uniform(RECHECK_MIN_S, RECHECK_MAX_S) * 1000)
+
+    def due(self, now: int) -> bool:
+        if self.next_at is None:
+            self.schedule(now)
+        return now >= (self.next_at or 0)
+
+    def observe(self, at: int, similarity: float | None) -> list[Finding]:
+        """Result of one re-check. No face: try again soon (one minute), nothing counted."""
+        if similarity is None:
+            self.next_at = at + 60_000
+            return []
+        self.checks += 1
+        self.schedule(at)
+        out: list[Finding] = []
+        if similarity < self.threshold:
+            self.misses.append(Recheck(at, similarity))
+            if len(self.misses) >= MISMATCH_RUN and not self.episode.open:
+                first = self.misses[0].at
+                worst = min(r.similarity or 0.0 for r in self.misses)
+                confidence = min(0.95, 0.6 + (self.threshold - worst))
+                out.append(self.episode.start(first, confidence, self._evidence(first, at),
+                                              details={"rechecks": len(self.misses), "similarity": round(worst, 3)}))
+        else:
+            if self.episode.open:
+                out.append(self.episode.end(at, self._evidence(self.episode.started_at, at),
+                                            details={"similarity": round(similarity, 3)}))
+            self.misses.clear()
+        return out
+
+    def _evidence(self, start: int, end: int) -> list[Evidence]:
+        return [Evidence(self.track_sid, self.stream, start, end)] if self.track_sid else []
+
+    def close(self, at: int) -> list[Finding]:
+        out = []
+        if self.episode.open:
+            out.append(self.episode.end(at, self._evidence(self.episode.started_at, at)))
+        self.misses.clear()
+        return out
+
+
+class TemplateStore:
+    """Enrolled templates, worker memory only, keyed by session. Never logged, never sent."""
+
+    def __init__(self) -> None:
+        self._templates: dict[str, np.ndarray] = {}
+
+    def enroll(self, session_id: str, embedding: np.ndarray | None) -> None:
+        if embedding is not None:
+            self._templates[session_id] = normalise(embedding)
+
+    def get(self, session_id: str) -> np.ndarray | None:
+        return self._templates.get(session_id)
+
+    def drop(self, session_id: str) -> None:
+        self._templates.pop(session_id, None)
+
+    def keep_only(self, sessions: set[str]) -> None:
+        for session_id in [s for s in self._templates if s not in sessions]:
+            del self._templates[session_id]
+
+    def __len__(self) -> int:
+        return len(self._templates)
+
+    def __contains__(self, session_id: object) -> bool:
+        return session_id in self._templates
