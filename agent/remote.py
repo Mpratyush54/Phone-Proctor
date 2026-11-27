@@ -23,6 +23,7 @@ from urllib.parse import urlparse
 
 from agent.consent import Capability, Readiness
 from agent.credential_store import CredentialStore
+from agent.integrity import IntegrityProbe, unknown_snapshot
 from agent.product_mode import ProductMode, current_mode
 from agent.protocol_client import ConnectionManager
 from agent.supervisor import DuplicateCommand, LifecycleState
@@ -213,7 +214,8 @@ class RemoteAgent:
                  workspace: WorkspacePresence | None = None,
                  workspace_updated: Callable[[], None] | None = None,
                  sharing_changed: Callable[[bool], None] | None = None,
-                 warning_display: Callable[[str], float | None] | None = None) -> None:
+                 warning_display: Callable[[str], float | None] | None = None,
+                 integrity_probe: IntegrityProbe | None = None) -> None:
         self.runtime = runtime
         self.credentials = credentials
         self.sensor = sensor_factory()
@@ -240,6 +242,50 @@ class RemoteAgent:
         self._condition_reported = False
         self._highest_sent = 0
         self._receipts_sent: dict[str, dict[str, Any]] = {}
+        self.integrity_probe = integrity_probe or IntegrityProbe()
+        self._integrity_last: dict | None = None
+        self._integrity_next = 0.0
+        self._integrity_task: asyncio.Task | None = None
+        self._integrity_generation = 0
+        self._integrity_active = False
+
+    def poll_integrity(self, now: float) -> None:
+        """Schedule independently of sensors, screen policy, and readiness gates.
+
+        Only a completed background result touches the WAL. A slow native probe
+        cannot hold up commands, heartbeats, or the GUI, or spawn extra workers.
+        """
+        active = self.runtime.supervisor.desired_lifecycle_state is LifecycleState.IN_EXAM
+        if active != self._integrity_active:
+            self._integrity_active = active
+            self._integrity_generation += 1
+            self._integrity_last = None
+            self._integrity_next = 0.0
+        if self._integrity_task is not None and self._integrity_task.done():
+            generation, hints = self._integrity_task.result()
+            self._integrity_task = None
+            if active and generation == self._integrity_generation:
+                changed = [field for field in hints if self._integrity_last is None or hints[field] != self._integrity_last.get(field)]
+                if changed:
+                    try:
+                        self.runtime.wal.append("INTEGRITY_HINT", {"event_type": "INTEGRITY_HINT", "capability": "workspace",
+                                                                 "hints": hints, "changed": changed})
+                    except Exception:
+                        # An optional hint must not interrupt exam control when
+                        # the local journal is temporarily unavailable/full.
+                        log.warning("Integrity hint could not be journaled")
+                    else:
+                        self._integrity_last = hints
+        if active and self._integrity_task is None and now >= self._integrity_next:
+            self._integrity_next = now + 15.0
+            self._integrity_task = asyncio.create_task(self._sample_integrity(self._integrity_generation))
+
+    async def _sample_integrity(self, generation: int) -> tuple[int, dict]:
+        try:
+            hints = await asyncio.to_thread(self.integrity_probe.snapshot)
+        except Exception as error:
+            hints = unknown_snapshot(f"probe: {type(error).__name__}")
+        return generation, hints
 
     def status(self, workspace_present: bool | None = None) -> dict[str, Any]:
         supervisor = self.runtime.supervisor
@@ -356,6 +402,7 @@ class RemoteAgent:
         while not self.stopped.is_set():
             now = time.monotonic()
             supervisor = self.runtime.supervisor
+            self.poll_integrity(now)
             current_workspace = self.workspace.snapshot() if self.workspace else workspace
             if current_workspace != workspace:
                 present, revision = current_workspace

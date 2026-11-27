@@ -92,6 +92,17 @@ export function Candidate() {
     void request("signal", "POST", { kind }, current.current.csrf).catch(() => undefined);
   }
   React.useEffect(() => {
+    // The packaged desktop page uses the same candidate signal/CSRF path.
+    const blocked = () => { setClipboard(true); report("clipboard_blocked"); };
+    document.addEventListener("phone-proctor-clipboard-blocked", blocked);
+    return () => document.removeEventListener("phone-proctor-clipboard-blocked", blocked);
+  }, [view?.state]);
+  React.useEffect(() => {
+    document.dispatchEvent(new CustomEvent("phone-proctor-policy", {
+      detail: { active: view?.state === "active", restrictClipboard: view?.restrictClipboard === true },
+    }));
+  }, [view?.state, view?.restrictClipboard]);
+  React.useEffect(() => {
     if (view?.state !== "active") return;
     const hidden = () => { if (document.hidden) report("hidden"); };
     const fullscreen = () => { if (!document.fullscreenElement) report("fullscreen_left"); };
