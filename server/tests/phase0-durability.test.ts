@@ -95,7 +95,7 @@ test("unauthenticated or forged writes are rejected before entering the queue", 
     assert.equal(enroll.status, 200);
     const dev = await fetch(running.base + "/api/v1/auth/dev-login", { method: "POST", headers: { ...json, "x-dev-login-secret": "phase0-durability-dev-secret" }, body: "{}" });
     assert.equal(dev.status, 200);
-    assert.deepEqual(running.runs, ["normal", "normal", "public"], "only dev login uses the capped public lane");
+    assert.deepEqual(running.runs, ["normal", "credential", "public"], "enrollment uses the reserved credential lane; only dev login uses the capped public lane");
   } finally { await running.close(); }
 });
 

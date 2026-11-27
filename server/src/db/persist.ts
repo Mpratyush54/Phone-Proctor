@@ -197,19 +197,36 @@ export async function upsertEvent(row: {
   ackedThrough?: number;
 }): Promise<void> {
   await withOrg(row.orgId, async (c) => {
-    await c.query(
+    const inserted = await c.query(
       `INSERT INTO event (org_id, session_id, seq_no, batch_id, payload_hash, payload)
        VALUES ($1, $2, $3, $4, $5, $6::jsonb)
-       ON CONFLICT DO NOTHING`,
+       ON CONFLICT DO NOTHING
+       RETURNING id`,
       [row.orgId, row.sessionId, row.seq, row.batchId, row.hash, JSON.stringify(row.payload ?? {})],
     );
+    if (!inserted.rowCount) {
+      // Nothing was written. Only an exact replay of the stored row may be acknowledged;
+      // anything else under an existing (session, seq) or batch id would leave a hole.
+      const existing = await c.query(
+        `SELECT session_id, seq_no, batch_id, payload_hash FROM event
+         WHERE (session_id = $1 AND seq_no = $2) OR batch_id = $3`,
+        [row.sessionId, row.seq, row.batchId],
+      );
+      const exact = existing.rows.length > 0 && existing.rows.every((stored) => stored.session_id === row.sessionId &&
+        Number(stored.seq_no) === row.seq && stored.batch_id === row.batchId && stored.payload_hash === row.hash);
+      if (!exact) {
+        throw Object.assign(new Error("event conflicts with a stored event (same sequence or batch id, different content)"),
+          { code: "EVENT_CONFLICT", status: 409 });
+      }
+    }
     await c.query(
       `INSERT INTO ingest_cursor (session_id, acked_through)
        VALUES ($1, $2)
        ON CONFLICT (session_id) DO UPDATE SET acked_through = GREATEST(ingest_cursor.acked_through, EXCLUDED.acked_through)`,
       [row.sessionId, row.ackedThrough ?? 0],
     );
-    await c.query(
+    // An exact replay was published when it was first stored.
+    if (inserted.rowCount) await c.query(
       `INSERT INTO outbox (topic, payload) VALUES ('event.ingested', $1::jsonb)`,
       [JSON.stringify({ session_id: row.sessionId, seq: row.seq })],
     );

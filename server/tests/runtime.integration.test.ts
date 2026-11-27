@@ -11,6 +11,8 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { createHash } from "node:crypto";
 import sharp from "sharp";
+// Unique per run: DB-backed suites share one database, and exam codes are unique per organisation.
+const RUN = Date.now().toString(36);
 
 async function port(): Promise<number> {
   const server = net.createServer();
@@ -75,7 +77,7 @@ test("unified API and gateway commit events and retain staff, credentials, comma
     const login = await api("/api/v1/auth/dev-login", {}, "POST", { "x-dev-login-secret": process.env.DEV_LOGIN_SECRET! });
     cookies = login.response.headers.get("set-cookie")!.split(";")[0];
     csrf = login.data.csrf;
-    const exam = (await api("/api/v1/exams", { code: "INTEGRATION", title: "Recovery gate", policy: { camera: true } })).data;
+    const exam = (await api("/api/v1/exams", { code: `INTEGRATION-${RUN}`, title: "Recovery gate", policy: { camera: true } })).data;
     await api(`/api/v1/exams/${exam.id}/roster`, { rows: [{ student_external_id: "one", display_name: "Integration candidate" }] });
     await api(`/api/v1/exams/${exam.id}/open`, {});
     const enrollment = (await api(`/api/v1/exams/${exam.id}/enrollments`)).data.items[0];
@@ -112,9 +114,9 @@ test("unified API and gateway commit events and retain staff, credentials, comma
     const replay = resumed.receive();
     socket.send(JSON.stringify({ v: 1, type: "event", seq_no: 1, batch_id: "replay", payload_hash: "a".repeat(64), payload: { event_type: "METRICS", n: 1 } }));
     assert.equal((await replay).payload.acked_through, 1);
-    assert.equal(runtime.store.events.length, 1);
+    assert.equal(runtime.store.events.filter((e) => e.sessionId === credential.session_id).length, 1, "replay is a duplicate, not a second event");
 
-    const cohort = (await api("/api/v1/exams", { code: "COHORT", title: "Shared network enrollment", policy: { camera: true } })).data;
+    const cohort = (await api("/api/v1/exams", { code: `COHORT-${RUN}`, title: "Shared network enrollment", policy: { camera: true } })).data;
     const count = 100;
     await api(`/api/v1/exams/${cohort.id}/assessment`, { durationMinutes: 30, instructions: "", restrictClipboard: false,
       questions: [{ type: "written", prompt: "Show your work." }] }, "PUT", { "if-match": "0" });
@@ -150,7 +152,7 @@ test("unified API and gateway commit events and retain staff, credentials, comma
     await api(roomPath, undefined, "DELETE", { "x-live-desk": room.lease });
 
     if (process.env.PROCTOR_TEST_PYTHON) {
-      const realExam = (await api("/api/v1/exams", { code: "PYTHON", title: "Practice assessment · QA only", policy: { camera: true, screen: true, phone_evidence: true } })).data;
+      const realExam = (await api("/api/v1/exams", { code: `PYTHON-${RUN}`, title: "Practice assessment · QA only", policy: { camera: true, screen: true, phone_evidence: true } })).data;
       const assessment = { durationMinutes: 30, instructions: "Work independently.", restrictClipboard: true,
         questions: [{ type: "choice", prompt: "What is 6 × 7?", options: ["42", "36", "48", "49"], correct: 0 }] };
       await api(`/api/v1/exams/${realExam.id}/assessment`, assessment, "PUT", { "if-match": "0" });

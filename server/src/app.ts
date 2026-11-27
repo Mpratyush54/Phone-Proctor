@@ -1,4 +1,4 @@
-import express, { type Express, type NextFunction, type Request, type Response } from "express";
+import express, { type Express, type NextFunction, type Request, type RequestHandler, type Response } from "express";
 import cookieParser from "cookie-parser";
 import { randomBytes, createHash, randomUUID } from "node:crypto";
 import path from "node:path";
@@ -14,6 +14,7 @@ import { AttemptLimiter } from "./rate-limit.js";
 import { installLiveDesk, LiveDesk } from "./live-desk.js";
 import { ping as pingPostgres, listSessionEvents } from "./db/persist.js";
 import { examCreateSchema, parseBody, policySchema } from "./validation.js";
+import { routeKey } from "./db/checkpoint.js";
 
 const OPENAPI = {
   openapi: "3.1.0",
@@ -81,6 +82,60 @@ declare global {
 export interface AppOptions {
   /** Durable write path for routes that perform network I/O before changing state. */
   mutate?: <T>(work: () => T | Promise<T>) => Promise<T>;
+  /** Set when the caller already mounted this guard before queue admission (see createAttemptGuard). */
+  attemptGuard?: RequestHandler;
+}
+
+/**
+ * Failed-attempt limits for credential routes. Only 4xx outcomes count, so a busy campus NAT
+ * sharing one address is not locked out by its own successful sign-ins. A per-target bucket
+ * (session or enrollment) limits guessing against one candidate without letting one client
+ * lock out a whole exam, and a separate per-address cap bounds OIDC sign-in starts.
+ *
+ * Mount it before the write-queue admission gate: a refused request then never takes a
+ * queue slot, and admission denials (unknown or used tokens) count as failures. Paths are
+ * classified the way Express routes them, so aliases such as `/api/v1/enroll/` count too.
+ */
+export function createAttemptGuard(store: Store): RequestHandler {
+  const failures = new AttemptLimiter();
+  const PER_ADDRESS_FAILURES = 100, PER_TARGET_FAILURES = 10, PER_ADDRESS_LOGIN_STARTS = 60;
+  return (req, res, next) => {
+    const path = routeKey(req.path);
+    const staffAuth = path.startsWith("/api/v1/auth/") && path !== "/api/v1/auth/config";
+    const phonePair = /^\/api\/v1\/sessions\/[^/]+\/phone-pair$/.test(path);
+    const deviceAuth = path === "/api/v1/enroll" || path === "/api/v1/candidate/join" || phonePair;
+    if (!staffAuth && !deviceAuth) return next();
+    const route = staffAuth ? "staff" : phonePair ? "phone" : path === "/api/v1/enroll" ? "enroll" : "join";
+    const address = req.ip || req.socket.remoteAddress || "unknown";
+    const addressKey = `ip:${address}:${route}`;
+    let targetKey: string | undefined;
+    if (phonePair) targetKey = `target:phone:${path.split("/")[4]}`;
+    else if (route === "join") {
+      const desktop = readDesktop(store, req.get("X-Exam-Desktop"));
+      if (desktop) targetKey = `target:join:${desktop.session.id}`;
+    } else if (route === "enroll") {
+      const enrollmentId = store.tokenEnrollment(req.body?.token);
+      if (enrollmentId) targetKey = `target:enroll:${enrollmentId}`;
+    }
+    const startKey = req.method === "GET" && path === "/api/v1/auth/login" ? `start:${address}` : undefined;
+    if (failures.blocked(addressKey, PER_ADDRESS_FAILURES) || (targetKey && failures.blocked(targetKey, PER_TARGET_FAILURES)) ||
+        (startKey && failures.blocked(startKey, PER_ADDRESS_LOGIN_STARTS))) {
+      // Answered here (not via next(err)) so it works ahead of any app's error handler.
+      res.status(429).json({ code: "QUOTA", error: "Too many attempts. Wait a minute and try again." });
+      return;
+    }
+    if (startKey) failures.hit(startKey);
+    res.once("finish", () => {
+      const failed = res.statusCode >= 400 && res.statusCode < 500 && res.statusCode !== 429;
+      if (!failed) {
+        if (targetKey && res.statusCode < 400) failures.reset(targetKey);
+        return;
+      }
+      failures.hit(addressKey);
+      if (targetKey) failures.hit(targetKey);
+    });
+    next();
+  };
 }
 
 export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(store), opts: AppOptions = {}): Express {
@@ -134,46 +189,8 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   });
 
   app.set("trust proxy", cfg.trustProxy);
-  // Failed-attempt limits for credential routes. Only 4xx outcomes count, so a busy campus NAT
-  // sharing one address is not locked out by its own successful sign-ins. A per-target bucket
-  // (session or enrollment) limits guessing against one candidate without letting one client
-  // lock out a whole exam, and a separate per-address cap bounds OIDC sign-in starts.
-  const failures = new AttemptLimiter();
-  const PER_ADDRESS_FAILURES = 100, PER_TARGET_FAILURES = 10, PER_ADDRESS_LOGIN_STARTS = 60;
-  app.use((req, res, next) => {
-    const staffAuth = req.path.startsWith("/api/v1/auth/") && req.path !== "/api/v1/auth/config";
-    const phonePair = /^\/api\/v1\/sessions\/[^/]+\/phone-pair$/.test(req.path);
-    const deviceAuth = req.path === "/api/v1/enroll" || req.path === "/api/v1/candidate/join" || phonePair;
-    if (!staffAuth && !deviceAuth) return next();
-    const route = staffAuth ? "staff" : phonePair ? "phone" : req.path === "/api/v1/enroll" ? "enroll" : "join";
-    const address = req.ip || req.socket.remoteAddress || "unknown";
-    const addressKey = `ip:${address}:${route}`;
-    let targetKey: string | undefined;
-    if (phonePair) targetKey = `target:phone:${req.path.split("/")[4]}`;
-    else if (route === "join") {
-      const desktop = readDesktop(store, req.get("X-Exam-Desktop"));
-      if (desktop) targetKey = `target:join:${desktop.session.id}`;
-    } else if (route === "enroll") {
-      const enrollmentId = store.tokenEnrollment(req.body?.token);
-      if (enrollmentId) targetKey = `target:enroll:${enrollmentId}`;
-    }
-    const startKey = req.method === "GET" && req.path === "/api/v1/auth/login" ? `start:${address}` : undefined;
-    if (failures.blocked(addressKey, PER_ADDRESS_FAILURES) || (targetKey && failures.blocked(targetKey, PER_TARGET_FAILURES)) ||
-        (startKey && failures.blocked(startKey, PER_ADDRESS_LOGIN_STARTS))) {
-      return next(new ApiError("QUOTA", "Too many attempts. Wait a minute and try again.", 429));
-    }
-    if (startKey) failures.hit(startKey);
-    res.once("finish", () => {
-      const failed = res.statusCode >= 400 && res.statusCode < 500 && res.statusCode !== 429;
-      if (!failed) {
-        if (targetKey && res.statusCode < 400) failures.reset(targetKey);
-        return;
-      }
-      failures.hit(addressKey);
-      if (targetKey) failures.hit(targetKey);
-    });
-    next();
-  });
+  // The runtime mounts the guard ahead of the write-queue admission gate; standalone apps install their own.
+  if (!opts.attemptGuard) app.use(createAttemptGuard(store));
   app.use((req, _res, next) => {
     log.info({ requestId: req.requestId, method: req.method, path: req.path }, "request");
     next();
@@ -666,10 +683,11 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
 
   app.post("/api/v1/findings/:id/appeal", (req, res) => {
     const finding = findingFrom(req, req.params.id);
-    if (req.body.original_reviewer_id === undefined) req.body.original_reviewer_id = store.findingReviewers(finding.id).original;
-    if (!store.reviewAssign.some((a) => a.findingId === finding.id && a.reviewerId === req.body.original_reviewer_id)) throw new ApiError("VALIDATION", "original reviewer is not assigned to finding", 400);
+    // The original decision-makers come from server records; a supplied id is only a hint that must agree.
+    const supplied = req.body.original_reviewer_id;
+    if (supplied !== undefined && typeof supplied !== "string") throw new ApiError("VALIDATION", "invalid original reviewer", 400);
     if (!store.roles.some((r) => r.orgId === finding.orgId && r.userId === req.body.appeal_reviewer_id && r.role === "reviewer")) throw new ApiError("TENANT_DENIED", "appeal reviewer must belong to organization", 403);
-    res.json(store.appeal(req.params.id, req.body.original_reviewer_id, req.body.appeal_reviewer_id));
+    res.json(store.appeal(req.params.id, supplied, req.body.appeal_reviewer_id));
   });
 
   app.put("/api/v1/models/:alias", (req, res) => {

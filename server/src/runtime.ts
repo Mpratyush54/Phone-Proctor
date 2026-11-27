@@ -1,7 +1,7 @@
 import http from "node:http";
 import express from "express";
 import { loadConfig } from "./config.js";
-import { createApp } from "./app.js";
+import { createApp, createAttemptGuard } from "./app.js";
 import { Store } from "./store.js";
 import { DurableStore } from "./db/checkpoint.js";
 import { closePool } from "./db/pool.js";
@@ -21,7 +21,9 @@ export async function startRuntime() {
   const durable = new DurableStore(store, cfg.DATABASE_URL, cfg.SESSION_SECRET);
   const mutate = <T>(work: () => T | Promise<T>) => durable.run(work);
   const inspect = <T>(work: () => T) => durable.read(work);
-  const application = createApp(cfg, store, live, { mutate });
+  // Failed-attempt limits run before write-queue admission so refused or limited requests never take a slot.
+  const attemptGuard = createAttemptGuard(store);
+  const application = createApp(cfg, store, live, { mutate, attemptGuard });
   await durable.initialize();
   const app = express();
   app.use(express.json({ limit: "512kb" }), (error: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
@@ -43,6 +45,8 @@ export async function startRuntime() {
     }
     next();
   });
+  app.set("trust proxy", cfg.trustProxy);
+  app.use(attemptGuard);
   app.use(durable.middleware(admitMutation(store)));
   app.use(application);
   const api = http.createServer(app);

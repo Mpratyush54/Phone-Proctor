@@ -23,8 +23,7 @@ const equal = safeEqual;
 const sign = (store: Store, body: string) => createHmac("sha256", store.pepper).update("desktop.v1:" + body).digest("base64url");
 
 // Last use per proof nonce, per store. Kept in memory: after a restart (or on another API
-// instance) the first valid use re-seeds the entry, so the absolute expiry and the session and
-// device checks below still bound the proof.
+// instance) a proof is only re-seeded if it was issued within the idle window (see readDesktop).
 const proofUse = new WeakMap<Store, Map<string, { seen: number; until: number }>>();
 function usage(store: Store) {
   let map = proofUse.get(store);
@@ -56,7 +55,11 @@ export function readDesktop(store: Store, raw: unknown, now = Date.now()) {
   if (!session || !device || device.revoked || device.kind !== "laptop" || session.enrollmentId !== device.enrollmentId) return;
   if (CLOSED_STATES.has(session.desired) || CLOSED_STATES.has(session.observed)) return;
   const last = usage(store).get(nonce);
-  if (last && now - last.seen > DESKTOP_PROOF_IDLE_MS) return;
+  // Unknown nonce (restart, eviction, another instance): idle time is measured from the
+  // signed issue time instead, so only a proof issued within the idle window is accepted
+  // and re-seeded. An old proof is never revived; the agent renews every 17 minutes.
+  const lastSeen = last ? last.seen : Number(until) - DESKTOP_PROOF_MAX_AGE_MS;
+  if (now - lastSeen > DESKTOP_PROOF_IDLE_MS) return;
   touch(store, nonce, Number(until), now);
   return { session, deviceId };
 }

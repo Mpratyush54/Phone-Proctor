@@ -70,7 +70,9 @@ test("appeals: original reviewer is recorded, reviewers are assigned, decisions 
     assert.equal(row.original_reviewer_id, author.id);
     assert.equal(row.candidate_name, "Ada Lovelace");
 
-    // The appeal path used by the console now succeeds without a separate assignment step.
+    // Only a decided finding can be appealed; the console path needs no separate assignment step.
+    assert.equal((await call(base, `/api/v1/findings/${findingId}/appeal`, { method: "POST", staff: author.session, body: JSON.stringify({ appeal_reviewer_id: second.id }) })).status, 409);
+    assert.equal((await call(base, `/api/v1/findings/${findingId}/decision`, { method: "POST", staff: author.session, body: JSON.stringify({ decision: "confirmed" }) })).status, 200);
     const self = await call(base, `/api/v1/findings/${findingId}/appeal`, { method: "POST", staff: author.session, body: JSON.stringify({ original_reviewer_id: author.id, appeal_reviewer_id: author.id }) });
     assert.equal(self.status, 400);
     const appeal = await call(base, `/api/v1/findings/${findingId}/appeal`, { method: "POST", staff: author.session, body: JSON.stringify({ original_reviewer_id: author.id, appeal_reviewer_id: second.id }) });
