@@ -169,6 +169,7 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
                 session.connectivity = "online";
                 store.presence.set(session.id, { online: true, ts: Date.now() });
                 store.appendStream(session.examId, { op: "upsert", session_id: session.id, patch: { connectivity: "online", lifecycle: session.observed } });
+                store.noteConnection(session.id, true);
                 // Install socket ownership only after the transaction commits below.
                 const policy = store.capturePolicy(session.examId);
                 outgoing.push({ v: 1, type: "resumed", payload: { session_id: session.id, connection_generation: session.connGen,
@@ -210,7 +211,7 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
                 outgoing.push({ v: 1, type: "ack", payload: { acked_through: result.acked_through, session_id: auth.sessionId } });
               } else if (msg.type === "command-result") {
                 const p = msg.payload || {};
-                const result = store.commandResult(auth.sessionId, p.command_id, p.ok, p.observed_lifecycle_state);
+                const result = store.commandResult(auth.sessionId, p.command_id, p.ok, p.observed_lifecycle_state, { displayed_at: p.displayed_at });
                 if (result.status === "acked" && ["EXAM_START", "START", "EXAM_RESUME", "RESUME"].includes(result.type)) {
                   startAssessmentForSession(store, auth.sessionId, !cfg.production || opts.live?.hasCoverage(auth.sessionId) === true);
                 }
@@ -250,6 +251,7 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
             opts.live?.forget(session.id);
             store.presence.set(session.id, { online: false, ts: Date.now() });
             store.appendStream(session.examId, { op: "upsert", session_id: session.id, patch: { connectivity: "offline" } });
+            store.noteConnection(session.id, false, "laptop connection closed");
           }
         }).catch((error) => log.error({ error }, "disconnect state failed"));
       }

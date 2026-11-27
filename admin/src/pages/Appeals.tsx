@@ -1,24 +1,40 @@
 import React from "react";
-import { Link } from "react-router-dom";
 import { api } from "../api/client";
 import { useAuth } from "../auth";
 import { ConfirmDialog, EmptyState, ErrorNotice, Icon, Loading, PageHeader, Status, useResource } from "../components/ui";
-type Finding = { id: string; sessionId: string; label: string; status: string; actorId?: string };
-type Appeal = { id: string; findingId: string; original: string; appealReviewer?: string; outcome?: string };
+import { staffName, type Finding, type Staff } from "./Review";
+type Appeal = { id: string; findingId: string; original: string; appealReviewer?: string; outcome?: string; rationale?: string; decidedBy?: string; decidedAt?: number; requestedAt?: number };
+const outcomes = [
+  { value: "upheld", label: "Upheld", help: "The original finding stands." },
+  { value: "overturned", label: "Overturned", help: "The original finding is withdrawn." },
+  { value: "modified", label: "Modified", help: "The finding stands with changes described in the rationale." },
+];
 export function Appeals() {
   const auth = useAuth();
   const appeals = useResource<{ items: Appeal[] }>(() => api("/api/v1/appeals"));
   const findings = useResource<{ items: Finding[] }>(() => api("/api/v1/findings"));
+  const staff = useResource<{ items: Staff[] }>(() => api("/api/v1/staff?role=reviewer"));
   const [findingId, setFindingId] = React.useState(""); const [reviewer, setReviewer] = React.useState("");
   const [sessionId, setSessionId] = React.useState(""); const [busy, setBusy] = React.useState(false); const [confirm, setConfirm] = React.useState<"appeal" | "freeze" | null>(null);
+  const [deciding, setDeciding] = React.useState<Appeal | null>(null); const [outcome, setOutcome] = React.useState(""); const [rationale, setRationale] = React.useState("");
   const [error, setError] = React.useState<unknown>(null); const [notice, setNotice] = React.useState("");
   const finding = findings.data?.items.find((f) => f.id === findingId);
+  const original = finding?.original_reviewer_id || finding?.actorId;
+  const candidates = (staff.data?.items || []).filter((s) => s.user_id !== original);
+  const sessions = [...new Map((findings.data?.items || []).map((f) => [f.sessionId, f.candidate_name || "Candidate"])).entries()];
+  const findingLabel = (id: string) => { const f = findings.data?.items.find((row) => row.id === id); return f ? `${f.candidate_name || "Candidate"}: ${f.label.slice(0, 60)}` : "Finding " + id.slice(0, 8); };
   async function submit() {
     setBusy(true); setError(null); setNotice("");
     try {
-      if (confirm === "freeze") { await api(`/api/v1/sessions/${encodeURIComponent(sessionId.trim())}/legal-hold`, { method: "POST", body: "{}" }); setNotice("Evidence hold recorded. Evidence for this session is protected from retention deletion."); }
-      else { await api(`/api/v1/findings/${findingId}/appeal`, { method: "POST", body: JSON.stringify({ original_reviewer_id: finding?.actorId, appeal_reviewer_id: reviewer.trim() }) }); setNotice("Appeal recorded and evidence protected for independent review."); setFindingId(""); setReviewer(""); appeals.retry(); }
+      if (confirm === "freeze") { await api(`/api/v1/sessions/${encodeURIComponent(sessionId)}/legal-hold`, { method: "POST", body: "{}" }); setNotice("Evidence hold recorded. Evidence for this session is protected from retention deletion."); }
+      else { await api(`/api/v1/findings/${findingId}/appeal`, { method: "POST", body: JSON.stringify({ original_reviewer_id: original, appeal_reviewer_id: reviewer }) }); setNotice("Appeal recorded and evidence protected for independent review."); setFindingId(""); setReviewer(""); appeals.refresh(); }
     } catch (e) { setError(e); } finally { setBusy(false); setConfirm(null); }
+  }
+  async function decide() {
+    if (!deciding) return;
+    setBusy(true); setError(null);
+    try { await api(`/api/v1/appeals/${deciding.id}/decision`, { method: "POST", body: JSON.stringify({ outcome, rationale: rationale.trim() }) }); setNotice("Appeal decision recorded."); setDeciding(null); setOutcome(""); setRationale(""); appeals.refresh(); findings.refresh(); }
+    catch (e) { setError(e); } finally { setBusy(false); }
   }
   async function stepUp() {
     setBusy(true); setError(null);
@@ -26,10 +42,18 @@ export function Appeals() {
   }
   return <main><PageHeader eyebrow="INDEPENDENT REVIEW" title="Appeals" description="Give every decision a fair second look. Preserve evidence before review."/>
     <ErrorNotice error={error}/>{notice && <div className="notice notice-success" role="status">{notice}</div>}
-    <div className="two-column"><section className="panel"><div className="panel-heading"><div><h2>Request an appeal</h2><p>Assign a reviewer independent of the original finding.</p></div><Icon name="appeals"/></div><form className="panel-body form-stack" onSubmit={(e) => { e.preventDefault(); setConfirm("appeal"); }}><ErrorNotice error={findings.error} retry={findings.retry}/><label>Finding<select required value={findingId} onChange={(e) => setFindingId(e.target.value)}><option value="">{findings.loading ? "Loading findings…" : "Select a finding"}</option>{findings.data?.items.map((f) => <option value={f.id} key={f.id}>{f.label.slice(0, 80)} · {f.id.slice(0, 8)}</option>)}</select></label><label>Independent reviewer ID<input required value={reviewer} placeholder="Enter the assigned reviewer’s ID" onChange={(e) => setReviewer(e.target.value)}/></label>{finding?.actorId === reviewer.trim() && <p className="field-error">Choose a different reviewer from the original author.</p>}<button className="button-primary" disabled={busy || !finding?.actorId || !reviewer.trim() || finding.actorId === reviewer.trim()}>Request appeal</button><p className="field-help">The server checks the reviewer’s membership and protects the session evidence.</p></form></section>
-      {auth.can("exam.end") && <section className="panel"><div className="panel-heading"><div><h2>Preserve session evidence</h2><p>A legal hold prevents automatic evidence deletion.</p></div><Icon name="lock"/></div><form className="panel-body form-stack" onSubmit={(e) => { e.preventDefault(); setConfirm("freeze"); }}><label>Session ID<input required value={sessionId} onChange={(e) => setSessionId(e.target.value)} placeholder="Enter the session ID"/></label><p className="field-help">This sensitive action requires recent identity verification.</p><button type="button" disabled={busy} onClick={() => void stepUp()}>Verify identity</button><button disabled={busy || !sessionId.trim()}>Freeze evidence</button></form></section>}
+    <div className="two-column"><section className="panel"><div className="panel-heading"><div><h2>Request an appeal</h2><p>Assign a reviewer independent of the original finding.</p></div><Icon name="appeals"/></div><form className="panel-body form-stack" onSubmit={(e) => { e.preventDefault(); setConfirm("appeal"); }}><ErrorNotice error={findings.error} retry={findings.retry}/><ErrorNotice error={staff.error} retry={staff.retry}/>
+      <label>Finding<select required value={findingId} onChange={(e) => { setFindingId(e.target.value); setReviewer(""); }}><option value="">{findings.loading ? "Loading findings…" : "Select a finding"}</option>{findings.data?.items.map((f) => <option value={f.id} key={f.id}>{f.candidate_name || "Candidate"}: {f.label.slice(0, 80)}</option>)}</select></label>
+      {finding && <p className="field-help">Original reviewer: {staffName(staff.data?.items, original)}</p>}
+      <label>Independent reviewer<select required value={reviewer} disabled={!finding} onChange={(e) => setReviewer(e.target.value)}><option value="">{staff.loading ? "Loading reviewers…" : "Choose a reviewer"}</option>{candidates.map((s) => <option key={s.user_id} value={s.user_id}>{s.name} ({s.email})</option>)}</select></label>
+      {finding && !candidates.length && !staff.loading && <p className="field-error">No other reviewer is available. Ask an administrator to give a second person the reviewer role.</p>}
+      <button className="button-primary" disabled={busy || !original || !reviewer || reviewer === original}>Request appeal</button><p className="field-help">The original reviewer cannot review the appeal. The supporting evidence is protected when the appeal is created.</p></form></section>
+      {auth.can("exam.end") && <section className="panel"><div className="panel-heading"><div><h2>Preserve session evidence</h2><p>A legal hold prevents automatic evidence deletion.</p></div><Icon name="lock"/></div><form className="panel-body form-stack" onSubmit={(e) => { e.preventDefault(); setConfirm("freeze"); }}><label>Candidate session<select required value={sessionId} onChange={(e) => setSessionId(e.target.value)}><option value="">{findings.loading ? "Loading sessions…" : sessions.length ? "Choose a candidate session" : "No sessions with findings"}</option>{sessions.map(([id, name]) => <option key={id} value={id}>{name} · session {id.slice(0, 8)}</option>)}</select></label><p className="field-help">Sessions with review findings are listed. This sensitive action requires recent identity verification.</p><button type="button" disabled={busy} onClick={() => void stepUp()}>Verify identity</button><button disabled={busy || !sessionId}>Freeze evidence</button></form></section>}
     </div>
-    <section className="panel"><div className="panel-heading"><h2>Appeal history</h2><button className="icon-button" aria-label="Refresh appeals" disabled={appeals.loading} onClick={appeals.retry}><Icon name="refresh"/></button></div><ErrorNotice error={appeals.error} retry={appeals.retry}/>{appeals.loading ? <Loading label="Loading appeals…"/> : appeals.data?.items.length ? <div className="table-scroll"><table><thead><tr><th>Appeal</th><th>Finding</th><th>Assigned reviewer</th><th>Outcome</th></tr></thead><tbody>{appeals.data.items.map((a) => <tr key={a.id}><td className="mono">{a.id.slice(0, 8)}</td><td className="mono">{a.findingId.slice(0, 8)}</td><td className="mono">{a.appealReviewer || "Unassigned"}</td><td><Status value={a.outcome || "Pending"}/></td></tr>)}</tbody></table></div> : !appeals.error && <EmptyState icon="appeals" title="No appeals recorded" description="Appeals will appear here after an independent review is requested."/>}</section>
-    {confirm && <ConfirmDialog title={confirm === "freeze" ? "Freeze session evidence?" : "Request an independent appeal?"} description={confirm === "freeze" ? "Evidence for this session will be placed on legal hold. This change is audited and prevents automatic deletion." : "This creates an appeal, assigns the selected reviewer, and protects supporting evidence."} confirmLabel={confirm === "freeze" ? "Freeze evidence" : "Request appeal"} busy={busy} onConfirm={() => void submit()} onCancel={() => setConfirm(null)}/>}
+    <section className="panel"><div className="panel-heading"><h2>Appeal history</h2><button className="icon-button" aria-label="Refresh appeals" disabled={appeals.loading} onClick={appeals.retry}><Icon name="refresh"/></button></div><ErrorNotice error={appeals.error} retry={appeals.retry}/>{appeals.loading ? <Loading label="Loading appeals…"/> : appeals.data?.items.length ? <div className="table-scroll"><table><thead><tr><th>Finding</th><th>Original reviewer</th><th>Appeal reviewer</th><th>Outcome</th><th>Rationale</th><th><span className="sr-only">Actions</span></th></tr></thead><tbody>{appeals.data.items.map((a) => <tr key={a.id}><td>{findingLabel(a.findingId)}</td><td>{staffName(staff.data?.items, a.original)}</td><td>{staffName(staff.data?.items, a.appealReviewer)}</td><td><Status value={a.outcome || "Pending"}/>{a.decidedAt && <div className="muted">{new Date(a.decidedAt).toLocaleString()}</div>}</td><td>{a.rationale || <span className="muted">Awaiting decision</span>}</td><td>{!a.outcome && a.appealReviewer === auth.staff?.user_id && <button className="button-small" onClick={() => setDeciding(a)}>Record decision</button>}</td></tr>)}</tbody></table></div> : !appeals.error && <EmptyState icon="appeals" title="No appeals recorded" description="Appeals will appear here after an independent review is requested."/>}</section>
+    {confirm && <ConfirmDialog title={confirm === "freeze" ? "Freeze session evidence?" : "Request an independent appeal?"} description={confirm === "freeze" ? "Evidence for this session will be placed on legal hold. This change is audited and prevents automatic deletion." : `This creates an appeal assigned to ${staffName(staff.data?.items, reviewer)} and protects the supporting evidence.`} confirmLabel={confirm === "freeze" ? "Freeze evidence" : "Request appeal"} busy={busy} onConfirm={() => void submit()} onCancel={() => setConfirm(null)}/>}
+    {deciding && <ConfirmDialog title="Record the appeal decision" description={`Decide the appeal for ${findingLabel(deciding.findingId)}. The decision is final and recorded with your name and the time.`} confirmLabel="Record decision" busy={busy} confirmDisabled={!outcome || !rationale.trim()} onConfirm={() => void decide()} onCancel={() => setDeciding(null)}>
+      <fieldset className="form-stack"><legend>Outcome</legend>{outcomes.map((o) => <label key={o.value}><input type="radio" name="appeal-outcome" value={o.value} checked={outcome === o.value} onChange={() => setOutcome(o.value)}/> {o.label}: {o.help}</label>)}</fieldset>
+      <label className="form-stack">Rationale<textarea required maxLength={4000} rows={4} value={rationale} onChange={(e) => setRationale(e.target.value)} placeholder="Explain what the evidence shows and why you reached this outcome."/></label></ConfirmDialog>}
   </main>;
 }

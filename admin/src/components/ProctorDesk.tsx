@@ -12,6 +12,8 @@ type Candidate = Snapshot["sessions"][number];
 const observationLabels: Record<string, string> = {
   FACE_ABSENT: "Face absent", MULTIPLE_FACES: "Multiple faces visible", OBSERVATION_UNAVAILABLE: "Observation interrupted",
 };
+const connectionLabels: Record<string, string> = { DISCONNECTED: "Laptop disconnected", RECONNECTED: "Laptop reconnected after an interruption" };
+const phoneLabels: Record<string, string> = { PHONE_LOST: "Phone stopped responding", PHONE_RESTORED: "Phone responding again", PHONE_UNPAIRED: "Phone unpaired by the candidate" };
 
 export function rosterOrder(sessions: Candidate[]) {
   return [...sessions].sort((a, b) => String(a.display_name || "").localeCompare(String(b.display_name || ""), undefined, { numeric: true }) || a.session_id.localeCompare(b.session_id));
@@ -32,7 +34,7 @@ function phoneSnapshot(feed: Phone | undefined, now?: number): WallFeed {
   return { message: feed ? messages[feed.state] : "Waiting for snapshot" };
 }
 
-export function ProctorDesk({ examId, sessions, canWatch }: { examId: string; sessions: Candidate[]; canWatch: boolean }) {
+export function ProctorDesk({ examId, sessions, canWatch, onCoverage }: { examId: string; sessions: Candidate[]; canWatch: boolean; onCoverage?: (sessionIds: string[]) => void }) {
   const [watching, setWatching] = React.useState(false);
   const [feeds, setFeeds] = React.useState<Record<string, Feeds>>({});
   const [clock, setClock] = React.useState<{ serverTime: number; receivedAt: number }>();
@@ -60,6 +62,7 @@ export function ProctorDesk({ examId, sessions, canWatch }: { examId: string; se
       stopActiveLease();
       setFeeds({});
       setStatus("Viewing off");
+      onCoverage?.([]);
       return;
     }
     const route = `/api/v1/exams/${examId}/live-desk`;
@@ -70,6 +73,7 @@ export function ProctorDesk({ examId, sessions, canWatch }: { examId: string; se
       if (controller.signal.aborted) return;
       setError(err);
       setWatching(false);
+      onCoverage?.([]);
     };
 
     async function poll(lease: string) {
@@ -87,6 +91,7 @@ export function ProctorDesk({ examId, sessions, canWatch }: { examId: string; se
           return [item.sessionId, { ...item, screen: merge(item.screen, old?.screen), camera: merge(item.camera, old?.camera) }];
         })));
         setStatus("Viewing on");
+        onCoverage?.(ids.split(","));
         timer = setTimeout(() => void poll(lease), 1250);
       } catch (err) { failed(err); }
     }
@@ -113,6 +118,10 @@ export function ProctorDesk({ examId, sessions, canWatch }: { examId: string; se
     const staleAt = isActive && phone?.state === "stale" && phone.at != null ? phone.at + (phone.stale_after_s ?? 20) * 1000 : undefined;
     const observations = [];
     if (observation) observations.push({ label: observationLabels[observation.kind] || "Observation received", at: observation.at });
+    const connection = row.connection_signal as { kind: string; at: number } | undefined;
+    if (connection && connectionLabels[connection.kind]) observations.push({ label: connectionLabels[connection.kind], at: connection.at });
+    const phoneSignal = row.phone_signal as { kind: string; at: number } | undefined;
+    if (phoneSignal && phoneLabels[phoneSignal.kind]) observations.push({ label: phoneLabels[phoneSignal.kind], at: phoneSignal.at });
     if (staleAt != null) observations.push({ label: "Phone snapshot has stopped updating", at: staleAt });
     const placeholder = { message: !canWatch ? "Invigilator access required" : !watching ? "Viewing off" : index >= LIVE_ROOM_LIMIT ? "Outside live coverage" : row.connectivity !== "online" ? "Offline" : row.desired === "PAUSED" || row.lifecycle === "PAUSED" ? "Paused" : row.desired === "ENDED" || row.lifecycle === "ENDED" ? "Session ended" : "Waiting for session" };
     return {

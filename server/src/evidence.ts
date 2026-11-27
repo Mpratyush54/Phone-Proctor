@@ -87,13 +87,23 @@ export function installPhoneEvidence(app: Express, cfg: AppConfig, store: Store)
   }
   app.get("/api/v1/sessions/:id/phone-status", (req, res, next) => {
     try {
-      const { session } = phone(req);
+      const { id, session } = phone(req);
+      store.notePhoneSeen(session.id, id);
       const policy = store.capturePolicy(session.examId);
       const enabled = policy.open && policy.camera && policy.phoneEvidence;
       const deviceReady = session.connectivity === "online" && store.agentCapabilities.get(session.id)?.allowed.includes("camera") === true;
       res.json({ desired: session.desired, observed: session.observed, camera_enabled: enabled,
         laptop_ready: deviceReady, storage_configured: !!storage,
         may_capture: !!storage && enabled && deviceReady && session.desired === "IN_EXAM" && session.observed === "IN_EXAM" });
+    } catch (error) { next(error); }
+  });
+  // Contract (Android app): POST with Authorization: Bearer <refresh_token> and
+  // X-Device-Credential-Id. Revokes that phone credential, records PHONE_UNPAIRED, 204.
+  app.post("/api/v1/sessions/:id/phone-unpair", (req, res, next) => {
+    try {
+      const { id, session } = phone(req);
+      store.unpairPhone(session.id, id);
+      res.status(204).end();
     } catch (error) { next(error); }
   });
   app.post("/api/v1/sessions/:id/phone-snapshots", async (req, res, next) => {

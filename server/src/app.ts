@@ -52,6 +52,10 @@ const OPENAPI = {
     "/api/v1/sessions/{id}/findings": { post: { summary: "Add finding" } },
     "/api/v1/findings/{id}/reviewers": { post: { summary: "Assign two reviewers" } },
     "/api/v1/findings/{id}/appeal": { post: { summary: "Appeal finding" } },
+    "/api/v1/findings/{id}/decision": { post: { summary: "Confirm or clear a provisional finding" } },
+    "/api/v1/appeals/{id}/decision": { post: { summary: "Record an appeal outcome" } },
+    "/api/v1/staff": { get: { summary: "List organization staff with a role" } },
+    "/api/v1/sessions/{id}/phone-unpair": { post: { summary: "Phone ends its own pairing" } },
     "/api/v1/models/{alias}": { put: { summary: "Model registry alias rollback" } },
     "/api/v1/media/inventory": { get: { summary: "Reconcile media inventory" } },
     "/api/v1/health/aggregate": { get: { summary: "Health aggregator" } },
@@ -266,7 +270,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   // All remaining API routes default to staff authentication.
   app.use("/api", (req, _res, next) => {
     try {
-      const publicTokenRoute = (req.method === "POST" && (req.path === "/v1/enroll" || /^\/v1\/sessions\/[^/]+\/phone-pair$/.test(req.path)));
+      const publicTokenRoute = (req.method === "POST" && (req.path === "/v1/enroll" || /^\/v1\/sessions\/[^/]+\/phone-(?:pair|unpair)$/.test(req.path)));
       const deviceUpload = req.method === "POST" && /^\/v1\/sessions\/[^/]+\/(?:media\/uploads|phone-snapshots)$/.test(req.path);
       const phoneStatus = req.method === "GET" && /^\/v1\/sessions\/[^/]+\/phone-status$/.test(req.path);
       if (!publicTokenRoute && !deviceUpload && !phoneStatus) req.staff = staffFrom(req);
@@ -298,7 +302,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   }
 
   function requireLiveProctor(type: unknown, sessionIds: string[]) {
-    if (!cfg.production || !["EXAM_START", "START", "EXAM_RESUME", "RESUME"].includes(String(type))) return;
+    if (!cfg.production || !["EXAM_START", "START", "EXAM_RESUME", "RESUME", "RECOVER"].includes(String(type))) return;
     for (const id of sessionIds) {
       const session = store.sessions.get(id);
       if (session && store.assessments.has(session.examId) && !live.hasCoverage(id)) {
@@ -346,7 +350,8 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     const exam = store.exams.get(req.params.id);
     if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
     store.assertOrg(ctx, exam.orgId);
-    res.json({ ...exam, policy: [...store.policies.values()].find((p) => p.examId === exam.id) });
+    res.json({ ...exam, policy: [...store.policies.values()].find((p) => p.examId === exam.id),
+      start_requires_live_viewing: cfg.production && store.assessments.has(exam.id) });
   });
 
   app.get("/api/v1/exams/:id/enrollments", (req, res) => {
@@ -495,7 +500,10 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     const cmds = [...store.commands.values()].filter((c) => c.sessionId === s.id);
     const events = store.events.filter((e) => e.sessionId === s.id).slice(-50);
     const policy = store.capturePolicy(s.examId);
-    res.json({ session: s, commands: cmds, events, assessment_ready: store.assessmentReady(s.id),
+    const enrollment = store.enrollments.get(s.enrollmentId);
+    const { timeline, ...session } = s;
+    res.json({ session, commands: cmds, events, server_events: (timeline || []).slice(-50), assessment_ready: store.assessmentReady(s.id),
+      candidate: { display_name: enrollment?.displayName, student_external_id: enrollment?.studentExternalId },
       phone_evidence_enabled: policy.open && policy.camera && policy.phoneEvidence,
       health: { connectivity: s.connectivity, attention: s.attention } });
   });
@@ -540,7 +548,28 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
 
   app.get("/api/v1/findings", (req, res) => {
     store.require(req.staff!, "review.annotate");
-    res.json({ items: [...store.findings.values()].filter((f) => f.orgId === req.staff!.orgId) });
+    res.json({ items: [...store.findings.values()].filter((f) => f.orgId === req.staff!.orgId).map((f) => {
+      const session = store.sessions.get(f.sessionId);
+      const { original, assigned } = store.findingReviewers(f.id);
+      return { ...f, original_reviewer_id: original, reviewer_ids: assigned,
+        candidate_name: session ? store.enrollments.get(session.enrollmentId)?.displayName : undefined, exam_id: session?.examId };
+    }) });
+  });
+
+  app.post("/api/v1/findings/:id/decision", (req, res) => {
+    res.json(store.decideFinding(req.staff!, req.params.id, req.body.decision, req.body.note));
+  });
+
+  app.post("/api/v1/appeals/:id/decision", (req, res) => {
+    res.json(store.decideAppeal(req.staff!, req.params.id, req.body.outcome, req.body.rationale));
+  });
+
+  app.get("/api/v1/staff", (req, res) => {
+    const ctx = req.staff!;
+    if (!["review.annotate", "exam.write"].some((permission) => ctx.permissions.has(permission))) store.require(ctx, "review.annotate");
+    const role = String(req.query.role || "reviewer");
+    if (!["invigilator", "lead_invigilator", "exam_admin", "reviewer"].includes(role)) throw new ApiError("VALIDATION", "unknown role", 400);
+    res.json({ items: store.staffWithRole(ctx.orgId, role as "reviewer") });
   });
 
   app.get("/api/v1/appeals", (req, res) => {
@@ -559,6 +588,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
 
   app.post("/api/v1/findings/:id/appeal", (req, res) => {
     const finding = findingFrom(req, req.params.id);
+    if (req.body.original_reviewer_id === undefined) req.body.original_reviewer_id = store.findingReviewers(finding.id).original;
     if (!store.reviewAssign.some((a) => a.findingId === finding.id && a.reviewerId === req.body.original_reviewer_id)) throw new ApiError("VALIDATION", "original reviewer is not assigned to finding", 400);
     if (!store.roles.some((r) => r.orgId === finding.orgId && r.userId === req.body.appeal_reviewer_id && r.role === "reviewer")) throw new ApiError("TENANT_DENIED", "appeal reviewer must belong to organization", 403);
     res.json(store.appeal(req.params.id, req.body.original_reviewer_id, req.body.appeal_reviewer_id));
@@ -581,6 +611,8 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     if (ids.length === 0 || ids.length > 200 || new Set(ids).size !== ids.length) {
       throw new ApiError("VALIDATION", "Provide 1 to 200 distinct candidate sessions.", 400);
     }
+    const message = req.body.message;
+    if (message !== undefined && (req.body.type !== "WARN" || typeof message !== "string" || message.length > 500)) throw new ApiError("VALIDATION", "A message of at most 500 characters can be sent with a warning.", 400);
     for (const id of ids) if (sessionFrom(req, id).examId !== req.params.id) throw new ApiError("TENANT_DENIED", "session outside exam", 403);
     requireLiveProctor(req.body.type, ids);
     if (["EXAM_START", "START"].includes(req.body.type)) {
@@ -592,7 +624,8 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
         }
       }
     }
-    res.json(store.bulkCommands(staffFrom(req), ids, req.body.type, req.body.idempotency_key || randomUUID()));
+    res.json(store.bulkCommands(staffFrom(req), ids, req.body.type, req.body.idempotency_key || randomUUID(),
+      typeof message === "string" && message.trim() ? { message: message.trim() } : {}));
   });
 
   app.post("/api/v1/sessions/:id/legal-hold", (req, res) => {
