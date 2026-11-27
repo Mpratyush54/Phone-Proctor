@@ -241,6 +241,7 @@ class RemoteAgent:
                  microphone: Callable[[], bytes | None] | None = None,
                  microphone_available: Callable[[], bool] | None = None,
                  microphone_consent: Callable[[], None] | None = None,
+                 microphone_stop: Callable[[], None] | None = None,
                  beacon_fetch: Callable[[], dict[str, Any]] | None = None,
                  beacon_sink: Any = None) -> None:
         self.runtime = runtime
@@ -284,6 +285,8 @@ class RemoteAgent:
         # Asks the candidate (GUI) for microphone consent when the policy requests audio;
         # the answer arrives through set_microphone_consent on the agent's loop.
         self.microphone_consent = microphone_consent
+        # Closes the capture device (thread-safe); called the moment audio is no longer allowed.
+        self.microphone_stop = microphone_stop
         self.microphone_asked = False
         self.media_transport: str | None = None
         self.media_publisher: Any = None
@@ -307,11 +310,29 @@ class RemoteAgent:
         if supervisor.consent.granted(Capability.MICROPHONE) == granted:
             return
         supervisor.consent = replace(supervisor.consent, microphone=granted)
+        if not granted:
+            # Stop hearing the room now; the publisher unpublishes the track on its next pass
+            # and the gated reader below never reopens the device without consent.
+            self._stop_microphone()
         try:
             self.runtime.wal.append("CONSENT_CHANGED", {"event_type": "CONSENT_CHANGED", "capability": "microphone",
                                                        "granted": granted, "observed_at": time.time()}, priority="high")
         except Exception:
             log.warning("Could not journal the microphone consent change")
+
+    def _stop_microphone(self) -> None:
+        if self.microphone_stop is None:
+            return
+        try:
+            self.microphone_stop()
+        except Exception:
+            log.warning("Microphone capture did not stop cleanly")
+
+    def _read_microphone(self) -> bytes | None:
+        """Microphone audio only while consent, policy and the active exam all allow it (checked per read)."""
+        if self.microphone is None or not (self.microphone_ready() and self.media_active()):
+            return None
+        return self.microphone()
 
     def poll_integrity(self, now: float) -> None:
         """Schedule independently of sensors, screen policy, and readiness gates.
@@ -398,7 +419,8 @@ class RemoteAgent:
         screen = (lambda: self.screen_capture(True) if self.screen_ready else None) if self.screen_capture else None
         self.media_publisher = self.media_publisher_factory(
             token=self.media_token, should_publish=self.media_active, allowed=self.media_sources,
-            report_unavailable=self._media_unavailable, camera_frame=camera, screen_frame=screen, microphone=self.microphone)
+            report_unavailable=self._media_unavailable, camera_frame=camera, screen_frame=screen,
+            microphone=self._read_microphone if self.microphone is not None else None, microphone_stop=self._stop_microphone)
         self._media_stop = asyncio.Event()
         self._media_task = asyncio.create_task(self.media_publisher.run(self._media_stop))
 

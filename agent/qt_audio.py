@@ -132,6 +132,7 @@ class MicrophoneCapture(QObject):
     """
 
     _start_requested = Signal()
+    _stop_requested = Signal()
 
     def __init__(self, parent: QObject | None = None, *, idle_s: float = 2.0, clock: Callable[[], float] = time.monotonic,
                  device_factory: Callable[[], object] = QMediaDevices.defaultAudioInput, max_buffer_s: float = 1.0) -> None:
@@ -149,6 +150,7 @@ class MicrophoneCapture(QObject):
         self._last_read = 0.0
         self.failed = False
         self._start_requested.connect(self._start, Qt.ConnectionType.QueuedConnection)
+        self._stop_requested.connect(self.stop, Qt.ConnectionType.QueuedConnection)
         self._idle = QTimer(self)
         self._idle.setInterval(500)
         self._idle.timeout.connect(self._check_idle)
@@ -219,6 +221,15 @@ class MicrophoneCapture(QObject):
         if self.running and self.clock() - self._last_read > self.idle_s:
             self.stop()
 
+    def request_stop(self) -> None:
+        """Close the device now, from any thread (consent withdrawn, exam paused or ended)."""
+        with self._lock:
+            # Audio captured before the withdrawal is never handed out afterwards.
+            self._buffer.clear()
+            self._buffered = 0
+        self._stop_requested.emit()
+
+    @Slot()
     def stop(self) -> None:
         self._idle.stop()
         if self._source is not None:

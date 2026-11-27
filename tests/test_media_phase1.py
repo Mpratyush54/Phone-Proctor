@@ -312,6 +312,38 @@ def test_microphone_is_asked_only_when_policy_requests_it_and_consent_reaches_re
         runtime.close()
 
 
+def test_withdrawing_microphone_consent_stops_capture_at_once_and_gates_reads(tmp_path, monkeypatch):
+    runtime = _runtime(tmp_path, monkeypatch)
+    reads, stops = [], []
+    try:
+        agent = RemoteAgent(runtime, CREDENTIALS, sensor_factory=_Sensor, media_token=lambda: {}, media_publisher_factory=_Publisher,
+                            microphone=lambda: reads.append(1) or b"\0\0" * 480, microphone_stop=lambda: stops.append(True))
+        agent.microphone_enabled = True
+        agent.media_transport = "livekit"
+        agent.connected = True
+        runtime.supervisor.desired_lifecycle_state = LifecycleState.IN_EXAM
+        monkeypatch.setattr(runtime.supervisor, "may_start_ai", lambda: True)
+        agent.set_microphone_consent(True)
+
+        async def scenario():
+            agent.start_media("livekit")
+            publisher = agent.media_publisher
+            read = publisher.kwargs["microphone"]
+            assert read() and reads == [1]
+            agent.set_microphone_consent(False)
+            assert stops == [True], "capture stops when consent is withdrawn, not at the next publisher pass"
+            assert read() is None and reads == [1], "the device is never read (or reopened) without consent"
+            agent.set_microphone_consent(True)
+            runtime.supervisor.desired_lifecycle_state = LifecycleState.PAUSED
+            assert read() is None and reads == [1], "no audio while paused"
+            publisher.kwargs["microphone_stop"]()
+            assert stops == [True, True]
+            await agent.stop_media()
+        asyncio.run(scenario())
+    finally:
+        runtime.close()
+
+
 @pytest.mark.parametrize("resumed", [
     {"microphone_enabled": False, "media_transport": "livekit"},
     {"microphone_enabled": True, "media_transport": "preview"},
@@ -404,6 +436,17 @@ def test_microphone_frames_are_10ms_48k_mono_and_conversion_handles_device_forma
     mic._source = None
     mic._check_idle()
     assert not mic.running, "closed again once the publisher stops reading"
+
+
+def test_microphone_request_stop_discards_audio_and_closes_the_device(qt):
+    from agent.qt_audio import FRAME_SAMPLES, MicrophoneCapture, _format
+    mic = MicrophoneCapture(device_factory=lambda: _NullDevice())
+    mic._io = object()
+    mic.accept(np.zeros(FRAME_SAMPLES * 3, dtype="<i2").tobytes(), _format(48_000, 1))
+    mic.request_stop()
+    assert mic._buffered == 0, "audio captured before the withdrawal is never handed out"
+    qt[1].processEvents()
+    assert not mic.running
 
 
 def test_tone_sink_without_an_output_device_reports_nothing(qt):

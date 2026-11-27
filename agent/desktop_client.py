@@ -439,6 +439,7 @@ class DesktopWindow(QMainWindow):
                                      microphone=microphone.read if microphone else None,
                                      microphone_available=microphone.available if microphone else None,
                                      microphone_consent=self.microphone_consent_requested.emit,
+                                     microphone_stop=microphone.request_stop if microphone else None,
                                      beacon_fetch=partial(fetch_beacon_schedule, self.origin, credentials, cert=cert),
                                      beacon_sink=default_sink(self.tone_sink))
             self.connected.emit(proof, enrollment)
