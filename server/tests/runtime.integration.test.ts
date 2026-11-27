@@ -27,6 +27,8 @@ test("unified API and gateway commit events and retain staff, credentials, comma
   process.env.NODE_ENV = "test";
   process.env.TOKEN_PEPPER = "test-pepper";
   process.env.SESSION_SECRET = "test-encryption-key";
+  process.env.DEV_LOGIN_ENABLED = "true";
+  process.env.DEV_LOGIN_SECRET = "integration-dev-login-secret";
   process.env.API_PORT = String(await port());
   const base = `http://127.0.0.1:${process.env.API_PORT}`;
   process.env.ORIGIN_ALLOWLIST = base;
@@ -70,11 +72,12 @@ test("unified API and gateway commit events and retain staff, credentials, comma
     return { ws, receive };
   }
   try {
-    const login = await api("/api/v1/auth/dev-login", {});
+    const login = await api("/api/v1/auth/dev-login", {}, "POST", { "x-dev-login-secret": process.env.DEV_LOGIN_SECRET! });
     cookies = login.response.headers.get("set-cookie")!.split(";")[0];
     csrf = login.data.csrf;
     const exam = (await api("/api/v1/exams", { code: "INTEGRATION", title: "Recovery gate", policy: { camera: true } })).data;
     await api(`/api/v1/exams/${exam.id}/roster`, { rows: [{ student_external_id: "one", display_name: "Integration candidate" }] });
+    await api(`/api/v1/exams/${exam.id}/open`, {});
     const enrollment = (await api(`/api/v1/exams/${exam.id}/enrollments`)).data.items[0];
     const token = (await api(`/api/v1/enrollments/${enrollment.id}/token`, {})).data.token;
     const credential = (await api("/api/v1/enroll", { token, fingerprint: "integration-test" })).data;

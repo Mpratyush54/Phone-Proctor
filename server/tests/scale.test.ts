@@ -14,6 +14,7 @@ test("snapshot pages for 200+ sessions; event log is bounded; kafka stays off", 
   const exam = store.createExam(ctx, "SCALE", "s", {});
   const rows = Array.from({ length: 40 }, (_, i) => ({ student_external_id: String(i), display_name: `S${i}` }));
   store.importRoster(ctx, exam.id, rows);
+  store.openExam(ctx, exam.id); // enrollment can only be redeemed while the exam is OPEN
   for (const en of store.enrollments.values()) {
     store.redeemEnrollment(store.issueToken(ctx, en.id).token, "fp-" + en.id);
   }
@@ -36,6 +37,7 @@ test("stale commands expire via worker owner; gateway max connections configured
   const ctx = staff(store);
   const exam = store.createExam(ctx, "EXP", "e", {});
   store.importRoster(ctx, exam.id, [{ student_external_id: "1", display_name: "A" }]);
+  store.openExam(ctx, exam.id); // enrollment can only be redeemed while the exam is OPEN
   const en = [...store.enrollments.values()][0];
   const sid = store.redeemEnrollment(store.issueToken(ctx, en.id).token, "fp").session_id;
   const cmd = store.acceptCommand(ctx, sid, "WARN", "late", {});

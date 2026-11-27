@@ -63,7 +63,7 @@ export class Store {
   policies = new Map<string, { id: string; examId: string; version: number; body: unknown; immutable: boolean }>();
   groups = new Map<string, { id: string; orgId: string; examId: string; name: string }>();
   enrollments = new Map<string, { id: string; orgId: string; examId: string; studentExternalId: string; displayName: string }>();
-  tokens = new Map<string, { id: string; enrollmentId: string; hash: string; expires: number; redeemed?: boolean }>();
+  tokens = new Map<string, { id: string; enrollmentId: string; hash: string; expires: number; redeemed?: boolean; revoked?: boolean }>();
   devices = new Map<string, { id: string; enrollmentId: string; kind: "laptop" | "phone"; familyId: string; revoked?: boolean; managedFingerprint?: string }>();
   refreshTokens = new Map<string, { hash: string; familyId: string; used?: boolean }>();
   consents = new Map<string, unknown>();
@@ -251,7 +251,7 @@ export class Store {
   require(ctx: StaffContext, perm: string, examId?: string) {
     if (!ctx.permissions.has(perm)) {
       this.audit.push({ orgId: ctx.orgId, actorId: ctx.userId, action: "deny:" + perm, payload: { examId } });
-      throw new ApiError("TENANT_DENIED", "missing permission " + perm, 403);
+      throw new ApiError("TENANT_DENIED", "You do not have access to this action.", 403);
     }
     if (STEP_UP_ACTIONS.has(perm) && (ctx.stepUpUntil || 0) < Date.now()) {
       throw new ApiError("STEP_UP_REQUIRED", "recent auth required", 403);
@@ -259,7 +259,8 @@ export class Store {
   }
 
   assertOrg(ctx: StaffContext, orgId: string) {
-    if (ctx.orgId !== orgId) throw new ApiError("TENANT_DENIED", "cross-tenant", 403);
+    // Uniform 404: a resource in another organization is indistinguishable from a missing one.
+    if (ctx.orgId !== orgId) throw new ApiError("NOT_FOUND", "not found", 404);
   }
 
   createExam(ctx: StaffContext, code: string, title: string, policyBody: unknown) {
@@ -282,7 +283,7 @@ export class Store {
 
   openExam(ctx: StaffContext, examId: string) {
     const exam = this.exams.get(examId);
-    if (!exam) throw new ApiError("NOT_FOUND", "exam", 404);
+    if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, exam.orgId);
     this.require(ctx, "exam.write");
     if (exam.status !== "DRAFT") throw new ApiError("CONFLICT", "only a draft exam can be opened", 409);
@@ -297,7 +298,7 @@ export class Store {
   updatePolicy(ctx: StaffContext, examId: string, body: unknown) {
     this.require(ctx, "exam.write");
     const exam = this.exams.get(examId);
-    if (!exam) throw new ApiError("NOT_FOUND", "exam", 404);
+    if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, exam.orgId);
     const pol = [...this.policies.values()].find((p) => p.examId === examId);
     if (exam.status !== "DRAFT" || pol?.immutable) {
@@ -312,7 +313,7 @@ export class Store {
   importRoster(ctx: StaffContext, examId: string, rows: { student_external_id: string; display_name: string }[]) {
     this.require(ctx, "roster.import");
     const exam = this.exams.get(examId);
-    if (!exam) throw new ApiError("NOT_FOUND", "exam", 404);
+    if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, exam.orgId);
     const results = [];
     for (const row of rows) {
@@ -337,10 +338,13 @@ export class Store {
   issueToken(ctx: StaffContext, enrollmentId: string) {
     this.require(ctx, "roster.import");
     const en = this.enrollments.get(enrollmentId);
-    if (!en) throw new ApiError("NOT_FOUND", "enrollment", 404);
+    if (!en) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, en.orgId);
     const session = [...this.sessions.values()].find((s) => s.enrollmentId === en.id);
     if (session?.desired === "ENDED" || session?.observed === "ENDED") throw new ApiError("CONFLICT", "ended enrollment cannot issue new credentials", 409);
+    for (const earlier of this.tokens.values()) {
+      if (earlier.enrollmentId === enrollmentId && !earlier.redeemed) earlier.revoked = true;
+    }
     const raw = randomBytes(24).toString("hex");
     const id = uuid();
     this.tokens.set(id, { id, enrollmentId, hash: pepperHash(raw, this.pepper), expires: nowPlus(7 * 86400_000) });
@@ -375,14 +379,22 @@ export class Store {
     return device?.kind === "laptop" && !device.revoked && device.enrollmentId === session.enrollmentId;
   }
 
+  /** Enrollment a live (unrevoked, unexpired) token belongs to; used only to scope rate limits. */
+  tokenEnrollment(token: unknown): string | undefined {
+    if (typeof token !== "string" || !token || token.length > 256) return;
+    const hash = pepperHash(token, this.pepper);
+    const tok = [...this.tokens.values()].find((t) => t.hash === hash);
+    return tok && !tok.revoked && tok.expires > Date.now() ? tok.enrollmentId : undefined;
+  }
+
   redeemEnrollment(token: string, fingerprint: string, kind: "laptop" | "phone" = "laptop") {
     if (typeof token !== "string" || !token || typeof fingerprint !== "string" || !fingerprint || kind !== "laptop") throw new ApiError("VALIDATION", "laptop enrollment requires a token and fingerprint; use phone pairing for phones", 400);
     const hash = pepperHash(token, this.pepper);
     const tok = [...this.tokens.values()].find((t) => t.hash === hash);
-    if (!tok) throw new ApiError("AUTH_DENIED", "bad token", 401);
-    if (tok.redeemed) throw new ApiError("CONFLICT", "token already redeemed", 409);
-    if (Date.now() > tok.expires) throw new ApiError("AUTH_DENIED", "expired", 401);
+    if (!tok || tok.revoked || Date.now() > tok.expires) throw new ApiError("AUTH_DENIED", "The enrollment code is invalid or expired.", 401);
+    if (tok.redeemed) throw new ApiError("CONFLICT", "The enrollment code was already used.", 409);
     const en = this.enrollments.get(tok.enrollmentId)!;
+    if (this.exams.get(en.examId)?.status !== "OPEN") throw new ApiError("CONFLICT", "Enrollment for this exam is not open.", 409);
     const previous = [...this.sessions.values()].find((s) => s.enrollmentId === en.id);
     if (previous?.desired === "ENDED" || previous?.observed === "ENDED") throw new ApiError("CONFLICT", "ended enrollment cannot be resumed", 409);
     if (!previous && [...this.attempts.values()].some((a) => a.enrollmentId === en.id && !a.terminal)) throw new ApiError("CONFLICT", "active attempt exists", 409);
@@ -425,9 +437,12 @@ export class Store {
   issuePairingToken(ctx: StaffContext, sessionId: string) {
     this.require(ctx, "session.command");
     const session = this.sessions.get(sessionId);
-    if (!session) throw new ApiError("NOT_FOUND", "session", 404);
+    if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, session.orgId);
     if (session.desired === "ENDED" || session.observed === "ENDED") throw new ApiError("CONFLICT", "ended sessions cannot pair devices", 409);
+    for (const earlier of this.pairingTokens.values()) {
+      if (earlier.sessionId === sessionId) earlier.redeemed = true;
+    }
     const raw = randomBytes(16).toString("hex");
     const id = uuid();
     this.pairingTokens.set(id, {
@@ -442,7 +457,7 @@ export class Store {
   revokePhonePairing(ctx: StaffContext, sessionId: string, deviceCredentialId?: string) {
     this.require(ctx, "session.command");
     const session = this.sessions.get(sessionId);
-    if (!session) throw new ApiError("NOT_FOUND", "session", 404);
+    if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, session.orgId);
     for (const t of this.pairingTokens.values()) {
       if (t.sessionId === sessionId) t.redeemed = true;
@@ -461,15 +476,18 @@ export class Store {
     if (typeof pairingToken !== "string" || !pairingToken) throw new ApiError("VALIDATION", "pairing token is required", 400);
     const hash = pepperHash(pairingToken, this.pepper);
     const tok = [...this.pairingTokens.values()].find((t) => t.hash === hash);
-    if (!tok) throw new ApiError("AUTH_DENIED", "bad pairing token", 401);
-    if (tok.redeemed) throw new ApiError("CONFLICT", "replay", 409);
-    if (Date.now() > tok.expires) throw new ApiError("AUTH_DENIED", "expired", 401);
-    if (tok.sessionId !== sessionId) throw new ApiError("AUTH_DENIED", "session mismatch", 401);
-    if (tok.canRegisterAgent) throw new ApiError("AUTH_DENIED", "pairing cannot register agent", 401);
+    if (!tok || Date.now() > tok.expires || tok.sessionId !== sessionId || tok.canRegisterAgent) {
+      throw new ApiError("AUTH_DENIED", "The pairing code is invalid or expired.", 401);
+    }
+    if (tok.redeemed) throw new ApiError("CONFLICT", "The pairing code was already used.", 409);
     const session = this.sessions.get(sessionId);
-    if (!session) throw new ApiError("NOT_FOUND", "session", 404);
+    if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
     if (session.desired === "ENDED" || session.observed === "ENDED") throw new ApiError("CONFLICT", "ended sessions cannot pair devices", 409);
     tok.redeemed = true;
+    // One active phone per session: pairing a new phone revokes the previous phone credential.
+    for (const d of this.devices.values()) {
+      if (d.kind === "phone" && d.enrollmentId === session.enrollmentId) d.revoked = true;
+    }
     const deviceId = uuid();
     const familyId = uuid();
     this.devices.set(deviceId, { id: deviceId, enrollmentId: session.enrollmentId, kind: "phone", familyId });
@@ -541,7 +559,7 @@ export class Store {
 
   acceptCommand(ctx: StaffContext, sessionId: string, type: string, idempotencyKey: string, body: unknown) {
     const session = this.sessions.get(sessionId);
-    if (!session) throw new ApiError("NOT_FOUND", "session", 404);
+    if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, session.orgId);
     const perm = type === "EXAM_END" || type === "END" ? "exam.end" : type === "WARN" ? "session.warn" : type === "KICK" ? "session.terminate" : "session.command";
     this.require(ctx, perm);
@@ -611,7 +629,7 @@ export class Store {
 
   commandResult(sessionId: string, commandId: string, ok: boolean, observed: string) {
     const cmd = this.commands.get(commandId);
-    if (!cmd || cmd.sessionId !== sessionId) throw new ApiError("NOT_FOUND", "command", 404);
+    if (!cmd || cmd.sessionId !== sessionId) throw new ApiError("NOT_FOUND", "not found", 404);
     if (typeof ok !== "boolean") throw new ApiError("VALIDATION", "command result must be boolean", 400);
     const states = ["NEW", "ENROLLING", "PRECHECK", "READY", "DEGRADED", "IN_EXAM", "PAUSED", "BLOCKED", "ENDED"];
     if (!states.includes(observed)) throw new ApiError("VALIDATION", "unknown observed lifecycle", 400);
@@ -706,7 +724,7 @@ export class Store {
   claim(ctx: StaffContext, sessionId: string, ttlMs = 30_000) {
     this.require(ctx, "assignment.claim");
     const s = this.sessions.get(sessionId);
-    if (!s) throw new ApiError("NOT_FOUND", "session", 404);
+    if (!s) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, s.orgId);
     if (s.claimOwner && s.claimOwner !== ctx.userId && (s.claimUntil || 0) > Date.now()) {
       throw new ApiError("CONFLICT", "claimed", 409);
@@ -721,7 +739,7 @@ export class Store {
   handoff(ctx: StaffContext, sessionId: string, toUserId: string) {
     this.require(ctx, "assignment.claim");
     const s = this.sessions.get(sessionId);
-    if (!s) throw new ApiError("NOT_FOUND", "session", 404);
+    if (!s) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, s.orgId);
     if (!this.memberships.has(this.memKey(s.orgId, toUserId))) throw new ApiError("TENANT_DENIED", "handoff target is outside organization", 403);
     if (s.claimOwner !== ctx.userId || (s.claimUntil || 0) < Date.now()) throw new ApiError("CONFLICT", "an active claim is required for handoff", 409);
@@ -734,7 +752,7 @@ export class Store {
   presignUpload(sessionId: string, contentType: string, bytes: number, sha256: string, kind: string) {
     if (bytes <= 0 || bytes > 5_000_000) throw new ApiError("VALIDATION", "size", 400);
     const session = this.sessions.get(sessionId);
-    if (!session) throw new ApiError("NOT_FOUND", "session", 404);
+    if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
     const id = uuid();
     const key = `${session.orgId}/${sessionId}/${id}`;
     this.media.set(id, { id, orgId: session.orgId, sessionId, key, type: contentType, bytes, sha256, status: "pending_verification", attempts: 0 });
@@ -743,7 +761,7 @@ export class Store {
 
   verifyMedia(assetId: string, headOk: boolean, hash: string, decodable: boolean) {
     const m = this.media.get(assetId);
-    if (!m) throw new ApiError("NOT_FOUND", "asset", 404);
+    if (!m) throw new ApiError("NOT_FOUND", "not found", 404);
     if (!headOk || hash !== m.sha256 || !decodable) {
       m.status = "quarantined";
       this.deadLetter.push({ assetId, reason: "verification failed" });
@@ -756,7 +774,7 @@ export class Store {
   signedThumbnail(ctx: StaffContext, sessionId: string) {
     this.require(ctx, "session.read");
     const session = this.sessions.get(sessionId);
-    if (!session) throw new ApiError("NOT_FOUND", "session", 404);
+    if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, session.orgId);
     const asset = [...this.media.values()].reverse().find((m) => m.sessionId === sessionId && m.status === "verified");
     if (!asset) return { available: false };
@@ -768,7 +786,7 @@ export class Store {
     if (role !== "subscribe") throw new ApiError("AUTH_DENIED", "staff can only subscribe", 403);
     this.require(ctx, "session.live_view");
     const session = this.sessions.get(sessionId);
-    if (!session) throw new ApiError("NOT_FOUND", "session", 404);
+    if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, session.orgId);
     const watched = [...this.sessions.values()].filter((s) => s.claimOwner === ctx.userId).length;
     if (role === "subscribe" && watched > 1) throw new ApiError("QUOTA", "one watched student", 507);
@@ -779,7 +797,7 @@ export class Store {
   addFinding(ctx: StaffContext, sessionId: string, label: string, eventSeq?: number) {
     this.require(ctx, "review.annotate");
     const session = this.sessions.get(sessionId);
-    if (!session) throw new ApiError("NOT_FOUND", "session", 404);
+    if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, session.orgId);
     if (typeof label !== "string" || !label.trim() || label.length > 2000) throw new ApiError("VALIDATION", "finding note is required", 400);
     const id = uuid();
@@ -796,7 +814,7 @@ export class Store {
   appeal(findingId: string, original: string, appealReviewer: string) {
     if (original === appealReviewer) throw new ApiError("VALIDATION", "appeal reviewer cannot be original", 400);
     const f = this.findings.get(findingId);
-    if (!f) throw new ApiError("NOT_FOUND", "finding", 404);
+    if (!f) throw new ApiError("NOT_FOUND", "not found", 404);
     const man = [...this.manifests.values()].find((m) => m.sessionId === f.sessionId);
     if (man) man.frozen = true;
     const id = uuid();
@@ -811,7 +829,7 @@ export class Store {
   assignStaff(ctx: StaffContext, examId: string, userId: string, role: string) {
     this.require(ctx, "exam.write");
     const exam = this.exams.get(examId);
-    if (!exam) throw new ApiError("NOT_FOUND", "exam", 404);
+    if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, exam.orgId);
     if (!this.memberships.has(this.memKey(exam.orgId, userId))) throw new ApiError("TENANT_DENIED", "staff not in org", 403);
     this.staffAssignments.push({ examId, userId, role });
