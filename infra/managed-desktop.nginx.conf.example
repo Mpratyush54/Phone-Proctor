@@ -45,9 +45,12 @@ server {
         proxy_pass http://127.0.0.1:8081;
     }
 
-    # Staff console delta stream: wss://exam.example.edu/console?exam_id=<id>&after_seq=<n>.
-    # The browser sends its pp_session cookie and Origin; the gateway checks both, and the exam
-    # assignment, at the upgrade. It must not receive desktop trust headers.
+    # Staff console push: wss://exam.example.edu/console (topics are subscribed over the socket and
+    # authorized per topic; the legacy ?exam_id=<id>&after_seq=<n> delta feed still works).
+    # The browser sends its pp_session cookie and Origin; the gateway checks both at the upgrade.
+    # It must not receive desktop trust headers. The socket is long-lived: the gateway pings every
+    # 15 s, so these timeouts only end connections that are truly dead; buffering stays off so
+    # pushed batches are not held back.
     location = /console {
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
@@ -58,6 +61,8 @@ server {
         proxy_set_header X-Desktop-Client-Fingerprint "";
         proxy_set_header X-Desktop-Gateway-Key "";
         proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+        proxy_buffering off;
         proxy_pass http://127.0.0.1:8081;
     }
 

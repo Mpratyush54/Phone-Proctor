@@ -120,6 +120,34 @@ export function onCommandQueued(store: Store, listener: (sessionId: string) => v
   return () => set!.delete(listener);
 }
 
+const streamListeners = new WeakMap<Store, Set<(examId: string, seq: number, payload: unknown) => void>>();
+const accessListeners = new WeakMap<Store, Set<() => void>>();
+
+/**
+ * Subscribe to exam stream appends (console push, push.ts). A hint only: the row may still be
+ * rolled back, so listeners re-read committed state through the read path before sending anything.
+ */
+export function onStreamAppend(store: Store, listener: (examId: string, seq: number, payload: unknown) => void): () => void {
+  let set = streamListeners.get(store);
+  if (!set) streamListeners.set(store, set = new Set());
+  set.add(listener);
+  return () => set!.delete(listener);
+}
+
+/** Subscribe to staff access changes (assignments, sign-outs): push subscriptions re-check authorization. */
+export function onAccessChange(store: Store, listener: () => void): () => void {
+  let set = accessListeners.get(store);
+  if (!set) accessListeners.set(store, set = new Set());
+  set.add(listener);
+  return () => set!.delete(listener);
+}
+
+function notifyAccess(store: Store) {
+  for (const listener of accessListeners.get(store) || []) {
+    try { listener(); } catch { /* hints must never fail a write */ }
+  }
+}
+
 function eventBytes(payload: unknown) {
   try { return Buffer.byteLength(JSON.stringify(payload) ?? ""); } catch { return 0; }
 }
@@ -606,6 +634,7 @@ export class Store {
     for (const s of this.staffSessions.values()) {
       if (s.sessionHash === hashed) s.revoked = true;
     }
+    notifyAccess(this);
   }
 
   markStepUp(raw: string, ms = 5 * 60_000) {
@@ -1209,6 +1238,9 @@ export class Store {
     rows.push(row);
     index.len = this.examStream.length;
     if (this.examStream.length > 20_000) this.examStream = this.examStream.slice(-16_000);
+    for (const listener of streamListeners.get(this) || []) {
+      try { listener(examId, seq, payload); } catch { /* hints must never fail a write */ }
+    }
     return seq;
   }
 
@@ -1554,6 +1586,7 @@ export class Store {
     if (!this.staffAssignments.some((row) => row.examId === examId && row.userId === target.userId && row.role === target.role)) {
       this.staffAssignments.push({ examId, userId: target.userId, role: target.role });
       this.audit.push({ orgId: target.exam.orgId, actorId: ctx.userId, action: "exam.staff_assigned", payload: { examId, userId: target.userId, role: target.role } });
+      notifyAccess(this);
     }
     return { examId, userId: target.userId, role: target.role };
   }
@@ -1564,6 +1597,7 @@ export class Store {
     this.staffAssignments = this.staffAssignments.filter((row) => !(row.examId === examId && row.userId === target.userId && row.role === target.role));
     if (this.staffAssignments.length === before) throw new ApiError("NOT_FOUND", "assignment not found", 404);
     this.audit.push({ orgId: target.exam.orgId, actorId: ctx.userId, action: "exam.staff_unassigned", payload: { examId, userId: target.userId, role: target.role } });
+    notifyAccess(this);
     return { examId, userId: target.userId, role: target.role, removed: true };
   }
 

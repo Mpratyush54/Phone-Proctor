@@ -4,6 +4,7 @@ import { api } from "../api/client";
 import { useAuth } from "../auth";
 import { ConfirmDialog, EmptyState, ErrorNotice, Icon, Loading, PageHeader, useResource } from "../components/ui";
 import { plural } from "../labels";
+import { needsRefresh, usePush } from "../push";
 import { ACTION_LABELS, actionsFor, ago, canClaim, describeEvidence, severityChip, type ActionSpec, type QueueItem, type QueueList } from "../queue";
 import "./queue.css";
 
@@ -19,7 +20,9 @@ export function Queue() {
   const [view, setView] = React.useState<"open" | "resolved">("open");
   const exam = useResource<{ title?: string; code?: string }>(() => api(`/api/v1/exams/${id}`), [id]);
   const list = useResource<QueueList>(() => api(`/api/v1/exams/${id}/queue?status=${view}`), [id, view]);
-  React.useEffect(() => { const timer = setInterval(list.refresh, POLL_MS); return () => clearInterval(timer); }, [list.refresh]);
+  // Queue changes are pushed (exam.queue); polling every 4 s resumes while push is down.
+  usePush(id ? { topic: "exam.queue", exam_id: id } : null, (event) => { if (needsRefresh(event)) list.refresh(); },
+    { poll: list.refresh, intervalMs: POLL_MS, immediate: false });
   const [pending, setPending] = React.useState<{ item: QueueItem; spec: ActionSpec } | null>(null);
   const [reason, setReason] = React.useState(""); const [message, setMessage] = React.useState("");
   const [busy, setBusy] = React.useState(""); const [error, setError] = React.useState<unknown>(null); const [notice, setNotice] = React.useState("");

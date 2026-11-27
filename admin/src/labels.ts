@@ -25,7 +25,7 @@ const statusLabels: Record<string, string> = {
   offline: "Offline",
   connecting: "Connecting",
   connected: "Live",
-  reconnecting: "Reconnecting",
+  reconnecting: "Reconnecting…",
   // Command receipts
   accepted: "Sent",
   dispatched: "Delivered to device",

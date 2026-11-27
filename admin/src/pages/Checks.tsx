@@ -6,6 +6,7 @@ import { counts, reviewFirst, stepName, type ExamChecks, type SessionChecks } fr
 import { CheckRow, useCheckDecisions } from "../components/ChecksPanel";
 import { EmptyState, ErrorNotice, Icon, Loading, PageHeader, Status, useResource } from "../components/ui";
 import { plural } from "../labels";
+import { needsRefresh, usePush } from "../push";
 import "../components/checks.css";
 
 /** One candidate's open steps, expandable in place for a quick decision. */
@@ -47,7 +48,9 @@ export function Checks() {
     }
     return first;
   }, [id]);
-  React.useEffect(() => { const timer = setInterval(checks.refresh, 5000); return () => clearInterval(timer); }, [id]);
+  // Check step changes are pushed (exam.checks); polling every 5 s resumes while push is down.
+  usePush(id ? { topic: "exam.checks", exam_id: id } : null, (event) => { if (needsRefresh(event)) checks.refresh(); },
+    { poll: checks.refresh, intervalMs: 5000, immediate: false });
   const [expanded, setExpanded] = React.useState<string | null>(null);
   const [onlyReview, setOnlyReview] = React.useState(false);
   const items = reviewFirst(checks.data?.items || []);
