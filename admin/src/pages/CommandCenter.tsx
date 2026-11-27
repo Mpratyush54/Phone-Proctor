@@ -4,6 +4,7 @@ import { api } from "../api/client";
 import { useAuth } from "../auth";
 import { LIVE_ROOM_LIMIT, ProctorDesk, rosterOrder } from "../components/ProctorDesk";
 import { ConfirmDialog, ErrorNotice, Icon, Loading, PageHeader, Status } from "../components/ui";
+import { plural } from "../labels";
 import { applyDelta, type Snapshot } from "../stream";
 import { describeOutcome, runInBatches } from "../bulk";
 export function CommandCenter() {
@@ -28,12 +29,12 @@ export function CommandCenter() {
   const startable = liveRequired ? ready.filter((s) => coveredSet.has(s.session_id)) : ready;
   const recoverable = liveRequired ? interrupted.filter((s) => coveredSet.has(s.session_id)) : interrupted;
   async function bulk(type: string, ids: string[], key: string, label: string, extra: Record<string, unknown> = {}) {
-    setFailures(""); setProgress(`Sending to 0 of ${ids.length} candidates…`);
+    setFailures(""); setProgress(`Sending to 0 of ${plural(ids.length, "candidate")}…`);
     const outcome = await runInBatches(ids, (batch, index) => api(`/api/v1/exams/${id}/commands/bulk`, { method: "POST", body: JSON.stringify({
-      session_ids: batch, type, idempotency_key: `${key}:${index}`, ...extra }) }), (done, total) => setProgress(`Sending to ${done} of ${total} candidates…`));
+      session_ids: batch, type, idempotency_key: `${key}:${index}`, ...extra }) }), (done, total) => setProgress(`Sending to ${done} of ${plural(total, "candidate")}…`));
     setProgress("");
     const text = describeOutcome(label, outcome, names);
-    setReceipt(text.summary + " Each laptop still needs to acknowledge.");
+    setReceipt(text.summary + " Each laptop confirms when the change is applied.");
     setFailures(text.failures);
     return outcome;
   }
@@ -68,7 +69,7 @@ export function CommandCenter() {
     setBusy(true); setError(null); setReceipt("");
     try {
       warningKey.current ||= crypto.randomUUID();
-      await bulk("WARN", eligible.map((s) => s.session_id), warningKey.current, "Warning", warningText.trim() ? { message: warningText.trim() } : {});
+      await bulk("WARN", eligible.map((s) => s.session_id), warningKey.current, "Message", warningText.trim() ? { message: warningText.trim() } : {});
       warningKey.current = null; setWarningText("");
     } catch (e) { setError(e); } finally { setBusy(false); setConfirm(false); }
   }
@@ -81,28 +82,28 @@ export function CommandCenter() {
   async function recoverAll() {
     if (!recoverBatch) return;
     setBusy(true); setError(null); setReceipt("");
-    try { await bulk("RECOVER", recoverBatch.ids, recoverBatch.key, "Recovery"); setRecoverBatch(undefined); }
+    try { await bulk("RECOVER", recoverBatch.ids, recoverBatch.key, "Resume"); setRecoverBatch(undefined); }
     catch (err) { setError(err); } finally { setBusy(false); }
   }
-  return <main className="command-center"><Link className="back-link" to="/exams"><Icon name="back" size={15}/>All exams</Link><PageHeader eyebrow={exam?.code || "EXAM WORKSPACE"} title={exam?.title || "Exam workspace"} description="Live supervision and review alerts in one room." actions={<><Status value={connection}/><button className="icon-button" aria-label="Refresh exam" onClick={() => setRevision((n) => n + 1)}><Icon name="refresh"/></button></>}/>
-    <div className="exam-state-rail"><div><span>Enrollment</span><Status value={exam?.status}/></div><div><span>Readiness</span><Status value={snap?.readiness}/></div><div><span>Candidate sessions</span><strong>{snap?.sessions.length ?? "—"}</strong></div><p>Commands take effect only after the connected device acknowledges them.</p></div>
-    <div className="command-center-actions"><Link className="button" to={`/exams/${id}/setup`}>Exam setup</Link>
-      {auth.can("exam.write") && <Link className="button" to={`/exams/${id}/assessment`}>Assessment and submissions</Link>}
+  return <main className="command-center"><PageHeader eyebrow={exam?.code} title={exam?.title || "Live desk"} actions={<><Status value={connection}/><button className="icon-button" aria-label="Refresh live desk" onClick={() => setRevision((n) => n + 1)}><Icon name="refresh"/></button><Link className="button" to={`/exams/${id}/setup`}>Exam setup</Link>{auth.can("exam.write") && <Link className="button" to={`/exams/${id}/assessment`}>Question paper</Link>}</>}/>
+    <div className="exam-state-rail"><div><span>Enrollment</span><Status value={exam?.status}/></div><div><span>Readiness</span><Status value={snap?.readiness}/></div><div><span>Candidates</span><strong>{snap?.sessions.length ?? "—"}</strong></div><div><span>Need attention</span><strong>{snap ? snap.sessions.filter((s) => s.lifecycle === "DEGRADED" || s.lifecycle === "BLOCKED").length : "—"}</strong></div></div>
+    <p className="rail-note">Changes apply once each candidate's laptop confirms them.</p>
+    <div className="command-center-actions">
       {auth.can("session.command") && <button disabled={busy || connection !== "connected" || exam?.status !== "OPEN" || !startable.length}
         title={liveRequired && ready.length && !startable.length ? "Start live viewing first." : undefined}
-        onClick={() => setStartBatch({ ids: startable.map((row) => row.session_id), key: crypto.randomUUID() })}>Start ready candidates{startable.length ? ` (${startable.length})` : ""}</button>}
+        onClick={() => setStartBatch({ ids: startable.map((row) => row.session_id), key: crypto.randomUUID() })}>{startable.length ? `Start ${plural(startable.length, "ready candidate")}` : "Start ready candidates"}</button>}
       {auth.can("session.command") && <button disabled={busy || connection !== "connected" || !recoverable.length}
-        onClick={() => setRecoverBatch({ ids: recoverable.map((row) => row.session_id), key: crypto.randomUUID() })}>Recover all interrupted{recoverable.length ? ` (${recoverable.length})` : ""}</button>}
-      {auth.can("session.warn") && <button disabled={busy || !eligible.length || connection !== "connected"} onClick={() => setConfirm(true)}>Warn all candidates</button>}</div>
-    {liveRequired && auth.can("session.command") && (ready.length > startable.length || interrupted.length > recoverable.length) && <p className="notice notice-warning" role="status">Candidates can only start or resume while an invigilator is watching them live. Select “Start live viewing” on the candidate wall below, then start or recover them.</p>}
-    <ErrorNotice error={error} retry={() => setRevision((n) => n + 1)}/>{progress && <div className="notice" role="status">{progress}</div>}{receipt && <div className="notice notice-success" role="status">{receipt}</div>}
-    {failures && <div className="notice notice-warning" role="alert">{failures}</div>}
-    {snap ? <ProctorDesk key={id} examId={id} sessions={snap.sessions} canWatch={auth.can("session.live_view")} onCoverage={setCovered}/> : <Loading label="Connecting to exam…"/>}
-    {confirm && <ConfirmDialog title="Warn all candidates?" description={`A warning will be shown on the laptops of all ${eligible.length} active candidates in this exam. Each laptop confirms when the warning is on screen.`} confirmLabel="Send warnings" busy={busy} onConfirm={() => void bulkWarn()} onCancel={() => setConfirm(false)}>
+        onClick={() => setRecoverBatch({ ids: recoverable.map((row) => row.session_id), key: crypto.randomUUID() })}>{recoverable.length ? `Resume ${plural(recoverable.length, "interrupted candidate")}` : "Resume interrupted candidates"}</button>}
+      {auth.can("session.warn") && <button disabled={busy || !eligible.length || connection !== "connected"} onClick={() => setConfirm(true)}>Message all candidates</button>}</div>
+    {liveRequired && auth.can("session.command") && (ready.length > startable.length || interrupted.length > recoverable.length) && <div className="notice notice-warning" role="status"><Icon name="alert"/><span>Candidates can only start or resume while an invigilator watches them live. Select “Start live viewing” below first.</span></div>}
+    <ErrorNotice error={error} retry={() => setRevision((n) => n + 1)}/>{progress && <div className="notice" role="status"><span>{progress}</span></div>}{receipt && <div className="notice notice-success" role="status"><Icon name="check"/><span>{receipt}</span></div>}
+    {failures && <div className="notice notice-warning" role="alert"><Icon name="alert"/><span>{failures}</span></div>}
+    {snap ? <ProctorDesk key={id} examId={id} sessions={snap.sessions} canWatch={auth.can("session.live_view")} onCoverage={setCovered}/> : <Loading label="Connecting to the live desk…"/>}
+    {confirm && <ConfirmDialog title="Message all candidates?" description={`Your message appears on the laptops of ${plural(eligible.length, "active candidate")}. Each laptop confirms when it is on screen.`} confirmLabel="Send message" busyLabel="Sending…" busy={busy} onConfirm={() => void bulkWarn()} onCancel={() => setConfirm(false)}>
       <label className="form-stack">Message to candidates<textarea maxLength={500} rows={3} value={warningText} onChange={(e) => setWarningText(e.target.value)} placeholder="For example: Please keep your eyes on your own screen."/><span className="field-help">Leave empty to send a standard reminder to follow the exam rules.</span></label></ConfirmDialog>}
-    {startBatch && <ConfirmDialog title="Start ready candidates?" description={`Request a start for ${startBatch.ids.length} ready candidates. Each exam opens once the corresponding laptop acknowledges the command.`}
-      confirmLabel="Start candidates" busy={busy} onConfirm={() => void startReady()} onCancel={() => setStartBatch(undefined)}/>}
-    {recoverBatch && <ConfirmDialog title="Recover interrupted candidates?" description={`Resume the exam for ${recoverBatch.ids.length} candidates whose laptop reconnected after an interruption. Each laptop runs its checks again before the exam continues. Time lost during the interruption is added back automatically.`}
-      confirmLabel="Recover candidates" busy={busy} onConfirm={() => void recoverAll()} onCancel={() => setRecoverBatch(undefined)}/>}
+    {startBatch && <ConfirmDialog title={`Start ${plural(startBatch.ids.length, "candidate")}?`} description="Each candidate's exam opens as soon as their laptop confirms the start."
+      confirmLabel="Start exams" busyLabel="Starting…" busy={busy} onConfirm={() => void startReady()} onCancel={() => setStartBatch(undefined)}/>}
+    {recoverBatch && <ConfirmDialog title={`Resume ${plural(recoverBatch.ids.length, "candidate")}?`} description="These candidates' laptops reconnected after an interruption. Each laptop runs its checks again before the exam continues, and lost time is added back automatically."
+      confirmLabel="Resume exams" busyLabel="Resuming…" busy={busy} onConfirm={() => void recoverAll()} onCancel={() => setRecoverBatch(undefined)}/>}
   </main>;
 }
