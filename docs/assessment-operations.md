@@ -10,6 +10,31 @@ The installed candidate desktop, Android companion and staff console share the c
 6. Authorized staff select **Start live viewing** on the exam’s candidate wall. Up to 100 candidates have a display preview, webcam preview, and latest consented phone snapshot in roster order. Enlarge a candidate directly or from a review alert. Open the session record when historical evidence is needed.
 7. Confirmation, the deadline, or staff ending the session finalizes the saved answers. The candidate receives a durable receipt. Submission queues the terminal laptop command and disables live and phone capture. Multiple-choice scoring runs automatically. Staff can fetch written answers and review monitoring evidence separately.
 
+## Checks before the exam
+
+Turn on **Checks before the exam** in exam setup before you open enrollment. New exams have it on. The exam policy key is `prechecks` (`true`, or `{ "required": [...] }` to choose the steps). The default steps depend on the policy:
+
+- Phone steps (pair the phone, room scan, desk check, ear check, phone placement) apply when phone evidence is on.
+- Laptop steps (ID card and face, looking at the dots) always apply.
+- The voice sample applies only when the microphone is on.
+- The sound check applies only when the audio beacon is on.
+
+The full contract is in [prechecks-contract.md](prechecks-contract.md).
+
+1. **Candidate.** After enrolling and giving consent, the laptop shows **Before your exam**. It lists the laptop steps with plain instructions, and it shows the phone steps with their live state ("Do this on your phone"). For the ID step, the candidate holds the ID card up to the webcam and takes the photo. They then look at the camera for 3 seconds. The webcam is published while a laptop step runs, so the automatic check sees it. The exam page stays closed until the server reports that every required step has passed.
+2. **Automatic checks.** The server records each step's evidence window with its own clock. The automatic checks are advisory: they decide nothing on their own, and a person can always overturn them.
+   - The AI worker verifies ID and face (exactly one face), room scan (the phone turns at least 300° with at most one person) and phone placement (the screen code and a face appear in the same frame).
+   - The server verifies phone pairing.
+   - Desk and ear checks always go to a person.
+   - A step the worker has not answered within 2 minutes goes to review.
+   - The ID card and placement photos are stored encrypted with the other evidence and count towards the organisation's quota.
+3. **Invigilators.** Live desk tiles show **Checks x/y**, highlighted when a step needs review. The **Checks** button opens `/exams/:id/checks`, which lists candidates needing review first. On a candidate's page, **Before the exam** shows each step with its state, attempt, evidence time range and photo.
+   - **Approve** marks the step passed.
+   - **Ask to redo** sends your reason to the candidate, who then does the step again.
+   - Both actions are confirmed first and audited with your name.
+   - A step can be tried three times. After that, only approval remains.
+4. **Starting.** **Start ready candidates** only includes candidates whose checks have passed. The server refuses EXAM_START (and EXAM_RESUME after a pause) with `PRECHECK_INCOMPLETE` while a required step has not passed. A bulk start reports each refused candidate separately. If staff ask for a redo during a pause, the candidate must pass that step again before the exam resumes. The sound check never blocks the start, because the beacon plays only once the exam is running.
+
 ## Desktop restrictions and managed devices
 
 New papers default to restricting copies of question text in the page. Staff can change the setting before opening enrollment. A normal browser cannot enter a candidate exam. Learn how the packaged app authenticates, and how to enforce OS restrictions with the institution’s fleet policies. [Managed desktop](managed-desktop.md)
