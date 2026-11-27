@@ -4,6 +4,7 @@ import { createLogger } from "./log.js";
 import { globalStore, type Store } from "./store.js";
 import { isMain } from "./entrypoint.js";
 import { clockDue, settleAssessments } from "./assessment.js";
+import { triageDue, triageTick } from "./triage.js";
 
 export interface WorkerOptions {
   listen?: boolean;
@@ -21,7 +22,9 @@ export interface WorkerOptions {
 export const ALIVE_INTERVAL_MS = 5_000;
 
 /** True when tick() would change durable state. Must not mutate anything. */
-export function tickDue(store: Store, now = Date.now()): boolean {
+export function tickDue(store: Store, now = Date.now(), spotCheckMs = 0): boolean {
+  // Risk scores that decayed since their last refresh, and random spot checks (triage.ts).
+  if (triageDue(store, now, spotCheckMs)) return true;
   for (const attempt of store.examAttempts.values()) {
     if (attempt.receipt) continue;
     const session = store.sessions.get(attempt.sessionId);
@@ -39,6 +42,7 @@ export function tickDue(store: Store, now = Date.now()): boolean {
 export function startWorker(store = globalStore, opts?: WorkerOptions) {
   const cfg = loadConfig();
   const log = createLogger("worker", cfg.LOG_LEVEL);
+  const spotCheckMs = cfg.TRIAGE_SPOT_CHECK_MINUTES * 60_000;
   let lastSuccessfulTick = 0;
   const isReady = () => (opts?.available?.() ?? !cfg.production) && Date.now() - lastSuccessfulTick < 5000;
   const server = http.createServer((req, res) => {
@@ -67,6 +71,7 @@ export function startWorker(store = globalStore, opts?: WorkerOptions) {
     store.expireStaleCommands();
     store.pruneSettledCommands();
     store.pruneStaffSessions();
+    triageTick(store, Date.now(), spotCheckMs);
     for (const m of store.media.values()) {
       if (m.status === "pending_verification") {
         m.attempts += 1;
@@ -85,7 +90,7 @@ export function startWorker(store = globalStore, opts?: WorkerOptions) {
     working = true;
     // Idle ticks are reads: only a tick with due work enters the checkpoint queue.
     const inspect = opts?.inspect || (async <T>(work: () => T) => work());
-    Promise.resolve().then(() => inspect(() => tickDue(store) || opts?.pending?.() === true))
+    Promise.resolve().then(() => inspect(() => tickDue(store, Date.now(), spotCheckMs) || opts?.pending?.() === true))
       .then((due) => { if (due) return opts?.mutate ? opts.mutate(tick) : tick(); })
       .then(async () => {
         const now = Date.now();

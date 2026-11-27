@@ -2,6 +2,7 @@ import React from "react";
 import { Link } from "react-router-dom";
 import { EmptyState, Icon } from "./ui";
 import { plural, statusLabel } from "../labels";
+import { flaggedFirst } from "../queue";
 import "./proctor-desk.css";
 
 export type WallFeed = {
@@ -22,6 +23,8 @@ export type WallSeat = {
   phone: WallFeed;
   observations?: Observation[];
   details?: string;
+  /** Server-side risk score (AI checks); flagged candidates sort to the front of the wall. */
+  risk?: number;
 };
 
 function Feed({ label, feed }: { label: string; feed: WallFeed }) {
@@ -36,7 +39,8 @@ function Feed({ label, feed }: { label: string; feed: WallFeed }) {
   </div>;
 }
 
-export function ProctorWall({ seats, actions, status, description, referenceTime }: { seats: WallSeat[]; actions?: React.ReactNode; status: string; description: string; referenceTime?: number }) {
+export function ProctorWall({ seats: rosterSeats, actions, status, description, referenceTime }: { seats: WallSeat[]; actions?: React.ReactNode; status: string; description: string; referenceTime?: number }) {
+  const seats = React.useMemo(() => flaggedFirst(rosterSeats), [rosterSeats]);
   const [focused, setFocused] = React.useState<string>();
   const [showAlerts, setShowAlerts] = React.useState(false);
   const [dismissed, setDismissed] = React.useState<Record<string, number>>({});

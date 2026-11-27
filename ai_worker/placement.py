@@ -1,0 +1,205 @@
+"""Phone placement check (Tier 0).
+
+The phone's back camera should keep the view accepted at setup. ``ViewComparator`` compares
+a grayscale, downscaled frame with a reference: ORB features and a RANSAC homography when
+the scene has texture (robust to lighting), structural similarity otherwise.
+``PlacementMonitor`` flags PHONE_VIEW_CHANGED once the view has differed for 10 s, and takes
+a new reference after an invigilator accepts the new placement.
+"""
+
+from __future__ import annotations
+
+from ai_worker.findings import PHONE_VIEW_CHANGED, Episode, Evidence, Finding
+
+DETECTOR = "phone_placement"
+SUSTAIN_MS = 10_000
+CLEAR_RUN = 3
+WIDTH = 160
+MIN_FEATURES = 40
+MIN_INLIER_RATIO = 0.35
+MAX_CORNER_SHIFT = 0.12  # of the frame diagonal
+MIN_SSIM = 0.55
+MAX_PIXEL_DIFF = 35
+MAX_CHANGED_AREA = 0.15
+
+
+Box = tuple[int, int, int, int]  # x0, y0, x1, y1 in frame pixels
+
+
+class ViewComparator:
+    """Holds a reference view and says whether a new frame shows a different view.
+
+    The screen-code badge changes by design every 12 s: callers pass its location as an
+    ignored box, and that area never counts as a change.
+    """
+
+    def __init__(self) -> None:
+        import cv2
+        self._cv2 = cv2
+        self._orb = cv2.ORB_create(nfeatures=400)
+        self._matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
+        self.reference = None
+        self._ref_features = None
+        self._ref_box: Box | None = None
+        self._scale = 1.0
+
+    def _prepare(self, frame):
+        cv2 = self._cv2
+        gray = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        h, w = gray.shape[:2]
+        self._scale = WIDTH / max(w, 1)
+        small = cv2.resize(gray, (WIDTH, max(1, int(h * self._scale))), interpolation=cv2.INTER_AREA)
+        return cv2.GaussianBlur(small, (3, 3), 0)
+
+    def _small(self, box: Box | None, shape) -> tuple[slice, slice] | None:
+        if box is None:
+            return None
+        x0, y0, x1, y1 = (int(round(v * self._scale)) for v in box)
+        h, w = shape[:2]
+        return slice(max(0, y0 - 2), min(h, y1 + 3)), slice(max(0, x0 - 2), min(w, x1 + 3))
+
+    def set_reference(self, frame, ignore: Box | None = None) -> None:
+        import numpy as np
+        self.reference = self._prepare(frame)
+        self._ref_box = ignore
+        mask = np.full(self.reference.shape, 255, np.uint8)
+        region = self._small(ignore, mask.shape)
+        if region:
+            mask[region] = 0
+        keypoints, descriptors = self._orb.detectAndCompute(self.reference, mask)
+        self._ref_features = (keypoints, descriptors) if descriptors is not None and len(keypoints) >= MIN_FEATURES else None
+
+    def changed(self, frame, ignore: Box | None = None) -> tuple[bool, float]:
+        """(view differs from the reference, confidence)."""
+        import numpy as np
+        if self.reference is None:
+            self.set_reference(frame, ignore)
+            return False, 0.0
+        current = self._prepare(frame)
+        if current.shape != self.reference.shape:
+            return True, 0.9
+        regions = [r for r in (self._small(self._ref_box, current.shape), self._small(ignore, current.shape)) if r]
+        reference = self.reference
+        if regions:
+            reference = reference.copy()
+            for region in regions:
+                current[region] = reference[region] = 128
+        if self._ref_features is not None:
+            verdict = self._by_features(current, regions)
+            if verdict is not None:
+                return verdict
+        score = ssim(reference, current)
+        if score < MIN_SSIM:
+            return True, min(1.0, max(0.5, 1.0 - score))
+        # Plain scenes keep a high SSIM even when large areas change: compare brightness-compensated pixels too.
+        diff = np.abs(current.astype(np.int16) - reference.astype(np.int16) - int(current.mean() - reference.mean()))
+        area = float((diff > MAX_PIXEL_DIFF).mean())
+        return area > MAX_CHANGED_AREA, min(1.0, 0.5 + area)
+
+    def _by_features(self, current, regions):
+        import numpy as np
+        cv2 = self._cv2
+        ref_kp, ref_desc = self._ref_features
+        mask = np.full(current.shape, 255, np.uint8)
+        for region in regions:
+            mask[region] = 0
+        keep = [i for i, kp in enumerate(ref_kp) if mask[min(int(kp.pt[1]), mask.shape[0] - 1), min(int(kp.pt[0]), mask.shape[1] - 1)]]
+        if len(keep) < MIN_FEATURES:
+            return None
+        ref_kp = [ref_kp[i] for i in keep]
+        ref_desc = ref_desc[keep]
+        keypoints, descriptors = self._orb.detectAndCompute(current, mask)
+        if descriptors is None or len(keypoints) < MIN_FEATURES // 2:
+            return None
+        pairs = self._matcher.knnMatch(ref_desc, descriptors, k=2)
+        good = [m for m, *rest in (p for p in pairs if p) if not rest or m.distance < 0.75 * rest[0].distance]
+        if len(good) < 8:
+            return True, 0.8
+        src = np.float32([ref_kp[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
+        dst = np.float32([keypoints[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
+        homography, inlier_mask = cv2.findHomography(src, dst, cv2.RANSAC, 4.0)
+        if homography is None:
+            return True, 0.8
+        inliers = float(inlier_mask.sum()) / max(len(ref_kp), 1)
+        h, w = current.shape[:2]
+        corners = np.float32([[0, 0], [w, 0], [w, h], [0, h]]).reshape(-1, 1, 2)
+        moved = cv2.perspectiveTransform(corners, homography)
+        shift = float(np.max(np.linalg.norm(moved - corners, axis=2))) / float(np.hypot(w, h))
+        if shift > MAX_CORNER_SHIFT:
+            return True, min(1.0, 0.6 + shift)
+        if inliers < MIN_INLIER_RATIO:
+            return True, 0.7
+        return False, 0.0
+
+
+def ssim(a, b) -> float:
+    """Mean structural similarity of two equally sized grayscale images."""
+    import cv2
+    import numpy as np
+    x = a.astype(np.float64)
+    y = b.astype(np.float64)
+    c1, c2 = (0.01 * 255) ** 2, (0.03 * 255) ** 2
+    mu_x = cv2.GaussianBlur(x, (7, 7), 1.5)
+    mu_y = cv2.GaussianBlur(y, (7, 7), 1.5)
+    sxx = cv2.GaussianBlur(x * x, (7, 7), 1.5) - mu_x ** 2
+    syy = cv2.GaussianBlur(y * y, (7, 7), 1.5) - mu_y ** 2
+    sxy = cv2.GaussianBlur(x * y, (7, 7), 1.5) - mu_x * mu_y
+    num = (2 * mu_x * mu_y + c1) * (2 * sxy + c2)
+    den = (mu_x ** 2 + mu_y ** 2 + c1) * (sxx + syy + c2)
+    return float((num / den).mean())
+
+
+class PlacementMonitor:
+    """Sustained-change state machine for one session's phone camera."""
+
+    def __init__(self, session_id: str, track_sid: str = "", stream: str = "phone:camera") -> None:
+        self.track_sid = track_sid
+        self.stream = stream
+        self.episode = Episode(session_id, PHONE_VIEW_CHANGED, DETECTOR)
+        self.changed_since: int | None = None
+        self.peak = 0.0
+        self.normal_run: list[int] = []
+        self.needs_reference = True
+        self.baseline_at = 0
+
+    def _evidence(self, start: int, end: int) -> list[Evidence]:
+        return [Evidence(self.track_sid, self.stream, start, end)] if self.track_sid else []
+
+    def observe(self, at: int, changed: bool, confidence: float = 0.8) -> list[Finding]:
+        out: list[Finding] = []
+        if changed:
+            self.normal_run.clear()
+            if self.changed_since is None:
+                self.changed_since = at
+                self.peak = 0.0
+            self.peak = max(self.peak, confidence)
+            if not self.episode.open and at - self.changed_since >= SUSTAIN_MS:
+                out.append(self.episode.start(self.changed_since, self.peak, self._evidence(self.changed_since, at)))
+        else:
+            self.normal_run.append(at)
+            if len(self.normal_run) >= CLEAR_RUN:
+                if self.episode.open:
+                    end = self.normal_run[0]
+                    out.append(self.episode.end(end, self._evidence(self.episode.started_at, end)))
+                self.changed_since = None
+        return out
+
+    def rebaseline(self, at: int) -> list[Finding]:
+        """Staff accepted the current placement: close any open episode and take a new reference."""
+        out = []
+        if self.episode.open:
+            out.append(self.episode.end(at, self._evidence(self.episode.started_at, at)))
+        self.changed_since = None
+        self.normal_run.clear()
+        self.needs_reference = True
+        self.baseline_at = at
+        return out
+
+    def close(self, at: int) -> list[Finding]:
+        out = []
+        if self.episode.open:
+            out.append(self.episode.end(at, self._evidence(self.episode.started_at, at)))
+        self.changed_since = None
+        self.normal_run.clear()
+        self.needs_reference = True
+        return out

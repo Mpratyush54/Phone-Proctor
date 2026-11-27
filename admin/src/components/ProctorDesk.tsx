@@ -140,6 +140,7 @@ export function ProctorDesk({ examId, sessions, canWatch, onCoverage }: { examId
       phone: isActive ? phoneSnapshot(phone, serverTime) : placeholder,
       observations,
       details: `/sessions/${row.session_id}`,
+      risk: Number(row.risk || 0),
     };
   });
   return <><ErrorNotice error={error}/>

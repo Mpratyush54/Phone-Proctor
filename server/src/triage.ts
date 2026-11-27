@@ -1,0 +1,615 @@
+import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from "node:crypto";
+import type { Express, Request, RequestHandler } from "express";
+import { z } from "zod";
+import { mediaEnabled, type AppConfig } from "./config.js";
+import { enqueuePersist, insertAiFinding, upsertTriageItem } from "./db/persist.js";
+import { accessToken, mediaPolicy, roomName, screenCode, SCREEN_CODE_WINDOW_MS, verifyScreenCode } from "./media.js";
+import { ApiError, type StaffContext, type Store } from "./store.js";
+import { parseBody } from "./validation.js";
+
+/**
+ * Server-side AI findings, risk score and the invigilator triage queue (#99, #102).
+ *
+ * The AI worker (ai_worker/, a trusted server-side service) watches the exam room and reports
+ * findings with evidence pointers. It never decides anything: findings raise a per-session risk
+ * score, the score and high-severity findings put items in a shared queue, and an invigilator
+ * claims each item and records what they did. Random spot checks keep quiet candidates covered.
+ */
+
+// ---------------------------------------------------------------- finding types and weights
+
+export const FINDING_TYPES = ["FACE_ABSENT", "MULTIPLE_FACES", "SCREEN_CODE_MISSING", "SCREEN_CODE_MISMATCH", "PHONE_VIEW_CHANGED", "SPEECH_DETECTED"] as const;
+export type FindingType = typeof FINDING_TYPES[number];
+export type TriageLevel = "high" | "medium" | "low";
+
+/**
+ * Risk weights, in one place. A session's score is
+ *
+ *   score = Σ episodes  severity × confidence × duration(d) × decay(age)
+ *         + Σ overlapping pairs in COMBOS  boost × min(confidence) × duration(overlap) × decay(age of overlap)
+ *
+ * | Finding               | severity | queues at once | why                                             |
+ * | --------------------- | -------- | -------------- | ----------------------------------------------- |
+ * | SCREEN_CODE_MISMATCH  | 5        | yes (high)     | phone shows another or a recorded screen        |
+ * | MULTIPLE_FACES        | 4        | yes (high)     | another person at the desk                      |
+ * | SCREEN_CODE_MISSING   | 2.5      | no             | phone no longer sees this screen                |
+ * | FACE_ABSENT           | 2        | no             | candidate left or covered the camera            |
+ * | PHONE_VIEW_CHANGED    | 2        | no             | phone moved from its accepted placement         |
+ * | SPEECH_DETECTED       | 1.5      | no             | talking (only when microphones are allowed)     |
+ *
+ * duration(d) = clamp(0.5 + d / 1 min, 0.5, 3): an instant counts half, one minute 1.5, 2.5 minutes or more 3.
+ * decay(age)  = 0.5 ^ (age / 10 min) after an episode ends; open episodes do not decay.
+ *
+ * | Combination (overlapping in time)          | boost |
+ * | ------------------------------------------ | ----- |
+ * | SPEECH_DETECTED + MULTIPLE_FACES           | 4     |
+ * | FACE_ABSENT + PHONE_VIEW_CHANGED           | 3     |
+ * | SCREEN_CODE_MISSING + PHONE_VIEW_CHANGED   | 2     |
+ * | FACE_ABSENT + SPEECH_DETECTED              | 2     |
+ *
+ * Queue thresholds: score ≥ 4 opens a medium item, ≥ 8 a high one.
+ */
+export const RISK = {
+  severity: {
+    SCREEN_CODE_MISMATCH: { weight: 5, immediate: true },
+    MULTIPLE_FACES: { weight: 4, immediate: true },
+    SCREEN_CODE_MISSING: { weight: 2.5, immediate: false },
+    FACE_ABSENT: { weight: 2, immediate: false },
+    PHONE_VIEW_CHANGED: { weight: 2, immediate: false },
+    SPEECH_DETECTED: { weight: 1.5, immediate: false },
+  } satisfies Record<FindingType, { weight: number; immediate: boolean }>,
+  duration: { floor: 0.5, perMinute: 1, cap: 3 },
+  halfLifeMs: 10 * 60_000,
+  /** Episodes that touch within this gap count as overlapping (instant findings have no length). */
+  overlapSlackMs: 5_000,
+  combos: [
+    { a: "SPEECH_DETECTED", b: "MULTIPLE_FACES", boost: 4 },
+    { a: "FACE_ABSENT", b: "PHONE_VIEW_CHANGED", boost: 3 },
+    { a: "SCREEN_CODE_MISSING", b: "PHONE_VIEW_CHANGED", boost: 2 },
+    { a: "FACE_ABSENT", b: "SPEECH_DETECTED", boost: 2 },
+  ] as { a: FindingType; b: FindingType; boost: number }[],
+  thresholds: { medium: 4, high: 8 },
+} as const;
+
+/** Plain wording for invigilators. */
+export const FINDING_LABELS: Record<FindingType, string> = {
+  FACE_ABSENT: "Face not visible",
+  MULTIPLE_FACES: "More than one face visible",
+  SCREEN_CODE_MISSING: "Phone camera cannot see the screen code",
+  SCREEN_CODE_MISMATCH: "Phone camera shows a wrong or old screen code",
+  PHONE_VIEW_CHANGED: "Phone camera view changed",
+  SPEECH_DETECTED: "Speech detected",
+};
+
+export const CLAIM_TTL_MS = 3 * 60_000;
+export const RISK_REFRESH_MS = 30_000;
+export const SPOT_CHECK_REPEAT_MS = 30 * 60_000;
+const EPISODES_KEPT = 100;
+const SEEN_KEPT = 500;
+const RESOLVED_KEPT = 5_000;
+const MAX_PAST_MS = 12 * 3600_000;
+const MAX_FUTURE_MS = 60_000;
+
+export type Evidence = { track_sid: string; stream: string; from: number; to: number };
+export type Episode = {
+  id: string; type: FindingType; confidence: number; startedAt: number; endedAt?: number;
+  evidence: Evidence[]; detector: string; detectorVersion: string; receivedAt: number;
+};
+export type SessionAi = { episodes: Episode[]; seen: string[] };
+export type SessionRisk = { score: number; level?: TriageLevel; at: number };
+export type TriageAction = "dismiss" | "warned" | "redo_placement" | "placement_accepted" | "paused" | "escalated";
+export type TriageItem = {
+  id: string; orgId: string; examId: string; sessionId: string; kind: "alert" | "spot_check"; severity: TriageLevel;
+  reason: string; types: FindingType[]; episodeIds: string[]; evidence: Evidence[]; riskAtCreation: number;
+  status: "open" | "resolved"; escalated?: boolean; createdAt: number; updatedAt: number;
+  claimedBy?: string; claimUntil?: number; resolvedBy?: string; resolvedAt?: number; action?: TriageAction; note?: string;
+};
+
+const LEVEL_RANK: Record<TriageLevel, number> = { high: 3, medium: 2, low: 1 };
+
+// ---------------------------------------------------------------- risk math
+
+const durationWeight = (ms: number) =>
+  Math.min(RISK.duration.cap, Math.max(RISK.duration.floor, RISK.duration.floor + (Math.max(0, ms) / 60_000) * RISK.duration.perMinute));
+const decay = (ageMs: number) => Math.pow(0.5, Math.max(0, ageMs) / RISK.halfLifeMs);
+
+export type RiskPart = { kind: "episode" | "combo"; types: FindingType[]; value: number; episodeIds: string[] };
+
+/** Risk of a set of episodes at `now`, with each contribution (for the queue's reason text). */
+export function riskScore(episodes: readonly Episode[], now: number): { score: number; parts: RiskPart[] } {
+  const parts: RiskPart[] = [];
+  const live = episodes.filter((e) => decay(now - (e.endedAt ?? now)) > 0.01);
+  for (const e of live) {
+    const end = e.endedAt ?? now;
+    const value = RISK.severity[e.type].weight * e.confidence * durationWeight(end - e.startedAt) * decay(now - end);
+    parts.push({ kind: "episode", types: [e.type], value, episodeIds: [e.id] });
+  }
+  for (const combo of RISK.combos) {
+    const as = live.filter((e) => e.type === combo.a);
+    const bs = live.filter((e) => e.type === combo.b);
+    for (const a of as) for (const b of bs) {
+      const aEnd = a.endedAt ?? now, bEnd = b.endedAt ?? now;
+      const overlapEnd = Math.min(aEnd, bEnd);
+      const overlap = overlapEnd - Math.max(a.startedAt, b.startedAt);
+      if (overlap < -RISK.overlapSlackMs) continue;
+      const value = combo.boost * Math.min(a.confidence, b.confidence) * durationWeight(overlap) * decay(now - overlapEnd);
+      parts.push({ kind: "combo", types: [combo.a, combo.b], value, episodeIds: [a.id, b.id] });
+    }
+  }
+  const score = parts.reduce((sum, part) => sum + part.value, 0);
+  return { score, parts };
+}
+
+export function riskLevel(score: number): TriageLevel | undefined {
+  return score >= RISK.thresholds.high ? "high" : score >= RISK.thresholds.medium ? "medium" : undefined;
+}
+
+const round1 = (value: number) => Math.round(value * 10) / 10;
+
+function describe(parts: RiskPart[], episodes: Map<string, Episode>, now: number) {
+  const ordered = [...parts].sort((a, b) => b.value - a.value);
+  const lines: string[] = [];
+  for (const part of ordered) {
+    const text = part.kind === "combo"
+      ? `${FINDING_LABELS[part.types[0]]} while ${FINDING_LABELS[part.types[1]].toLowerCase()}`
+      : (() => {
+        const e = episodes.get(part.episodeIds[0])!;
+        const seconds = Math.round(((e.endedAt ?? now) - e.startedAt) / 1000);
+        return seconds >= 2 ? `${FINDING_LABELS[e.type]} (${seconds} s${e.endedAt === undefined ? ", ongoing" : ""})` : FINDING_LABELS[e.type];
+      })();
+    if (!lines.includes(text)) lines.push(text);
+    if (lines.length === 3) break;
+  }
+  return lines.join(" · ");
+}
+
+// ---------------------------------------------------------------- persistence helpers
+
+function persist(work: () => Promise<void>) {
+  if (process.env.DATABASE_URL) enqueuePersist(work);
+}
+const persistItem = (item: TriageItem) => persist(() => upsertTriageItem(item));
+
+type SessionRow = Store["sessions"] extends Map<string, infer S> ? S : never;
+const ended = (s: SessionRow) => s.desired === "ENDED" || s.observed === "ENDED";
+
+/** Recompute a session's risk, publish it to the live wall and open or update its queue item. */
+export function evaluateSession(store: Store, session: SessionRow, now = Date.now(), trigger?: Episode) {
+  const episodes = session.ai?.episodes ?? [];
+  const { score, parts } = riskScore(episodes, now);
+  const level = riskLevel(score);
+  const previous = session.risk;
+  session.risk = { score: round1(score), ...(level ? { level } : {}), at: now };
+  if (!previous || Math.abs(previous.score - session.risk.score) >= 0.1 || previous.level !== level) {
+    store.appendStream(session.examId, { op: "upsert", session_id: session.id, patch: { risk: session.risk.score } });
+  }
+  if (ended(session)) return undefined;
+
+  const byId = new Map(episodes.map((e) => [e.id, e]));
+  const open = [...store.triageItems.values()].find((i) => i.sessionId === session.id && i.kind === "alert" && i.status === "open");
+  // A new high-severity finding (start or instant report) queues at once, whatever the score.
+  const urgent = trigger && RISK.severity[trigger.type].immediate ? trigger : undefined;
+
+  if (open) {
+    // Fold new evidence into the item already waiting for an invigilator.
+    const wanted: TriageLevel = urgent ? "high" : level ?? open.severity;
+    let changed = false;
+    if (LEVEL_RANK[wanted] > LEVEL_RANK[open.severity]) { open.severity = wanted; changed = true; }
+    const contributing = new Set(parts.flatMap((p) => p.episodeIds));
+    for (const id of contributing) if (!open.episodeIds.includes(id)) { open.episodeIds.push(id); changed = true; }
+    if (trigger && !open.episodeIds.includes(trigger.id)) { open.episodeIds.push(trigger.id); changed = true; }
+    const types = [...new Set(open.episodeIds.map((id) => byId.get(id)?.type).filter((t): t is FindingType => !!t))];
+    if (types.join() !== open.types.join()) { open.types = types; changed = true; }
+    const reason = describe(parts.filter((p) => p.episodeIds.some((id) => open.episodeIds.includes(id))), byId, now) || open.reason;
+    if (reason !== open.reason) { open.reason = reason; changed = true; }
+    if (changed) {
+      open.evidence = collectEvidence(open.episodeIds, byId);
+      open.updatedAt = now;
+      persistItem(open);
+    }
+    return open;
+  }
+
+  // Only evidence newer than the last resolved alert can open a new item: a dismissed
+  // flag does not come back on its own.
+  const lastResolved = Math.max(0, ...[...store.triageItems.values()]
+    .filter((i) => i.sessionId === session.id && i.kind === "alert" && i.status === "resolved").map((i) => i.resolvedAt ?? 0));
+  const fresh = episodes.filter((e) => e.receivedAt > lastResolved && (e.endedAt ?? now) > lastResolved);
+  const freshRisk = riskScore(fresh, now);
+  const freshLevel = urgent && urgent.receivedAt > lastResolved ? "high" : riskLevel(freshRisk.score);
+  if (!freshLevel) return undefined;
+  const episodeIds = [...new Set([...(urgent ? [urgent.id] : []), ...freshRisk.parts.filter((p) => p.value > 0.05).flatMap((p) => p.episodeIds)])];
+  const item: TriageItem = {
+    id: randomUUID(), orgId: session.orgId, examId: session.examId, sessionId: session.id, kind: "alert", severity: freshLevel,
+    reason: describe(freshRisk.parts, byId, now) || (urgent ? FINDING_LABELS[urgent.type] : "Flagged for review"),
+    types: [...new Set(episodeIds.map((id) => byId.get(id)!.type))], episodeIds, evidence: collectEvidence(episodeIds, byId),
+    riskAtCreation: round1(score), status: "open", createdAt: now, updatedAt: now,
+  };
+  store.triageItems.set(item.id, item);
+  persistItem(item);
+  return item;
+}
+
+function collectEvidence(ids: string[], byId: Map<string, Episode>) {
+  return ids.flatMap((id) => byId.get(id)?.evidence ?? []).slice(-20);
+}
+
+// ---------------------------------------------------------------- worker findings
+
+const ID = z.string().regex(/^[A-Za-z0-9:_.-]{8,100}$/);
+const MS = z.number().int().positive();
+const evidenceSchema = z.strictObject({
+  track_sid: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+  stream: z.enum(["laptop:camera", "laptop:screen_share", "laptop:microphone", "phone:camera"]),
+  from: MS,
+  to: MS,
+});
+export const findingSchema = z.strictObject({
+  finding_id: ID,
+  episode_id: ID,
+  session_id: z.string().uuid(),
+  type: z.enum(FINDING_TYPES),
+  phase: z.enum(["start", "end", "instant"]),
+  confidence: z.number().min(0).max(1),
+  started_at: MS,
+  ended_at: MS.optional(),
+  evidence: z.array(evidenceSchema).max(10).default([]),
+  detector: z.strictObject({ name: z.string().regex(/^[a-z0-9_.-]{1,40}$/), version: z.string().regex(/^[A-Za-z0-9_.+-]{1,40}$/) }),
+}).superRefine((value, ctx) => {
+  if (value.phase === "end" && value.ended_at === undefined) ctx.addIssue({ code: "custom", path: ["ended_at"], message: "an end report needs ended_at" });
+  if (value.phase === "start" && value.ended_at !== undefined) ctx.addIssue({ code: "custom", path: ["ended_at"], message: "a start report has no ended_at" });
+  if (value.ended_at !== undefined && value.ended_at < value.started_at) ctx.addIssue({ code: "custom", path: ["ended_at"], message: "ended_at is before started_at" });
+  for (const [index, item] of value.evidence.entries()) {
+    if (item.to < item.from) ctx.addIssue({ code: "custom", path: ["evidence", index, "to"], message: "to is before from" });
+  }
+});
+export type FindingInput = z.infer<typeof findingSchema>;
+const findingsBody = z.union([findingSchema, z.strictObject({ findings: z.array(findingSchema).min(1).max(50) })]);
+
+/** Store one worker finding. Replays (same finding_id) change nothing. */
+export function ingestFinding(store: Store, examId: string, input: FindingInput, now = Date.now()) {
+  const session = store.sessions.get(input.session_id);
+  if (!session || session.examId !== examId) throw new ApiError("NOT_FOUND", "session not found in this exam", 404);
+  for (const at of [input.started_at, input.ended_at ?? input.started_at, ...input.evidence.flatMap((e) => [e.from, e.to])]) {
+    if (at < now - MAX_PAST_MS || at > now + MAX_FUTURE_MS) throw new ApiError("VALIDATION", "finding timestamps are outside the accepted window", 400);
+  }
+  const ai = session.ai ??= { episodes: [], seen: [] };
+  if (ai.seen.includes(input.finding_id)) return { duplicate: true, session };
+  ai.seen.push(input.finding_id);
+  if (ai.seen.length > SEEN_KEPT) ai.seen.splice(0, ai.seen.length - SEEN_KEPT);
+
+  let episode = ai.episodes.find((e) => e.id === input.episode_id);
+  if (episode && episode.type !== input.type) throw new ApiError("CONFLICT", "episode_id belongs to another finding type", 409);
+  const endedAt = input.phase === "instant" ? input.ended_at ?? input.started_at : input.ended_at;
+  if (!episode) {
+    episode = { id: input.episode_id, type: input.type, confidence: input.confidence, startedAt: input.started_at,
+      evidence: [], detector: input.detector.name, detectorVersion: input.detector.version, receivedAt: now };
+    ai.episodes.push(episode);
+    if (ai.episodes.length > EPISODES_KEPT) {
+      const closed = ai.episodes.findIndex((e) => e.endedAt !== undefined);
+      ai.episodes.splice(closed >= 0 ? closed : 0, 1);
+    }
+  } else {
+    episode.confidence = Math.max(episode.confidence, input.confidence);
+    episode.startedAt = Math.min(episode.startedAt, input.started_at);
+  }
+  if (endedAt !== undefined) episode.endedAt = Math.min(Math.max(endedAt, episode.startedAt), now + MAX_FUTURE_MS);
+  episode.evidence = [...episode.evidence, ...input.evidence].slice(-10);
+
+  const at = Math.min(input.phase === "end" ? input.ended_at! : input.started_at, now);
+  store.recordServerEvent(session.id, "AI_FLAG", {
+    type: input.type, phase: input.phase, confidence: Math.round(input.confidence * 100) / 100, episode_id: input.episode_id,
+    started_at: episode.startedAt, ...(episode.endedAt !== undefined ? { ended_at: episode.endedAt, duration_ms: episode.endedAt - episode.startedAt } : {}),
+    detector: `${input.detector.name}@${input.detector.version}`,
+  }, at);
+  persist(() => insertAiFinding({ id: randomUUID(), orgId: session.orgId, examId, sessionId: session.id, findingKey: input.finding_id,
+    episodeId: input.episode_id, type: input.type, phase: input.phase, confidence: input.confidence, startedAt: input.started_at,
+    endedAt: input.ended_at, evidence: input.evidence, detector: input.detector.name, detectorVersion: input.detector.version, receivedAt: now }));
+  const item = evaluateSession(store, session, now, input.phase === "end" ? undefined : episode);
+  return { duplicate: false, session, episode, item };
+}
+
+// ---------------------------------------------------------------- queue
+
+export function claimActive(item: TriageItem, now = Date.now()) {
+  return !!item.claimedBy && (item.claimUntil ?? 0) > now;
+}
+
+function orderItems(a: TriageItem, b: TriageItem) {
+  return Number(!!b.escalated) - Number(!!a.escalated)
+    || LEVEL_RANK[b.severity] - LEVEL_RANK[a.severity]
+    || a.createdAt - b.createdAt;
+}
+
+export function listQueue(store: Store, ctx: StaffContext, examId: string, status: "open" | "resolved" = "open", now = Date.now()) {
+  const items = [...store.triageItems.values()].filter((i) => i.examId === examId && i.status === status);
+  items.sort(status === "open" ? orderItems : (a, b) => (b.resolvedAt ?? 0) - (a.resolvedAt ?? 0));
+  const view = items.slice(0, 500).map((item) => {
+    const session = store.sessions.get(item.sessionId);
+    const enrollment = session ? store.enrollments.get(session.enrollmentId) : undefined;
+    const claimed = claimActive(item, now);
+    return {
+      id: item.id, session_id: item.sessionId, display_name: enrollment?.displayName ?? "Candidate", kind: item.kind,
+      severity: item.severity, reason: item.reason, types: item.types, evidence: item.evidence, risk: session?.risk?.score ?? 0,
+      status: item.status, escalated: !!item.escalated, created_at: item.createdAt, updated_at: item.updatedAt,
+      claimed_by: claimed ? item.claimedBy : null, claimed_by_me: claimed && item.claimedBy === ctx.userId,
+      claim_until: claimed ? item.claimUntil : null,
+      lifecycle: session?.observed, placement_accepted_at: session?.placementAcceptedAt ?? null,
+      ...(item.status === "resolved" ? { resolved_by: item.resolvedBy, resolved_at: item.resolvedAt, action: item.action, note: item.note } : {}),
+    };
+  });
+  return { exam_id: examId, server_time: now, items: view, total: items.length };
+}
+
+function itemFor(store: Store, examId: string, itemId: string) {
+  const item = store.triageItems.get(itemId);
+  if (!item || item.examId !== examId) throw new ApiError("NOT_FOUND", "not found", 404);
+  return item;
+}
+
+/** Exclusive, expiring claim. The holder may renew it; anyone may take it once it has expired. */
+export function claimItem(store: Store, ctx: StaffContext, examId: string, itemId: string, now = Date.now()) {
+  const item = itemFor(store, examId, itemId);
+  if (item.status !== "open") throw new ApiError("CONFLICT", "This item was already resolved.", 409);
+  if (claimActive(item, now) && item.claimedBy !== ctx.userId) throw new ApiError("CONFLICT", "Another invigilator is handling this item.", 409);
+  item.claimedBy = ctx.userId;
+  item.claimUntil = now + CLAIM_TTL_MS;
+  item.updatedAt = now;
+  store.audit.push({ orgId: item.orgId, actorId: ctx.userId, action: "queue.claim", payload: { itemId, sessionId: item.sessionId, examId } });
+  persistItem(item);
+  return item;
+}
+
+export function releaseItem(store: Store, ctx: StaffContext, examId: string, itemId: string, now = Date.now()) {
+  const item = itemFor(store, examId, itemId);
+  if (item.status !== "open" || !claimActive(item, now) || item.claimedBy !== ctx.userId) throw new ApiError("CONFLICT", "You are not handling this item.", 409);
+  delete item.claimedBy;
+  delete item.claimUntil;
+  item.updatedAt = now;
+  store.audit.push({ orgId: item.orgId, actorId: ctx.userId, action: "queue.release", payload: { itemId, sessionId: item.sessionId, examId } });
+  persistItem(item);
+  return item;
+}
+
+export const resolveSchema = z.strictObject({
+  action: z.enum(["dismiss", "warned", "redo_placement", "placement_accepted", "paused", "escalated"]),
+  /** Why the item was dismissed (required for dismiss), or a note for the record. */
+  reason: z.string().trim().max(500).optional(),
+  /** Message shown on the candidate's laptop for "warned". */
+  message: z.string().trim().min(1).max(500).optional(),
+});
+
+const REDO_PLACEMENT_MESSAGE = "Please put your phone back where it was set up, so it shows your desk, your hands and this screen.";
+
+/**
+ * Record what the invigilator did. "warned", "redo_placement" and "paused" send the matching
+ * command to the candidate's laptop in the same transaction; "escalated" hands the item to a
+ * lead invigilator; "placement_accepted" makes the phone's current view the new reference.
+ */
+export function resolveItem(store: Store, ctx: StaffContext, examId: string, itemId: string, body: z.infer<typeof resolveSchema>, now = Date.now()) {
+  const item = itemFor(store, examId, itemId);
+  if (item.status !== "open") throw new ApiError("CONFLICT", "This item was already resolved.", 409);
+  if (!claimActive(item, now) || item.claimedBy !== ctx.userId) throw new ApiError("CONFLICT", "Claim this item before acting on it.", 409);
+  if (item.escalated && body.action !== "escalated") store.require(ctx, "session.command");
+  if (body.action === "dismiss" && (!body.reason || body.reason.length < 3)) throw new ApiError("VALIDATION", "Say why you are dismissing this item.", 400);
+  const session = store.sessions.get(item.sessionId);
+  if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
+  let command: { id: string; status: string } | undefined;
+  if (body.action === "warned") command = store.acceptCommand(ctx, session.id, "WARN", `triage:${item.id}:warn`, body.message ? { message: body.message } : {});
+  if (body.action === "redo_placement") command = store.acceptCommand(ctx, session.id, "WARN", `triage:${item.id}:placement`, { message: REDO_PLACEMENT_MESSAGE });
+  if (body.action === "paused") command = store.acceptCommand(ctx, session.id, "EXAM_PAUSE", `triage:${item.id}:pause`, {});
+  if (body.action === "placement_accepted") {
+    session.placementAcceptedAt = now;
+    store.recordServerEvent(session.id, "PLACEMENT_ACCEPTED", { by: "invigilator" }, now);
+  }
+  const note = body.reason || undefined;
+  store.audit.push({ orgId: item.orgId, actorId: ctx.userId, action: `queue.${body.action}`,
+    payload: { itemId, sessionId: item.sessionId, examId, ...(note ? { note } : {}), ...(command ? { commandId: command.id } : {}) } });
+  if (body.action === "escalated") {
+    // Back in the queue, at the top, for a lead invigilator.
+    item.escalated = true;
+    item.severity = "high";
+    item.note = note;
+    delete item.claimedBy;
+    delete item.claimUntil;
+  } else {
+    item.status = "resolved";
+    item.resolvedBy = ctx.userId;
+    item.resolvedAt = now;
+    item.action = body.action;
+    item.note = note;
+  }
+  item.updatedAt = now;
+  persistItem(item);
+  pruneResolved(store);
+  return { item, command };
+}
+
+function pruneResolved(store: Store) {
+  const resolved = [...store.triageItems.values()].filter((i) => i.status === "resolved");
+  if (resolved.length <= RESOLVED_KEPT) return;
+  resolved.sort((a, b) => (a.resolvedAt ?? 0) - (b.resolvedAt ?? 0));
+  for (const item of resolved.slice(0, resolved.length - RESOLVED_KEPT)) store.triageItems.delete(item.id);
+}
+
+// ---------------------------------------------------------------- periodic work: risk refresh and spot checks
+
+function spotCandidates(store: Store, examId: string, sessions: SessionRow[], now: number) {
+  const busy = new Set<string>();
+  for (const item of store.triageItems.values()) {
+    if (item.examId !== examId) continue;
+    if (item.status === "open" || (item.kind === "spot_check" && now - item.createdAt < SPOT_CHECK_REPEAT_MS)) busy.add(item.sessionId);
+  }
+  return sessions.filter((s) => s.observed === "IN_EXAM" && s.desired === "IN_EXAM" && !busy.has(s.id) && !riskLevel(s.risk?.score ?? 0));
+}
+
+function openExamSessions(store: Store) {
+  const byExam = new Map<string, SessionRow[]>();
+  for (const s of store.sessions.values()) {
+    if (store.exams.get(s.examId)?.status !== "OPEN") continue;
+    let rows = byExam.get(s.examId);
+    if (!rows) byExam.set(s.examId, rows = []);
+    rows.push(s);
+  }
+  return byExam;
+}
+
+/** True when triageTick would change state. Must not mutate anything. */
+export function triageDue(store: Store, now = Date.now(), spotCheckMs = 0) {
+  for (const s of store.sessions.values()) {
+    if (s.risk && s.risk.score > 0 && now - s.risk.at >= RISK_REFRESH_MS) return true;
+  }
+  if (spotCheckMs <= 0) return false;
+  for (const [examId, sessions] of openExamSessions(store)) {
+    const last = store.triageSampledAt.get(examId);
+    if (last !== undefined && now - last < spotCheckMs) continue;
+    if (spotCandidates(store, examId, sessions, now).length) return true;
+  }
+  return false;
+}
+
+/** Refresh decaying risk scores (which may open items) and add random spot checks. */
+export function triageTick(store: Store, now = Date.now(), spotCheckMs = 0) {
+  for (const s of store.sessions.values()) {
+    if (s.risk && s.risk.score > 0 && now - s.risk.at >= RISK_REFRESH_MS) evaluateSession(store, s, now);
+  }
+  if (spotCheckMs <= 0) return;
+  for (const [examId, sessions] of openExamSessions(store)) {
+    const last = store.triageSampledAt.get(examId);
+    if (last !== undefined && now - last < spotCheckMs) continue;
+    const candidates = spotCandidates(store, examId, sessions, now);
+    if (!candidates.length) continue;
+    store.triageSampledAt.set(examId, now);
+    // The first interval after an exam goes live only starts the clock.
+    if (last === undefined) continue;
+    const session = candidates[randomInt(candidates.length)];
+    const item: TriageItem = {
+      id: randomUUID(), orgId: session.orgId, examId, sessionId: session.id, kind: "spot_check", severity: "low",
+      reason: "Random spot check: watch this candidate for a minute", types: [], episodeIds: [], evidence: [],
+      riskAtCreation: session.risk?.score ?? 0, status: "open", createdAt: now, updatedAt: now,
+    };
+    store.triageItems.set(item.id, item);
+    persistItem(item);
+  }
+}
+
+// ---------------------------------------------------------------- worker service credential
+
+const digest = (value: string) => createHash("sha256").update(value).digest();
+
+/** Constant-time check of `Authorization: Bearer <WORKER_SERVICE_TOKEN>`. */
+export function workerAuthorized(cfg: Pick<AppConfig, "WORKER_SERVICE_TOKEN">, authorization: string | undefined) {
+  const expected = cfg.WORKER_SERVICE_TOKEN?.trim();
+  if (!expected || !authorization) return false;
+  const presented = /^Bearer\s+(\S{1,512})$/i.exec(authorization.trim())?.[1];
+  if (!presented) return false;
+  return timingSafeEqual(digest(presented), digest(expected));
+}
+
+// ---------------------------------------------------------------- routes
+
+export function installTriage(app: Express, store: Store, cfg: AppConfig, staffFrom: (req: Request) => StaffContext) {
+  const handle = (fn: RequestHandler): RequestHandler => (req, res, next) => {
+    try { fn(req, res, next); } catch (error) { next(error); }
+  };
+  /** Worker routes exist only when a worker credential is configured. */
+  const worker = (req: Request) => {
+    if (!cfg.WORKER_SERVICE_TOKEN?.trim()) throw new ApiError("NOT_FOUND", "route not found", 404);
+    if (!workerAuthorized(cfg, req.get("authorization"))) throw new ApiError("AUTH_DENIED", "invalid worker credential", 401);
+    const exam = store.exams.get(String(req.params.id));
+    if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
+    return exam;
+  };
+  const staffExam = (req: Request, permission: string) => {
+    const ctx = staffFrom(req);
+    store.require(ctx, permission);
+    const exam = store.exams.get(String(req.params.id));
+    if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
+    store.assertOrg(ctx, exam.orgId);
+    store.assertExamScope(ctx, exam.id);
+    return { ctx, exam };
+  };
+
+  // Subscribe-only, hidden LiveKit token for the AI worker.
+  app.post("/api/v1/exams/:id/media/worker-token", handle((req, res) => {
+    const exam = worker(req);
+    if (!mediaEnabled(cfg)) throw new ApiError("UNAVAILABLE", "Live media is not configured.", 503);
+    if (exam.status !== "OPEN") throw new ApiError("CONFLICT", "The exam is not open.", 409);
+    if (mediaPolicy(store, exam.id).transport !== "livekit") throw new ApiError("CONFLICT", "This exam does not use live media.", 409);
+    const identity = `ai-worker:${randomBytes(4).toString("hex")}`;
+    const room = roomName(exam.id);
+    const issued = accessToken(cfg, { identity, room, canPublish: false, canSubscribe: true, hidden: true });
+    store.audit.push({ orgId: exam.orgId, action: "media.worker_token", payload: { examId: exam.id, identity } });
+    res.json({ url: cfg.LIVEKIT_URL!.trim(), room, identity, ...issued });
+  }));
+
+  // What the worker needs to know about each session (no names or other personal data).
+  app.get("/api/v1/exams/:id/worker/state", handle((req, res) => {
+    const exam = worker(req);
+    const policy = mediaPolicy(store, exam.id);
+    const sessions = [...store.sessions.values()].filter((s) => s.examId === exam.id && !ended(s)).map((s) => ({
+      session_id: s.id, lifecycle: s.observed, placement_accepted_at: s.placementAcceptedAt ?? null,
+    }));
+    res.json({ exam_id: exam.id, status: exam.status, server_time: Date.now(), screen_code_window_ms: SCREEN_CODE_WINDOW_MS,
+      phone_camera: policy.camera && policy.phoneEvidence, microphone: policy.microphone, sessions });
+  }));
+
+  // Read-only: is `code` this session's current screen code at `observed_at`?
+  app.post("/api/v1/exams/:id/worker/screen-code-check", handle((req, res) => {
+    const exam = worker(req);
+    const body = parseBody(z.strictObject({ session_id: z.string().uuid(), code: z.string().min(1).max(64), observed_at: MS }), req.body, "screen code check");
+    const session = store.sessions.get(body.session_id);
+    if (!session || session.examId !== exam.id) throw new ApiError("NOT_FOUND", "session not found in this exam", 404);
+    const now = Date.now();
+    // The worker samples live frames: an observation is never older than a minute or in the future.
+    const at = Math.min(now, Math.max(now - 60_000, body.observed_at));
+    const code = body.code.trim().toUpperCase().replace(/^PPSC1:/, "");
+    const valid = verifyScreenCode(store, session.id, code, at);
+    let stale = false;
+    if (!valid && /^[A-Z0-9]{6}$/.test(code)) {
+      // A code from the last ten minutes: a recording or photo of this screen is being replayed.
+      for (let k = 2; k <= 50 && !stale; k++) stale = screenCode(store, session.id, at - k * SCREEN_CODE_WINDOW_MS).code === code;
+    }
+    res.json({ valid, stale });
+  }));
+
+  app.post("/api/v1/exams/:id/worker/findings", handle((req, res) => {
+    const exam = worker(req);
+    const body = parseBody(findingsBody, req.body, "finding");
+    const list = "findings" in body ? body.findings : [body];
+    const now = Date.now();
+    const results = list.map((finding) => {
+      const result = ingestFinding(store, exam.id, finding, now);
+      return { finding_id: finding.finding_id, duplicate: result.duplicate, risk: result.session.risk?.score ?? 0,
+        placement_accepted_at: result.session.placementAcceptedAt ?? null, ...(result.item ? { queue_item_id: result.item.id } : {}) };
+    });
+    res.json("findings" in body ? { results } : results[0]);
+  }));
+
+  // ---- invigilator queue
+  app.get("/api/v1/exams/:id/queue", handle((req, res) => {
+    const { ctx, exam } = staffExam(req, "session.live_view");
+    const status = req.query.status === "resolved" ? "resolved" : "open";
+    res.json(listQueue(store, ctx, exam.id, status));
+  }));
+
+  app.post("/api/v1/exams/:id/queue/:itemId/claim", handle((req, res) => {
+    const { ctx, exam } = staffExam(req, "queue.handle");
+    const item = claimItem(store, ctx, exam.id, String(req.params.itemId));
+    res.json({ id: item.id, claimed_by: item.claimedBy, claim_until: item.claimUntil });
+  }));
+
+  app.post("/api/v1/exams/:id/queue/:itemId/release", handle((req, res) => {
+    const { ctx, exam } = staffExam(req, "queue.handle");
+    const item = releaseItem(store, ctx, exam.id, String(req.params.itemId));
+    res.json({ id: item.id, claimed_by: null });
+  }));
+
+  app.post("/api/v1/exams/:id/queue/:itemId/resolve", handle((req, res) => {
+    const { ctx, exam } = staffExam(req, "queue.handle");
+    const body = parseBody(resolveSchema, req.body, "resolution");
+    const { item, command } = resolveItem(store, ctx, exam.id, String(req.params.itemId), body);
+    res.json({ id: item.id, status: item.status, escalated: !!item.escalated, action: item.action ?? (item.escalated ? "escalated" : undefined),
+      ...(command ? { command_id: command.id, command_status: command.status } : {}) });
+  }));
+}

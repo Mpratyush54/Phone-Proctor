@@ -18,6 +18,7 @@ import { Candidate } from "./pages/Candidate";
 import { ProductHome } from "./pages/ProductHome";
 import { ObservationDemo } from "./pages/ObservationDemo";
 import { AssessmentSetup } from "./pages/AssessmentSetup";
+import { Queue } from "./pages/Queue";
 import { StudentDrawer } from "./components/StudentDrawer";
 import { CommandPalette, type PaletteItem } from "./components/CommandPalette";
 import { EmptyState, ErrorNotice, Icon, Loading, ShellContext, SquareIcon, useMediaQuery, useResource } from "./components/ui";
@@ -190,6 +191,7 @@ function Shell() {
             <Route path="/live" element={<Guard perm="exam.read"><LiveDesk/></Guard>}/>
             <Route path="/exams/:id/setup" element={<Guard perm="exam.read"><ExamSetup/></Guard>}/>
             <Route path="/exams/:id/assessment" element={<Guard perm="exam.write"><AssessmentSetup/></Guard>}/>
+            <Route path="/exams/:id/queue" element={<Guard perm="session.live_view"><Queue/></Guard>}/>
             <Route path="/exams/:id" element={<Guard perm="exam.read"><CommandCenter/></Guard>}/>
             <Route path="/sessions/:id" element={<Guard perm="session.read"><StudentDrawer/></Guard>}/>
             <Route path="/review" element={<Guard perm="review.annotate"><Review/></Guard>}/>

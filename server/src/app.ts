@@ -13,6 +13,7 @@ import { installDesktop, managedFingerprint, readDesktop, requireDesktop, safeEq
 import { AttemptLimiter } from "./rate-limit.js";
 import { installLiveDesk, LiveDesk } from "./live-desk.js";
 import { installMedia } from "./media.js";
+import { installTriage } from "./triage.js";
 import { ping as pingPostgres, listSessionEvents } from "./db/persist.js";
 import { examCreateSchema, parseBody, policySchema } from "./validation.js";
 import { routeKey } from "./db/checkpoint.js";
@@ -342,6 +343,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   installAssessments(app, store, cfg, staffFrom, (id) => !cfg.production || live.hasCoverage(id));
   installLiveDesk(app, store, live, staffFrom);
   installMedia(app, store, cfg, staffFrom);
+  installTriage(app, store, cfg, staffFrom);
 
   // All remaining API routes default to staff authentication.
   app.use("/api", (req, _res, next) => {

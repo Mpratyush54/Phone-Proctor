@@ -1,4 +1,5 @@
 import React from "react";
+import qrcode from "qrcode-generator";
 
 type Code = { code: string; valid_until: number; server_time: number };
 
@@ -28,10 +29,39 @@ export function ScreenCodeBadge() {
     void load();
     return () => { stopped = true; clearTimeout(timer); };
   }, []);
-  if (!code) return null;
+  const qr = React.useMemo(() => code ? screenCodeQr(code) : undefined, [code]);
+  if (!code || !qr) return null;
   return <div aria-label={`Screen code ${code.split("").join(" ")}`} role="img" style={{
-    position: "fixed", right: 12, bottom: 12, zIndex: 1000, padding: "6px 10px", borderRadius: 6,
-    background: "#000", color: "#fff", border: "2px solid #fff", outline: "2px solid #000",
-    font: "700 20px/1 ui-monospace, SFMono-Regular, Consolas, monospace", letterSpacing: "0.18em", pointerEvents: "none", userSelect: "none",
-  }}>{code}</div>;
+    position: "fixed", right: 12, bottom: 12, zIndex: 1000, display: "flex", flexDirection: "column", alignItems: "stretch",
+    borderRadius: 6, overflow: "hidden", background: "#fff", border: "2px solid #000", outline: "2px solid #fff",
+    pointerEvents: "none", userSelect: "none",
+  }}>
+    {/* Machine-readable copy for the server-side reader: 4-module quiet zone, pure black on white. */}
+    <svg width={qr.px} height={qr.px} viewBox={`0 0 ${qr.total} ${qr.total}`} shapeRendering="crispEdges" aria-hidden="true" style={{ display: "block" }}>
+      <rect width={qr.total} height={qr.total} fill="#fff"/><path d={qr.path} fill="#000"/>
+    </svg>
+    <div style={{ padding: "6px 10px", textAlign: "center", background: "#000", color: "#fff",
+      font: "700 20px/1 ui-monospace, SFMono-Regular, Consolas, monospace", letterSpacing: "0.18em" }}>{code}</div>
+  </div>;
+}
+
+/** Payload the AI worker decodes from the phone's back camera: `PPSC1:<code>`. */
+const QR_PREFIX = "PPSC1:";
+const QR_QUIET_MODULES = 4;
+/** About 5 px per module (version 1, 29 modules with the quiet zone): readable from 1 to 1.5 m. */
+const QR_TARGET_PX = 145;
+
+function screenCodeQr(code: string) {
+  const qr = qrcode(0, "M");
+  qr.addData(QR_PREFIX + code, "Byte");
+  qr.make();
+  const size = qr.getModuleCount();
+  const total = size + QR_QUIET_MODULES * 2;
+  let path = "";
+  for (let r = 0; r < size; r++) for (let c = 0; c < size; c++) {
+    if (qr.isDark(r, c)) path += `M${c + QR_QUIET_MODULES} ${r + QR_QUIET_MODULES}h1v1h-1z`;
+  }
+  // Whole pixels per module keep module edges sharp for the decoder.
+  const px = Math.max(4, Math.round(QR_TARGET_PX / total)) * total;
+  return { total, path, px };
 }

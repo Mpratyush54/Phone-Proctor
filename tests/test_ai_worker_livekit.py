@@ -1,0 +1,174 @@
+"""AI worker end to end against a real livekit-server (skipped unless PROCTOR_TEST_LIVEKIT=1).
+
+A fake laptop publishes camera frames with no face for about 10 s and then leaves; a fake
+phone publishes its back-camera view of the screen-code QR, first with the session's current
+code and then with a wrong one. The worker (subscribe-only, hidden, worker credential) must
+report FACE_ABSENT with a start and an end, and SCREEN_CODE_MISMATCH, and the control plane
+must put them in the invigilator queue.
+
+    PROCTOR_TEST_LIVEKIT=1 [LIVEKIT_SERVER_BIN=...] pytest tests/test_ai_worker_livekit.py
+"""
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from tests.test_livekit_integration import _binary, _wait_port
+
+pytestmark = pytest.mark.skipif(os.environ.get("PROCTOR_TEST_LIVEKIT") != "1", reason="set PROCTOR_TEST_LIVEKIT=1 to run against livekit-server")
+
+ROOT = Path(__file__).resolve().parents[1]
+LK_PORT, LK_TCP, LK_UDP = 17890, 17891, 17892
+KEY, SECRET = "devkey", "secret"
+
+
+@pytest.fixture
+def stack(tmp_path):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is required for the control-plane harness")
+    env = {**os.environ, "LIVEKIT_URL": f"ws://127.0.0.1:{LK_PORT}", "LIVEKIT_API_KEY": KEY, "LIVEKIT_API_SECRET": SECRET, "LOG_LEVEL": "warn"}
+    harness = subprocess.Popen([node, "--import", "tsx", "tools/ai-worker-harness.ts"], cwd=ROOT / "server", env=env,
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    media = None
+    log = open(tmp_path / "livekit.log", "w")
+    try:
+        info = json.loads(harness.stdout.readline())
+        config = f"""
+port: {LK_PORT}
+bind_addresses: ["127.0.0.1"]
+rtc:
+  tcp_port: {LK_TCP}
+  udp_port: {LK_UDP}
+  use_external_ip: false
+  node_ip: 127.0.0.1
+keys:
+  {KEY}: {SECRET}
+webhook:
+  api_key: {KEY}
+  urls: ["{info['api']}/api/v1/media/livekit-webhook"]
+"""
+        media = subprocess.Popen([str(_binary()), "--dev", "--bind", "127.0.0.1", "--config-body", config], stdout=log, stderr=subprocess.STDOUT)
+        _wait_port(LK_PORT)
+        yield info, tmp_path / "livekit.log"
+    finally:
+        for process in (media, harness):
+            if process is not None:
+                process.terminate()
+                try:
+                    process.wait(10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+        log.close()
+
+
+def qr_frame(code: str) -> np.ndarray:
+    """The phone's view: a desk-grey frame with the badge QR at about 6 px per module."""
+    import cv2
+    qr = cv2.QRCodeEncoder.create().encode("PPSC1:" + code)
+    qr = cv2.resize(qr, None, fx=6, fy=6, interpolation=cv2.INTER_NEAREST)
+    qr = cv2.copyMakeBorder(qr, 24, 24, 24, 24, cv2.BORDER_CONSTANT, value=255)
+    frame = np.full((480, 640), 90, np.uint8)
+    y, x = (480 - qr.shape[0]) // 2, (640 - qr.shape[1]) // 2
+    frame[y:y + qr.shape[0], x:x + qr.shape[1]] = qr
+    return cv2.cvtColor(frame, cv2.COLOR_GRAY2RGBA)
+
+
+def test_worker_flags_absent_face_and_wrong_screen_code_into_the_queue(stack):
+    import requests
+    from livekit import rtc
+    from agent.live_publisher import fetch_media_token
+    from ai_worker.control import WorkerConfig
+    from ai_worker.service import AiWorker
+    info, log_path = stack
+    api = info["api"]
+    staff = {"cookie": info["staff"]["cookie"]}
+
+    async def publisher(credentials, frame, seconds, fps=5):
+        grant = await asyncio.to_thread(fetch_media_token, api, credentials)
+        room = rtc.Room()
+        await room.connect(grant["url"], grant["token"], rtc.RoomOptions(auto_subscribe=False))
+        source = rtc.VideoSource(640, 480)
+        track = rtc.LocalVideoTrack.create_video_track("camera", source)
+        await room.local_participant.publish_track(track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_CAMERA))
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            rgba = await frame(time.monotonic() - (deadline - seconds))
+            source.capture_frame(rtc.VideoFrame(640, 480, rtc.VideoBufferType.RGBA, rgba.tobytes()))
+            await asyncio.sleep(1 / fps)
+        await room.disconnect()
+
+    async def empty_desk(_elapsed):
+        # A lit, faceless webcam view with some texture.
+        frame = np.full((480, 640, 4), 255, np.uint8)
+        frame[:, :, :3] = 140
+        frame[300:, :, :3] = 80
+        return frame
+
+    current = {"code": None, "at": 0.0}
+
+    async def phone_view(elapsed):
+        if elapsed >= 12:
+            return qr_frame("WXYZ23" if current["code"] != "WXYZ23" else "WXYZ24")
+        if time.monotonic() - current["at"] > 1:
+            current["code"] = (await asyncio.to_thread(lambda: requests.get(f"{api}/harness/screen-code", timeout=5).json()))["code"]
+            current["at"] = time.monotonic()
+        return qr_frame(current["code"])
+
+    async def scenario():
+        stop = asyncio.Event()
+        worker = AiWorker(WorkerConfig(api=api, token=info["worker_token"], exam_id=info["exam_id"], sample_fps=1.0, state_poll_s=2.0))
+        worker_task = asyncio.create_task(worker.run(stop))
+        await asyncio.sleep(2)
+        await asyncio.gather(publisher(info["laptop"], empty_desk, 10), publisher(info["phone"], phone_view, 20))
+        # Let the worker see the tracks go and flush its reports.
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            flags = [e for e in _server_events(api, info, staff) if e["event_type"] == "AI_FLAG"]
+            have = {(e["details"]["type"], e["details"]["phase"]) for e in flags}
+            if {("FACE_ABSENT", "start"), ("FACE_ABSENT", "end"), ("SCREEN_CODE_MISMATCH", "start")} <= have:
+                break
+            await asyncio.sleep(0.5)
+        stop.set()
+        await asyncio.wait_for(worker_task, 15)
+        return worker
+
+    try:
+        worker = asyncio.run(scenario())
+    finally:
+        print("--- livekit-server log tail ---")
+        print("\n".join(log_path.read_text(errors="replace").splitlines()[-10:]))
+    flags = [e for e in _server_events(api, info, staff) if e["event_type"] == "AI_FLAG"]
+    print("worker counters:", worker.counters, "outbox sent:", worker.outbox.sent, "dropped:", worker.outbox.dropped)
+    print("AI flags:", json.dumps([{k: e["details"].get(k) for k in ("type", "phase", "confidence", "duration_ms")} for e in flags]))
+    have = {(e["details"]["type"], e["details"]["phase"]) for e in flags}
+    assert ("FACE_ABSENT", "start") in have and ("FACE_ABSENT", "end") in have
+    ended = [e for e in flags if e["details"]["type"] == "FACE_ABSENT" and e["details"]["phase"] == "end"]
+    assert ended[0]["details"]["duration_ms"] >= 3000, "real duration from the first faceless sample to the laptop leaving"
+    assert ("SCREEN_CODE_MISMATCH", "start") in have
+    # The valid code was recognised first: no mismatch before the wrong code appeared, and no missing-code flag.
+    assert ("SCREEN_CODE_MISSING", "start") not in have
+    # The phone did not move; the badge's rotating code is ignored by the placement check.
+    assert ("PHONE_VIEW_CHANGED", "start") not in have
+
+    queue = requests.get(f"{api}/api/v1/exams/{info['exam_id']}/queue", headers=staff, timeout=5).json()
+    print("queue:", json.dumps([{k: i[k] for k in ("severity", "reason", "types")} for i in queue["items"]]))
+    assert queue["items"], "the mismatch opens a queue item"
+    item = queue["items"][0]
+    assert item["severity"] == "high"
+    assert "SCREEN_CODE_MISMATCH" in item["types"]
+    assert "FACE_ABSENT" in item["types"], "the overlapping absence folds into the same item"
+    assert any(ev["stream"] == "phone:camera" and ev["track_sid"].startswith("TR_") for ev in item["evidence"])
+
+
+def _server_events(api, info, staff):
+    import requests
+    response = requests.get(f"{api}/api/v1/sessions/{info['session_id']}", headers=staff, timeout=5)
+    response.raise_for_status()
+    return response.json()["server_events"]

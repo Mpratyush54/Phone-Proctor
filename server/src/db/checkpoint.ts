@@ -11,7 +11,7 @@ import { accrueClock } from "../assessment.js";
 const EXCLUDED = new Set(["pepper", "healthSnap", "redisDown", "presence", "liveViewers"]);
 // State added after checkpoints already existed: older checkpoints keep the defaults.
 const ADDITIVE_MAPS = new Set(["agentCapabilities", "assessments", "candidateAccess", "examAttempts",
-  "eventsIngested", "cameraFlags", "auditFlushed"]);
+  "eventsIngested", "cameraFlags", "auditFlushed", "triageItems", "triageSampledAt"]);
 /** Audit rows kept in memory after they are committed to audit_action. */
 export const AUDIT_RETAIN = 2000;
 const QUEUE_LIMIT = 128;
@@ -339,6 +339,10 @@ const SELF_MANAGED: Array<[string, RegExp]> = [
   ["GET", /^\/api\/v1\/auth\/callback$/],
   ["POST", /^\/api\/v1\/auth\/step-up$/],
 ];
+/** POST routes that only read state (the AI worker's screen-code check, about once a second per phone). */
+const READ_ONLY_POSTS = [
+  /^\/api\/v1\/exams\/[^/]+\/worker\/screen-code-check$/,
+];
 /** GET routes that change durable state and therefore need a checkpoint. */
 const MUTATING_GETS = [
   /^\/api\/v1\/exams\/[^/]+\/submissions$/, // settles expired attempts
@@ -364,6 +368,7 @@ export function isCheckpointedRequest(method: string, rawPath: string): boolean 
   if (!path.startsWith("/api/")) return false;
   if (selfManaged(method, path)) return false;
   if (method === "GET" || method === "HEAD") return MUTATING_GETS.some((pattern) => pattern.test(path));
+  if (method === "POST" && READ_ONLY_POSTS.some((pattern) => pattern.test(path))) return false;
   return true;
 }
 

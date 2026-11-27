@@ -1,0 +1,104 @@
+import React from "react";
+import { Link, useParams } from "react-router-dom";
+import { api } from "../api/client";
+import { useAuth } from "../auth";
+import { ConfirmDialog, EmptyState, ErrorNotice, Icon, Loading, PageHeader, useResource } from "../components/ui";
+import { plural } from "../labels";
+import { ACTION_LABELS, actionsFor, ago, describeEvidence, severityChip, type ActionSpec, type QueueItem, type QueueList } from "../queue";
+import "./queue.css";
+
+const POLL_MS = 4000;
+
+/**
+ * Shared invigilator queue for one exam (#102). Items come from the server-side AI checks and
+ * random spot checks; an invigilator claims one, looks at the candidate and records what they did.
+ */
+export function Queue() {
+  const { id = "" } = useParams();
+  const auth = useAuth();
+  const [view, setView] = React.useState<"open" | "resolved">("open");
+  const exam = useResource<{ title?: string; code?: string }>(() => api(`/api/v1/exams/${id}`), [id]);
+  const list = useResource<QueueList>(() => api(`/api/v1/exams/${id}/queue?status=${view}`), [id, view]);
+  React.useEffect(() => { const timer = setInterval(list.refresh, POLL_MS); return () => clearInterval(timer); }, [list.refresh]);
+  const [pending, setPending] = React.useState<{ item: QueueItem; spec: ActionSpec } | null>(null);
+  const [reason, setReason] = React.useState(""); const [message, setMessage] = React.useState("");
+  const [busy, setBusy] = React.useState(""); const [error, setError] = React.useState<unknown>(null); const [notice, setNotice] = React.useState("");
+  const canHandle = auth.can("queue.handle");
+  const items = list.data?.items ?? [];
+  const now = list.data?.server_time ?? Date.now();
+
+  async function call(item: QueueItem, path: "claim" | "release") {
+    setBusy(item.id + path); setError(null); setNotice("");
+    try { await api(`/api/v1/exams/${id}/queue/${item.id}/${path}`, { method: "POST", body: "{}" }); list.refresh(); }
+    catch (err) { setError(err); list.refresh(); } finally { setBusy(""); }
+  }
+
+  async function resolve() {
+    if (!pending) return;
+    const { item, spec } = pending;
+    setBusy(item.id + spec.action); setError(null); setNotice("");
+    try {
+      await api(`/api/v1/exams/${id}/queue/${item.id}/resolve`, { method: "POST", body: JSON.stringify({
+        action: spec.action, ...(reason.trim() ? { reason: reason.trim() } : {}), ...(spec.message && message.trim() ? { message: message.trim() } : {}) }) });
+      setNotice(`${item.display_name}: ${ACTION_LABELS[spec.action].toLowerCase()}.`);
+      setPending(null); setReason(""); setMessage("");
+      list.refresh();
+    } catch (err) { setError(err); list.refresh(); } finally { setBusy(""); }
+  }
+
+  return <main className="queue-page">
+    <PageHeader eyebrow={exam.data?.code} title="Queue" description="Flags from the automatic checks and random spot checks. The checks only point; an invigilator always decides."
+      actions={<Link className="button" to={`/exams/${id}`}>Live desk</Link>}/>
+    <section className="panel">
+      <div className="list-toolbar">
+        <div className="tabs" role="tablist" aria-label="Queue view">
+          <button role="tab" className={`tab ${view === "open" ? "active" : ""}`} aria-selected={view === "open"} onClick={() => setView("open")}>Waiting</button>
+          <button role="tab" className={`tab ${view === "resolved" ? "active" : ""}`} aria-selected={view === "resolved"} onClick={() => setView("resolved")}>Handled</button>
+        </div>
+        {list.data && <span className="muted queue-total">{plural(list.data.total, "item")}</span>}
+      </div>
+      <ErrorNotice error={list.error} retry={list.retry}/>
+      <ErrorNotice error={error}/>
+      {notice && <div className="notice notice-success" role="status"><Icon name="check"/><span>{notice}</span></div>}
+      {list.loading && !list.data ? <Loading label="Loading the queue…"/>
+        : items.length ? <ul className="queue-list">{items.map((item) => {
+          const chip = severityChip(item);
+          const evidence = describeEvidence(item.evidence);
+          return <li key={item.id} className={item.claimed_by_me ? "is-mine" : ""}>
+            <div className="queue-row">
+              <span className={`status status-${chip.tone}`}><span aria-hidden="true"/>{chip.label}</span>
+              <div className="queue-main">
+                <strong><Link className="record-title" to={`/sessions/${item.session_id}`}>{item.display_name}</Link></strong>
+                <p>{item.reason}</p>
+                <small>
+                  {view === "open" ? `Raised ${ago(item.created_at, now)}` : `${ACTION_LABELS[item.action ?? "dismiss"]} ${ago(item.resolved_at ?? item.updated_at, now)}`}
+                  {item.note ? ` · “${item.note}”` : ""}
+                  {evidence.length ? ` · Evidence: ${evidence.join(", ")}` : ""}
+                </small>
+              </div>
+              {view === "open" && <div className="queue-claim">
+                {item.claimed_by_me ? <span className="muted">You are handling this</span>
+                  : item.claimed_by ? <span className="muted">Another invigilator is handling this</span> : null}
+                {canHandle && !item.claimed_by && <button className="button-small button-primary" disabled={!!busy} onClick={() => void call(item, "claim")}>{busy === item.id + "claim" ? "Claiming…" : "Claim"}</button>}
+                {item.claimed_by_me && <button className="button-small" disabled={!!busy} onClick={() => void call(item, "release")}>Release</button>}
+              </div>}
+            </div>
+            {view === "open" && item.claimed_by_me && <div className="queue-actions" role="group" aria-label={`Actions for ${item.display_name}`}>
+              {actionsFor(item, auth.can).map((spec) => <button key={spec.action} className={`button-small ${spec.danger ? "button-danger-quiet" : ""}`} disabled={!!busy}
+                onClick={() => { setPending({ item, spec }); setReason(""); setMessage(""); }}>{spec.button}</button>)}
+            </div>}
+          </li>;
+        })}</ul>
+          : !list.error && <EmptyState icon="check" title={view === "open" ? "Nothing waiting" : "Nothing handled yet"}
+            description={view === "open" ? "Flags from the automatic checks and random spot checks of quiet candidates appear here." : "Items invigilators have handled in this exam appear here."}/>}
+    </section>
+    {pending && <ConfirmDialog title={pending.spec.title} description={`${pending.item.display_name}. ${pending.spec.description}`}
+      confirmLabel={pending.spec.confirm} busyLabel={pending.spec.busy} busy={busy === pending.item.id + pending.spec.action} danger={pending.spec.danger}
+      confirmDisabled={!!pending.spec.needsReason && reason.trim().length < 3}
+      onConfirm={() => void resolve()} onCancel={() => setPending(null)}>
+      {pending.spec.message && <label className="form-stack">Message to the candidate<textarea maxLength={500} rows={3} value={message} onChange={(e) => setMessage(e.target.value)} placeholder="For example: Please keep your face in view of the webcam."/><span className="field-help">Leave empty to send a standard reminder to follow the exam rules.</span></label>}
+      {(pending.spec.needsReason || pending.spec.note) && <label className="form-stack">{pending.spec.needsReason ? "What did you see?" : "Note for the lead invigilator (optional)"}<textarea maxLength={500} rows={3} value={reason} onChange={(e) => setReason(e.target.value)}
+        placeholder={pending.spec.needsReason ? "For example: Candidate bent down to pick up a pen; face back after 20 seconds." : ""} required={pending.spec.needsReason}/></label>}
+    </ConfirmDialog>}
+  </main>;
+}

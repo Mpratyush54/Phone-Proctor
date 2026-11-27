@@ -49,6 +49,10 @@ const schema = z.object({
   LIVEKIT_URL: z.string().optional(),
   LIVEKIT_API_KEY: z.string().optional(),
   LIVEKIT_API_SECRET: z.string().optional(),
+  /** Bearer credential of the server-side AI worker (ai_worker/). Unset: the worker endpoints do not exist. */
+  WORKER_SERVICE_TOKEN: z.string().optional(),
+  /** Minutes between random spot checks of quiet candidates in each live exam (0 turns them off). */
+  TRIAGE_SPOT_CHECK_MINUTES: z.coerce.number().min(0).max(240).default(5),
   GATEWAY_MAX_CONNECTIONS: z.coerce.number().int().min(1).max(10000).default(256),
   COMMAND_POLL_MS: z.coerce.number().int().min(10).max(60000).default(500),
 });
@@ -135,6 +139,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const trustProxy = parseTrustProxy(cfg.TRUST_PROXY);
   checkDedicatedKeys(cfg, production);
   checkMediaConfig(cfg, production);
+  if (cfg.WORKER_SERVICE_TOKEN?.trim()) {
+    const token = cfg.WORKER_SERVICE_TOKEN.trim();
+    if (token.length < 32 || KNOWN_DEFAULT_SECRETS.has(token.toLowerCase())) throw new Error("refusing to start: WORKER_SERVICE_TOKEN must be at least 32 random characters");
+    if ([cfg.SESSION_SECRET, cfg.TOKEN_PEPPER, cfg.DESKTOP_GATEWAY_KEY, cfg.LIVEKIT_API_SECRET].includes(cfg.WORKER_SERVICE_TOKEN)) {
+      throw new Error("refusing to start: WORKER_SERVICE_TOKEN must differ from every other secret");
+    }
+  }
   if (production) {
     if (cfg.DEV_LOGIN_ENABLED === "true") {
       throw new Error("refusing to start: DEV_LOGIN_ENABLED=true is not allowed when NODE_ENV=production");
