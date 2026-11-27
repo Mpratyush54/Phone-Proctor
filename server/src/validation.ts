@@ -23,6 +23,8 @@ export const policySchema = z.object({
   capabilities: z.object(capabilityShape).strict().optional(),
   /** Live media transport: "preview" (JPEG previews over the gateway, default) or "livekit" (WebRTC). */
   media_transport: z.enum(["preview", "livekit"]).optional(),
+  /** Days flagged evidence is kept after the exam closes; clamped to the organisation's override bounds (retention.ts). */
+  retention_days: z.number().int().min(7).max(1095).optional(),
 }).strict();
 
 export const examCreateSchema = z.object({

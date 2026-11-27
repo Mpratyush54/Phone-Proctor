@@ -1,0 +1,129 @@
+import type { PoolClient } from "pg";
+import { withOrg } from "./persist.js";
+
+/**
+ * PostgreSQL side of retention, consent and data rights (#104). Every function runs inside the
+ * caller's write transaction when there is one (the durable checkpoint), so row deletions commit
+ * or roll back together with the in-memory state and the audit entry describing them.
+ * All return undefined when no database is configured.
+ */
+
+/**
+ * The append-only triggers (audit_action, answer_revision, ai_finding, consent_record) refuse
+ * UPDATE and DELETE unless `app.retention_job` is '1' in the current transaction. Only these
+ * functions set it, and they clear it again before returning.
+ */
+async function privileged<T>(c: PoolClient, work: () => Promise<T>): Promise<T> {
+  await c.query("SELECT set_config('app.retention_job', '1', true)");
+  try { return await work(); }
+  finally { await c.query("SELECT set_config('app.retention_job', '', true)"); }
+}
+
+export async function upsertRetentionPolicy(orgId: string, body: unknown, actorId?: string): Promise<void> {
+  await withOrg(orgId, async (c) => {
+    await c.query(`INSERT INTO retention_policy (org_id, body, updated_by, updated_at) VALUES ($1, $2::jsonb, $3, now())
+      ON CONFLICT (org_id) DO UPDATE SET body = EXCLUDED.body, updated_by = EXCLUDED.updated_by, updated_at = now()`,
+    [orgId, JSON.stringify(body), actorId ?? null]);
+  });
+}
+
+export async function insertConsentRecord(row: { id: string; orgId: string; enrollmentId: string; sessionId: string; body: unknown; at: number }): Promise<void> {
+  await withOrg(row.orgId, async (c) => {
+    await c.query(`INSERT INTO consent_record (id, org_id, enrollment_id, session_id, body, created_at)
+      VALUES ($1, $2, $3, $4, $5::jsonb, to_timestamp($6::double precision / 1000)) ON CONFLICT (id) DO NOTHING`,
+    [row.id, row.orgId, row.enrollmentId, row.sessionId, JSON.stringify(row.body), row.at]);
+  });
+}
+
+/** Retention: AI findings and triage queue rows of expired sessions. */
+export async function deleteSessionEvidenceRows(orgId: string, sessionIds: string[]) {
+  if (!sessionIds.length) return { aiFindings: 0, triageItems: 0 };
+  return withOrg(orgId, (c) => privileged(c, async () => {
+    const ai = await c.query("DELETE FROM ai_finding WHERE org_id = $1 AND session_id = ANY($2::uuid[])", [orgId, sessionIds]);
+    const triage = await c.query("DELETE FROM triage_item WHERE org_id = $1 AND session_id = ANY($2::uuid[])", [orgId, sessionIds]);
+    return { aiFindings: ai.rowCount ?? 0, triageItems: triage.rowCount ?? 0 };
+  }));
+}
+
+/**
+ * Retention of the access log: delete the organisation's oldest chained entries created before
+ * `days` ago (a contiguous prefix of the chain, at most `limit` rows) and unchained legacy rows
+ * of the same age. Returns the boundary the next audit entry must anchor (see verifyAuditChain).
+ */
+export async function pruneAuditRows(orgId: string, days: number, limit = 50_000) {
+  return withOrg(orgId, (c) => privileged(c, async () => {
+    const window = await c.query(`SELECT min(chain_seq) AS first, max(chain_seq) AS last FROM audit_action
+      WHERE org_id = $1 AND chain_seq IS NOT NULL AND created_at < now() - make_interval(days => $2)`, [orgId, days]);
+    const first = window.rows[0]?.first, last = window.rows[0]?.last;
+    let through: number | undefined, anchor: string | undefined, chained = 0;
+    if (first !== null && first !== undefined) {
+      through = Math.min(Number(last), Number(first) + limit - 1);
+      const boundary = await c.query("SELECT entry_hash FROM audit_action WHERE org_id = $1 AND chain_seq = $2", [orgId, through]);
+      anchor = boundary.rows[0]?.entry_hash;
+      chained = (await c.query("DELETE FROM audit_action WHERE org_id = $1 AND chain_seq IS NOT NULL AND chain_seq <= $2", [orgId, through])).rowCount ?? 0;
+    }
+    const legacy = (await c.query(`DELETE FROM audit_action WHERE org_id = $1 AND chain_seq IS NULL
+      AND created_at < now() - make_interval(days => $2)`, [orgId, days])).rowCount ?? 0;
+    return { chained, legacy, through, anchor };
+  }));
+}
+
+/** Data rights: every durable row of one candidate that holds personal data. The enrollment row is anonymised. */
+export async function eraseCandidateRows(orgId: string, enrollmentId: string, sessionIds: string[], tombstone: { displayName: string; externalId: string }) {
+  return withOrg(orgId, (c) => privileged(c, async () => {
+    const count = async (sql: string, params: unknown[]) => (await c.query(sql, params)).rowCount ?? 0;
+    const sessions = sessionIds;
+    const result = {
+      events: await count("DELETE FROM event WHERE org_id = $1 AND session_id = ANY($2::uuid[])", [orgId, sessions]),
+      ai_findings: await count("DELETE FROM ai_finding WHERE org_id = $1 AND session_id = ANY($2::uuid[])", [orgId, sessions]),
+      triage_items: await count("DELETE FROM triage_item WHERE org_id = $1 AND session_id = ANY($2::uuid[])", [orgId, sessions]),
+      answer_revisions: await count("DELETE FROM answer_revision WHERE org_id = $1 AND enrollment_id = $2", [orgId, enrollmentId]),
+      consent_records: await count("DELETE FROM consent_record WHERE enrollment_id = $1", [enrollmentId]),
+      precheck_results: await count("DELETE FROM precheck_result WHERE session_id = ANY($1::uuid[])", [sessions]),
+      commands: 0,
+    };
+    await c.query("DELETE FROM command_delivery WHERE command_id IN (SELECT id FROM command WHERE org_id = $1 AND session_id = ANY($2::uuid[]))", [orgId, sessions]);
+    result.commands = await count("DELETE FROM command WHERE org_id = $1 AND session_id = ANY($2::uuid[])", [orgId, sessions]);
+    await c.query("UPDATE enrollment SET display_name = $3, student_external_id = $4 WHERE org_id = $1 AND id = $2",
+      [orgId, enrollmentId, tombstone.displayName, tombstone.externalId]);
+    return result;
+  }));
+}
+
+/** Durable AI finding reports of some sessions (export). */
+export async function listAiFindings(orgId: string, sessionIds: string[]) {
+  return withOrg(orgId, async (c) => (await c.query(`SELECT id, session_id, finding_key, episode_id, finding_type, phase, confidence,
+      started_at, ended_at, evidence, detector, detector_version, received_at
+    FROM ai_finding WHERE org_id = $1 AND session_id = ANY($2::uuid[]) ORDER BY received_at, id`, [orgId, sessionIds])).rows);
+}
+
+/** Durable consent records of one enrollment (export). */
+export async function listConsentRows(orgId: string, enrollmentId: string) {
+  return withOrg(orgId, async (c) => (await c.query(`SELECT id, session_id, body, created_at FROM consent_record
+    WHERE enrollment_id = $1 ORDER BY created_at, id`, [enrollmentId])).rows);
+}
+
+export type AuditFilter = { action?: string; actionPrefix?: string; examId?: string; sessionIds?: string[]; enrollmentIds?: string[]; before?: number; limit: number };
+
+/** Access log, newest first, keyset-paged by id. */
+export async function listAuditRows(orgId: string, filter: AuditFilter) {
+  return withOrg(orgId, async (c) => {
+    const where = ["org_id = $1"];
+    const params: unknown[] = [orgId];
+    const add = (sql: string, value: unknown) => { params.push(value); where.push(sql.replaceAll("?", "$" + params.length)); };
+    if (filter.action) add("action = ?", filter.action);
+    if (filter.actionPrefix) add("starts_with(action, ?)", filter.actionPrefix);
+    if (filter.before) add("id < ?", filter.before);
+    if (filter.examId) {
+      params.push(filter.examId, filter.sessionIds ?? [], filter.enrollmentIds ?? []);
+      const [exam, sessions, enrollments] = [params.length - 2, params.length - 1, params.length].map((n) => "$" + n);
+      where.push(`(payload->>'examId' = ${exam} OR payload->>'exam_id' = ${exam}
+        OR payload->>'sessionId' = ANY(${sessions}::text[]) OR payload->>'session_id' = ANY(${sessions}::text[])
+        OR payload->>'enrollment_id' = ANY(${enrollments}::text[]))`);
+    }
+    params.push(filter.limit + 1);
+    const { rows } = await c.query(`SELECT id, actor_id, action, payload, created_at, chain_seq, entry_hash FROM audit_action
+      WHERE ${where.join(" AND ")} ORDER BY id DESC LIMIT $${params.length}`, params);
+    return rows;
+  });
+}

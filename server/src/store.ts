@@ -19,24 +19,35 @@ import type { AnswerRevision } from "./integrity.js";
 import { accrueClock } from "./assessment.js";
 import type { Assessment, CandidateAccess, ExamAttempt } from "./assessment.js";
 import type { SessionAi, SessionRisk, TriageItem } from "./triage.js";
+import { emptyPrivacyState, type PrivacyState } from "./privacy-state.js";
 
 export type Role = "invigilator" | "lead_invigilator" | "exam_admin" | "reviewer" | "platform_ops";
 
 export const ROLE_PERMS: Record<Role, string[]> = {
   invigilator: ["exam.read", "session.read", "session.live_view", "session.warn", "assignment.claim", "queue.handle"],
   lead_invigilator: ["exam.read", "exam.write", "session.read", "session.warn", "session.terminate", "session.live_view", "session.command", "assignment.claim", "queue.handle"],
-  exam_admin: ["exam.read", "exam.write", "exam.end", "roster.import", "session.read", "session.command", "session.live_view", "paper.read", "evidence.hold", "submission.verify", "queue.handle"],
+  exam_admin: ["exam.read", "exam.write", "exam.end", "roster.import", "session.read", "session.command", "session.live_view", "paper.read", "evidence.hold", "submission.verify", "queue.handle",
+    "privacy.read", "privacy.manage", "audit.read"],
   reviewer: ["exam.read", "session.read", "review.annotate", "media.read", "evidence.hold", "submission.verify"],
   platform_ops: ["platform.ops"],
 };
 
-export const STEP_UP_ACTIONS = new Set(["exam.end", "session.terminate", "media.read", "policy.live_change", "evidence.delete", "paper.read", "evidence.hold"]);
+export const STEP_UP_ACTIONS = new Set(["exam.end", "session.terminate", "media.read", "policy.live_change", "evidence.delete", "paper.read", "evidence.hold", "privacy.manage"]);
 
 /** Roles that can be assigned to an individual exam. */
 export const EXAM_ROLES = ["invigilator", "lead_invigilator", "exam_admin", "reviewer"] as const;
 
 function pepperHash(value: string, pepper: string) {
   return createHash("sha256").update(pepper + ":" + value).digest("hex");
+}
+
+/** A guardian consent reference: the institution's own record id (form number, ticket), 1-200 printable characters. */
+export function guardianRef(value: unknown): string | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  if (typeof value !== "string" || !value.trim() || value.trim().length > 200 || /[\u0000-\u001f]/.test(value)) {
+    throw new ApiError("VALIDATION", "guardian_consent_ref must be 1 to 200 printable characters", 400);
+  }
+  return value.trim();
 }
 
 function nowPlus(ms: number) {
@@ -176,10 +187,16 @@ export class Store {
   staffSessions = new Map<string, StaffSessionRow>();
   oidcTx = new Map<string, { nonce: string; pkce: string; used?: boolean; expires: number }>();
   audit: { orgId: string; actorId?: string; action: string; payload: unknown }[] = [];
-  exams = new Map<string, { id: string; orgId: string; code: string; title: string; status: string; version: number; policyId?: string }>();
+  exams = new Map<string, { id: string; orgId: string; code: string; title: string; status: string; version: number; policyId?: string;
+    /** When the exam was closed; retention periods count from here (retention.ts). */
+    closedAt?: number }>();
   policies = new Map<string, { id: string; examId: string; version: number; body: unknown; immutable: boolean }>();
   groups = new Map<string, { id: string; orgId: string; examId: string; name: string }>();
-  enrollments = new Map<string, { id: string; orgId: string; examId: string; studentExternalId: string; displayName: string }>();
+  enrollments = new Map<string, { id: string; orgId: string; examId: string; studentExternalId: string; displayName: string;
+    /** Under 18: the exam cannot start until staff record the guardian consent reference. */
+    minor?: boolean; guardianConsentRef?: string; guardianConsentAt?: number;
+    /** Set when the candidate's data was erased (privacy.ts); the row stays as an anonymous tombstone. */
+    erasedAt?: number }>();
   tokens = new Map<string, { id: string; enrollmentId: string; hash: string; expires: number; redeemed?: boolean; revoked?: boolean }>();
   devices = new Map<string, { id: string; enrollmentId: string; kind: "laptop" | "phone"; familyId: string; revoked?: boolean; managedFingerprint?: string }>();
   refreshTokens = new Map<string, { hash: string; familyId: string; used?: boolean }>();
@@ -244,6 +261,8 @@ export class Store {
   candidateAccess = new Map<string, CandidateAccess>();
   examAttempts = new Map<string, ExamAttempt>();
   legalHold = new Set<string>();
+  /** Retention policies, retention runs and pending erasure confirmations (retention.ts, privacy.ts). */
+  privacy: PrivacyState = emptyPrivacyState();
   pairingTokens = new Map<string, { sessionId: string; hash: string; expires: number; redeemed?: boolean; canRegisterAgent: false }>();
   staffAssignments: { examId: string; userId: string; role: string }[] = [];
   shadows: { sessionId: string; seq: number; scores: unknown }[] = [];
@@ -666,6 +685,7 @@ export class Store {
     }
     const ended = active.map((s) => this.acceptCommand(ctx, s.id, "EXAM_END", `exam-close:${examId}:${s.id}`, { source: "exam_closed" }).id);
     exam.status = "CLOSED";
+    exam.closedAt = Date.now();
     exam.version += 1;
     for (const token of this.tokens.values()) {
       if (!token.redeemed && this.enrollments.get(token.enrollmentId)?.examId === examId) token.revoked = true;
@@ -691,7 +711,7 @@ export class Store {
     return pol;
   }
 
-  importRoster(ctx: StaffContext, examId: string, rows: { student_external_id: string; display_name: string }[]) {
+  importRoster(ctx: StaffContext, examId: string, rows: { student_external_id: string; display_name: string; minor?: boolean; guardian_consent_ref?: string }[]) {
     this.require(ctx, "roster.import");
     const exam = this.exams.get(examId);
     if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
@@ -705,8 +725,12 @@ export class Store {
           throw new ApiError("CONFLICT", "duplicate student", 409);
         }
         const id = uuid();
-        const enrollment = { id, orgId: ctx.orgId, examId, studentExternalId: row.student_external_id, displayName: row.display_name };
+        if (row.minor !== undefined && typeof row.minor !== "boolean") throw new ApiError("VALIDATION", "minor must be true or false", 400);
+        const guardian = guardianRef(row.guardian_consent_ref);
+        const enrollment = { id, orgId: ctx.orgId, examId, studentExternalId: row.student_external_id, displayName: row.display_name,
+          ...(row.minor ? { minor: true } : {}), ...(row.minor && guardian ? { guardianConsentRef: guardian, guardianConsentAt: Date.now() } : {}) };
         this.enrollments.set(id, enrollment);
+        if (enrollment.guardianConsentRef) this.audit.push({ orgId: ctx.orgId, actorId: ctx.userId, action: "guardian_consent.recorded", payload: { enrollment_id: id, exam_id: examId, source: "roster_import" } });
         this.persist(() => upsertEnrollment(enrollment));
         results.push({ ok: true, id, student_external_id: row.student_external_id });
       } catch (err) {
@@ -1061,6 +1085,12 @@ export class Store {
     }
     if (["EXAM_START", "START", "EXAM_RESUME", "RESUME"].includes(type) && this.exams.get(session.examId)?.status === "CLOSED") {
       throw new ApiError("CONFLICT", "This exam is closed.", 409);
+    }
+    if (["EXAM_START", "START"].includes(type)) {
+      const enrollment = this.enrollments.get(session.enrollmentId);
+      if (enrollment?.minor && !enrollment.guardianConsentRef) {
+        throw new ApiError("GUARDIAN_CONSENT_REQUIRED", "This candidate is under 18. Record the parent or guardian consent reference before starting the exam.", 409);
+      }
     }
     if (["EXAM_START", "START", "EXAM_RESUME", "RESUME"].includes(type) && !this.assessmentReady(sessionId)) {
       throw new ApiError("CONFLICT", "Verify that enrollment is open and the candidate has joined in the installed app with the required observation permissions.", 409);
