@@ -1,4 +1,5 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import { asKeyring, KEY_ID, type Keyring } from "./keyring.js";
 import { mkdir, readFile, rename, writeFile, stat, statfs, unlink } from "node:fs/promises";
 import path from "node:path";
 import sharp from "sharp";
@@ -11,15 +12,34 @@ import { createLogger } from "./log.js";
 const MAX_BYTES = 300_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+/** Keyed evidence file: magic, key-id length, key id, then iv | tag | ciphertext. */
+const MAGIC = Buffer.from("PPE2");
+const MAX_HEADER = MAGIC.length + 1 + 32;
+
 export class EvidenceStorage {
-  private key: Buffer;
-  constructor(private directory: string, secret: string) {
+  private keys: Keyring;
+  constructor(private directory: string, secret: Keyring | string) {
     if (!path.isAbsolute(directory)) throw new Error("EVIDENCE_DIR must be an absolute private directory");
-    this.key = createHash("sha256").update("phone-proctor/evidence/v1:" + secret).digest();
+    this.keys = asKeyring(secret);
   }
   private file(id: string): string {
     if (!UUID.test(id)) throw new ApiError("VALIDATION", "invalid asset identifier", 400);
     return path.join(this.directory, id + ".bin");
+  }
+  private seal(id: string, blob: Buffer): Buffer {
+    const { id: keyId, key } = this.keys.current("evidence");
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", key, iv);
+    cipher.setAAD(Buffer.from(id + ":" + keyId));
+    const encrypted = Buffer.concat([cipher.update(blob), cipher.final()]);
+    return Buffer.concat([MAGIC, Buffer.from([keyId.length]), Buffer.from(keyId), iv, cipher.getAuthTag(), encrypted]);
+  }
+  private async write(id: string, body: Buffer): Promise<void> {
+    const temporary = this.file(id) + "." + randomBytes(6).toString("hex") + ".tmp";
+    try {
+      await writeFile(temporary, body, { flag: "wx", mode: 0o600, flush: true });
+      await rename(temporary, this.file(id));
+    } finally { await unlink(temporary).catch(() => undefined); }
   }
   async put(id: string, blob: Buffer): Promise<void> {
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
@@ -27,26 +47,42 @@ export class EvidenceStorage {
     if (volume.bavail * volume.bsize < 128n * 1024n * 1024n + BigInt(blob.length)) {
       throw new ApiError("QUOTA", "evidence volume is below its free space reserve", 507);
     }
-    const iv = randomBytes(12);
-    const cipher = createCipheriv("aes-256-gcm", this.key, iv);
-    cipher.setAAD(Buffer.from(id));
-    const encrypted = Buffer.concat([cipher.update(blob), cipher.final()]);
-    const temporary = this.file(id) + "." + randomBytes(6).toString("hex") + ".tmp";
-    try {
-      await writeFile(temporary, Buffer.concat([iv, cipher.getAuthTag(), encrypted]), { flag: "wx", mode: 0o600, flush: true });
-      await rename(temporary, this.file(id));
-      mutationContext.getStore()?.rollback.push(() => unlink(this.file(id)));
-    } finally { await unlink(temporary).catch(() => undefined); }
+    await this.write(id, this.seal(id, blob));
+    mutationContext.getStore()?.rollback.push(() => unlink(this.file(id)));
   }
+  /** Decrypt; legacy files (no key id) are re-sealed with the current key after a successful read. */
   async get(id: string): Promise<Buffer> {
     const file = this.file(id);
-    if ((await stat(file)).size > MAX_BYTES + 28) throw new Error("oversized evidence object");
+    if ((await stat(file)).size > MAX_BYTES + 28 + MAX_HEADER) throw new Error("oversized evidence object");
     const encrypted = await readFile(file);
-    if (encrypted.length < 29) throw new Error("truncated evidence object");
-    const decipher = createDecipheriv("aes-256-gcm", this.key, encrypted.subarray(0, 12));
-    decipher.setAAD(Buffer.from(id));
-    decipher.setAuthTag(encrypted.subarray(12, 28));
-    return Buffer.concat([decipher.update(encrypted.subarray(28)), decipher.final()]);
+    const opened = this.open(id, encrypted);
+    if (opened.legacy) await this.write(id, this.seal(id, opened.blob)).catch(() => undefined);
+    return opened.blob;
+  }
+  /** Which key sealed an evidence file (undefined for the legacy format). */
+  async keyId(id: string): Promise<string | undefined> {
+    const encrypted = await readFile(this.file(id));
+    return encrypted.subarray(0, 4).equals(MAGIC) ? encrypted.subarray(5, 5 + encrypted[4]).toString() : undefined;
+  }
+  private open(id: string, encrypted: Buffer): { blob: Buffer; legacy: boolean } {
+    const decrypt = (key: Buffer, body: Buffer, aad: string) => {
+      if (body.length < 29) throw new Error("truncated evidence object");
+      const decipher = createDecipheriv("aes-256-gcm", key, body.subarray(0, 12));
+      decipher.setAAD(Buffer.from(aad));
+      decipher.setAuthTag(body.subarray(12, 28));
+      return Buffer.concat([decipher.update(body.subarray(28)), decipher.final()]);
+    };
+    if (encrypted.length > 5 && encrypted.subarray(0, 4).equals(MAGIC)) {
+      const keyId = encrypted.subarray(5, 5 + encrypted[4]).toString();
+      const key = KEY_ID.test(keyId) ? this.keys.find("evidence", keyId) : undefined;
+      if (key) return { blob: decrypt(key, encrypted.subarray(5 + encrypted[4]), id + ":" + keyId), legacy: false };
+      // A legacy file whose random IV happens to begin with the magic falls through.
+    }
+    let failure: unknown = new Error("evidence key is not configured");
+    for (const key of this.keys.legacy("evidence")) {
+      try { return { blob: decrypt(key, encrypted, id), legacy: true }; } catch (error) { failure = error; }
+    }
+    throw failure;
   }
 }
 
@@ -146,7 +182,7 @@ export async function validateSnapshot(body: unknown): Promise<{ blob: Buffer; h
 
 export function installPhoneEvidence(app: Express, cfg: AppConfig, store: Store): void {
   const directory = process.env.EVIDENCE_DIR;
-  const storage = directory ? new EvidenceStorage(directory, cfg.SESSION_SECRET) : undefined;
+  const storage = directory ? new EvidenceStorage(directory, store.keyring) : undefined;
   const quota = Number(process.env.EVIDENCE_QUOTA_BYTES || 2 * 1024 ** 3);
   if (!Number.isSafeInteger(quota) || quota < MAX_BYTES) throw new Error("EVIDENCE_QUOTA_BYTES must be an integer at least 300000");
   const perOrgQuota = Number(process.env.EVIDENCE_QUOTA_BYTES_PER_ORG || quota);
@@ -238,7 +274,8 @@ export function installPhoneEvidence(app: Express, cfg: AppConfig, store: Store)
           thumbnails.set(asset.id, blob);
         }
       }
-      store.audit.push({ orgId: req.staff!.orgId, actorId: req.staff!.userId, action: thumbnail ? "evidence.thumbnail" : "evidence.view", payload: { asset_id: asset.id } });
+      // Thumbnails are served on the read path: the row waits for the next durable transaction.
+      store.auditAccess({ orgId: req.staff!.orgId, actorId: req.staff!.userId, action: thumbnail ? "evidence.thumbnail" : "evidence.view", payload: { asset_id: asset.id } });
       res.setHeader("Content-Disposition", `inline; filename="${asset.id}.jpg"`);
       res.type("image/jpeg").send(blob);
     } catch (error) { next(error); }

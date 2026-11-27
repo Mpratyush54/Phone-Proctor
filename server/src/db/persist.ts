@@ -3,6 +3,7 @@ import { createLogger } from "../log.js";
 import { getPool } from "./pool.js";
 import { withTransaction } from "./transaction.js";
 import { mutationContext, drainMutationWrites } from "./context.js";
+import type { AnswerRevision } from "../integrity.js";
 
 const log = createLogger("persist");
 
@@ -271,4 +272,28 @@ export async function upsertCommand(row: {
       ],
     );
   });
+}
+
+/** Append one answer revision (hash-chained per attempt; the table is append-only). */
+export async function insertAnswerRevision(row: AnswerRevision): Promise<void> {
+  await withOrg(row.orgId, async (c) => {
+    await c.query(
+      `INSERT INTO answer_revision (org_id, exam_id, enrollment_id, attempt_id, question_index, version,
+         recorded_at, value_sha256, prev_hash, entry_hash)
+       VALUES ($1, $2, $3, $4, $5, $6, to_timestamp($7::double precision / 1000), $8, $9, $10)`,
+      [row.orgId, row.examId, row.enrollmentId, row.attemptId, row.questionIndex, row.version,
+        row.recordedAt, row.valueSha256, row.prevHash, row.entryHash],
+    );
+  });
+}
+
+/** Every revision of one attempt in version order. */
+export async function listAnswerRevisions(orgId: string, attemptId: string): Promise<(AnswerRevision & { id: string })[] | undefined> {
+  const rows = await withOrg(orgId, async (c) => (await c.query(
+    `SELECT id, org_id, exam_id, enrollment_id, attempt_id, question_index, version,
+       round(extract(epoch from recorded_at) * 1000)::bigint AS recorded_ms, value_sha256, prev_hash, entry_hash
+     FROM answer_revision WHERE attempt_id = $1 ORDER BY version, id`, [attemptId])).rows);
+  return rows?.map((r) => ({ id: String(r.id), orgId: r.org_id, examId: r.exam_id, enrollmentId: r.enrollment_id, attemptId: r.attempt_id,
+    questionIndex: Number(r.question_index), version: Number(r.version), recordedAt: Number(r.recorded_ms),
+    valueSha256: r.value_sha256, prevHash: r.prev_hash, entryHash: r.entry_hash }));
 }

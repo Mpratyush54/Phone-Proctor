@@ -17,7 +17,7 @@ try {
   const env = { ...process.env, TEST_DATABASE_URL: url.toString() };
   delete env.DATABASE_URL;
   const exitCode = await new Promise<number>((resolve, reject) => {
-    const child = spawn(process.execPath, ["--import", "tsx", "--test", "--test-concurrency=1", "tests/checkpoint.test.ts", "tests/runtime.integration.test.ts"], { env, stdio: "inherit" });
+    const child = spawn(process.execPath, ["--import", "tsx", "--test", "--test-concurrency=1", "tests/checkpoint.test.ts", "tests/integrity.integration.test.ts", "tests/runtime.integration.test.ts"], { env, stdio: "inherit" });
     child.once("error", reject);
     child.once("exit", (code) => resolve(code ?? 1));
   });

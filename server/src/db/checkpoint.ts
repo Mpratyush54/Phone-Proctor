@@ -1,9 +1,12 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { asKeyring, type Keyring } from "../keyring.js";
 import pg from "pg";
 import type { Request, RequestHandler } from "express";
 import { Store } from "../store.js";
 import { mutationContext, drainMutationWrites } from "./context.js";
 import { runMigrations } from "./migrate.js";
+import { auditEntryHash, auditGenesis } from "../integrity.js";
+import { accrueClock } from "../assessment.js";
 
 const EXCLUDED = new Set(["pepper", "healthSnap", "redisDown", "presence", "liveViewers"]);
 // State added after checkpoints already existed: older checkpoints keep the defaults.
@@ -62,21 +65,44 @@ export function restoreStore(store: Store, state: State): void {
   store.afterRestore();
 }
 
-export function sealState(state: State, secret: string): string {
-  const key = createHash("sha256").update("phone-proctor/checkpoint/v1:" + secret).digest();
+/** Seal with the current checkpoint key: `v2.<key id>.<iv>.<tag>.<data>`. */
+export function sealState(state: State, keys: Keyring | string): string {
+  const { id, key } = asKeyring(keys).current("checkpoint");
   const iv = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", key, iv);
+  cipher.setAAD(Buffer.from("checkpoint:" + id));
   const data = Buffer.concat([cipher.update(JSON.stringify(state), "utf8"), cipher.final()]);
-  return ["v1", iv.toString("base64"), cipher.getAuthTag().toString("base64"), data.toString("base64")].join(".");
+  return ["v2", id, iv.toString("base64"), cipher.getAuthTag().toString("base64"), data.toString("base64")].join(".");
 }
 
-export function openState(encoded: string, secret: string): State {
-  const [version, iv, tag, data] = encoded.split(".");
-  if (version !== "v1" || !iv || !tag || !data) throw new Error("unsupported checkpoint format");
-  const key = createHash("sha256").update("phone-proctor/checkpoint/v1:" + secret).digest();
+function decrypt(key: Buffer, iv: string, tag: string, data: string, aad?: string): State {
   const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(iv, "base64"));
+  if (aad) decipher.setAAD(Buffer.from(aad));
   decipher.setAuthTag(Buffer.from(tag, "base64"));
   return JSON.parse(Buffer.concat([decipher.update(Buffer.from(data, "base64")), decipher.final()]).toString("utf8"));
+}
+
+/**
+ * Open a checkpoint. `v2` names its key; `v1` (no key id) predates the keyring
+ * and is opened with the legacy SESSION_SECRET derivation. The next write
+ * always re-seals with the current key.
+ */
+export function openState(encoded: string, keys: Keyring | string): State {
+  const ring = asKeyring(keys);
+  const parts = encoded.split(".");
+  if (parts[0] === "v2" && parts.length === 5) {
+    const [, id, iv, tag, data] = parts;
+    const key = ring.find("checkpoint", id);
+    if (!key) throw new Error(`checkpoint key ${id} is not configured (set CHECKPOINT_KEY_PREVIOUS)`);
+    return decrypt(key, iv, tag, data, "checkpoint:" + id);
+  }
+  const [version, iv, tag, data] = parts;
+  if (version !== "v1" || parts.length !== 4 || !iv || !tag || !data) throw new Error("unsupported checkpoint format");
+  let failure: unknown;
+  for (const key of ring.legacy("checkpoint")) {
+    try { return decrypt(key, iv, tag, data); } catch (error) { failure = error; }
+  }
+  throw failure ?? new Error("legacy checkpoint could not be opened");
 }
 
 /** Single-instance coordinator. Refuses a second writer instead of splitting state. */
@@ -92,11 +118,16 @@ export class DurableStore {
   /** Contexts of write transactions that are still open (normally at most one). */
   private active = new WeakSet<object>();
   private readers: Array<() => void> = [];
-  constructor(private store: Store, private databaseUrl: string, private secret: string) {
+  private secret: Keyring;
+  constructor(private store: Store, private databaseUrl: string, secret: Keyring | string) {
+    this.secret = asKeyring(secret);
     this.client = new pg.Client({ connectionString: databaseUrl, connectionTimeoutMillis: 5000,
       statement_timeout: 15_000, query_timeout: 20_000 });
     this.client.on("error", () => { this.unavailable = true; });
     this.client.on("end", () => { this.unavailable = true; this.owned = false; });
+    // Read-path audit rows (thumbnail views) wait for the next transaction instead of
+    // racing whichever transaction happens to be open.
+    store.deferReadAudit = true;
   }
 
   async initialize(): Promise<void> {
@@ -111,13 +142,21 @@ export class DurableStore {
     await this.client.query(`CREATE TABLE IF NOT EXISTS control_checkpoint (
       id INTEGER PRIMARY KEY CHECK (id = 1), body TEXT NOT NULL,
       updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
-    const saved = await this.client.query("SELECT body FROM control_checkpoint WHERE id = 1");
+    const saved = await this.client.query(`SELECT body, (extract(epoch from alive_at) * 1000)::float8 AS alive
+      FROM control_checkpoint WHERE id = 1`);
     if (saved.rows.length) restoreStore(this.store, openState(saved.rows[0].body, this.secret));
+    const alive = saved.rows[0]?.alive;
+    this.store.serverAliveAt = typeof alive === "number" && Number.isFinite(alive) ? Math.round(alive) : undefined;
     // A restarted process has no connected devices or viewers.
     this.store.presence.clear();
     this.store.liveViewers.clear();
     for (const session of this.store.sessions.values()) session.connectivity = "offline";
-    await this.run(() => undefined);
+    // Credit the outage now, measured from the last durable heartbeat; this also
+    // re-seals a legacy checkpoint with the current key.
+    await this.run(() => {
+      const now = Date.now();
+      for (const attempt of this.store.examAttempts.values()) if (!attempt.receipt) accrueClock(this.store, attempt, now);
+    });
     } catch (error) {
       this.unavailable = true;
       this.owned = false;
@@ -129,7 +168,15 @@ export class DurableStore {
   get available(): boolean { return this.owned && !this.unavailable; }
 
   /** True when audit rows are waiting to be copied into audit_action. */
-  get auditPending(): boolean { return this.store.audit.length > Math.min(this.store.auditFlushed, this.store.audit.length); }
+  get auditPending(): boolean {
+    return this.store.auditInbox.length > 0 || this.store.audit.length > Math.min(this.store.auditFlushed, this.store.audit.length);
+  }
+
+  /** Durable liveness heartbeat (application clock), outside the checkpoint. */
+  async beat(at = Date.now()): Promise<void> {
+    if (!this.available || this.writing) return;
+    await this.client.query("UPDATE control_checkpoint SET alive_at = to_timestamp($1::double precision / 1000) WHERE id = 1", [at]);
+  }
 
   run<T>(operation: () => T | Promise<T>, lane: Lane = "normal"): Promise<T> {
     // A write issued from inside the running write would queue behind itself forever.
@@ -172,6 +219,9 @@ export class DurableStore {
   private async transaction<T>(operation: () => T | Promise<T>): Promise<T> {
     const before = captureStore(this.store);
     const rollback: Array<() => Promise<void>> = [];
+    // Read-path audit rows join this transaction; they go back to the inbox on rollback.
+    const inbox = this.store.auditInbox.splice(0);
+    this.store.audit.push(...inbox);
     let committing = false;
     const ephemeral = structuredClone({ presence: this.store.presence, liveViewers: this.store.liveViewers,
       healthSnap: this.store.healthSnap, redisDown: this.store.redisDown });
@@ -181,9 +231,9 @@ export class DurableStore {
         const result = await operation();
         await drainMutationWrites();
         await this.flushAudit();
-        await this.client.query(`INSERT INTO control_checkpoint (id, body) VALUES (1, $1)
-          ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body, updated_at = now()`,
-        [sealState(captureStore(this.store), this.secret)]);
+        await this.client.query(`INSERT INTO control_checkpoint (id, body, alive_at) VALUES (1, $1, to_timestamp($2::double precision / 1000))
+          ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body, updated_at = now(), alive_at = EXCLUDED.alive_at`,
+        [sealState(captureStore(this.store), this.secret), Date.now()]);
         return result;
       });
       committing = true;
@@ -197,6 +247,7 @@ export class DurableStore {
       if (rolledBack && !committing) await Promise.allSettled(rollback.map((undo) => undo()));
       restoreStore(this.store, before);
       Object.assign(this.store, ephemeral);
+      this.store.auditInbox.unshift(...inbox);
       throw error;
     }
   }
@@ -204,11 +255,15 @@ export class DurableStore {
   /**
    * Copy new audit rows into the append-only audit_action table inside the same
    * transaction, then keep only a recent window in memory (and in the checkpoint).
+   * Rows are hash-chained per organisation (chain_seq, prev_hash, entry_hash);
+   * the single writer makes the order deterministic. Only rows actually inserted
+   * advance the watermark.
    */
   private async flushAudit(): Promise<void> {
     const store = this.store;
     const from = Math.min(store.auditFlushed, store.audit.length);
     const fresh = store.audit.slice(from);
+    const end = from + fresh.length;
     if (fresh.length) {
       const rows = fresh.map((row) => {
         const validOrg = typeof row.orgId === "string" && UUID.test(row.orgId);
@@ -218,15 +273,31 @@ export class DurableStore {
           actor_id: validActor ? row.actorId ?? null : null,
           action: String(row.action),
           // Keep identifiers that do not fit the typed columns inside the payload.
-          payload: validOrg && validActor ? row.payload ?? null : { value: row.payload ?? null, org: row.orgId ?? null, actor: row.actorId ?? null },
+          payload: JSON.parse(JSON.stringify(validOrg && validActor ? row.payload ?? null : { value: row.payload ?? null, org: row.orgId ?? null, actor: row.actorId ?? null }) ?? "null"),
+          chain_seq: 0, prev_hash: "", entry_hash: "",
         };
       });
-      await this.client.query(`INSERT INTO audit_action (org_id, actor_id, action, payload)
-        SELECT org_id, actor_id, action, COALESCE(payload, 'null'::jsonb)
-        FROM jsonb_to_recordset($1::jsonb) AS row(org_id uuid, actor_id uuid, action text, payload jsonb)`, [JSON.stringify(rows)]);
+      const orgs = [...new Set(rows.map((row) => row.org_id))];
+      const heads = new Map<string, { seq: number; hash: string }>();
+      const found = await this.client.query(`SELECT DISTINCT ON (org_id) org_id, chain_seq, entry_hash FROM audit_action
+        WHERE org_id = ANY($1::uuid[]) AND chain_seq IS NOT NULL ORDER BY org_id, chain_seq DESC`, [orgs]);
+      for (const head of found.rows) heads.set(head.org_id, { seq: Number(head.chain_seq), hash: head.entry_hash });
+      for (const row of rows) {
+        const head = heads.get(row.org_id) ?? { seq: 0, hash: auditGenesis(row.org_id) };
+        row.chain_seq = head.seq + 1;
+        row.prev_hash = head.hash;
+        row.entry_hash = auditEntryHash({ orgId: row.org_id, seq: row.chain_seq, actorId: row.actor_id, action: row.action, payload: row.payload, prevHash: row.prev_hash });
+        heads.set(row.org_id, { seq: row.chain_seq, hash: row.entry_hash });
+      }
+      await this.client.query(`INSERT INTO audit_action (org_id, actor_id, action, payload, chain_seq, prev_hash, entry_hash)
+        SELECT org_id, actor_id, action, COALESCE(payload, 'null'::jsonb), chain_seq, prev_hash, entry_hash
+        FROM jsonb_to_recordset($1::jsonb) AS row(org_id uuid, actor_id uuid, action text, payload jsonb, chain_seq bigint, prev_hash text, entry_hash text)
+        ORDER BY chain_seq`, [JSON.stringify(rows)]);
     }
-    if (store.audit.length > AUDIT_RETAIN) store.audit = store.audit.slice(-AUDIT_RETAIN);
-    store.auditFlushed = store.audit.length;
+    // Trim only rows that are already flushed; anything appended after the slice stays pending.
+    const drop = Math.min(Math.max(0, store.audit.length - AUDIT_RETAIN), end);
+    if (drop) store.audit = store.audit.slice(drop);
+    store.auditFlushed = end - drop;
   }
 
   /**
@@ -353,4 +424,21 @@ export function checkpointMiddleware(gate: Pick<DurableStore, "run" | "read">, a
       res.status(503).json({ code: "UNAVAILABLE", error: "Changes could not be saved. Retry when the service is available." });
     });
   };
+}
+
+/** Recompute one organisation's audit chain; reports the first row that does not hold. */
+export async function verifyAuditChain(client: Pick<pg.Client, "query">, orgId: string) {
+  const { rows } = await client.query(`SELECT id, org_id, actor_id, action, payload, chain_seq, prev_hash, entry_hash
+    FROM audit_action WHERE org_id = $1 AND chain_seq IS NOT NULL ORDER BY chain_seq`, [orgId]);
+  let prev = auditGenesis(orgId);
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const bad = (reason: string) => ({ ok: false as const, length: rows.length, firstBad: { id: String(row.id), chainSeq: Number(row.chain_seq), reason } });
+    if (Number(row.chain_seq) !== i + 1) return bad(`expected chain_seq ${i + 1}`);
+    if (row.prev_hash !== prev) return bad("prev_hash does not link to the previous entry");
+    const expected = auditEntryHash({ orgId, seq: Number(row.chain_seq), actorId: row.actor_id, action: row.action, payload: row.payload, prevHash: row.prev_hash });
+    if (expected !== row.entry_hash) return bad("entry_hash does not match the entry contents");
+    prev = row.entry_hash;
+  }
+  return { ok: true as const, length: rows.length, head: prev };
 }

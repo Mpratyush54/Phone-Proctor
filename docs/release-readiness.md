@@ -36,6 +36,16 @@ The server implements the OIDC authorization code flow itself (with `jose` for J
 
 The gateway authenticates every WebSocket upgrade before opening a socket. `/console` needs the staff session cookie, an allowed `Origin`, and an exam in the caller's assignments. An agent can present `X-Session-Id`, `X-Device-Credential-Id` and `Authorization: Bearer <refresh token>` at the upgrade. Agents that send credentials in the first `resume` message, as the current Python agent does, must authenticate within 3 seconds. No more than 8 such pending sockets are allowed per client address (128 in total). The reverse proxy must overwrite `X-Forwarded-For` on `/agent` and `/console` as in `infra/managed-desktop.nginx.conf.example`.
 
+## Key rotation
+
+Each cryptographic purpose has its own key, derived with HKDF-SHA256: `checkpoint` (sealed recovery state), `evidence` (phone snapshots), `desktop-proof` (signed desktop app proofs) and `receipt` (submission receipts). By default all four derive from `SESSION_SECRET`. To give a purpose its own secret, set `CHECKPOINT_KEY`, `EVIDENCE_KEY`, `DESKTOP_PROOF_KEY` or `RECEIPT_KEY` (32+ characters). Production rejects a dedicated key that is a known default or equal to another dedicated key, `SESSION_SECRET`, `TOKEN_PEPPER` or `DESKTOP_GATEWAY_KEY`.
+
+Every checkpoint, evidence file and desktop proof names its key with a short fingerprint ID (`k` + 12 hex characters). Each receipt also records its key ID. To rotate one purpose, set the new value and put the value it replaces in `<NAME>_PREVIOUS`, for example `CHECKPOINT_KEY_PREVIOUS`. When a purpose still derives from `SESSION_SECRET`, put the old `SESSION_SECRET` there. New material is sealed with the new key, and the previous key still opens old material. The checkpoint is re-sealed on the next write. A legacy evidence file is re-sealed when it is next read. Desktop proofs expire within 12 hours. Keep `*_PREVIOUS` set until every receipt made with the old receipt key no longer needs verifying, and until every evidence file has been read once or deleted.
+
+Material from before the keyring has no key ID: `v1` checkpoints and evidence files without the `PPE2` header. It still opens with the old `SESSION_SECRET` derivation and is re-sealed as described above. Desktop proofs signed with `TOKEN_PEPPER` are accepted until they expire. `TOKEN_PEPPER` is still the token-hash pepper. Do not rotate it: every stored token and credential hash depends on it. Do not change `SESSION_SECRET` without putting the old value in the `*_PREVIOUS` variables first.
+
+Submission integrity: every accepted answer save writes an append-only `answer_revision` row, hash-chained per attempt. `audit_action` rows are hash-chained per organisation (`chain_seq`, `prev_hash`, `entry_hash`). Reviewers and exam admins can recompute a submission's chain and receipt with `GET /api/v1/exams/:id/submissions/:enrollmentId/verify`.
+
 ## Gates before real exams
 
 - Verify the actual institutional OIDC provider, managed desktop mTLS, signed installers, endpoint application allowlists, role assignments, reauthentication policy and access revocation in staging. Exercise exit and recovery under the real Windows or macOS device policy. [Managed desktop](managed-desktop.md)

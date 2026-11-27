@@ -15,6 +15,7 @@ import { installLiveDesk, LiveDesk } from "./live-desk.js";
 import { ping as pingPostgres, listSessionEvents } from "./db/persist.js";
 import { examCreateSchema, parseBody, policySchema } from "./validation.js";
 import { routeKey } from "./db/checkpoint.js";
+import { Keyring } from "./keyring.js";
 
 const OPENAPI = {
   openapi: "3.1.0",
@@ -141,6 +142,8 @@ export function createAttemptGuard(store: Store): RequestHandler {
 export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(store), opts: AppOptions = {}): Express {
   const log = createLogger("api", cfg.LOG_LEVEL);
   const mutate = opts.mutate || (async <T>(work: () => T | Promise<T>) => work());
+  // Per-purpose keys from SESSION_SECRET and the optional dedicated keys (see keyring.ts).
+  store.keyring = Keyring.fromEnv(cfg as unknown as Parameters<typeof Keyring.fromEnv>[0]);
   const app = express();
   const oidc = new OidcLogin(cfg, store);
   const developmentLogin = !cfg.production && cfg.DEV_LOGIN_ENABLED === "true";
@@ -594,6 +597,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     const enrollment = store.enrollments.get(s.enrollmentId);
     const { timeline, ...session } = s;
     res.json({ session, commands: cmds, events, server_events: (timeline || []).slice(-50), assessment_ready: store.assessmentReady(s.id),
+      legal_hold: store.legalHold.has(s.id),
       candidate: { display_name: enrollment?.displayName, student_external_id: enrollment?.studentExternalId },
       phone_evidence_enabled: policy.open && policy.camera && policy.phoneEvidence,
       health: { connectivity: s.connectivity, attention: s.attention } });
@@ -733,11 +737,15 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
       typeof message === "string" && message.trim() ? { message: message.trim() } : {}));
   });
 
+  app.get("/api/v1/sessions/:id/legal-hold", (req, res) => {
+    const session = sessionFrom(req, req.params.id);
+    res.json({ hold: store.legalHold.has(session.id) });
+  });
+
+  // Exam admins and reviewers can preserve a session's evidence (recent identity verification required).
   app.post("/api/v1/sessions/:id/legal-hold", (req, res) => {
-    sessionFrom(req, req.params.id, "exam.end");
-    const ctx = staffFrom(req);
-    store.require(ctx, "exam.end");
-    store.freezeLegalHold(req.params.id);
+    const session = sessionFrom(req, req.params.id, "evidence.hold");
+    store.freezeLegalHold(session.id, staffFrom(req).userId);
     res.json({ ok: true, hold: true });
   });
 

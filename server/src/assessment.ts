@@ -5,6 +5,8 @@ import type { AppConfig } from "./config.js";
 import { ApiError, type Store } from "./store.js";
 import { requireDesktop } from "./desktop.js";
 import { describeIssues } from "./validation.js";
+import { answerEntryHash, answerGenesis, answerValueHash, computeReceipt, walkAnswerChain, type AnswerRevision } from "./integrity.js";
+import { listAnswerRevisions } from "./db/persist.js";
 
 const questionSchema = z.discriminatedUnion("type", [
   z.object({
@@ -26,9 +28,17 @@ export type CandidateAccess = {
   codeHash: string; codeExpires: number; browserHash?: string; browserExpires?: number; csrf?: string; deviceId?: string;
 };
 export type ExamAttempt = {
+  /** Attempt identity bound into the answer chain and receipt. Absent on attempts started before #77. */
+  id?: string;
   enrollmentId: string; sessionId: string; startedAt: number; deadline: number;
   version: number; answers: Record<string, string>; order: number[];
-  receipt?: { id: string; at: number; reason: "submitted" | "time_limit" | "session_ended" };
+  /** Head and length of the per-attempt answer hash chain (answer_revision). */
+  chain?: { head: string; length: number };
+  receipt?: {
+    id: string; at: number; reason: "submitted" | "time_limit" | "session_ended";
+    /** base64url HMAC-SHA256 over the canonical submission (see integrity.ts). */
+    digest?: string; keyId?: string; chainHead?: string;
+  };
   signals: { hidden: number; fullscreen_left: number; clipboard_blocked: number };
   lastSignal: Partial<Record<"hidden" | "fullscreen_left" | "clipboard_blocked", number>>;
   /** Time not charged to the candidate (staff pause, device or server unavailable). Included in deadline. */
@@ -132,9 +142,12 @@ export function accrueClock(store: Store, attempt: ExamAttempt, now = Date.now()
   if (!seenAttempts.has(attempt)) {
     seenAttempts.add(attempt);
     // First check after a restart: the gap since the last durable check was server downtime.
-    if (!attempt.hold && attempt.lastAccruedAt !== undefined && now - attempt.lastAccruedAt > OUTAGE_GAP_MS) {
-      attempt.hold = { since: attempt.lastAccruedAt, reason: "server_unavailable" };
-      store.recordServerEvent(attempt.sessionId, "EXAM_CLOCK_STOPPED", { reason: "server_unavailable", stopped_at: attempt.lastAccruedAt }, now);
+    // The outage starts when the server was last known alive (its durable heartbeat),
+    // not at the last clock check, which may be much older on an idle healthy server.
+    const lastAlive = Math.max(attempt.lastAccruedAt ?? 0, store.serverAliveAt ?? 0);
+    if (!attempt.hold && attempt.lastAccruedAt !== undefined && now - lastAlive > OUTAGE_GAP_MS) {
+      attempt.hold = { since: lastAlive, reason: "server_unavailable" };
+      store.recordServerEvent(attempt.sessionId, "EXAM_CLOCK_STOPPED", { reason: "server_unavailable", stopped_at: lastAlive }, now);
     }
   }
   const reason = interruption(store, attempt);
@@ -146,9 +159,26 @@ export function accrueClock(store: Store, attempt: ExamAttempt, now = Date.now()
   attempt.lastAccruedAt = now;
 }
 
+/** True when the exam clock would start or stop if checked now (a worker tick is due). */
+export function clockDue(store: Store, attempt: ExamAttempt, now = Date.now()) {
+  if (attempt.receipt) return false;
+  if (!seenAttempts.has(attempt)) return true;
+  return (attempt.hold?.reason) !== interruption(store, attempt);
+}
+
+const receiptInput = (store: Store, attempt: ExamAttempt, submittedAt: number) => {
+  const session = store.sessions.get(attempt.sessionId);
+  return { attemptId: attempt.id ?? attempt.sessionId, enrollmentId: attempt.enrollmentId, examId: session?.examId ?? "",
+    answers: attempt.answers, chainHead: attempt.chain?.head ?? answerGenesis(attempt.id ?? attempt.sessionId), submittedAt };
+};
+
 function finalize(store: Store, attempt: ExamAttempt, reason: NonNullable<ExamAttempt["receipt"]>["reason"]) {
   if (attempt.receipt) return attempt.receipt;
-  attempt.receipt = { id: randomUUID(), at: Date.now(), reason };
+  const at = Date.now();
+  const input = receiptInput(store, attempt, at);
+  const signed = computeReceipt(store.keyring, input)!;
+  // `id` stays a random reference shown to the candidate; `digest` binds the content.
+  attempt.receipt = { id: randomUUID(), at, reason, digest: signed.digest, keyId: signed.keyId, chainHead: input.chainHead };
   store.endSubmittedSession(attempt.sessionId, attempt.receipt.id);
   return attempt.receipt;
 }
@@ -176,7 +206,9 @@ export function startAssessmentForSession(store: Store, sessionId: string, cover
   const paper = store.assessments.get(session.examId);
   if (!paper || exam?.status !== "OPEN" || !store.capturePolicy(exam.id).camera || !store.assessmentReady(sessionId)) return;
   const startedAt = Date.now();
+  const id = randomUUID();
   store.examAttempts.set(session.enrollmentId, {
+    id, chain: { head: answerGenesis(id), length: 0 },
     enrollmentId: session.enrollmentId, sessionId, startedAt, deadline: startedAt + paper.durationMinutes * 60_000,
     version: 0, answers: {}, order: shuffledIndexes(store, session.enrollmentId, paper.questions.length),
     signals: { hidden: 0, fullscreen_left: 0, clipboard_blocked: 0 }, lastSignal: {},
@@ -195,15 +227,14 @@ function viewAttempt(store: Store, enrollmentId: string, requested: number | und
     store.assessmentReady(session.id) && store.capturePolicy(exam.id).camera;
   const ended = session?.desired === "ENDED" || session?.observed === "ENDED";
   const deadline = attempt ? effectiveDeadline(store, attempt, now) : undefined;
-  const state = attempt?.receipt ? "submitted"
-    : attempt && (ended || now >= deadline!) ? "closing"
-    : ended ? "ended"
+  const live = ended ? "ended"
     : session?.desired === "BLOCKED" || session?.observed === "BLOCKED" ? "blocked"
     : session?.desired === "PAUSED" || session?.observed === "PAUSED" ? "paused"
     : readyToOpen && !covered(session.id) ? "awaiting_supervision"
     : readyToOpen && attempt ? "active"
     : session?.desired === "IN_EXAM" ? "reconnecting"
     : session?.connectivity === "online" ? "waiting" : "setup";
+  const state = attempt?.receipt ? "submitted" : attempt && (ended || now >= deadline!) ? "closing" : live;
   const number = requested ?? 0;
   const questionIndex = attempt?.order[number];
   const question = questionIndex === undefined ? undefined : paper.questions[questionIndex];
@@ -219,7 +250,10 @@ function viewAttempt(store: Store, enrollmentId: string, requested: number | und
       const message = (c.body as { message?: unknown } | undefined)?.message;
       return { id: c.id, at: c.createdAt, message: typeof message === "string" && message.trim() ? message.trim() : DEFAULT_WARNING };
     }) : [];
-  const graceOpen = !!attempt && !attempt.receipt && !ended && deadline !== undefined && now >= deadline && now < deadline + ANSWER_GRACE_MS;
+  // Grace covers saves in flight at the deadline from a candidate who was still allowed to
+  // write: the session must still be supervised, in exam and connected, exactly as when active.
+  const graceOpen = !!attempt && !attempt.receipt && !ended && live === "active" && !attempt.hold
+    && deadline !== undefined && now >= deadline && now < deadline + ANSWER_GRACE_MS;
   return {
     enrollment, exam, paper, attempt, state, number, graceOpen,
     payload: {
@@ -249,7 +283,8 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
     return { ctx, exam };
   }
   function candidate(req: Request, write = false) {
-    const desktop = requireDesktop(store, req, cfg);
+    // A closed (ended/blocked) session can still read its own receipt, never write.
+    const desktop = requireDesktop(store, req, cfg, { allowClosed: !write });
     const raw = req.cookies?.pp_candidate;
     if (typeof raw !== "string" || !/^(?:[a-f0-9-]{36}\.)?[a-f0-9]{64}$/.test(raw)) throw new ApiError("AUTH_DENIED", "Enter your candidate access code.", 401);
     const digest = hash(store, "candidate-browser", raw);
@@ -262,7 +297,7 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
       throw new ApiError("AUTH_DENIED", "Your candidate access expired. Ask your invigilator for a new code.", 401);
     }
     if (write && (!access.csrf || !csrfMatch(access.csrf, req.headers["x-candidate-csrf"]))) throw new ApiError("CSRF_DENIED", "Reload the candidate page and try again.", 403);
-    return { enrollmentId, access };
+    return { enrollmentId, access, closed: desktop.closed };
   }
   const handle = (fn: RequestHandler): RequestHandler => (req, res, next) => {
     try { fn(req, res, next); } catch (error) { next(error); }
@@ -364,6 +399,21 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
     res.json({ written });
   }));
 
+  app.get("/api/v1/exams/:id/submissions/:enrollmentId/verify", async (req, res, next) => {
+    try {
+      const ctx = staff(req);
+      store.require(ctx, "submission.verify");
+      const exam = store.exams.get(String(req.params.id));
+      if (!exam) throw new ApiError("NOT_FOUND", "Exam not found", 404);
+      store.assertOrg(ctx, exam.orgId);
+      const enrollment = store.enrollments.get(String(req.params.enrollmentId));
+      if (!enrollment || enrollment.examId !== exam.id) throw new ApiError("NOT_FOUND", "Submission not found", 404);
+      const attempt = store.examAttempts.get(enrollment.id);
+      if (!attempt) throw new ApiError("NOT_FOUND", "This candidate has not started the assessment.", 404);
+      res.json(await verifySubmission(store, attempt, enrollment));
+    } catch (error) { next(error); }
+  });
+
   app.post("/api/v1/candidate/join", handle((req, res) => {
     const desktop = requireDesktop(store, req, cfg);
     const code = req.body?.code;
@@ -390,7 +440,19 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
     return value;
   };
   app.get("/api/v1/candidate/assessment", handle((req, res) => {
-    const { enrollmentId, access } = candidate(req);
+    const { enrollmentId, access, closed } = candidate(req);
+    if (closed) {
+      // Receipt-only view for an ended session: no questions, answers or write token.
+      const attempt = store.examAttempts.get(enrollmentId);
+      const enrollment = store.enrollments.get(enrollmentId);
+      const exam = enrollment && store.exams.get(enrollment.examId);
+      const paper = exam && store.assessments.get(exam.id);
+      res.json({ state: attempt?.receipt ? "submitted" : "ended", title: exam?.title ?? "", instructions: "", durationMinutes: paper?.durationMinutes ?? 0,
+        sessionId: attempt?.sessionId, serverTime: Date.now(), restrictClipboard: false, warnings: [],
+        total: paper?.questions.length ?? 0, completed: attempt?.receipt ? attempt.order.flatMap((id, index) => attempt.answers[id] ? [index] : []) : [],
+        receipt: attempt?.receipt });
+      return;
+    }
     const number = req.query.number === undefined ? undefined : position(Number(req.query.number));
     res.json({ ...assessmentView(enrollmentId, number).payload, csrf: access.csrf });
   }));
@@ -415,6 +477,14 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
     if (value.trim()) attempt.answers[index] = value;
     else delete attempt.answers[index];
     attempt.version++;
+    if (attempt.chain && attempt.id) {
+      const enrollment = store.enrollments.get(enrollmentId)!;
+      const fields = { orgId: enrollment.orgId, examId: enrollment.examId, enrollmentId, attemptId: attempt.id, questionIndex: index,
+        version: attempt.chain.length + 1, recordedAt: Date.now(), valueSha256: answerValueHash(attempt.answers[index]), prevHash: attempt.chain.head };
+      const revision: AnswerRevision = { ...fields, entryHash: answerEntryHash(fields) };
+      store.recordAnswerRevision(revision);
+      attempt.chain = { head: revision.entryHash, length: revision.version };
+    }
     res.json({ ...assessmentView(enrollmentId, number).payload });
   }));
   app.post("/api/v1/candidate/submit", handle((req, res) => {
@@ -437,4 +507,50 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
     }
     res.status(204).end();
   }));
+}
+
+export type VerifyResult = {
+  status: "ok" | "broken" | "legacy";
+  ok: boolean;
+  chain: { length: number; head: string; expectedHead?: string };
+  firstBad?: { position: number; version?: number; id?: string | number; reason: string };
+  answers: "ok" | "mismatch";
+  receipt: "ok" | "mismatch" | "absent" | "unknown_key";
+};
+
+/**
+ * Recompute an attempt's answer chain and receipt. Revisions come from
+ * PostgreSQL when it is configured, otherwise from the in-memory log.
+ */
+export async function verifySubmission(store: Store, attempt: ExamAttempt,
+  enrollment: { id: string; orgId: string; examId: string }): Promise<VerifyResult> {
+  if (!attempt.id || !attempt.chain) {
+    return { status: "legacy", ok: false, chain: { length: 0, head: "" }, answers: "mismatch",
+      receipt: attempt.receipt?.digest ? "mismatch" : "absent" };
+  }
+  const rows = process.env.DATABASE_URL
+    ? (await listAnswerRevisions(enrollment.orgId, attempt.id)) ?? []
+    : store.answerRevisions.get(attempt.id) ?? [];
+  const walked = walkAnswerChain(rows, { attemptId: attempt.id, enrollmentId: enrollment.id, examId: enrollment.examId, orgId: enrollment.orgId });
+  let firstBad = walked.problem;
+  if (!firstBad && (rows.length !== attempt.chain.length || walked.head !== attempt.chain.head)) {
+    firstBad = { position: rows.length, reason: rows.length < attempt.chain.length ? "chain is missing entries" : "chain head does not match the attempt" };
+  }
+  // Every answer held now must be what the chain says was last saved for that question.
+  let answers: VerifyResult["answers"] = "ok";
+  const questions = new Set([...Object.keys(attempt.answers).map(Number), ...walked.finals.keys()]);
+  for (const q of questions) {
+    if ((walked.finals.get(q) ?? answerValueHash(null)) !== answerValueHash(attempt.answers[q])) { answers = "mismatch"; break; }
+  }
+  let receipt: VerifyResult["receipt"] = "absent";
+  if (attempt.receipt?.digest) {
+    const input = receiptInput(store, attempt, attempt.receipt.at);
+    input.chainHead = walked.problem ? attempt.chain.head : walked.head;
+    const again = computeReceipt(store.keyring, input, attempt.receipt.keyId);
+    receipt = !again ? "unknown_key"
+      : again.digest === attempt.receipt.digest && attempt.receipt.chainHead === input.chainHead ? "ok" : "mismatch";
+  }
+  const ok = !firstBad && answers === "ok" && (receipt === "ok" || (receipt === "absent" && !attempt.receipt));
+  return { status: ok ? "ok" : "broken", ok, chain: { length: rows.length, head: walked.head, expectedHead: attempt.chain.head },
+    ...(firstBad ? { firstBad } : {}), answers, receipt };
 }
