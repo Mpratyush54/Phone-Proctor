@@ -48,7 +48,8 @@ export type TrackSource = "camera" | "microphone" | "screen_share" | "screen_sha
 export const roomName = (examId: string) => `exam-${examId}`;
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 // `session:device:kind`, and since #129 a per-token suffix (`:<hex>`, media-revoke.ts tokenIdentity).
-const IDENTITY = new RegExp(`^(${UUID}):(${UUID}):(laptop|phone)(?::[0-9a-f]{8,32})?$`, "i");
+/** A device participant: `session:device:kind`, with the per-token suffix of #129 (`:hex`). Groups: session, device, kind. */
+export const IDENTITY = new RegExp(`^(${UUID}):(${UUID}):(laptop|phone)(?::[0-9a-f]{8,32})?$`, "i");
 const ROOM = new RegExp(`^exam-(${UUID})$`, "i");
 
 // ---------------------------------------------------------------- JWT (HS256), as LiveKit uses it
@@ -294,8 +295,12 @@ function liveStreams(media: SessionMedia) {
  * The phone publishes two camera tracks (#115): `phone-back`, the desk view (`phone:camera`), and
  * `phone-front`, the room view (`phone:front`, auxiliary: never reported lost). A camera track
  * without a name (older apps) is the desk view.
+ *
+ * `synthetic`: an event the room reconciliation inferred from a listing (media-reconcile.ts), not one
+ * LiveKit sent. It never tombstones (#133): a track or participant it marks gone is not recorded as
+ * removed or departed, so a later listing (or webhook) that still shows it brings it back.
  */
-export function applyWebhook(store: Store, event: WebhookEvent, now = Date.now()) {
+export function applyWebhook(store: Store, event: WebhookEvent, now = Date.now(), options: { synthetic?: boolean } = {}) {
   const type = String(event.event || "");
   if (!["track_published", "track_unpublished", "participant_left"].includes(type)) return { applied: false, reason: "ignored" };
   const rawIdentity = String(event.participant?.identity || "");
@@ -322,14 +327,15 @@ export function applyWebhook(store: Store, event: WebhookEvent, now = Date.now()
   const before = liveStreams(media);
   const stale = (reason: string) => ({ applied: false, reason });
 
+  const synthetic = options.synthetic === true;
   if (type === "participant_left") {
-    left[leftKey] = Math.max(left[leftKey] ?? 0, at);
+    if (!synthetic) left[leftKey] = Math.max(left[leftKey] ?? 0, at);
     for (const track of Object.values(tracks)) {
       if (track.identity !== who || !track.live || track.at > at) continue;
       if (participant && track.participant && track.participant !== participant) continue;
       track.live = false;
       track.at = at;
-      track.removedAt = at;
+      if (!synthetic) track.removedAt = at;
     }
   } else {
     const source = trackSource(event.track?.source);
@@ -339,7 +345,7 @@ export function applyWebhook(store: Store, event: WebhookEvent, now = Date.now()
     const track = tracks[key];
     if (track && track.at > at) return stale("stale");
     if (type === "track_unpublished") {
-      tracks[key] = { ...(track ?? { identity: who, participant, kind, source, real: !!sid, ...front }), live: false, at, removedAt: at };
+      tracks[key] = { ...(track ?? { identity: who, participant, kind, source, real: !!sid, ...front }), live: false, at, ...(synthetic ? {} : { removedAt: at }) };
     } else {
       if (device.revoked) return stale("revoked device");
       if (track?.live) return stale("already live");

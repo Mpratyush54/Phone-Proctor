@@ -138,8 +138,9 @@ test("the egress output sweep deletes old files of no job, and keeps young files
       await writeFile(path.join(dir, name), MP4);
       await utimes(path.join(dir, name), at, at);
     }
-    assert.equal(await sweepEgressOutput(new Set([live]), dir, now), 2);
-    assert.deepEqual((await readdir(dir)).sort(), [`${live}.mp4`, `${young}.mp4`].sort());
+    // Only egress-shaped names are swept (#132): `stray.tmp` is not egress output and stays.
+    assert.equal(await sweepEgressOutput(new Set([live]), dir, now), 1);
+    assert.deepEqual((await readdir(dir)).sort(), [`${live}.mp4`, `${young}.mp4`, "stray.tmp"].sort());
     assert.equal(await sweepEgressOutput(new Set(), path.join(dir, "missing"), now), 0, "a missing directory is not an error");
   } finally { await rm(dir, { recursive: true, force: true }); }
 });

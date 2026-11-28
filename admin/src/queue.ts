@@ -74,6 +74,10 @@ const STALL_REASONS: Record<string, string> = {
   looped: "picture repeating in a loop",
   frozen: "picture frozen (not changing at all)", dark: "picture dark",
 };
+/** How the exam page was left (server signals.ts `how`). */
+const WINDOW_HOW: Record<string, string> = {
+  hidden: "page hidden or another window in front", fullscreen_left: "left full screen", focus_lost: "another window had the focus",
+};
 const list = (value:FindingDetailValue | undefined) => Array.isArray(value) ? value.map(String) : [];
 const plain = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const clock = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
@@ -93,7 +97,10 @@ export function describeFindingDetails(type: string, details: Record<string, Fin
       if (details.reason === "frequent") {
         return `left ${plain(Number(details.leaves || 0), "time")} within 5 minutes${typeof details.away_s === "number" ? `, ${formatDuration(details.away_s * 1000)} away in total` : ""}`;
       }
-      return [list(details.how).map((how) => how === "hidden" ? "page hidden or another window in front" : "left full screen").join(" and "),
+      if (details.reason === "cumulative") {
+        return `left ${plain(Number(details.leaves || 0), "time")} during the exam${typeof details.away_s === "number" ? `, ${formatDuration(details.away_s * 1000)} away in total` : ""}`;
+      }
+      return [list(details.how).map((how) => WINDOW_HOW[how] ?? "left the exam page").join(" and "),
         details.reason === "brief" ? "back within 5 s" : ""].filter(Boolean).join(", ");
     case "CLIPBOARD_ATTEMPT": return typeof details.attempts === "number" ? plain(details.attempts, "attempt") : "";
     case "HINTS_UNAVAILABLE": return HINT_GAPS[String(details.reason)] ?? "";

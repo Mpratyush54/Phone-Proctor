@@ -1,5 +1,5 @@
-import { applyWebhook, mediaPolicy, roomName } from "./media.js";
-import type { ListedParticipant, RoomService } from "./media-revoke.js";
+import { applyWebhook, IDENTITY, mediaPolicy, roomName } from "./media.js";
+import { listedParticipantDue, noteListedParticipant, type ListedParticipant, type RoomService } from "./media-revoke.js";
 import type { Store } from "./store.js";
 
 /**
@@ -10,13 +10,29 @@ import type { Store } from "./store.js";
  * report F7: 1 470 dropped in six minutes at 500 candidates). A missed event left a stream marked
  * live after it stopped (no STREAM_LOST, no queue item) or lost after it came back. Every pass lists
  * each open live-media exam's room (RoomService ListParticipants) and replays what differs as
- * webhook events dated at the listing, through applyWebhook, so the usual rules hold: a webhook
- * newer than the listing wins, a removed track SID never comes back, the timeline gets the same
- * STREAM_LOST / STREAM_RESTORED a delivered webhook would have recorded.
+ * webhook events through applyWebhook, so the usual rules hold: a webhook newer than the listing
+ * wins, the timeline gets the same STREAM_LOST / STREAM_RESTORED a delivered webhook would have
+ * recorded.
+ *
+ * Clocks (#133): `listedAt` is this server's time just before the request; LiveKit answers some
+ * time later and dates its webhooks in whole seconds by its own clock. So a listing only speaks for
+ * what is at least one second older than the start of its second (`settledBefore`): a track
+ * published in the same second, just after the listing, is not unpublished by it. Synthetic
+ * publishes are dated there too, so a real webhook from the same second still wins over them, and
+ * synthetic unpublishes never tombstone a SID: a later listing that shows it again restores it.
+ *
+ * Listed participants are also checked against their grants (#132): a server-issued identity in
+ * the room without a live grant, or under a revoked one, is queued for removal, as on a
+ * participant_joined webhook (which LiveKit may have dropped too).
  */
 
 /** How many rooms one pass lists at most (the next pass continues with the rest). */
 export const RECONCILE_ROOMS_PER_PASS = 20;
+/** Clock allowance between this server and LiveKit, both directions (whole-second webhook dates). */
+export const RECONCILE_SKEW_MS = 1000;
+
+/** Events dated before this are settled at a listing taken at `listedAt`; synthetic publishes are dated here. */
+export const settledBefore = (listedAt: number) => Math.floor(listedAt / 1000) * 1000 - RECONCILE_SKEW_MS;
 
 const ended = (s: { desired: string; observed: string }) => s.desired === "ENDED" || s.observed === "ENDED";
 
@@ -35,12 +51,13 @@ export type ReconcileResult = { published: number; unpublished: number; left: nu
 
 /**
  * Apply one room listing taken at `listedAt` (ms). Listed device tracks the server does not hold as
- * live are published; live tracks the room no longer has are unpublished (participant_left when the
- * whole participant is gone and nothing about it is newer than the listing).
+ * live are published; live tracks older than the listing (`settledBefore`) that the room no longer
+ * has are unpublished (participant_left when the whole participant is gone and nothing about it is
+ * newer than the listing).
  */
 export function reconcileRoom(store: Store, examId: string, participants: ListedParticipant[], listedAt: number): ReconcileResult {
   const room = { name: roomName(examId) };
-  const createdAt = listedAt / 1000;
+  const settled = settledBefore(listedAt);
   const result: ReconcileResult = { published: 0, unpublished: 0, left: 0 };
   const listedTracks = new Set<string>();
   const listedParticipants = new Set<string>();
@@ -48,18 +65,19 @@ export function reconcileRoom(store: Store, examId: string, participants: Listed
     listedParticipants.add(p.sid);
     for (const track of p.tracks) {
       listedTracks.add(track.sid);
-      const applied = applyWebhook(store, { event: "track_published", createdAt, room, participant: { identity: p.identity, sid: p.sid },
-        track: { source: track.source, sid: track.sid, ...(track.name ? { name: track.name } : {}) } }, listedAt);
+      const applied = applyWebhook(store, { event: "track_published", createdAt: settled / 1000, room, participant: { identity: p.identity, sid: p.sid },
+        track: { source: track.source, sid: track.sid, ...(track.name ? { name: track.name } : {}) } }, listedAt, { synthetic: true });
       if (applied.applied) result.published++;
     }
   }
+  const createdAt = listedAt / 1000;
   for (const session of store.sessions.values()) {
     if (session.examId !== examId || !session.media?.tracks) continue;
     const tracks = session.media.tracks;
     // Live tracks with a real SID that the room no longer has, grouped by participant.
     const missing = new Map<string, Array<[string, (typeof tracks)[string]]>>();
     for (const [sid, track] of Object.entries(tracks)) {
-      if (!track.live || !track.real || listedTracks.has(sid) || track.at > listedAt) continue;
+      if (!track.live || !track.real || listedTracks.has(sid) || track.at >= settled) continue;
       const key = `${track.identity}|${track.participant ?? ""}`;
       missing.set(key, [...(missing.get(key) ?? []), [sid, track]]);
     }
@@ -68,15 +86,16 @@ export function reconcileRoom(store: Store, examId: string, participants: Listed
       const participant = first.participant;
       // The whole participant is gone: one participant_left, if nothing recorded for it is newer.
       const gone = participant !== undefined && !listedParticipants.has(participant)
-        && Object.values(tracks).every((t) => t.participant !== participant || t.at <= listedAt);
+        && Object.values(tracks).every((t) => t.participant !== participant || t.at < settled);
       if (gone) {
-        const applied = applyWebhook(store, { event: "participant_left", createdAt, room, participant: { identity: first.identity, sid: participant } }, listedAt);
+        const applied = applyWebhook(store, { event: "participant_left", createdAt, room, participant: { identity: first.identity, sid: participant } }, listedAt,
+          { synthetic: true });
         if (applied.applied) result.left++;
         continue;
       }
       for (const [sid, track] of rows) {
         const applied = applyWebhook(store, { event: "track_unpublished", createdAt, room, participant: { identity: track.identity, sid: track.participant },
-          track: { source: track.source.toUpperCase(), sid, ...(track.view === "front" ? { name: "phone-front" } : {}) } }, listedAt);
+          track: { source: track.source.toUpperCase(), sid, ...(track.view === "front" ? { name: "phone-front" } : {}) } }, listedAt, { synthetic: true });
         if (applied.applied) result.unpublished++;
       }
     }
@@ -86,21 +105,31 @@ export function reconcileRoom(store: Store, examId: string, participants: Listed
 
 /** True when reconcileRoom would change something (a read: decides whether a pass needs a write). */
 export function reconcileDue(store: Store, examId: string, participants: ListedParticipant[], listedAt: number) {
+  const settled = settledBefore(listedAt);
   const live = new Map<string, number>();
   for (const session of store.sessions.values()) {
     if (session.examId !== examId) continue;
-    for (const [sid, track] of Object.entries(session.media?.tracks ?? {})) if (track.real) live.set(sid, track.live ? track.at : -1);
+    for (const [sid, track] of Object.entries(session.media?.tracks ?? {})) {
+      if (track.real) live.set(sid, track.live ? track.at : track.removedAt !== undefined ? -1 : -2);
+    }
   }
   const listed = new Set<string>();
   for (const p of participants) {
     for (const track of p.tracks) {
       listed.add(track.sid);
-      // Listed but not live here (and not a removed SID, which never comes back): a missed publish.
-      if (!live.has(track.sid) && /^[^:]+:[^:]+:(laptop|phone)$/i.test(p.identity)) return true;
+      // Listed but not live here: a missed publish, unless the SID was removed (never comes back).
+      const at = live.get(track.sid);
+      if ((at === undefined || at === -2) && IDENTITY.test(p.identity)) return true;
     }
   }
-  for (const [sid, at] of live) if (at >= 0 && at <= listedAt && !listed.has(sid)) return true;
+  for (const [sid, at] of live) if (at >= 0 && at < settled && !listed.has(sid)) return true;
   return false;
+}
+
+/** True when some listed participant must be evicted, revoked or noted present (#132). A read. */
+export function participantsDue(store: Store, examId: string, participants: ListedParticipant[], listedAt: number, now = Date.now()) {
+  const room = roomName(examId);
+  return participants.some((p) => listedParticipantDue(store, room, p.identity, listedAt, now) !== undefined);
 }
 
 /**
@@ -109,7 +138,7 @@ export function reconcileDue(store: Store, examId: string, participants: ListedP
  */
 export async function processMediaReconcile(store: Store, service: RoomService,
   mutate: <T>(work: () => T | Promise<T>) => Promise<T> = async (work) => work(), now = () => Date.now()) {
-  if (!service.listParticipants) return { rooms: 0, repaired: 0, failed: 0 };
+  if (!service.listParticipants) return { rooms: 0, repaired: 0, failed: 0, evicted: 0 };
   const targets = reconcileTargets(store).slice(0, RECONCILE_ROOMS_PER_PASS);
   const listings = await Promise.all(targets.map(async (examId) => {
     const listedAt = now();
@@ -117,12 +146,17 @@ export async function processMediaReconcile(store: Store, service: RoomService,
     return { examId, listedAt, listed };
   }));
   const ok = listings.filter((row) => row.listed.ok);
-  const due = ok.filter((row) => row.listed.ok && reconcileDue(store, row.examId, row.listed.participants, row.listedAt));
-  let repaired = 0;
+  // Grants are checked first: a needed eviction is a write even when every track matches.
+  const due = ok.filter((row) => row.listed.ok && (participantsDue(store, row.examId, row.listed.participants, row.listedAt, now())
+    || reconcileDue(store, row.examId, row.listed.participants, row.listedAt)));
+  let repaired = 0, evicted = 0;
   if (due.length) {
     await mutate(() => {
+      const at = now();
       for (const { examId, listedAt, listed } of due) {
         if (!listed.ok) continue;
+        const room = roomName(examId);
+        for (const p of listed.participants) if (noteListedParticipant(store, room, p.identity, listedAt, at)) evicted++;
         const result = reconcileRoom(store, examId, listed.participants, listedAt);
         const total = result.published + result.unpublished + result.left;
         if (!total) continue;
@@ -132,5 +166,5 @@ export async function processMediaReconcile(store: Store, service: RoomService,
       }
     });
   }
-  return { rooms: targets.length, repaired, failed: listings.length - ok.length };
+  return { rooms: targets.length, repaired, failed: listings.length - ok.length, evicted };
 }

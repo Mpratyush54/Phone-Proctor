@@ -193,6 +193,14 @@ function checkMediaConfig(cfg: z.infer<typeof schema>, production: boolean) {
   if (KNOWN_DEFAULT_SECRETS.has(secret.toLowerCase()) || secret.length < 32) throw new Error("refusing to start: LIVEKIT_API_SECRET must be at least 32 characters and not a development default in production");
 }
 
+/** True when two directories are the same or one contains the other (case-insensitive on Windows). */
+export function directoriesOverlap(a: string, b: string) {
+  const norm = (dir: string) => { const full = path.resolve(dir); return process.platform === "win32" ? full.toLowerCase() : full; };
+  const inside = (child: string, parent: string) => { const rel = path.relative(parent, child); return rel === "" || (rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel)); };
+  const x = norm(a), y = norm(b);
+  return inside(x, y) || inside(y, x);
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const parsed = schema.safeParse(env);
   if (!parsed.success) {
@@ -206,6 +214,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   if (cfg.CLIPS_ENABLED === "true") {
     if (!cfg.EGRESS_OUTPUT_DIR?.trim() || !path.isAbsolute(cfg.EGRESS_OUTPUT_DIR.trim())) throw new Error("refusing to start: CLIPS_ENABLED=true needs an absolute EGRESS_OUTPUT_DIR");
     if (!mediaEnabled(cfg)) throw new Error("refusing to start: CLIPS_ENABLED=true needs LIVEKIT_URL, LIVEKIT_API_KEY and LIVEKIT_API_SECRET");
+  }
+  // The egress sweep deletes stale files in EGRESS_OUTPUT_DIR (#132): it must never see stored evidence.
+  if (cfg.EGRESS_OUTPUT_DIR?.trim() && env.EVIDENCE_DIR?.trim() && directoriesOverlap(cfg.EGRESS_OUTPUT_DIR.trim(), env.EVIDENCE_DIR.trim())) {
+    throw new Error("refusing to start: EGRESS_OUTPUT_DIR and EVIDENCE_DIR must be separate directories (neither may be, or contain, the other)");
   }
   if (cfg.WORKER_SERVICE_TOKEN?.trim()) {
     const token = cfg.WORKER_SERVICE_TOKEN.trim();

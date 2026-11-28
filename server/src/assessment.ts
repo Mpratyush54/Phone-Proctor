@@ -1068,8 +1068,9 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
     const { attempt, state } = assessmentView(enrollmentId);
     const kind = req.body?.kind as ExamWindowSignal;
     if (!EXAM_WINDOW_SIGNALS.includes(kind)) throw assessmentError("Unknown browser signal.", 400);
-    // "visible" and "fullscreen_entered" only end a period away from the page: they are not counted.
-    const counted = kind === "hidden" || kind === "fullscreen_left" || kind === "clipboard_blocked" ? kind : undefined;
+    // "visible", "fullscreen_entered" and "focus_returned" only end a period away from the page: they are not
+    // counted. Focus lost to another window (#133) counts with "hidden" (the page is not what the candidate sees).
+    const counted = kind === "focus_lost" ? "hidden" : kind === "hidden" || kind === "fullscreen_left" || kind === "clipboard_blocked" ? kind : undefined;
     if (counted && state === "active" && attempt && (attempt.lastSignal[counted] || 0) + 15_000 <= Date.now()) {
       attempt.signals[counted]++;
       attempt.lastSignal[counted] = Date.now();

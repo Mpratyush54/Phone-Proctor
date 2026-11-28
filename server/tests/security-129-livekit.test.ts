@@ -8,7 +8,7 @@ import { createApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { Store } from "../src/store.js";
 import { signJwt } from "../src/media.js";
-import { grantsDue, processRevocations, reconcileGrants, TOMBSTONE_LEEWAY_MS, type RoomService } from "../src/media-revoke.js";
+import { grantsDue, LIVEKIT_REFRESH_TOKEN_MS, processRevocations, reconcileGrants, TOMBSTONE_LEEWAY_MS, type RoomService } from "../src/media-revoke.js";
 import { mintWorkerCredential } from "../src/triage.js";
 import { restoreSerialized, serializeStore } from "../src/db/checkpoint.js";
 import { grantConsent } from "./helpers/consent.js";
@@ -173,7 +173,8 @@ test("tombstones are durable, expire after the token's exp plus leeway, and gran
   const grant = { room, identity, examId: f.exam.id, orgId: f.exam.orgId, kind: "device" as const, issuedAt: now, expiresAt: now + 600_000,
     sessionId: f.session.id, deviceId: f.laptop.device_credential_id, sources: ["camera"], joinedAt: now + 1000, leftAt: now + 2000 };
   f.store.mediaGrants.set(`${room}|${identity}`, grant);
-  const after = now + 600_000 + TOMBSTONE_LEEWAY_MS;
+  // Neither its token nor the last one LiveKit refreshed before it left (#132) can join any more.
+  const after = now + 4000 + LIVEKIT_REFRESH_TOKEN_MS + TOMBSTONE_LEEWAY_MS;
   assert.equal(grantsDue(f.store, now + 3000), false, "its token could still join");
   assert.equal(grantsDue(f.store, after), true);
   // Still in the room (joined again after leaving): kept, so a later loss of access still removes it.

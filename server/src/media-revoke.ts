@@ -105,12 +105,21 @@ export function grantRevoked(store: Store, grant: MediaGrantRow, now = Date.now(
 }
 
 /**
- * A grant that can be forgotten: its token can no longer join (exp plus leeway) and the participant
+ * LiveKit hands every connected participant a refreshed token (same identity and grants, valid this
+ * long, renewed every few minutes; livekit-server `tokenDefaultTTL`). A participant that leaves can
+ * reconnect with the last one it received, which may outlive the token we issued by far (#132).
+ */
+export const LIVEKIT_REFRESH_TOKEN_MS = 10 * 60_000;
+
+/**
+ * A grant that can be forgotten: no token of it can join any more (neither ours, `exp`, nor the
+ * last one LiveKit refreshed before the participant left, each plus leeway) and the participant
  * was seen leaving after its last join. A participant still in the room keeps its grant, so a later
- * loss of access still removes it.
+ * loss of access still removes it (a room listing notes it as present, media-reconcile.ts).
  */
 const departed = (grant: MediaGrantRow, now: number) =>
-  tokenEnd(grant) + TOMBSTONE_LEEWAY_MS <= now && grant.leftAt !== undefined && grant.leftAt >= (grant.joinedAt ?? 0);
+  grant.leftAt !== undefined && grant.leftAt >= (grant.joinedAt ?? 0)
+  && Math.max(tokenEnd(grant), grant.leftAt + LIVEKIT_REFRESH_TOKEN_MS) + TOMBSTONE_LEEWAY_MS <= now;
 
 /** True when reconcileGrants would queue a revocation or forget something. Must not mutate anything. */
 export function grantsDue(store: Store, now = Date.now()) {
@@ -166,7 +175,7 @@ export function noteParticipant(store: Store, event: { event?: string; createdAt
   const identity = String(event.participant?.identity || "");
   const room = String(event.room?.name || "");
   const examId = EXAM_ROOM.exec(room)?.[1]?.toLowerCase();
-  if (!examId || !ISSUED.some((pattern) => pattern.test(identity))) return;
+  if (!examId || !issuedIdentity(identity)) return;
   const key = grantKey(room, identity);
   const created = Number(event.createdAt);
   const at = Number.isFinite(created) && created > 0 ? Math.min(created * 1000, now) : now;
@@ -186,6 +195,51 @@ export function noteParticipant(store: Store, event: { event?: string; createdAt
   const reason = tombstone ? "rejoined_after_revocation" : "no_grant";
   const row = queueRevocation(store, { room, identity, examId, orgId }, reason, now);
   if (row) store.audit.push({ orgId, action: "media.unauthorized_participant", payload: { examId, identity, event: type, reason } });
+  return row;
+}
+
+/** Whether the identity is one this control plane issues (device, staff, AI worker). */
+export const issuedIdentity = (identity: string) => ISSUED.some((pattern) => pattern.test(identity));
+
+/**
+ * What a room listing (media-reconcile.ts) must do about one listed participant (#132): the test
+ * `noteParticipant` runs on a join, for when that webhook was dropped. `revoke`: its grant's access
+ * ended (reconcileGrants turns it into a revocation); `evict`: no live grant, or a tombstoned
+ * identity, and no removal pending yet; `present`: a live grant that last saw the participant leave
+ * before the listing (so `departed` never forgets a participant that is in the room). Pure.
+ */
+export function listedParticipantDue(store: Store, room: string, identity: string, listedAt: number, now = Date.now()):
+  "revoke" | "evict" | "present" | undefined {
+  if (!EXAM_ROOM.test(room) || !issuedIdentity(identity)) return undefined;
+  const key = grantKey(room, identity);
+  const grant = store.mediaGrants.get(key);
+  if (grant && grantRevoked(store, grant, now)) return "revoke";
+  if (grant && !store.mediaTombstones.has(key)) {
+    return grant.leftAt !== undefined && grant.leftAt >= (grant.joinedAt ?? 0) && listedAt > grant.leftAt ? "present" : undefined;
+  }
+  for (const row of store.mediaRevocations.values()) if (row.room === room && row.identity === identity) return undefined;
+  return "evict";
+}
+
+/** Apply `listedParticipantDue` inside the caller's write. Returns the revocation queued, if any. */
+export function noteListedParticipant(store: Store, room: string, identity: string, listedAt: number, now = Date.now()) {
+  const due = listedParticipantDue(store, room, identity, listedAt, now);
+  if (!due) return undefined;
+  const key = grantKey(room, identity);
+  if (due === "present") {
+    const grant = store.mediaGrants.get(key)!;
+    grant.joinedAt = Math.max(grant.joinedAt ?? 0, listedAt);
+    return undefined;
+  }
+  if (due === "revoke") reconcileGrants(store, now);
+  const tombstone = store.mediaTombstones.get(key);
+  if (store.mediaGrants.has(key) && !tombstone) return undefined;
+  const examId = EXAM_ROOM.exec(room)![1].toLowerCase();
+  const orgId = tombstone?.orgId ?? store.exams.get(examId)?.orgId;
+  if (!orgId) return undefined;
+  const reason = tombstone ? "rejoined_after_revocation" : "no_grant";
+  const row = queueRevocation(store, { room, identity, examId, orgId }, reason, now);
+  if (row) store.audit.push({ orgId, action: "media.unauthorized_participant", payload: { examId, identity, event: "room_listing", reason } });
   return row;
 }
 

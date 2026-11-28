@@ -6,6 +6,7 @@ import { candidateMessage, CONNECTION_LOST, CONNECTION_LOST_NOTHING_SAVED } from
 import { pausedMessage, receiptMessage, supervisionMessage, type ReceiptReason } from "../candidate-copy";
 import { plural, shortDigest, shortReference } from "../labels";
 import { classifySaveFailure, clearDraft, loadDraft, saveLabel, saveRetryDelay, savedNote, storeDraft } from "../autosave";
+import { watchWindowFocus, type ExamPageSignal } from "../window-focus";
 import "./candidate.css";
 
 type View = {
@@ -153,7 +154,7 @@ export function Candidate() {
     });
   }, [receiptId, resultAccess]);
 
-  function report(kind:"hidden" | "visible" | "fullscreen_left" | "fullscreen_entered" | "clipboard_blocked") {
+  function report(kind: ExamPageSignal) {
     if (!current.current.csrf || view?.state !== "active") return;
     void request("signal", "POST", { kind }, current.current.csrf).catch(() => undefined);
   }
@@ -173,11 +174,15 @@ export function Candidate() {
     // Returning is reported too, so a brief glance away ends within the server's grace period.
     const hidden = () => report(document.hidden ? "hidden" : "visible");
     const fullscreen = () => report(document.fullscreenElement ? "fullscreen_entered" : "fullscreen_left");
+    // Another window in front without hiding the page or leaving full screen (an always-on-top window, #133):
+    // reported after a short grace so the page's own pickers and dialogs do not count.
+    const focus = watchWindowFocus(window, report);
     document.addEventListener("visibilitychange", hidden);
     document.addEventListener("fullscreenchange", fullscreen);
     return () => {
       document.removeEventListener("visibilitychange", hidden);
       document.removeEventListener("fullscreenchange", fullscreen);
+      focus();
     };
   }, [view?.state]);
   React.useEffect(() => {
