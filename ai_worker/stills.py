@@ -35,8 +35,8 @@ STILL_MAX_BYTES = 300_000
 #: Longest side of a still: enough to see a person, a phone or a book; far below a live frame.
 STILL_MAX_SIDE = 640
 _QUALITIES = (80, 70, 60, 50, 40)
-#: Streams a still may come from (the server's still schema).
-STILL_STREAMS = {"laptop:camera", "laptop:screen_share", "phone:camera"}
+#: Streams a still may come from (the server's still schema): cameras only, never the screen.
+STILL_STREAMS = {"laptop:camera", "phone:camera"}
 
 
 def encode_still(frame: np.ndarray, max_side: int = STILL_MAX_SIDE, max_bytes: int = STILL_MAX_BYTES) -> bytes | None:

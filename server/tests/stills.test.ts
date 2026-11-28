@@ -160,6 +160,7 @@ test("stills: refused without a worker credential, for an unknown finding, anoth
       assert.equal((await post({ ...stillBody(f.sessions[0].id, input.episode_id, blob), sha256: "a".repeat(64) })).status, 400);
       assert.equal((await post({ ...stillBody(f.sessions[0].id, input.episode_id, blob), captured_at: Date.now() - 3600_000 })).status, 400);
       assert.equal((await post({ ...stillBody(f.sessions[0].id, input.episode_id, blob), stream: "laptop:microphone" })).status, 400);
+      assert.equal((await post({ ...stillBody(f.sessions[0].id, input.episode_id, blob), stream: "laptop:screen_share" })).status, 400, "the screen is never recorded");
       assert.equal(f.store.media.size, 0, "refused stills leave nothing behind");
       assert.equal((await post(stillBody(f.sessions[0].id, input.episode_id, blob))).status, 201);
       f.store.exams.get(f.exam.id)!.status = "CLOSED";

@@ -61,17 +61,34 @@ SCREEN_CODE_POLL_S = 4.0
 
 MICROPHONE_CONSENT_TITLE = "This exam uses your microphone"
 MICROPHONE_CONSENT_TEXT = (
-    "Your exam asks to hear the room through this laptop's microphone while the exam is running.\n\n"
+    "Your exam asks to hear the room through this laptop's microphone while the exam is running.\n"
+    "\n"
     "Who hears it: only the invigilators assigned to this exam, live, while they watch your exam.\n"
-    "What is kept: nothing is recorded, except short clips around a moment the system flags for review.\n"
+    "What is kept: sound is not recorded, except when the system flags speech: then the microphone is "
+    "recorded in a short clip (usually 30 seconds, at most 2 minutes) that starts at the flag. Nothing "
+    "before the flag is recorded. Evidence of an exam with a flag that was not cleared is kept for one "
+    "year after the exam closes; other evidence is deleted about 90 days after the exam closes. These are "
+    "the default periods: your institution may set others, and may keep evidence longer for an appeal or "
+    "a legal reason.\n"
     "When it stops: as soon as your exam ends, is paused or you close this app.")
-# Consent notices (#104). The texts must match server/consent/notices.v1.json exactly: the
-# server stores the SHA-256 of the text shown and refuses a notice it did not publish.
-CAMERA_CONSENT_NOTICE = "laptop.camera.v1"
-CAMERA_CONSENT_TEXT = "I agree to camera analysis and live camera viewing while the exam is active."
+# Consent notices (#104; v2 for #107). The texts must match the current notice file
+# (server/consent/notices.v2.json) exactly: the server stores the SHA-256 of the text shown and
+# refuses a notice it did not publish. The camera notice is shown as its agreement sentence (the
+# checkbox) with the details right below it; the hashed text is both, joined by one space.
+CAMERA_CONSENT_NOTICE = "laptop.camera.v2"
+CAMERA_CONSENT_AGREEMENT = "I agree to camera analysis and live camera viewing while the exam is active."
+CAMERA_CONSENT_DETAILS = (
+    "What is recorded: when an automatic check flags a moment, the camera frame that raised the flag is "
+    "kept as a still photo, and the camera is recorded in a short clip (usually 30 seconds, at most 2 "
+    "minutes) that starts at the flag. Nothing before the flag is recorded. The ID card and face check "
+    "before the exam is recorded on video. Evidence of an exam "
+    "with a flag that was not cleared is kept for one year after the exam closes; other evidence is "
+    "deleted about 90 days after the exam closes. These are the default periods: your institution may set "
+    "others, and may keep evidence longer for an appeal or a legal reason.")
+CAMERA_CONSENT_TEXT = CAMERA_CONSENT_AGREEMENT + " " + CAMERA_CONSENT_DETAILS
 SCREEN_CONSENT_NOTICE = "laptop.screen.v1"
 SCREEN_CONSENT_TEXT = "I agree to share the whole display with authorized invigilators while the exam is active."
-MICROPHONE_CONSENT_NOTICE = "laptop.microphone.v1"
+MICROPHONE_CONSENT_NOTICE = "laptop.microphone.v2"
 MICROPHONE_CONSENT_DECLINED = ("Without the microphone your invigilator cannot start this exam for you. "
                                "Select Review microphone to change your answer.")
 
@@ -403,9 +420,13 @@ class DesktopWindow(QMainWindow):
         self.token.setPlaceholderText("Laptop enrollment token")
         self.token.setAccessibleName("Laptop enrollment token")
         layout.addWidget(self.token)
-        self.camera = QCheckBox(CAMERA_CONSENT_TEXT)
+        self.camera = QCheckBox(CAMERA_CONSENT_AGREEMENT)
+        self.camera.setAccessibleDescription(CAMERA_CONSENT_DETAILS)
+        camera_details = QLabel(CAMERA_CONSENT_DETAILS)
+        camera_details.setWordWrap(True)
+        camera_details.setStyleSheet("color: palette(placeholder-text); margin-left: 24px")
         self.screen = QCheckBox(SCREEN_CONSENT_TEXT)
-        for control in (self.camera, self.screen):
+        for control in (self.camera, camera_details, self.screen):
             layout.addWidget(control)
         self.notice = QLabel("Live sharing follows the exam policy. Use one display for a screen-sharing exam.")
         self.notice.setWordWrap(True)

@@ -8,29 +8,70 @@ import { enqueuePersist } from "./db/persist.js";
 import { ApiError, type Store } from "./store.js";
 
 /**
- * Candidate consent records (#104). Notice texts live in one versioned file
- * (server/consent/notices.v1.json). A device shows a notice, then reports the notice id, the
+ * Candidate consent records (#104). Notice texts live in versioned files
+ * (server/consent/notices.v<N>.json). A device shows a notice, then reports the notice id, the
  * SHA-256 of the exact text it displayed and the answer; the server keeps an append-only record.
+ *
+ * Versions (#107). A changed text gets a new notice id in a new file; earlier files stay, unchanged,
+ * so every stored record can still be checked against the text it names. The API publishes the
+ * current (latest) file only, so new answers are given to the current texts. A notice that is no
+ * longer published (for example laptop.microphone.v1, which said nothing was recorded) is accepted
+ * only from a session that already holds an answer to that same notice: a device that consented
+ * before the update can repeat its answer during that session, but nobody new consents to a text
+ * that no longer describes what is recorded (409 NOTICE_RETIRED: show the current notice).
  */
 
 export type Notice = { id: string; device: "laptop" | "phone"; capabilities: string[]; text: Record<string, string> };
 export type NoticeFile = { version: string; default_locale: string; notices: Notice[] };
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-export const NOTICES_PATH = path.resolve(here, "../consent/notices.v1.json");
+/** Every notice file, oldest first. The last one is published. */
+export const NOTICE_FILES = ["notices.v1.json", "notices.v2.json"].map((name) => path.resolve(here, "../consent", name));
+/** The published (current) notice file. */
+export const NOTICES_PATH = NOTICE_FILES[NOTICE_FILES.length - 1];
 
-let cached: NoticeFile | undefined;
-export function notices(): NoticeFile {
-  if (!cached) {
-    const parsed = JSON.parse(readFileSync(NOTICES_PATH, "utf8")) as NoticeFile;
-    for (const notice of parsed.notices) {
-      if (!/^[a-z_]+\.[a-z_]+\.v\d+$/.test(notice.id) || !["laptop", "phone"].includes(notice.device) || !notice.text?.[parsed.default_locale]) {
-        throw new Error(`invalid consent notice ${notice.id}`);
-      }
+function readNoticeFile(file: string): NoticeFile {
+  const parsed = JSON.parse(readFileSync(file, "utf8")) as NoticeFile;
+  for (const notice of parsed.notices) {
+    if (!/^[a-z_]+\.[a-z_]+\.v\d+$/.test(notice.id) || !["laptop", "phone"].includes(notice.device) || !notice.text?.[parsed.default_locale]) {
+      throw new Error(`invalid consent notice ${notice.id}`);
     }
-    cached = parsed;
   }
-  return cached;
+  return parsed;
+}
+
+let cachedFiles: NoticeFile[] | undefined;
+/** All notice files, oldest first. A notice id keeps one text across files (checked here). */
+export function noticeFiles(): NoticeFile[] {
+  if (!cachedFiles) {
+    const files = NOTICE_FILES.map(readNoticeFile);
+    const texts = new Map<string, string>();
+    for (const file of files) for (const notice of file.notices) {
+      const text = JSON.stringify(notice.text);
+      if (texts.has(notice.id) && texts.get(notice.id) !== text) throw new Error(`consent notice ${notice.id} changed its text: give it a new id`);
+      texts.set(notice.id, text);
+    }
+    cachedFiles = files;
+  }
+  return cachedFiles;
+}
+
+/** The published notice file. */
+export function notices(): NoticeFile {
+  const files = noticeFiles();
+  return files[files.length - 1];
+}
+
+/** A notice by id: from the published file, or from the newest earlier file that has it (`retired`). */
+export function findNotice(id: string): { notice: Notice; version: string; retired: boolean } | undefined {
+  const current = notices();
+  const published = current.notices.find((row) => row.id === id);
+  if (published) return { notice: published, version: current.version, retired: false };
+  for (const file of [...noticeFiles()].reverse()) {
+    const notice = file.notices.find((row) => row.id === id);
+    if (notice) return { notice, version: file.version, retired: true };
+  }
+  return undefined;
 }
 
 export const noticeHash = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
@@ -71,16 +112,20 @@ export function recordConsent(store: Store, sessionId: string, deviceId: string,
   const file = notices();
   const records: ConsentRecord[] = [];
   for (const answer of body.consents) {
-    const notice = file.notices.find((row) => row.id === answer.notice_id);
-    if (!notice) throw new ApiError("VALIDATION", `unknown consent notice ${answer.notice_id}`, 400);
+    const found = findNotice(answer.notice_id);
+    if (!found) throw new ApiError("VALIDATION", `unknown consent notice ${answer.notice_id}`, 400);
+    const { notice, version, retired } = found;
     if (notice.device !== device.kind) throw new ApiError("VALIDATION", `notice ${notice.id} is not shown on a ${device.kind}`, 400);
+    if (retired && ![...store.consents.values()].some((row) => (row as ConsentRecord).sessionId === sessionId && (row as ConsentRecord).noticeId === notice.id)) {
+      throw new ApiError("NOTICE_RETIRED", `notice ${notice.id} was replaced; show the current notice from /api/v1/consent/notices`, 409);
+    }
     const locale = answer.locale ?? file.default_locale;
     const text = notice.text[locale];
     if (!text) throw new ApiError("VALIDATION", `notice ${notice.id} has no ${locale} text`, 400);
     // The device must have shown exactly the published text: a stale or altered notice is refused.
     if (noticeHash(text) !== answer.notice_sha256) throw new ApiError("NOTICE_MISMATCH", `notice ${notice.id} text does not match the published version`, 409);
     records.push({ id: randomUUID(), orgId: session.orgId, examId: session.examId, sessionId, enrollmentId: session.enrollmentId, deviceId,
-      deviceKind: device.kind, noticeId: notice.id, noticeVersion: file.version, noticeSha256: answer.notice_sha256, locale,
+      deviceKind: device.kind, noticeId: notice.id, noticeVersion: version, noticeSha256: answer.notice_sha256, locale,
       capabilities: notice.capabilities, granted: answer.granted, recordedAt: now,
       ...(answer.answered_at ? { answeredAt: answer.answered_at } : {}) });
   }

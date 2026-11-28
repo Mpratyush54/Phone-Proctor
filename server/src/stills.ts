@@ -27,7 +27,8 @@ export const stillSchema = z.strictObject({
   session_id: z.string().uuid(),
   episode_id: z.string().regex(/^[A-Za-z0-9:_.-]{8,100}$/),
   finding_id: z.string().regex(/^[A-Za-z0-9:_.-]{8,100}$/).optional(),
-  stream: z.enum(["laptop:camera", "laptop:screen_share", "phone:camera"]),
+  // Cameras only: the screen is never recorded (consent notices v2).
+  stream: z.enum(["laptop:camera", "phone:camera"]),
   track_sid: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
   captured_at: z.number().int().positive(),
   content_type: z.literal("image/jpeg"),
