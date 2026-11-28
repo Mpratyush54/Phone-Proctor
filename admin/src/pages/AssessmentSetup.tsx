@@ -164,7 +164,7 @@ export function AssessmentSetup() {
               </ul> : <p>Camera: {plural(row.camera.absence, "sustained absence", "sustained absences")}, {plural(row.camera.multipleFaces, "multiple-face observation")}, {plural(row.camera.unavailable, "camera interruption")}.</p>}
               <p>Signals are reasons to review the timeline, not conclusions. Scores use the submitted answers.</p>
               {row.sessionId && <Link className="text-link" to={`/sessions/${row.sessionId}`}>Open session timeline</Link>}
-              {row.state === "Submitted" && <WrittenAnswers url={`${prefix}/submissions/${row.id}`}/>}
+              {row.state === "Submitted" && auth.can("results.mark") && <WrittenAnswers url={`${prefix}/submissions/${row.id}`}/>}
             </details>)}
         {!!results.data?.total && <div className="candidate-buttons"><button disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - 50))}>Previous candidates</button>
           <span className="muted">{offset + 1}–{Math.min(offset + 50, results.data.total)} of {results.data.total}</span>
@@ -175,7 +175,8 @@ export function AssessmentSetup() {
 }
 
 function WrittenAnswers({ url }: { url: string }) {
-  const [items, setItems] = React.useState<Array<{ prompt: string; answer: string }>>();
+  // Prompts come back only after identity verification with paper access, or once the exam is closed.
+  const [items, setItems] = React.useState<Array<{ question?: number; prompt?: string; answer: string }>>();
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState<unknown>();
   async function load() {
@@ -186,5 +187,5 @@ function WrittenAnswers({ url }: { url: string }) {
   return <div><ErrorNotice error={error}/>
     {!items ? <button disabled={busy} onClick={() => void load()}>{busy ? "Loading…" : "Show written answers"}</button>
       : items.length === 0 ? <p className="muted">This paper has no written questions.</p>
-      : items.map((item, index) => <div key={index}><h3>{item.prompt}</h3><p className="candidate-instructions">{item.answer || "No answer submitted."}</p></div>)}</div>;
+      : items.map((item, index) => <div key={index}><h3>{item.prompt ?? `Written question ${item.question ?? index + 1}`}</h3><p className="candidate-instructions">{item.answer || "No answer submitted."}</p></div>)}</div>;
 }

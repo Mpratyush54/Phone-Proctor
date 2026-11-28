@@ -26,6 +26,20 @@ export function appealable<T extends { status: string; appealed?: boolean }>(fin
   return findings.filter((f) => (f.status === "confirmed" || f.status === "cleared") && !f.appealed);
 }
 
+/** Reviewers who can review findings on one exam (the server checks their exam roles). */
+export function examReviewersPath(examId: string): string {
+  return "/api/v1/staff?role=reviewer&exam_id=" + encodeURIComponent(examId);
+}
+
+/**
+ * People a reviewer or appeal-reviewer picker may offer: never the caller, the finding's author
+ * or anyone who decided it (the server refuses them, #116).
+ */
+export function reviewerChoices<T extends { user_id: string }>(staff: T[], exclude: Array<string | undefined>): T[] {
+  const excluded = new Set(exclude.filter((id): id is string => !!id));
+  return staff.filter((row) => !excluded.has(row.user_id));
+}
+
 /** Every page of a filtered findings list (bounded so a runaway cursor cannot loop forever). */
 export type FindingsPage<T> = { items: T[]; total?: number; offset?: number; next_cursor?: string | null };
 

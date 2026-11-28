@@ -6,10 +6,11 @@ import { statusLabel } from "../labels";
 import { ConfirmDialog, EmptyState, ErrorNotice, Icon, Loading, PageHeader, Status, Truncated, useResource } from "../components/ui";
 import "../components/exam-tools.css";
 import { ExamsContext } from "../exams";
-import { FINDING_STATUSES, FINDINGS_PAGE_SIZE, findingsPath, pageRange, type FindingsPage } from "../findings";
+import { examReviewersPath, FINDING_STATUSES, FINDINGS_PAGE_SIZE, findingsPath, pageRange, reviewerChoices, type FindingsPage } from "../findings";
+/** `can_*` are the server's answer for the signed-in staff member (exam roles, assignment, authorship). */
 export type Finding = { id: string; sessionId: string; label: string; status: string; actorId?: string; candidate_name?: string;
   original_reviewer_id?: string; reviewer_ids?: string[]; decidedBy?: string; decidedAt?: number; decisionNote?: string;
-  appealed?: boolean; exam_id?: string };
+  appealed?: boolean; exam_id?: string; can_assign_reviewers?: boolean; can_decide?: boolean; can_appeal?: boolean };
 export type Staff = { user_id: string; name: string; email: string };
 
 export function staffName(staff: Staff[] | undefined, id?: string) {
@@ -17,7 +18,10 @@ export function staffName(staff: Staff[] | undefined, id?: string) {
   return staff?.find((row) => row.user_id === id)?.name || "Staff member " + id.slice(0, 8);
 }
 
-function AssignReviewers({ finding, staff, onDone }: { finding: Finding; staff: Staff[]; onDone: (message: string) => void }) {
+function AssignReviewers({ finding, me, onDone }: { finding: Finding; me?: string; onDone: (message: string) => void }) {
+  // Only reviewers on this finding's exam, never yourself or whoever recorded the finding.
+  const reviewers = useResource<{ items: Staff[] }>(() => finding.exam_id ? api(examReviewersPath(finding.exam_id)) : Promise.resolve({ items: [] }), [finding.exam_id]);
+  const staff = reviewerChoices(reviewers.data?.items || [], [me, finding.original_reviewer_id, finding.actorId]);
   const [a, setA] = React.useState(finding.reviewer_ids?.[0] || ""); const [b, setB] = React.useState(finding.reviewer_ids?.[1] || "");
   const [busy, setBusy] = React.useState(false); const [error, setError] = React.useState<unknown>(null);
   async function save(e: React.FormEvent) {
@@ -26,7 +30,8 @@ function AssignReviewers({ finding, staff, onDone }: { finding: Finding; staff: 
     catch (err) { setError(err); } finally { setBusy(false); }
   }
   const options = staff.map((s) => <option key={s.user_id} value={s.user_id}>{s.name} ({s.email})</option>);
-  return <form className="form-stack" onSubmit={save}><ErrorNotice error={error}/>
+  return <form className="form-stack" onSubmit={save}><ErrorNotice error={error}/><ErrorNotice error={reviewers.error} retry={reviewers.retry}/>
+    {!reviewers.loading && !staff.length && <p className="field-error">No other reviewer is assigned to this exam. Assign reviewers to the exam first.</p>}
     <label>First reviewer<select required value={a} onChange={(e) => setA(e.target.value)}><option value="">Choose a reviewer</option>{options}</select></label>
     <label>Second reviewer<select required value={b} onChange={(e) => setB(e.target.value)}><option value="">Choose a reviewer</option>{options}</select></label>
     {a && a === b && <p className="field-error">Choose two different reviewers.</p>}
@@ -84,17 +89,17 @@ export function Review() {
       </div><ErrorNotice error={findings.error} retry={findings.retry}/><ErrorNotice error={staff.error} retry={staff.retry}/>
       {findings.loading ? <Loading label="Loading findings…"/> : items.length ? <div className="finding-list">{items.map((f) => {
         const assigned = f.reviewer_ids || [];
-        const mayDecide = f.status === "provisional" && auth.can("review.annotate") && (!assigned.length || (!!me && assigned.includes(me)));
+        const mayDecide = f.can_decide === true;
         return <article className="finding-row" key={f.id}><span className="record-icon"><Icon name="review"/></span><div>
           <Link className="finding-label" to={`/sessions/${f.sessionId}`}><Truncated text={f.label} max={90}/></Link>
           <p className="muted">{f.candidate_name || "Candidate"} · Recorded by {staffName(staff.data?.items, f.original_reviewer_id || f.actorId)}</p>
           <p className="muted">Reviewers: {assigned.length ? assigned.map((id) => staffName(staff.data?.items, id)).join(" and ") : "not assigned yet"}</p>
           {f.decidedBy && <p className="muted">{f.status === "cleared" ? "Cleared" : "Decided"} by {staffName(staff.data?.items, f.decidedBy)}{f.decidedAt ? " on " + new Date(f.decidedAt).toLocaleString() : ""}{f.decisionNote ? `: ${f.decisionNote}` : ""}</p>}
           <div className="control-actions">
-            {f.status === "provisional" && auth.can("review.annotate") && <button className="button-small" onClick={() => setOpen(open === f.id ? null : f.id)}>{open === f.id ? "Close" : assigned.length ? "Change reviewers" : "Assign reviewers"}</button>}
+            {f.can_assign_reviewers && <button className="button-small" onClick={() => setOpen(open === f.id ? null : f.id)}>{open === f.id ? "Close" : assigned.length ? "Change reviewers" : "Assign reviewers"}</button>}
             {mayDecide && <><button className="button-small" onClick={() => setDecision({ finding: f, value: "confirmed" })}>Confirm finding</button><button className="button-small" onClick={() => setDecision({ finding: f, value: "cleared" })}>Clear finding</button></>}
           </div>
-          {open === f.id && staff.data && <AssignReviewers finding={f} staff={staff.data.items} onDone={(message) => { setNotice(message); setOpen(null); findings.refresh(); }}/>}
+          {open === f.id && <AssignReviewers finding={f} me={me} onDone={(message) => { setNotice(message); setOpen(null); findings.refresh(); }}/>}
         </div><Status value={f.status}/><Link className="icon-link" aria-label={`Open session for ${f.candidate_name || "candidate"}`} to={`/sessions/${f.sessionId}`}><Icon name="arrow"/></Link></article>;
       })}</div> : !findings.error && <EmptyState large title={query || filtered ? "No matching findings" : "No findings to review"} description={query ? "Try a different search." : filtered ? "No findings match these filters. Try another exam or status." : "Findings that invigilators record on a session appear here."}/>}
       {!!findings.data && total > FINDINGS_PAGE_SIZE && <nav className="review-pager" aria-label="Findings pages">

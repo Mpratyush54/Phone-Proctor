@@ -663,6 +663,8 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     const enrollment = store.enrollments.get(s.enrollmentId);
     const { timeline, ...session } = s;
     res.json({ session, commands: cmds, events, server_events: (timeline || []).slice(-50), assessment_ready: store.assessmentReady(s.id),
+      // What the caller may do on this session's exam (its assigned roles), so the console shows only those actions.
+      my_permissions: [...store.examContext(ctx, s.examId).permissions],
       legal_hold: store.legalHold.has(s.id),
       candidate: { display_name: enrollment?.displayName, student_external_id: enrollment?.studentExternalId },
       phone_evidence_enabled: policy.open && policy.camera && policy.phoneEvidence,
@@ -759,8 +761,13 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     res.json({ offset, items: page.map((f) => {
       const session = store.sessions.get(f.sessionId);
       const { original, assigned } = store.findingReviewers(f.id);
+      const lead = !!session && store.isReviewLead(ctx, session.examId);
       return { ...f, original_reviewer_id: original, reviewer_ids: assigned, appealed: appealed.has(f.id),
-        candidate_name: session ? store.enrollments.get(session.enrollmentId)?.displayName : undefined, exam_id: session?.examId };
+        candidate_name: session ? store.enrollments.get(session.enrollmentId)?.displayName : undefined, exam_id: session?.examId,
+        // The server's rules (#116), so the console offers only actions that will be accepted.
+        can_assign_reviewers: f.status === "provisional" && lead,
+        can_decide: f.status === "provisional" && assigned.includes(ctx.userId) && ctx.userId !== original && ctx.userId !== f.actorId,
+        can_appeal: lead };
     }), total: all.length, next_cursor: more && page.length ? encodeFindingCursor(findingKey(page[page.length - 1])) : null });
   });
 
@@ -777,7 +784,15 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     if (!["review.annotate", "exam.write"].some((permission) => ctx.permissions.has(permission))) store.require(ctx, "review.annotate");
     const role = String(req.query.role || "reviewer");
     if (!["invigilator", "lead_invigilator", "exam_admin", "reviewer"].includes(role)) throw new ApiError("VALIDATION", "unknown role", 400);
-    res.json({ items: store.staffWithRole(ctx.orgId, role as "reviewer") });
+    const items = store.staffWithRole(ctx.orgId, role as "reviewer");
+    // ?exam_id= narrows to staff who hold that role's permissions on the exam (reviewers who can review it).
+    const examId = req.query.exam_id;
+    if (examId === undefined) return res.json({ items });
+    if (typeof examId !== "string" || !store.exams.has(examId)) throw new ApiError("NOT_FOUND", "not found", 404);
+    store.assertOrg(ctx, store.exams.get(examId)!.orgId);
+    store.requireOnExam(ctx, "exam.read", examId);
+    const permission = role === "reviewer" ? "review.annotate" : role === "invigilator" ? "assignment.claim" : role === "lead_invigilator" ? "session.command" : "exam.end";
+    res.json({ items: items.filter((row) => store.canOnExam(ctx.orgId, row.user_id, permission, examId)) });
   });
 
   app.get("/api/v1/appeals", (req, res) => {
