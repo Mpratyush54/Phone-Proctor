@@ -13,6 +13,7 @@ import { ApiError, guardianRef, Store, type StaffContext } from "./store.js";
 import { parseBody } from "./validation.js";
 import { buildZip } from "./zip.js";
 import { dropBaselines, exportBaselines } from "./worker-baselines.js";
+import { cancelClips, clipExtension, clipsForSession, clipView, CLIP_MAX_BYTES } from "./clips.js";
 
 /**
  * Privacy routes (#104): retention settings and preview, consent records from devices, guardian
@@ -113,6 +114,8 @@ export async function eraseCandidate(store: Store, ctx: StaffContext, enrollment
   store.windows = store.windows.filter((row) => !ids.has(row.sessionId));
   for (const [id, command] of store.commands) if (ids.has(command.sessionId)) store.commands.delete(id);
   for (const [id, pairing] of store.pairingTokens) if (ids.has(pairing.sessionId)) store.pairingTokens.delete(id);
+  // Evidence clips: finished ones are media rows (deleted above); recordings still running are stopped and discarded.
+  const clipJobs = cancelClips(store, ids);
   let baselines = 0;
   for (const session of sessions) {
     baselines += dropBaselines(store, session.id);
@@ -146,9 +149,9 @@ export async function eraseCandidate(store: Store, ctx: StaffContext, enrollment
   store.audit.push({ orgId: enrollment.orgId, actorId: ctx.userId, action: "candidate.erased", payload: {
     enrollment_id: enrollment.id, exam_id: enrollment.examId, session_ids: [...ids], reason: token.reason,
     ...(token.requestRefSha256 ? { request_ref_sha256: token.requestRefSha256 } : {}),
-    counts: { evidence_files: files.length, triage_items: triage, findings: findingIds.size, consent_records: consents, worker_baselines: baselines, ...durable },
+    counts: { evidence_files: files.length, triage_items: triage, findings: findingIds.size, consent_records: consents, worker_baselines: baselines, clip_jobs: clipJobs, ...durable },
     asset_ids: files } });
-  return { files, counts: { evidence_files: files.length, triage_items: triage, findings: findingIds.size, consent_records: consents, worker_baselines: baselines, ...durable } };
+  return { files, counts: { evidence_files: files.length, triage_items: triage, findings: findingIds.size, consent_records: consents, worker_baselines: baselines, clip_jobs: clipJobs, ...durable } };
 }
 
 /** The candidate's data as a ZIP of JSON files, plus evidence images only when asked. */
@@ -214,15 +217,20 @@ export async function buildCandidateExport(store: Store, enrollment: Enrollment,
     for (const asset of assets) {
       if (asset.status !== "verified") continue;
       try {
-        const blob = await storage.get(asset.id);
+        const blob = await storage.get(asset.id, asset.type === "image/jpeg" ? undefined : CLIP_MAX_BYTES);
         if (sha(blob) !== asset.sha256) continue;
-        files.push({ name: `evidence/${asset.id}.jpg`, data: blob });
+        files.push({ name: `evidence/${asset.id}.${asset.type === "image/jpeg" ? "jpg" : clipExtension(asset.type)}`, data: blob });
         included.push(asset.id);
       } catch { /* listed below as not included */ }
     }
   }
   json("evidence.json", assets.map((m) => ({ asset_id: m.id, session_id: m.sessionId, content_type: m.type, bytes: m.bytes, sha256: m.sha256,
-    status: m.status, received_at: (m as typeof m & { receivedAt?: string }).receivedAt ?? null, included_in_export: included.includes(m.id) })));
+    status: m.status, received_at: (m as typeof m & { receivedAt?: string }).receivedAt ?? null,
+    purpose: (m as typeof m & { purpose?: string }).purpose ?? "snapshot", included_in_export: included.includes(m.id) })));
+  // Flag clips and recorded checks: what was recorded, when, and why (files are in evidence/ when included).
+  json("clips.json", sessions.flatMap((s) => clipsForSession(store, s.id).map((job) => ({ session_id: s.id, ...clipView(job), url: undefined,
+    item_ids: job.itemIds, started_at: job.startedAt ? new Date(job.startedAt).toISOString() : null,
+    ended_at: job.endedAt ? new Date(job.endedAt).toISOString() : null }))));
   json("manifest.json", { format: "phone-proctor-candidate-export/v1", generated_at: new Date(now).toISOString(), include_images: includeImages,
     files: files.map((f) => ({ name: f.name, bytes: f.data.length, sha256: sha(f.data) })) });
   return { zip: buildZip(files, new Date(now)), included, fileCount: files.length };

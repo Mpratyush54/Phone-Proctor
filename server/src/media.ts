@@ -5,6 +5,7 @@ import { ApiError, type BeaconChirp, type SessionMedia, type StaffContext, type 
 import { managedFingerprint, requireDesktop } from "./desktop.js";
 import { candidateAdmission } from "./admission.js";
 import { recordGrant, staffIdentity } from "./media-revoke.js";
+import { applyEgressWebhook } from "./clips.js";
 
 /**
  * Live media over LiveKit (zero-trust plan, #94/#96/#97/#98).
@@ -464,6 +465,8 @@ export function installMedia(app: Express, store: Store, cfg: AppConfig, staffFr
     let event: WebhookEvent;
     try { event = JSON.parse(req.body.toString("utf8")); } catch { throw new ApiError("VALIDATION", "invalid webhook body", 400); }
     if (!event || typeof event !== "object") throw new ApiError("VALIDATION", "invalid webhook body", 400);
+    // Egress results for evidence clips (clips.ts).
+    if ((event as { egressInfo?: unknown }).egressInfo) { res.json(applyEgressWebhook(store, event as { egressInfo?: unknown })); return; }
     const staff = staffWebhook(event);
     if (staff) {
       hooks.staffMedia?.(staff.identity, staff.examId, staff.joined);

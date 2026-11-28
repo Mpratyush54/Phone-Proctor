@@ -12,7 +12,7 @@ const EXCLUDED = new Set(["pepper", "healthSnap", "redisDown", "presence", "live
 // State added after checkpoints already existed: older checkpoints keep the defaults.
 const ADDITIVE_MAPS = new Set(["agentCapabilities", "assessments", "candidateAccess", "examAttempts",
   "eventsIngested", "cameraFlags", "auditFlushed", "triageItems", "triageSampledAt",
-  "mediaGrants", "mediaRevocations", "privacy", "resultMarks", "resultReleases", "workerBaselines"]);
+  "mediaGrants", "mediaRevocations", "privacy", "resultMarks", "resultReleases", "workerBaselines", "clips"]);
 /** Audit rows kept in memory after they are committed to audit_action. */
 export const AUDIT_RETAIN = 2000;
 const QUEUE_LIMIT = 128;

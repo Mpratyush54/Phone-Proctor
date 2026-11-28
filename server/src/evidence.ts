@@ -50,10 +50,13 @@ export class EvidenceStorage {
     await this.write(id, this.seal(id, blob));
     mutationContext.getStore()?.rollback.push(() => unlink(this.file(id)));
   }
-  /** Decrypt; legacy files (no key id) are re-sealed with the current key after a successful read. */
-  async get(id: string): Promise<Buffer> {
+  /**
+   * Decrypt; legacy files (no key id) are re-sealed with the current key after a successful read.
+   * `maxBytes` bounds what is read: stills are at most 300 KB; clips (clips.ts) pass their own cap.
+   */
+  async get(id: string, maxBytes = MAX_BYTES): Promise<Buffer> {
     const file = this.file(id);
-    if ((await stat(file)).size > MAX_BYTES + 28 + MAX_HEADER) throw new Error("oversized evidence object");
+    if ((await stat(file)).size > maxBytes + 28 + MAX_HEADER) throw new Error("oversized evidence object");
     const encrypted = await readFile(file);
     const opened = this.open(id, encrypted);
     if (opened.legacy) await this.write(id, this.seal(id, opened.blob)).catch(() => undefined);
@@ -310,6 +313,11 @@ export function installPhoneEvidence(app: Express, cfg: AppConfig, store: Store)
       const thumbnail = req.path.endsWith("/thumbnail");
       store.require(req.staff!, thumbnail ? "session.read" : "media.read");
       store.assertOrg(req.staff!, asset.orgId);
+      // Evidence of an exam is visible only to staff with that exam in scope (#107: flag stills).
+      const examId = store.sessions.get(asset.sessionId)?.examId;
+      if (examId) store.assertExamScope(req.staff!, examId);
+      // Stills only: clips play through /api/v1/media/:id/clip (clips.ts).
+      if (asset.type !== "image/jpeg") throw new ApiError("NOT_FOUND", "verified evidence unavailable", 404);
       if (!storage) throw new ApiError("UNAVAILABLE", "private evidence storage is not configured", 503);
       let blob: Buffer | undefined = thumbnail ? thumbnails.get(asset.id) : undefined;
       if (!blob) {
@@ -323,7 +331,7 @@ export function installPhoneEvidence(app: Express, cfg: AppConfig, store: Store)
       }
       // Thumbnails are served on the read path: the row waits for the next durable transaction.
       store.auditAccess({ orgId: req.staff!.orgId, actorId: req.staff!.userId, action: thumbnail ? "evidence.thumbnail" : "evidence.view",
-        payload: { asset_id: asset.id, session_id: asset.sessionId, exam_id: store.sessions.get(asset.sessionId)?.examId } });
+        payload: { asset_id: asset.id, session_id: asset.sessionId, exam_id: examId } });
       res.setHeader("Content-Disposition", `inline; filename="${asset.id}.jpg"`);
       res.type("image/jpeg").send(blob);
     } catch (error) { next(error); }

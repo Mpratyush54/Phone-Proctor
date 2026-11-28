@@ -25,6 +25,7 @@ import type { Assessment, CandidateAccess, ExamAttempt } from "./assessment.js";
 import type { SessionAi, SessionRisk, TriageItem } from "./triage.js";
 import { emptyPrivacyState, type PrivacyState } from "./privacy-state.js";
 import type { SessionBaselines } from "./worker-baselines.js";
+import type { ClipState } from "./clips.js";
 import type { AnswerMarkRow, ResultMark, ResultRelease } from "./results.js";
 
 export type Role = "invigilator" | "lead_invigilator" | "exam_admin" | "reviewer" | "platform_ops";
@@ -303,6 +304,8 @@ export class Store {
   privacy: PrivacyState = emptyPrivacyState();
   /** AI worker baselines per session, sealed with the worker-baseline key (worker-baselines.ts). Never on the session row. */
   workerBaselines = new Map<string, SessionBaselines>();
+  /** Evidence clip jobs (LiveKit egress) and planning marks (clips.ts). */
+  clips: ClipState = { jobs: {}, planned: {} };
   pairingTokens = new Map<string, { sessionId: string; hash: string; expires: number; redeemed?: boolean; canRegisterAgent: false }>();
   staffAssignments: { examId: string; userId: string; role: string }[] = [];
   shadows: { sessionId: string; seq: number; scores: unknown }[] = [];

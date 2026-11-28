@@ -9,6 +9,8 @@ import { evidenceStorage, retentionDue, runRetention } from "./retention.js";
 import { checksDue, checksTick } from "./prechecks.js";
 import { baselinesDue, sweepBaselines } from "./worker-baselines.js";
 import { grantsDue, liveKitRoomService, processRevocations, reconcileGrants, revocationsDue, type RoomService } from "./media-revoke.js";
+import { clipProcessDue, clipSettings, clipsDue, liveKitEgress, planClips, processClips, type ClipSettings, type EgressService } from "./clips.js";
+import { evidenceServices } from "./evidence.js";
 
 export interface WorkerOptions {
   listen?: boolean;
@@ -22,13 +24,17 @@ export interface WorkerOptions {
   alive?: (at: number) => void | Promise<void>;
   /** LiveKit RoomService used to evict participants whose access ended (default: from the config). */
   roomService?: RoomService;
+  /** LiveKit egress for evidence clips (default: from the config when CLIPS_ENABLED=true). */
+  egress?: EgressService;
 }
 
 /** How often the durable liveness heartbeat is written. */
 export const ALIVE_INTERVAL_MS = 5_000;
 
 /** True when tick() would change durable state. Must not mutate anything. */
-export function tickDue(store: Store, now = Date.now(), spotCheckMs = 0): boolean {
+export function tickDue(store: Store, now = Date.now(), spotCheckMs = 0, clips?: ClipSettings): boolean {
+  // Evidence clips to request for new queue alerts and recorded checks (clips.ts).
+  if (clips && clipsDue(store, clips, now)) return true;
   // Risk scores that decayed since their last refresh, and random spot checks (triage.ts).
   if (triageDue(store, now, spotCheckMs)) return true;
   // Pre-exam checks the AI worker never answered go to staff review (prechecks.ts).
@@ -55,6 +61,7 @@ export function startWorker(store = globalStore, opts?: WorkerOptions) {
   const cfg = loadConfig();
   const log = createLogger("worker", cfg.LOG_LEVEL);
   const spotCheckMs = cfg.TRIAGE_SPOT_CHECK_MINUTES * 60_000;
+  const clips = clipSettings(cfg);
   let lastSuccessfulTick = 0;
   const isReady = () => (opts?.available?.() ?? !cfg.production) && Date.now() - lastSuccessfulTick < 5000;
   const server = http.createServer((req, res) => {
@@ -87,6 +94,7 @@ export function startWorker(store = globalStore, opts?: WorkerOptions) {
     checksTick(store, Date.now());
     sweepBaselines(store, Date.now());
     reconcileGrants(store);
+    planClips(store, clips, Date.now());
     for (const m of store.media.values()) {
       if (m.status === "pending_verification") {
         m.attempts += 1;
@@ -105,7 +113,7 @@ export function startWorker(store = globalStore, opts?: WorkerOptions) {
     working = true;
     // Idle ticks are reads: only a tick with due work enters the checkpoint queue.
     const inspect = opts?.inspect || (async <T>(work: () => T) => work());
-    Promise.resolve().then(() => inspect(() => tickDue(store, Date.now(), spotCheckMs) || opts?.pending?.() === true))
+    Promise.resolve().then(() => inspect(() => tickDue(store, Date.now(), spotCheckMs, clips) || opts?.pending?.() === true))
       .then((due) => { if (due) return opts?.mutate ? opts.mutate(tick) : tick(); })
       .then(async () => {
         const now = Date.now();
@@ -132,6 +140,24 @@ export function startWorker(store = globalStore, opts?: WorkerOptions) {
       .finally(() => { revoking = false; });
   }, 1000);
   if (revoker) revoker.unref?.();
+
+  // Evidence clips (#107): LiveKit egress calls and file handling run beside the tick, never inside it.
+  const egress = clips.enabled ? opts?.egress ?? liveKitEgress(cfg) : undefined;
+  let clipping = false;
+  const clipper = egress && setInterval(() => {
+    if (clipping) return;
+    const inspect = opts?.inspect || (async <T>(work: () => T) => work());
+    clipping = true;
+    Promise.resolve().then(() => inspect(() => clipProcessDue(store)))
+      .then((due) => {
+        if (!due) return;
+        const { storage, quotas } = evidenceServices(cfg, store);
+        return processClips(store, { egress, storage, quotas, outputDir: cfg.EGRESS_OUTPUT_DIR!.trim(), filePrefix: cfg.EGRESS_FILE_PREFIX, mutate: opts?.mutate });
+      })
+      .catch((error) => log.warn({ error }, "clip pass failed"))
+      .finally(() => { clipping = false; });
+  }, 1000);
+  if (clipper) clipper.unref?.();
 
   // Evidence retention (#104): at most hourly, beside the tick. Each batch is its own durable
   // transaction with one audit entry; files are deleted only after their rows are committed.
@@ -163,6 +189,7 @@ export function startWorker(store = globalStore, opts?: WorkerOptions) {
   server.close = ((callback?: (error?: Error) => void) => {
     clearInterval(timer);
     if (revoker) clearInterval(revoker);
+    if (clipper) clearInterval(clipper);
     if (retention) clearInterval(retention);
     return close(callback);
   }) as typeof server.close;

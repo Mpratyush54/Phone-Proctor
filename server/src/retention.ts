@@ -6,6 +6,7 @@ import { EvidenceStorage } from "./evidence.js";
 import type { RetentionPolicy, RetentionRun } from "./privacy-state.js";
 import { ApiError, type StaffContext, type Store } from "./store.js";
 import { dropBaselines, sweepBaselines } from "./worker-baselines.js";
+import { cancelClips } from "./clips.js";
 
 /**
  * Evidence retention (#104). The institution (data fiduciary) chooses retention periods within
@@ -13,9 +14,11 @@ import { dropBaselines, sweepBaselines } from "./worker-baselines.js";
  *
  * | Data                                                     | Default                              |
  * | -------------------------------------------------------- | ------------------------------------ |
- * | Evidence of a flagged session (stills, clips, AI          | 365 days after the exam closes       |
- * | findings, triage queue items)                            |                                      |
- * | Evidence of a cleared (never flagged) session             | 90 days after the exam closes        |
+ * | Evidence of a flagged session (flag stills, flag clips,   | 365 days after the exam closes       |
+ * | recorded pre-exam checks, AI findings, triage queue items)|                                      |
+ * | Evidence of a cleared (never flagged) session, including  | 90 days after the exam closes        |
+ * | its recorded pre-exam checks and any dismissed flag's     |                                      |
+ * | stills and clips                                          |                                      |
  * | Live views (LiveKit, preview frames)                      | never stored                         |
  * | AI worker baselines (face template, head-pose and phone    | deleted when the session ends or the |
  * | placement references; encrypted, worker-baselines.ts)     | exam closes; voice: not collected    |
@@ -194,6 +197,8 @@ export async function purgeSessions(store: Store, orgId: string, sessionIds: str
   for (const item of [...store.triageItems.values()]) {
     if (set.has(item.sessionId)) { triageIds.push(item.id); store.triageItems.delete(item.id); }
   }
+  // Clip files are media rows (above); clip records go with them.
+  cancelClips(store, set);
   for (const id of ids) {
     const session = store.sessions.get(id)!;
     episodes += session.ai?.episodes.length ?? 0;
@@ -356,6 +361,7 @@ export function policyView(store: Store, orgId: string) {
     updated_at: policy.updated_at ? new Date(policy.updated_at).toISOString() : null,
     fixed: {
       live_views_stored: false,
+      recordings: "flag stills; flag clips from the moment of the flag onward (nothing before it is recorded); video of the room scan, desk sweep, ear check, phone placement and ID check. All are evidence of the session and follow its retention class",
       biometric_templates: "face embedding for the identity check, with the head-pose and phone placement references: kept by the control plane encrypted with a dedicated key so a restarted AI worker can recover them, never shown in the console; deleted when the candidate's session ends or the exam closes, and on erasure. Voice templates are not collected",
       retention_starts: "when the exam closes",
     },
