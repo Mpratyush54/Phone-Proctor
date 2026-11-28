@@ -9,6 +9,7 @@ import { roomServiceUrl } from "./media-revoke.js";
 import type { SessionChecks } from "./prechecks.js";
 import { ApiError, type StaffContext, type Store } from "./store.js";
 import type { CheckStep } from "./validation.js";
+import { isReviewItem } from "./triage.js";
 
 /**
  * Evidence clips (#107) recorded with LiveKit Track Egress.
@@ -151,7 +152,8 @@ export function planClips(store: Store, settings: ClipSettings, now = Date.now()
 
   // Flag clips.
   for (const item of store.triageItems.values()) {
-    if (item.kind !== "alert" || item.status !== "open" || now - item.createdAt > FLAG_FRESH_MS) continue;
+    // Control-plane review items (#118, e.g. CLOCK_HOLD_REVIEW) are not about anything on camera.
+    if (item.kind !== "alert" || item.status !== "open" || now - item.createdAt > FLAG_FRESH_MS || isReviewItem(item)) continue;
     if (planned[`skip:item:${item.id}`] !== undefined) continue;
     const session = store.sessions.get(item.sessionId);
     if (!session || store.exams.get(session.examId)?.status !== "OPEN") continue;

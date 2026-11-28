@@ -10,7 +10,7 @@ import { Store, type Role } from "../src/store.js";
 import { admitMutation } from "../src/admission.js";
 import { isCheckpointedRequest } from "../src/db/checkpoint.js";
 import {
-  BEACON_MAX_GAP_MS, BEACON_MIN_GAP_MS, SCREEN_CODE_ALPHABET, SCREEN_CODE_WINDOW_MS, applyWebhook, beaconSchedule,
+  BEACON_MAX_GAP_MS, BEACON_MIN_GAP_MS, SCREEN_CODE_ALPHABET, SCREEN_CODE_SKEW_MS, SCREEN_CODE_WINDOW_MS, applyWebhook, beaconSchedule,
   screenCode, signJwt, verifyBeacon, verifyJwt, verifyScreenCode,
 } from "../src/media.js";
 import { startedCandidate } from "./helpers/candidate.js";
@@ -252,7 +252,7 @@ test("webhook and device token admission before the write queue", () => {
   assert.equal(isCheckpointedRequest("GET", "/api/v1/candidate/screen-code"), false);
 });
 
-test("rotating screen code: HMAC of the session and 12 s window, current and previous window accepted", async () => {
+test("rotating screen code: HMAC of the session and 6 s window, current window and a 2 s skew accepted", async () => {
   const store = new Store();
   const server = http.createServer(createApp(loadConfig({ NODE_ENV: "test" }), store));
   server.listen(0, "127.0.0.1");
@@ -274,7 +274,10 @@ test("rotating screen code: HMAC of the session and 12 s window, current and pre
     const current = screenCode(store, c.session.id, at).code;
     assert.equal(verifyScreenCode(store, c.session.id, current, at), true);
     assert.equal(verifyScreenCode(store, c.session.id, current.toLowerCase(), at), true);
-    assert.equal(verifyScreenCode(store, c.session.id, current, at + SCREEN_CODE_WINDOW_MS), true, "previous window");
+    // #118: the previous window's code only within the skew after it ends, never the whole window.
+    const next = Math.floor(at / SCREEN_CODE_WINDOW_MS + 1) * SCREEN_CODE_WINDOW_MS;
+    assert.equal(verifyScreenCode(store, c.session.id, current, next + SCREEN_CODE_SKEW_MS - 1), true, "previous window, within the skew");
+    assert.equal(verifyScreenCode(store, c.session.id, current, next + SCREEN_CODE_SKEW_MS), false, "previous window, after the skew");
     assert.equal(verifyScreenCode(store, c.session.id, current, at + 2 * SCREEN_CODE_WINDOW_MS), false, "two windows later");
     assert.equal(verifyScreenCode(store, randomUUID(), current, at), false, "another session");
     assert.equal(verifyScreenCode(store, c.session.id, "ÅÅÅ", at), false);

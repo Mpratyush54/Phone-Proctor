@@ -22,7 +22,7 @@ import { installPrivacy } from "./privacy.js";
 import { installPrechecks } from "./prechecks.js";
 import { installWorkerBaselines } from "./worker-baselines.js";
 import { ping as pingPostgres, listSessionEvents } from "./db/persist.js";
-import { examCreateSchema, parseBody, policySchema } from "./validation.js";
+import { examCreateSchema, parseBody, policySchema, SECURE_DEFAULT_POLICY } from "./validation.js";
 import { routeKey } from "./db/checkpoint.js";
 import { Keyring } from "./keyring.js";
 
@@ -474,7 +474,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     const ctx = staffFrom(req);
     store.require(ctx, "exam.write");
     const body = parseBody(examCreateSchema, req.body, "exam");
-    const exam = store.createExam(ctx, body.code, body.title, body.policy || { camera: true });
+    const exam = store.createExam(ctx, body.code, body.title, body.policy || { ...SECURE_DEFAULT_POLICY });
     // A non-admin creator (lead invigilator) is assigned to the exam so it stays within their scope.
     if (!ctx.roles.includes("exam_admin")) {
       const role = ctx.roles.find((r) => r === "lead_invigilator") || ctx.roles[0];

@@ -3,7 +3,7 @@ import { loadConfig, mediaEnabled } from "./config.js";
 import { createLogger } from "./log.js";
 import { globalStore, type Store } from "./store.js";
 import { isMain } from "./entrypoint.js";
-import { clockDue, settleAssessments } from "./assessment.js";
+import { settleAssessments, settleDue } from "./assessment.js";
 import { triageDue, triageTick } from "./triage.js";
 import { evidenceStorage, retentionDue, runRetention } from "./retention.js";
 import { checksDue, checksTick } from "./prechecks.js";
@@ -43,13 +43,10 @@ export function tickDue(store: Store, now = Date.now(), spotCheckMs = 0, clips?:
   if (baselinesDue(store)) return true;
   // LiveKit grants whose holder lost access must be queued for removal (media-revoke.ts).
   if (grantsDue(store)) return true;
-  for (const attempt of store.examAttempts.values()) {
-    if (attempt.receipt) continue;
-    const session = store.sessions.get(attempt.sessionId);
-    if (now >= attempt.deadline || session?.desired === "ENDED" || session?.observed === "ENDED") return true;
-    // A pause, disconnect or recovery not yet reflected in the exam clock.
-    if (clockDue(store, attempt, now)) return true;
-  }
+  // Auto-submit (time limit, ended or removed session), a pause, disconnect, phone gate or recovery
+  // not yet reflected in the exam clock, or a clock queue item owed to staff (assessment.ts).
+  // A paused attempt past its deadline is not due every tick: staff hold it (#118).
+  for (const attempt of store.examAttempts.values()) if (settleDue(store, attempt, now)) return true;
   if (store.presenceExpired(now)) return true;
   for (const m of store.media.values()) if (m.status === "pending_verification") return true;
   // A paired phone that stopped polling must be flagged even when nothing else is due.

@@ -3,6 +3,19 @@ import test from "node:test";
 import { readFileSync } from "node:fs";
 import { FINDING_LABELS, actionsFor, ago, canClaim, describeEvidence, describeFinding, describeFindingDetails, flaggedFirst, severityChip } from "./queue";
 
+test("#118 a clock-hold review item lets a lead add the offline time back or keep it, with a reason", () => {
+  const lead = (p: string) => ["session.warn", "session.command", "queue.handle"].includes(p);
+  const invigilator = (p: string) => ["session.warn", "queue.handle"].includes(p);
+  const specs = actionsFor({ types: ["CLOCK_HOLD_REVIEW"], escalated: false }, lead);
+  const approve = specs.find((s) => s.clock === "approve_credit")!;
+  const deny = specs.find((s) => s.clock === "deny_credit")!;
+  assert.ok(approve && deny);
+  assert.equal(approve.needsReason, true);
+  assert.equal(new Set(specs.map((s) => s.button)).size, specs.length, "buttons are distinct (they key the list)");
+  assert.ok(!actionsFor({ types: ["CLOCK_HOLD_REVIEW"], escalated: false }, invigilator).some((s) => s.clock), "deciding time needs session.command");
+  assert.ok(!actionsFor({ types: ["FACE_ABSENT"], escalated: false }, lead).some((s) => s.clock));
+});
+
 test("escalated items can be claimed only by a lead invigilator (#111)", () => {
   const invigilator = (p: string) => ["session.warn", "queue.handle"].includes(p);
   const lead = (p: string) => ["session.warn", "session.command", "queue.handle"].includes(p);

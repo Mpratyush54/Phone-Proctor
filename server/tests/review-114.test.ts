@@ -86,7 +86,7 @@ test("#114.1 erasure removes pre-check records from the session; the export list
     assert.equal(desk.session_id, target.session.id);
     assert.equal(desk.state, "needs_review");
     assert.equal(desk.notes, "lamp on desk", "the candidate's own notes are part of their data");
-    assert.ok(checks.some((c: { step: string; state: string }) => c.step === "gaze_calibration" && c.state === "passed"));
+    assert.ok(checks.some((c: { step: string; state: string }) => c.step === "gaze_calibration" && c.state === "submitted"));
     assert.ok(!files.get("prechecks.json")!.toString().includes("other notes"), "only this candidate");
 
     const started = await call("POST", `/enrollments/${target.enrollment.id}/erasure/preview`, f.headers, { reason: "verified_request", request_ref: "DPR-114" });
@@ -207,8 +207,9 @@ test("#114.5 gaze_calibration and voice_sample need a minimum window; shorter wi
 
   const g = fixture(1);
   const [b] = g.candidates;
-  assert.equal(window(g.store, b.session, "gaze_calibration", "laptop", MIN_WINDOW_MS.gaze_calibration!).state, "passed");
-  assert.equal(window(g.store, b.session, "voice_sample", "laptop", MIN_WINDOW_MS.voice_sample!).state, "passed");
+  // A long enough window then waits for the worker's verdict on its media (#118), never passes on its own.
+  assert.equal(window(g.store, b.session, "gaze_calibration", "laptop", MIN_WINDOW_MS.gaze_calibration!).state, "submitted");
+  assert.equal(window(g.store, b.session, "voice_sample", "laptop", MIN_WINDOW_MS.voice_sample!).state, "submitted");
 });
 
 // ---------------------------------------------------------------- finding 7

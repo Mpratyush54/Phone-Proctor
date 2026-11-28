@@ -315,18 +315,20 @@ def test_split_id_faces_tells_the_card_photo_from_the_candidate():
     assert split_id_faces([], 480) == ([], [])
 
 
-def test_identity_recheck_flags_after_three_consecutive_mismatches_and_ends_on_a_match():
+def test_identity_recheck_flags_on_the_first_miss_confirms_on_a_repeat_and_ends_on_a_match():
+    # #118: one miss opens a review item (confirmed by a repeat), not three misses 10-20 min apart.
     monitor = IdentityMonitor(SESSION, "TR_cam", rng=random.Random(1), version="0.1.0+sface-2021dec")
     assert not monitor.due(T0)
     assert 30_000 <= monitor.next_at - T0 <= 90_000, "the first re-check comes soon after the exam starts (#119)"
-    out = monitor.observe(T0 + 1, 0.1) + monitor.observe(T0 + 2, 0.9) + monitor.observe(T0 + 3, 0.1) + monitor.observe(T0 + 4, 0.2)
-    assert out == [], "a match in between resets the run"
+    assert monitor.observe(T0 + 1, 0.9) == []
     assert monitor.observe(T0 + 5, None) == [] and monitor.next_at == T0 + 5 + 60_000, "no face: retried in a minute"
     [start] = monitor.observe(T0 + 6, 0.05)
-    assert (start.type, start.phase, start.started_at) == (IDENTITY_MISMATCH, "start", T0 + 3)
-    assert start.details == {"rechecks": 3, "similarity": 0.05}
-    assert monitor.observe(T0 + 7, 0.1) == []
-    [end] = monitor.observe(T0 + 8, 0.7)
+    assert (start.type, start.phase, start.started_at) == (IDENTITY_MISMATCH, "start", T0 + 6)
+    assert start.details == {"rechecks": 1, "confirmed": 0, "similarity": 0.05}
+    [confirm] = monitor.observe(T0 + 7, 0.1)
+    assert confirm.episode_id == start.episode_id and confirm.details["confirmed"] == 1
+    assert monitor.observe(T0 + 8, 0.1) == []
+    [end] = monitor.observe(T0 + 9, 0.7)
     assert end.phase == "end" and end.episode_id == start.episode_id
 
 
@@ -569,7 +571,7 @@ def test_id_face_window_collects_selfies_without_counting_the_card_and_enrolls_a
     verdict = runtime.id_face(SESSION, T0, T0 + 3000, buffer.tobytes())
     assert verdict.verdict == "pass", verdict
     assert SESSION in runtime.templates and runtime.selfies == {}
-    # During the exam the template drives random re-checks; a different face three times flags.
+    # During the exam the template drives re-checks; a different face opens a mismatch, a repeat confirms it.
     runtime.update({}, {SESSION}, {SESSION})
     analyzer.embedding = emb(12)
     findings = []
@@ -579,7 +581,8 @@ def test_id_face_window_collects_selfies_without_counting_the_card_and_enrolls_a
         clock.t += 1
         findings += t.frame(FRAME, at, authorized=True, steps=set())[0]
         at += 700_000
-    assert [(f.type, f.phase) for f in findings] == [(IDENTITY_MISMATCH, "start")]
+    assert [(f.type, f.phase) for f in findings] == [(IDENTITY_MISMATCH, "start")] * 2
+    assert len({f.episode_id for f in findings}) == 1 and findings[1].details["confirmed"] == 1
     assert runtime.counters["tier1.runs.identity"] >= 3
 
 

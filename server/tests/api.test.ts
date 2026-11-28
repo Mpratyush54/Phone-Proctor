@@ -92,7 +92,7 @@ test("staff oauth csrf rbac exam roster session command media finding", async ()
       method: "POST",
       cookies,
       headers: h,
-      body: JSON.stringify({ code: "CS101", title: "Algo", policy: { camera: true } }),
+      body: JSON.stringify({ code: "CS101", title: "Algo", policy: { camera: true, prechecks: false } }),
     });
     assert.equal(exam.status, 201);
     const examId = (exam.json as { id: string }).id;

@@ -100,6 +100,14 @@ class Episode:
         return Finding(self.session_id, self.kind, "start", confidence, at, self.id, self.detector, evidence=evidence,
                        version=self.version, details=details)
 
+    def update(self, confidence: float, evidence: list[Evidence], details: dict[str, Any] | None = None) -> Finding:
+        """Re-report the open episode (same episode id, new finding id) with new evidence, e.g. a
+        confirmed mismatch: the control plane keeps the higher confidence and re-evaluates."""
+        assert self.id is not None, "episode is not open"
+        self.confidence = max(self.confidence, confidence)
+        return Finding(self.session_id, self.kind, "start", self.confidence, self.started_at, self.id, self.detector,
+                       evidence=evidence, version=self.version, details=details)
+
     def end(self, at: int, evidence: list[Evidence], confidence: float | None = None,
             details: dict[str, Any] | None = None) -> Finding:
         assert self.id is not None, "episode is not open"

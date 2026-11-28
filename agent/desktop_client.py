@@ -150,6 +150,16 @@ def set_capture_protection(hwnd: int, enabled: bool) -> bool:
         return False
 
 
+def next_screen_code_poll(body) -> float:
+    """Seconds until the next screen-code fetch: just after the code's window ends (the server
+    accepts a code only for its window plus 2 s, #118), within 0.5-4 s; the fixed poll otherwise."""
+    try:
+        delay = (float(body["valid_until"]) - float(body["server_time"]) + 250) / 1000
+    except (TypeError, KeyError, ValueError):
+        return SCREEN_CODE_POLL_S
+    return min(SCREEN_CODE_POLL_S, max(0.5, delay))
+
+
 def fetch_screen_code(origin: str, credentials: dict, cert=None) -> dict:
     """The session's current rotating screen code, authenticated with the device credential."""
     response = requests.get(origin + f"/api/v1/desktop/{credentials['session_id']}/screen-code", headers={
@@ -560,11 +570,14 @@ class DesktopWindow(QMainWindow):
         while not stop.is_set() and not self.cancel.is_set():
             if not self.screen_code_wanted.wait(0.5):
                 continue
+            delay = SCREEN_CODE_POLL_S
             try:
-                self.screen_code_changed.emit(fetch()["code"])
+                body = fetch()
+                self.screen_code_changed.emit(body["code"])
+                delay = next_screen_code_poll(body)
             except (OSError, requests.RequestException, PermissionError, ValueError, KeyError, TypeError):
                 self.screen_code_changed.emit("")
-            stop.wait(SCREEN_CODE_POLL_S)
+            stop.wait(delay)
 
     @Slot(str)
     def show_screen_code(self, code: str):

@@ -45,12 +45,12 @@ from ai_worker.control import ControlError, ControlPlane, ExamClosed, Outbox, Wo
 from ai_worker.faces import FaceCounter, FacePresenceMonitor, RoomPeopleMonitor
 from ai_worker.findings import Finding, now_ms
 from ai_worker.placement import PlacementMonitor, ViewComparator
-from ai_worker.prechecks import CHECK_DETECTOR, CheckTracker, Observation, PanEstimator, evaluate
-from ai_worker.screen_code import Check, QrReader, ScreenCodeMonitor
+from ai_worker.prechecks import CHECK_DETECTOR, CheckTracker, Observation, PanEstimator, evaluate, evaluate_gaze
+from ai_worker.screen_code import Check, QrReader, ScreenCodeMonitor, cache_fresh
 from ai_worker.stills import StillSink
 from ai_worker.stall import TICK_S, WATCHED, StallMonitor
 from ai_worker.tier1 import Tier1Config, Tier1Runtime, TrackTier1
-from ai_worker.vad import SpeechMonitor
+from ai_worker.vad import SpeechMonitor, VoiceSampler
 
 log = logging.getLogger("ai_worker.service")
 
@@ -427,9 +427,13 @@ class AiWorker:
                 baseline = self.tier1.calibrate(window.session_id, window.started_at, window.ended_at)
                 if baseline is not None:
                     self.baselines.queue(window.session_id, "head_pose", encode_pose(baseline), f"head_pose@{DETECTOR_VERSION}")
-                self.prechecks.mark_posted(window)
+                self.prechecks.mark_calibrated(window)
         for window, observations in self.prechecks.due(now_ms()):
-            verdict, reasons = evaluate(window.step, observations)
+            if window.step == "gaze_calibration":
+                poses = self.tier1.window_poses(window.session_id, window.started_at, window.ended_at) if self.tier1 is not None else None
+                verdict, reasons = evaluate_gaze(observations, poses)
+            else:
+                verdict, reasons = evaluate(window.step, observations)
             if window.step == "id_face" and self.tier1 is not None:
                 verdict, reasons = await self._identity_verdict(window, verdict, reasons)
             try:
@@ -609,13 +613,13 @@ class AiWorker:
             out += found
         if tier0:
             count, score = view.counter.count(frame)
+            if view.tier1 is not None:
+                view.tier1.note_faces(at, count)  # a face back or a new face: identity re-check at once
             if watching:
                 # With Tier 1, the ID card's printed photo is not a second person.
                 self.prechecks.record(session_id, "laptop:camera", Observation(at, live if live is not None else count))
             if authorized:
                 out = view.monitor.observe(at, count, score) + out
-                if view.tier1 is not None:
-                    view.tier1.faces_seen(at, count)
         return out
 
     def phone_frame(self, view: PhoneView, frame: np.ndarray, at: int, tier0: bool = True) -> list[Finding]:
@@ -661,7 +665,7 @@ class AiWorker:
         unavailable = False
         if code:
             cached = view.checks.get(code)
-            if cached and at - cached[0] < CODE_CACHE_MS:
+            if cached and cache_fresh(cached[0], cached[1], at, CODE_CACHE_MS):
                 check = cached[1]
             else:
                 try:
@@ -923,16 +927,24 @@ class AiWorker:
             except Exception:
                 pass
 
+    def voice_check_sample(self, session_id: str, sampler: VoiceSampler, at: int, samples: np.ndarray) -> None:
+        """voice_sample check (#118): speech observations on the laptop mic while its window is open, even pre-exam."""
+        if self.prechecks.watching(session_id, "laptop:microphone"):
+            for observation in sampler.feed(at, samples):
+                self.prechecks.record(session_id, "laptop:microphone", observation)
+
     async def _audio(self, work: TrackWork, track, monitor: SpeechMonitor) -> None:
         rtc = self.rtc
         stream = rtc.AudioStream(track, sample_rate=AUDIO_RATE, num_channels=1, capacity=50)
+        sampler = VoiceSampler(AUDIO_RATE)
         try:
             async for event in stream:
-                if not self.authorized(work.session_id):
-                    continue
                 frame = event.frame
                 samples = np.frombuffer(frame.data, dtype=np.int16)
                 at = now_ms() - int(frame.samples_per_channel * 1000 / frame.sample_rate)
+                self.voice_check_sample(work.session_id, sampler, at, samples)
+                if not self.authorized(work.session_id):
+                    continue
                 async with work.lock:
                     self.emit(monitor.feed(at, samples))
         finally:

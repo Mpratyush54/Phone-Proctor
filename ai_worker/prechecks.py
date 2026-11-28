@@ -10,8 +10,13 @@ approve or ask for a redo, and anything doubtful goes to ``review``.
 * ``id_face`` (laptop camera): Tier 0 face count is exactly one during the window (with Tier 1,
   the ID card's printed photo is not counted), then Tier 1 compares the ID photo with the selfie
   (identity.py) and can only turn a pass into ``review``.
-* ``gaze_calibration`` (laptop camera, calibration only): never verified by the worker; its
-  window gives Tier 1 the candidate's head-pose baseline (headpose.py).
+* ``gaze_calibration`` (laptop camera, #118): ``pass`` needs a face in at least 60 % of the
+  window's frames, enough Tier 1 head-pose samples and real head movement (raw yaw or pitch
+  standard deviation of at least 2 degrees: a printed photo or a frozen frame stays near 0);
+  anything else is ``review``, never ``fail``. The same window gives Tier 1 the candidate's
+  head-pose baseline (headpose.py), tracked separately from the verdict.
+* ``voice_sample`` (laptop microphone, #118): voice activity (vad.py) on the laptop mic while the
+  window is open; ``pass`` needs at least 1 s of speech inside it, else ``review`` (never ``fail``).
 * ``room_scan`` (phone camera): the horizontal panning accumulated from frame-to-frame optical
   flow covers at least 300 degrees, and no frame shows more than one face (YuNet faces stand in
   for a person detector for now).
@@ -35,12 +40,12 @@ import numpy as np
 from ai_worker import DETECTOR_VERSION
 
 CHECK_DETECTOR = f"prechecks@{DETECTOR_VERSION}"
-WORKER_STEPS = ("id_face", "room_scan", "placement")
-#: Windows the worker only watches (no verdict): Tier 1 baselines.
+WORKER_STEPS = ("id_face", "room_scan", "placement", "gaze_calibration", "voice_sample")
+#: Windows that also give Tier 1 a baseline (tracked apart from the verdict).
 CALIBRATION_STEPS = ("gaze_calibration",)
 #: Which camera each step watches.
 STEP_STREAM = {"id_face": "laptop:camera", "room_scan": "phone:camera", "placement": "phone:camera",
-               "gaze_calibration": "laptop:camera"}
+               "gaze_calibration": "laptop:camera", "voice_sample": "laptop:microphone"}
 
 ROOM_SCAN_MIN_DEG = 300.0
 #: Horizontal field of view assumed for a phone's main back camera.
@@ -53,6 +58,11 @@ KEEP_MS = 180_000
 SETTLE_MS = 1_000
 MIN_ID_FACE_SAMPLES = 3
 MIN_ROOM_SCAN_SAMPLES = 5
+#: gaze_calibration: share of frames with a face, and the head movement a live person shows.
+GAZE_MIN_FACE_SHARE = 0.6
+GAZE_MIN_POSE_STD_DEG = 2.0
+#: voice_sample: speech needed inside the window.
+VOICE_MIN_SPEECH_MS = 1_000
 
 
 class Observation(NamedTuple):
@@ -62,6 +72,8 @@ class Observation(NamedTuple):
     pan_deg: float | None = None
     #: Screen-code QR decoded in this frame and checked by the server as current.
     code_valid: bool | None = None
+    #: Laptop microphone only: speech in this 30 ms VAD frame (30) or not (0).
+    speech_ms: int | None = None
 
 
 class PanEstimator:
@@ -135,8 +147,38 @@ def _multiple(observations: list[Observation]) -> bool:
     return sum(1 for o in observations if o.faces >= 2) >= 2
 
 
+def evaluate_gaze(observations: list[Observation], poses: list | None) -> tuple[str, list[str]]:
+    """gaze_calibration: a face on the webcam and real head movement during the dots. Never 'fail'.
+
+    `observations` are the window's laptop-camera frames (Tier 0 face counts), `poses` the Tier 1
+    head poses in the window (None when Tier 1 is unavailable)."""
+    from ai_worker.headpose import MIN_BASELINE_SAMPLES
+    with_face = sum(1 for o in observations if o.faces >= 1)
+    if not observations or with_face / len(observations) < GAZE_MIN_FACE_SHARE:
+        return "review", ["no_face", f"face_frames:{with_face}"]
+    if poses is None:
+        return "review", ["pose_unavailable"]
+    if len(poses) < MIN_BASELINE_SAMPLES:
+        return "review", ["too_few_pose_samples", f"pose_samples:{len(poses)}"]
+    spread = max(float(np.std([p.yaw for p in poses])), float(np.std([p.pitch for p in poses])))
+    reasons = [f"pose_samples:{len(poses)}", f"pose_std:{spread:.1f}"]
+    if spread < GAZE_MIN_POSE_STD_DEG:
+        return "review", ["no_head_movement"] + reasons
+    return "pass", ["head_movement"] + reasons
+
+
 def evaluate(step: str, observations: list[Observation]) -> tuple[str, list[str]]:
     """Verdict ("pass" | "review" | "fail") and reasons for one step's window."""
+    if step == "voice_sample":
+        heard = [o for o in observations if o.speech_ms is not None]
+        if not heard:
+            return "review", ["no_audio"]
+        spoken = sum(o.speech_ms or 0 for o in heard)
+        if spoken >= VOICE_MIN_SPEECH_MS:
+            return "pass", ["speech_present", f"speech_ms:{spoken}"]
+        return "review", ["no_speech", f"speech_ms:{spoken}"]
+    if step == "gaze_calibration":
+        return evaluate_gaze(observations, None)
     if not observations:
         return "review", ["no_frames"]
     if step == "id_face":
@@ -199,6 +241,8 @@ class CheckTracker:
     windows: dict[tuple[str, str, int], Window] = field(default_factory=dict)
     observations: dict[tuple[str, str], deque] = field(default_factory=dict)
     posted: set[tuple[str, str, int]] = field(default_factory=set)
+    #: Calibration windows already used for a Tier 1 baseline (independent of the verdict).
+    calibrated: set[tuple[str, str, int]] = field(default_factory=set)
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
     def apply(self, sessions: list[dict[str, Any]], server_time: int | None, local_now: int) -> None:
@@ -224,12 +268,18 @@ class CheckTracker:
             self.windows = windows
             # Forget posted verdicts the control plane no longer lists (decided, redone).
             self.posted &= set(windows)
+            self.calibrated &= set(windows)
+
+    @staticmethod
+    def _pending(w: Window) -> bool:
+        """Still collecting or awaiting evaluation (a decided window, e.g. a listed passed calibration, is not)."""
+        return w.state in ("in_progress", "submitted")
 
     def watching(self, session_id: str, stream: str) -> bool:
         """A window for this stream is open (or just closed and not yet evaluated)."""
         with self._lock:
             return any(w.session_id == session_id and STEP_STREAM[w.step] == stream and w.key not in self.posted
-                       for w in self.windows.values())
+                       and self._pending(w) for w in self.windows.values())
 
     def steps(self, session_id: str, stream: str) -> set[str]:
         with self._lock:
@@ -239,7 +289,8 @@ class CheckTracker:
         """Steps on this stream whose window is open or closed but not yet evaluated."""
         with self._lock:
             return {w.step for w in self.windows.values()
-                    if w.session_id == session_id and STEP_STREAM[w.step] == stream and w.key not in self.posted}
+                    if w.session_id == session_id and STEP_STREAM[w.step] == stream and w.key not in self.posted
+                    and self._pending(w)}
 
     def window(self, session_id: str, step: str) -> Window | None:
         """The latest window of a step for a session."""
@@ -252,7 +303,7 @@ class CheckTracker:
         with self._lock:
             return [w for w in self.windows.values()
                     if w.step in CALIBRATION_STEPS and w.state in ("submitted", "passed") and w.ended_at is not None
-                    and w.key not in self.posted and local_now >= w.ended_at + SETTLE_MS]
+                    and w.key not in self.calibrated and local_now >= w.ended_at + SETTLE_MS]
 
     @property
     def active(self) -> bool:
@@ -282,6 +333,10 @@ class CheckTracker:
                     inside[0] = inside[0]._replace(pan_deg=None)
                 out.append((window, inside))
         return out
+
+    def mark_calibrated(self, window: Window) -> None:
+        with self._lock:
+            self.calibrated.add(window.key)
 
     def mark_posted(self, window: Window) -> None:
         with self._lock:

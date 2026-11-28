@@ -39,6 +39,14 @@ export const SIGNAL_FINDING_TYPES = ["MULTI_MONITOR", "REMOTE_CONTROL", "VM", "V
   "CLIPBOARD_ATTEMPT", "HINTS_UNAVAILABLE", "HINTS_INCONSISTENT", "PHONE_LOST", "PHONE_UNPAIRED", "LAPTOP_DISCONNECTED", "STREAM_LOST"] as const;
 export const FINDING_TYPES = [...WORKER_FINDING_TYPES, ...SIGNAL_FINDING_TYPES] as const;
 export type FindingType = typeof FINDING_TYPES[number];
+/**
+ * Queue items the control plane raises itself, not from AI findings (#118). They are separate
+ * items (never folded into a session's finding alert) and resolved like any other item.
+ * CLOCK_HOLD_REVIEW: offline time the server could not confirm waits for staff approval, or a
+ * staff hold went past the time-back cap (assessment.ts).
+ */
+export const REVIEW_TYPES = ["CLOCK_HOLD_REVIEW"] as const;
+export type ReviewType = typeof REVIEW_TYPES[number];
 export type TriageLevel = "high" | "medium" | "low";
 
 /**
@@ -55,7 +63,7 @@ export type TriageLevel = "high" | "medium" | "low";
  * | FACE_ABSENT           | 2        | no             | candidate left or covered the camera            |
  * | PHONE_VIEW_CHANGED    | 2        | no             | phone moved from its accepted placement         |
  * | SPEECH_DETECTED       | 1.5      | no             | talking (only when microphones are allowed)     |
- * | IDENTITY_MISMATCH     | 4.5      | yes (high)     | 3 re-checks in a row: webcam face ≠ enrolled selfie |
+ * | IDENTITY_MISMATCH     | 4.5      | yes (high)     | a re-check: webcam face ≠ enrolled selfie (a repeat confirms it, #118) |
  * | SECOND_PERSON         | 4        | yes (high)     | object detector: two or more people in view     |
  * | PHONE_ON_DESK         | 3        | no             | a (second) phone in view                        |
  * | BOOK_OR_PAPER         | 2        | no             | a book in view (loose paper is not detectable)  |
@@ -209,7 +217,7 @@ export type TriageAction = "dismiss" | "warned" | "redo_placement" | "placement_
 export type TriageItem = {
   /** `system`: an exam-wide item with no candidate (sessionId ""), such as the AI worker going silent. */
   id: string; orgId: string; examId: string; sessionId: string; kind: "alert" | "spot_check" | "system"; severity: TriageLevel;
-  reason: string; types: FindingType[]; episodeIds: string[]; evidence: Evidence[]; riskAtCreation: number;
+  reason: string; types: (FindingType | ReviewType)[]; episodeIds: string[]; evidence: Evidence[]; riskAtCreation: number;
   status: "open" | "resolved"; escalated?: boolean; createdAt: number; updatedAt: number;
   claimedBy?: string; claimUntil?: number; resolvedBy?: string; resolvedAt?: number; action?: TriageAction; note?: string;
   /** For `system` items: what the alarm is about, when it began and when it cleared. */
@@ -304,6 +312,9 @@ export const persistItem = (item: TriageItem) => persist(() => upsertTriageItem(
 
 type SessionRow = Store["sessions"] extends Map<string, infer S> ? S : never;
 const ended = (s: SessionRow) => s.desired === "ENDED" || s.observed === "ENDED";
+/** Ended or removed (blocked): no more findings, risk refreshes or spot checks. */
+const finished = (s: SessionRow) => ended(s) || s.desired === "BLOCKED" || s.observed === "BLOCKED";
+export const isReviewItem = (item: TriageItem) => item.types.some((type) => (REVIEW_TYPES as readonly string[]).includes(type));
 
 /** Recompute a session's risk, publish it to the live wall and open or update its queue item. */
 export function evaluateSession(store: Store, session: SessionRow, now = Date.now(), trigger?: Episode) {
@@ -318,7 +329,7 @@ export function evaluateSession(store: Store, session: SessionRow, now = Date.no
   }
   if (ended(session)) return undefined;
 
-  const open = [...store.triageItems.values()].find((i) => i.sessionId === session.id && i.kind === "alert" && i.status === "open");
+  const open = [...store.triageItems.values()].find((i) => i.sessionId === session.id && i.kind === "alert" && i.status === "open" && !isReviewItem(i));
   // A new high-severity finding (start or instant report) queues at once, whatever the score.
   const urgent = trigger && RISK.severity[trigger.type].immediate ? trigger : undefined;
 
@@ -345,7 +356,7 @@ export function evaluateSession(store: Store, session: SessionRow, now = Date.no
   // Only evidence newer than the last resolved alert can open a new item: a dismissed
   // flag does not come back on its own.
   const lastResolved = Math.max(0, ...[...store.triageItems.values()]
-    .filter((i) => i.sessionId === session.id && i.kind === "alert" && i.status === "resolved").map((i) => i.resolvedAt ?? 0));
+    .filter((i) => i.sessionId === session.id && i.kind === "alert" && i.status === "resolved" && !isReviewItem(i)).map((i) => i.resolvedAt ?? 0));
   const fresh = episodes.filter((e) => e.receivedAt > lastResolved && (e.endedAt ?? now) > lastResolved);
   const freshRisk = riskScore(fresh, now);
   const freshLevel = urgent && urgent.receivedAt > lastResolved ? "high" : maxLevel(riskLevel(freshRisk.score), floorLevel(freshRisk.parts, byId, now));
@@ -356,6 +367,29 @@ export function evaluateSession(store: Store, session: SessionRow, now = Date.no
     reason: describe(freshRisk.parts, byId, now) || (urgent ? FINDING_LABELS[urgent.type] : "Flagged for review"),
     types: [...new Set(episodeIds.map((id) => byId.get(id)!.type))], episodeIds, evidence: collectEvidence(episodeIds, byId),
     riskAtCreation: round1(score), status: "open", createdAt: now, updatedAt: now,
+  };
+  store.triageItems.set(item.id, item);
+  persistItem(item);
+  return item;
+}
+
+/**
+ * Put a control-plane review item in the queue (#118), or refresh the open one of the same type
+ * for the session (its reason, and a higher severity). Returns the item.
+ */
+export function raiseReviewItem(store: Store, session: SessionRow, type: ReviewType, reason: string, severity: TriageLevel, now = Date.now()) {
+  const open = [...store.triageItems.values()].find((i) => i.sessionId === session.id && i.status === "open" && i.types.includes(type));
+  if (open) {
+    open.reason = reason;
+    if (LEVEL_RANK[severity] > LEVEL_RANK[open.severity]) open.severity = severity;
+    open.updatedAt = now;
+    persistItem(open);
+    return open;
+  }
+  const item: TriageItem = {
+    id: randomUUID(), orgId: session.orgId, examId: session.examId, sessionId: session.id, kind: "alert", severity,
+    reason, types: [type], episodeIds: [], evidence: [], riskAtCreation: session.risk?.score ?? 0,
+    status: "open", createdAt: now, updatedAt: now,
   };
   store.triageItems.set(item.id, item);
   persistItem(item);
@@ -630,6 +664,27 @@ function pruneResolved(store: Store) {
 
 // ---------------------------------------------------------------- periodic work: risk refresh and spot checks
 
+/**
+ * End every open AI episode of a session that ended or whose exam closed (#118), now, and publish
+ * the final score. Nothing reopens them: findings for the session are refused from now on.
+ */
+export function closeEpisodes(store: Store, session: SessionRow, now = Date.now()) {
+  let closed = 0;
+  for (const episode of session.ai?.episodes ?? []) {
+    if (episode.endedAt !== undefined) continue;
+    episode.endedAt = Math.max(episode.startedAt, now);
+    closed += 1;
+  }
+  if (!closed) return 0;
+  store.recordServerEvent(session.id, "AI_EPISODES_CLOSED", { count: closed, reason: ended(session) ? "session_ended" : "not_observed" }, now);
+  // The final score for the record and the wall; never a new queue item for a session nobody can act on.
+  const { score } = riskScore(session.ai?.episodes ?? [], now);
+  const level = riskLevel(score);
+  session.risk = { score: round1(score), ...(level ? { level } : {}), at: now };
+  store.appendStream(session.examId, { op: "upsert", session_id: session.id, patch: { risk: session.risk.score } });
+  return closed;
+}
+
 function spotCandidates(store: Store, examId: string, sessions: SessionRow[], now: number) {
   const busy = new Set<string>();
   for (const item of store.triageItems.values()) {
@@ -642,7 +697,7 @@ function spotCandidates(store: Store, examId: string, sessions: SessionRow[], no
 function openExamSessions(store: Store) {
   const byExam = new Map<string, SessionRow[]>();
   for (const s of store.sessions.values()) {
-    if (store.exams.get(s.examId)?.status !== "OPEN") continue;
+    if (store.exams.get(s.examId)?.status !== "OPEN" || finished(s)) continue;
     let rows = byExam.get(s.examId);
     if (!rows) byExam.set(s.examId, rows = []);
     rows.push(s);
@@ -650,12 +705,18 @@ function openExamSessions(store: Store) {
   return byExam;
 }
 
+/** A session that can still raise queue items: its exam is open and it has not ended or been removed. */
+const live = (store: Store, s: SessionRow) => store.exams.get(s.examId)?.status === "OPEN" && !finished(s);
+/** AI episodes still open on a session that ended (or whose exam closed): the worker will never end them. */
+const strandedEpisodes = (store: Store, s: SessionRow) => !live(store, s) && !!s.ai?.episodes.some((e) => e.endedAt === undefined);
+
 /** True when triageTick would change state. Must not mutate anything. */
 export function triageDue(store: Store, now = Date.now(), spotCheckMs = 0) {
   // Laptop, exam-page and server signals with a transition due, and AI worker liveness (signals.ts).
   if (signalsDue(store, now)) return true;
   for (const s of store.sessions.values()) {
-    if (s.risk && s.risk.score > 0 && now - s.risk.at >= RISK_REFRESH_MS) return true;
+    if (strandedEpisodes(store, s)) return true;
+    if (live(store, s) && s.risk && s.risk.score > 0 && now - s.risk.at >= RISK_REFRESH_MS) return true;
   }
   if (spotCheckMs <= 0) return false;
   for (const [examId, sessions] of openExamSessions(store)) {
@@ -670,7 +731,9 @@ export function triageDue(store: Store, now = Date.now(), spotCheckMs = 0) {
 export function triageTick(store: Store, now = Date.now(), spotCheckMs = 0) {
   signalsTick(store, now);
   for (const s of store.sessions.values()) {
-    if (s.risk && s.risk.score > 0 && now - s.risk.at >= RISK_REFRESH_MS) evaluateSession(store, s, now);
+    // Ended sessions and closed exams (#118): close their open episodes once, then leave them alone.
+    if (strandedEpisodes(store, s)) closeEpisodes(store, s, now);
+    else if (live(store, s) && s.risk && s.risk.score > 0 && now - s.risk.at >= RISK_REFRESH_MS) evaluateSession(store, s, now);
   }
   if (spotCheckMs <= 0) return;
   for (const [examId, sessions] of openExamSessions(store)) {

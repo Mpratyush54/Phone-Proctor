@@ -179,7 +179,8 @@ def test_phone_sample_reads_qr_checks_with_the_server_and_flags_a_wrong_code():
     good, bad = qr_scene("PPSC1:ABC234"), qr_scene("PPSC1:WXYZ23")
     out = []
     for i in range(3):
-        out += worker.phone_sample(view, good, T0 + i * 1000)
+        # Past the 2 s skew at the window start (#118): within it a valid code may be last window's.
+        out += worker.phone_sample(view, good, T0 + 2_000 + i * 1000)
     assert control.calls == ["ABC234"], "checks are cached within a screen-code window"
     for i in range(3, 6):
         out += worker.phone_sample(view, bad, T0 + i * 1000)

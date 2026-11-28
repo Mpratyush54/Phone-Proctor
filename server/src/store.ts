@@ -96,7 +96,9 @@ type CommandRow = { id: string; sessionId: string; type: string; idempotencyKey:
 type StreamRow = { examId: string; seq: number; payload: unknown };
 type StaffSessionRow = { id: string; orgId: string; userId: string; sessionHash: string; refreshHash: string; expires: number; revoked?: boolean; replay?: boolean; stepUpUntil?: number; csrf: string; issuer?: string; subject?: string };
 export type CameraFlags = { absence: number; multipleFaces: number; unavailable: number;
-  screenUnavailable?: number; workspaceUnavailable?: number; connectionInterrupted?: number };
+  screenUnavailable?: number; workspaceUnavailable?: number; connectionInterrupted?: number;
+  /** Server-recorded DISCONNECTED / PHONE_LOST / PHONE_UNPAIRED totals (the timeline itself is bounded, #118). */
+  disconnected?: number; phoneLost?: number; phoneUnpaired?: number };
 
 /**
  * Derived lookup indexes. They are rebuilt whenever the underlying collection is
@@ -1810,6 +1812,12 @@ export class Store {
     const event: ServerTimelineEvent = { id: (timeline.at(-1)?.id ?? 0) + 1, at, event_type: eventType, source: "server", ...(details ? { details } : {}) };
     timeline.push(event);
     if (timeline.length > TIMELINE_LIMIT) timeline.splice(0, timeline.length - TIMELINE_LIMIT);
+    const counter = eventType === "DISCONNECTED" ? "disconnected" : eventType === "PHONE_LOST" ? "phoneLost" : eventType === "PHONE_UNPAIRED" ? "phoneUnpaired" : undefined;
+    if (counter) {
+      let flags = this.cameraFlags.get(sessionId);
+      if (!flags) this.cameraFlags.set(sessionId, flags = { absence: 0, multipleFaces: 0, unavailable: 0 });
+      flags[counter] = (flags[counter] || 0) + 1;
+    }
     const patch: Record<string, unknown> = {};
     if (CONNECTION_EVENTS.has(eventType)) patch.connection_signal = session.connectionSignal = { kind: eventType, at };
     if (PHONE_EVENTS.has(eventType)) patch.phone_signal = session.phoneSignal = { kind: eventType, at };

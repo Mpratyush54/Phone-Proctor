@@ -41,11 +41,12 @@ export function Queue() {
   async function resolve() {
     if (!pending) return;
     const { item, spec } = pending;
-    setBusy(item.id + spec.action); setError(null); setNotice("");
+    setBusy(item.id + spec.button); setError(null); setNotice("");
     try {
+      if (spec.clock) await api(`/api/v1/sessions/${item.session_id}/exam-clock`, { method: "POST", body: JSON.stringify({ action: spec.clock, reason: reason.trim() }) });
       await api(`/api/v1/exams/${id}/queue/${item.id}/resolve`, { method: "POST", body: JSON.stringify({
         action: spec.action, ...(reason.trim() ? { reason: reason.trim() } : {}), ...(spec.message && message.trim() ? { message: message.trim() } : {}) }) });
-      setNotice(`${item.display_name}: ${ACTION_LABELS[spec.action].toLowerCase()}.`);
+      setNotice(`${item.display_name}: ${spec.clock ? (spec.clock === "approve_credit" ? "offline time added back" : "offline time not added back") : ACTION_LABELS[spec.action].toLowerCase()}.`);
       setPending(null); setReason(""); setMessage("");
       list.refresh();
     } catch (err) { setError(err); list.refresh(); } finally { setBusy(""); }
@@ -96,7 +97,7 @@ export function Queue() {
               </div>}
             </div>
             {view === "open" && item.claimed_by_me && <div className="queue-actions" role="group" aria-label={`Actions for ${item.display_name}`}>
-              {actionsFor(item, auth.can).map((spec) => <button key={spec.action} className={`button-small ${spec.danger ? "button-danger-quiet" : ""}`} disabled={!!busy}
+              {actionsFor(item, auth.can).map((spec) => <button key={spec.button} className={`button-small ${spec.danger ? "button-danger-quiet" : ""}`} disabled={!!busy}
                 onClick={() => { setPending({ item, spec }); setReason(""); setMessage(""); }}>{spec.button}</button>)}
             </div>}
           </li>;
@@ -105,7 +106,7 @@ export function Queue() {
             description={view === "open" ? "Flags from the automatic checks and random spot checks of quiet candidates appear here." : "Items invigilators have handled in this exam appear here."}/>}
     </section>
     {pending && <ConfirmDialog title={pending.spec.title} description={`${pending.item.display_name}. ${pending.spec.description}`}
-      confirmLabel={pending.spec.confirm} busyLabel={pending.spec.busy} busy={busy === pending.item.id + pending.spec.action} danger={pending.spec.danger}
+      confirmLabel={pending.spec.confirm} busyLabel={pending.spec.busy} busy={busy === pending.item.id + pending.spec.button} danger={pending.spec.danger}
       confirmDisabled={!!pending.spec.needsReason && reason.trim().length < 3}
       onConfirm={() => void resolve()} onCancel={() => setPending(null)}>
       {pending.spec.message && <label className="form-stack">Message to the candidate<textarea maxLength={500} rows={3} value={message} onChange={(e) => setMessage(e.target.value)} placeholder="For example: Please keep your face in view of the webcam."/><span className="field-help">Leave empty to send a standard reminder to follow the exam rules.</span></label>}

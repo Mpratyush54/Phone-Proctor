@@ -20,6 +20,9 @@ run (the variation needs a moment to show).
 SPEECH_DETECTED opens after 10 of the last 15 frames (about 0.3 s) and closes after 0.9 s
 without speech, with real start and end times. An episode longer than MAX_EPISODE_MS is closed
 and must re-qualify from scratch, so nothing holds one open forever.
+
+``VoiceSampler`` runs the same frame classifier for the pre-exam ``voice_sample`` check (#118),
+also before the exam, while that check's window is open.
 """
 
 from __future__ import annotations
@@ -214,4 +217,31 @@ class SpeechMonitor:
         self.silent = 0
         self.clock = None
         self.run_start = None
+        return out
+
+
+class VoiceSampler:
+    """Pre-exam ``voice_sample`` check (#118): one observation per 30 ms VAD frame of the laptop
+    microphone (``speech_ms`` 30 for speech, 0 otherwise), for prechecks.CheckTracker."""
+
+    def __init__(self, sample_rate: int = 16_000) -> None:
+        self.sample_rate = sample_rate
+        self.frame = sample_rate * FRAME_MS // 1000
+        self.vad = VoiceActivity()
+        self.pending = np.zeros(0, dtype=np.float32)
+        self.clock: int | None = None
+
+    def feed(self, at: int, samples: np.ndarray) -> list:
+        """`samples` (int16 or float) start at epoch ms `at`. Returns prechecks.Observation rows."""
+        from ai_worker.prechecks import Observation
+        if samples.dtype == np.int16:
+            samples = samples.astype(np.float32) / 32768.0
+        if self.clock is None or not self.pending.size:
+            self.clock = at - int(self.pending.size * 1000 / self.sample_rate)
+        self.pending = np.concatenate([self.pending, samples.astype(np.float32)])
+        out = []
+        while self.pending.size >= self.frame:
+            chunk, self.pending = self.pending[:self.frame], self.pending[self.frame:]
+            out.append(Observation(self.clock, 0, speech_ms=FRAME_MS if self.vad.is_speech(chunk) else 0))
+            self.clock += FRAME_MS
         return out

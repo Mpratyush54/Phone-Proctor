@@ -22,7 +22,7 @@ import { CHECK_STEPS, parseBody, type CheckStep } from "./validation.js";
 export { CHECK_STEPS, type CheckStep };
 export type CheckState = "pending" | "in_progress" | "submitted" | "passed" | "needs_review" | "failed";
 export type DeviceKind = "phone" | "laptop";
-type Verifier = "server" | "worker" | "staff" | "window";
+type Verifier = "server" | "worker" | "staff";
 
 /** After this many attempts a step can only be approved by staff. */
 export const MAX_ATTEMPTS = 3;
@@ -30,10 +30,9 @@ export const MAX_ATTEMPTS = 3;
 export const WORKER_VERDICT_TIMEOUT_MS = 2 * 60_000;
 const NOTE_MAX = 500;
 /**
- * Shortest evidence window (server receive times) a device-timed step accepts. The server cannot
- * check what the device showed, so it at least requires the window to have been open long enough
- * for the task: 9 calibration dots at about 1 s each, a 4 s spoken sentence, less some network
- * jitter. A shorter window goes to staff review (docs/prechecks-contract.md).
+ * Shortest evidence window (server receive times) a device-timed step accepts: 9 calibration dots
+ * at about 1 s each, a 4 s spoken sentence, less some network jitter. A shorter window goes to
+ * staff review; a long enough one still needs the worker's verdict on the media in it (#118).
  */
 export const MIN_WINDOW_MS: Partial<Record<CheckStep, number>> = { gaze_calibration: 8_000, voice_sample: 3_000 };
 /** Staff free text goes to the audit log only as a fingerprint; the text stays on the check record. */
@@ -42,14 +41,16 @@ const textFingerprint = (name: string, text: string) => ({
 });
 
 export const STEP_INFO: Record<CheckStep, { on: DeviceKind; verifier: Verifier; still?: true; instructions: string }> = {
+  // Passes on its own once the phone's camera track is live (notePhoneCameraLive); the phone may also complete it.
   pair_phone: { on: "phone", verifier: "server", instructions: "Pair your phone with the code on your laptop and keep its camera on." },
   id_face: { on: "laptop", verifier: "worker", still: true, instructions: "Hold your ID card up to the webcam, then look at the camera for 3 seconds." },
   room_scan: { on: "phone", verifier: "worker", instructions: "Turn slowly in a full circle with your phone so the camera sees the whole room." },
   desk_sweep: { on: "phone", verifier: "staff", instructions: "Show your whole desk and the floor around it with your phone camera." },
   ear_check: { on: "phone", verifier: "staff", instructions: "Turn your head left, then right, so the phone camera sees both ears." },
   placement: { on: "phone", verifier: "worker", still: true, instructions: "Place your phone so it sees you, your hands and your laptop screen." },
-  gaze_calibration: { on: "laptop", verifier: "window", instructions: "Look at each of the 9 dots on your laptop screen as they appear." },
-  voice_sample: { on: "laptop", verifier: "window", instructions: "Read the sentence on your laptop screen aloud." },
+  // The worker confirms a face and real head movement (gaze) or speech on the laptop mic (voice) in the window (#118).
+  gaze_calibration: { on: "laptop", verifier: "worker", instructions: "Look at each of the 9 dots on your laptop screen as they appear." },
+  voice_sample: { on: "laptop", verifier: "worker", instructions: "Read the sentence on your laptop screen aloud." },
   beacon_sync: { on: "laptop", verifier: "server", instructions: "Nothing to do: your laptop plays a short sound when the exam starts." },
 };
 
@@ -96,13 +97,15 @@ function policyBody(store: Store, examId: string) {
 }
 
 /**
- * Required steps for an exam. `prechecks` absent or false: none (exams created before #101).
- * `true` or an object without `required`: every step, except phone steps when the exam does not
- * use a phone, `voice_sample` when it has no microphone and `beacon_sync` when it has no beacon.
+ * Required steps for an exam. `prechecks: false` (or `{ enabled: false }`): none. Absent, `true`
+ * or an object without `required`: the secure default (#118), every step except phone steps when
+ * the exam does not use a phone and `voice_sample` when it has no microphone. `beacon_sync` is not
+ * in the default: until a phone microphone hears the beacon, only the laptop itself reports that
+ * it played, which proves nothing; it is required only when listed, and then goes to staff review.
  */
 export function requiredSteps(store: Store, examId: string): CheckStep[] {
   const raw = policyBody(store, examId)?.prechecks;
-  if (raw === undefined || raw === false) return [];
+  if (raw === false) return [];
   if (raw && typeof raw === "object" && (raw as { enabled?: unknown }).enabled === false) return [];
   const listed = raw && typeof raw === "object" ? (raw as { required?: unknown }).required : undefined;
   if (Array.isArray(listed)) return CHECK_STEPS.filter((step) => listed.includes(step));
@@ -110,7 +113,7 @@ export function requiredSteps(store: Store, examId: string): CheckStep[] {
   return CHECK_STEPS.filter((step) => {
     if (STEP_INFO[step].on === "phone") return policy.phoneEvidence;
     if (step === "voice_sample") return policy.microphone;
-    if (step === "beacon_sync") return policy.audioBeacon;
+    if (step === "beacon_sync") return false;
     return true;
   });
 }
@@ -244,13 +247,20 @@ function stepParam(raw: unknown): CheckStep {
   return step as CheckStep;
 }
 
+/** A step the exam requires again in the middle of the exam (re-scan after a long outage, #118). */
+function recheckOpen(store: Store, session: SessionRow, step: CheckStep) {
+  const attempt = store.examAttempts.get(session.enrollmentId);
+  return !!attempt && !attempt.receipt && attempt.sessionId === session.id && attempt.gates?.rescan_required !== undefined
+    && rescanSteps(store, session.examId).includes(step);
+}
+
 /** A device opens a step's evidence window. */
 export function startCheck(store: Store, session: SessionRow, step: CheckStep, kind: DeviceKind, now = Date.now()) {
   assertOpen(store, session);
   const info = STEP_INFO[step];
   if (info.on !== kind) throw new ApiError("WRONG_DEVICE", `This step is done on your ${info.on}.`, 403);
   if (step === "beacon_sync") throw new ApiError("CONFLICT", "This step is recorded automatically.", 409);
-  if (inExam(session)) throw new ApiError("CONFLICT", "The exam has already started.", 409);
+  if (inExam(session) && !recheckOpen(store, session, step)) throw new ApiError("CONFLICT", "The exam has already started.", 409);
   const record = checkRecord(session, step);
   if (record.state === "in_progress") return record; // a retried request: the window stays open
   if (record.state === "passed") throw new ApiError("CONFLICT", "This step has already passed.", 409);
@@ -272,10 +282,12 @@ export const completeSchema = z.strictObject({
 });
 
 /** Server-side verification of pair_phone: the phone credential exists and, on LiveKit, its camera is live. */
+const phonePaired = (store: Store, session: SessionRow) =>
+  [...store.devices.values()].some((d) => d.kind === "phone" && !d.revoked && d.enrollmentId === session.enrollmentId);
+
 function verifyPairPhone(store: Store, session: SessionRow): string[] {
   const reasons: string[] = [];
-  const paired = [...store.devices.values()].some((d) => d.kind === "phone" && !d.revoked && d.enrollmentId === session.enrollmentId);
-  if (!paired) reasons.push("phone_not_paired");
+  if (!phonePaired(store, session)) reasons.push("phone_not_paired");
   const policy = store.capturePolicy(session.examId);
   if (policy.livekit && policy.phoneEvidence && !session.media?.streams["phone:camera"]?.live) reasons.push("phone_camera_not_live");
   return reasons;
@@ -295,19 +307,23 @@ export function completeCheck(store: Store, session: SessionRow, step: CheckStep
   delete submitted.message;
   save(store, session, step, submitted, "CHECK_SUBMITTED", { started_at: submitted.startedAt, ended_at: submitted.endedAt, still: !!stillAssetId }, now);
   switch (info.verifier) {
-    case "window": {
+    case "staff": return decide(store, session, step, submitted, "needs_review", "server", ["staff_review_required"], now);
+    case "server": {
+      const reasons = verifyPairPhone(store, session);
+      if (reasons.length) return decide(store, session, step, submitted, "failed", "server", reasons, now);
+      // Without LiveKit the server has no media state to see the phone camera: a person checks it (#118).
+      if (!store.capturePolicy(session.examId).livekit) return decide(store, session, step, submitted, "needs_review", "server", ["phone_paired", "phone_media_unverified"], now);
+      return decide(store, session, step, submitted, "passed", "server", ["phone_paired", "phone_camera_live"], now);
+    }
+    case "worker": {
+      // Device-timed steps: a window too short for the task goes to a person; a long enough one waits
+      // for the worker's verdict on the media inside it (a face and head movement, or speech).
       const length = submitted.endedAt! - (submitted.startedAt ?? submitted.endedAt!);
       if (length < (MIN_WINDOW_MS[step] ?? 0)) {
         return decide(store, session, step, submitted, "needs_review", "server", ["window_too_short", `window_ms:${length}`], now);
       }
-      return decide(store, session, step, submitted, "passed", "server", ["window_recorded"], now);
+      return submitted;
     }
-    case "staff": return decide(store, session, step, submitted, "needs_review", "server", ["staff_review_required"], now);
-    case "server": {
-      const reasons = verifyPairPhone(store, session);
-      return decide(store, session, step, submitted, reasons.length ? "failed" : "passed", "server", reasons.length ? reasons : ["phone_paired"], now);
-    }
-    case "worker": return submitted;
   }
 }
 
@@ -374,13 +390,68 @@ export function redoCheck(store: Store, ctx: StaffContext, session: SessionRow, 
   return next;
 }
 
-/** A BEACON_PLAYED event from the laptop passes beacon_sync (first beacon only). */
+/**
+ * BEACON_PLAYED from the laptop is the laptop's own word that it played the beacon (#118): nothing
+ * independent heard it until the phone microphone exists. When an exam lists beacon_sync, the first
+ * report sends the step to staff review; otherwise it stays on the timeline only.
+ */
 export function noteBeaconPlayed(store: Store, sessionId: string, now = Date.now()) {
   const session = store.sessions.get(sessionId);
-  if (!session || closed(session)) return;
+  if (!session || closed(session) || !requiredSteps(store, session.examId).includes("beacon_sync")) return;
   const record = checkRecord(session, "beacon_sync");
+  if (record.state !== "pending") return;
+  decide(store, session, "beacon_sync", { ...record, startedAt: now, endedAt: now }, "needs_review", "server", ["beacon_played", "laptop_report_only"], now);
+}
+
+/**
+ * The phone's camera track went live (signed LiveKit webhook, media.ts): pair_phone passes without
+ * the phone app completing it (#118). Only before the exam, and only while a phone is paired.
+ */
+export function notePhoneCameraLive(store: Store, sessionId: string, now = Date.now()) {
+  const session = store.sessions.get(sessionId);
+  if (!session || closed(session) || inExam(session) || store.exams.get(session.examId)?.status !== "OPEN") return;
+  if (!requiredSteps(store, session.examId).includes("pair_phone") || !phonePaired(store, session)) return;
+  const record = checkRecord(session, "pair_phone");
   if (record.state === "passed") return;
-  decide(store, session, "beacon_sync", { ...record, startedAt: now, endedAt: now }, "passed", "server", ["beacon_played"], now);
+  decide(store, session, "pair_phone", { ...record, startedAt: record.startedAt ?? now, endedAt: now }, "passed", "server", ["phone_paired", "phone_camera_live"], now);
+}
+
+// ---------------------------------------------------------------- re-checks in the exam (#118)
+
+/** A step passed at or after `since` (a re-check done in the exam). */
+export function checkPassedSince(session: SessionRow, step: CheckStep, since: number) {
+  const record = checkRecord(session, step);
+  return record.state === "passed" && (record.decidedAt ?? 0) >= since;
+}
+
+/** Steps redone after a long outage: the room scan and the phone placement, when the exam requires them. */
+export function rescanSteps(store: Store, examId: string): CheckStep[] {
+  const required = requiredSteps(store, examId);
+  return (["room_scan", "placement"] as CheckStep[]).filter((step) => required.includes(step));
+}
+
+const RESCAN_MESSAGE = "Your laptop was offline for a while. Scan your room and place your phone again to continue.";
+
+/** Send the re-scan steps back to pending (next attempt) so the devices redo them. Returns the steps. */
+export function requireRescan(store: Store, session: SessionRow, now = Date.now()) {
+  const steps = rescanSteps(store, session.examId);
+  for (const step of steps) {
+    const record = checkRecord(session, step);
+    // Attempts are numbered 1..3 on record; a re-check after the third reuses the last number.
+    const attempt = Math.min(MAX_ATTEMPTS, record.state === "pending" ? record.attempt : record.attempt + 1);
+    const next: CheckRecord = { state: "pending", attempt, message: RESCAN_MESSAGE, decidedVia: "server", decidedAt: now, updatedAt: now };
+    save(store, session, step, next, "CHECK_REDO", { by: "server", reason: "rescan_after_offline", previous_attempt: record.attempt }, now);
+  }
+  return steps;
+}
+
+/** Staff overrode the re-scan gate: steps not yet passed again count as approved by them. */
+export function waiveRecheck(store: Store, session: SessionRow, steps: CheckStep[], by: string, now = Date.now()) {
+  for (const step of steps) {
+    const record = checkRecord(session, step);
+    if (record.state === "passed") continue;
+    decide(store, session, step, record, "passed", "staff", ["staff_override"], now, { decidedBy: by }, "CHECK_APPROVED");
+  }
 }
 
 // ---------------------------------------------------------------- worker timeouts
@@ -417,8 +488,9 @@ export function workerChecks(session: SessionRow) {
       out.push({ step, state: r.state, attempt: r.attempt, started_at: r.startedAt ?? null, ended_at: r.endedAt ?? null });
     }
   }
+  // A passed calibration stays listed until the exam starts (the head-pose baseline); at most one entry per step.
   const calibration = (session as WithChecks).checks?.gaze_calibration;
-  if (calibration?.startedAt && !inExam(session) && ["in_progress", "submitted", "passed"].includes(calibration.state)) {
+  if (calibration?.startedAt && !inExam(session) && calibration.state === "passed") {
     out.push({ step: "gaze_calibration" as CheckStep, state: calibration.state, attempt: calibration.attempt,
       started_at: calibration.startedAt, ended_at: calibration.endedAt ?? null });
   }

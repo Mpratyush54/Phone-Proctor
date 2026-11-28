@@ -57,7 +57,7 @@ test("production requires live supervision to start or serve questions", async (
   const { userId, orgId } = store.seedDev();
   const staff = store.createStaffSession(orgId, userId);
   const ctx = store.lookupStaff(staff.raw)!;
-  const exam = store.createExam(ctx, "LIVE", "Supervised assessment", { camera: true });
+  const exam = store.createExam(ctx, "LIVE", "Supervised assessment", { camera: true, prechecks: false });
   store.assessments.set(exam.id, { version: 1, durationMinutes: 30, instructions: "", restrictClipboard: true,
     questions: [{ type: "written", prompt: "Sample question" }] });
   const enrollment = store.importRoster(ctx, exam.id, [{ student_external_id: "one", display_name: "Candidate" }])[0];

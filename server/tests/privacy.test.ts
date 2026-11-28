@@ -277,7 +277,7 @@ test("minors: exam start needs a recorded guardian consent reference (audited)",
   const { orgId, userId } = store.seedDev();
   const staff = store.createStaffSession(orgId, userId);
   const ctx = store.lookupStaff(staff.raw)!;
-  const exam = store.createExam(ctx, "MINOR", "Minor", { camera: true });
+  const exam = store.createExam(ctx, "MINOR", "Minor", { camera: true, prechecks: false });
   const results = store.importRoster(ctx, exam.id, [{ student_external_id: "m1", display_name: "Minor", minor: true },
     { student_external_id: "m2", display_name: "Minor two", minor: true, guardian_consent_ref: "FORM-22" },
     { student_external_id: "m3", display_name: "Bad", minor: "yes" as unknown as boolean }]);
