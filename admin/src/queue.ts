@@ -43,6 +43,7 @@ export const FINDING_LABELS: Record<string, string> = {
   EXAM_WINDOW_LEFT: "Exam page not in view", CLIPBOARD_ATTEMPT: "Copy or paste attempt (blocked)",
   HINTS_INCONSISTENT: "Laptop checks reported conflicting values", HINTS_UNAVAILABLE: "Laptop checks not reporting",
   STREAM_STALLED: "A camera or screen share stopped sending video",
+  CONSENT_WITHDRAWN: "Candidate withdrew consent the exam requires",
 };
 
 const LOOK_DIRECTIONS: Record<string, string> = { left: "to their left", right: "to their right", down: "down" };
@@ -54,13 +55,23 @@ const HINT_GAPS: Record<string, string> = {
   not_received: "nothing received since the exam started", stopped: "reports stopped arriving while the laptop was online",
   probe_failed: "every check failed on the laptop", unreadable: "the report could not be read",
 };
-const STREAMS: Record<string, string> = { "laptop:camera": "Webcam", "laptop:screen_share": "Screen share", "laptop:microphone": "Microphone", "phone:camera": "Phone camera" };
+/** Why the server reports a stream loss (#128): toggled under the grace period, back quickly, or still down when the exam resumed. */
+const STREAM_LOSS: Record<string, string> = {
+  intermittent: "lost again and again, each time briefly", brief: "back within 15 s", absent_on_resume: "still missing when the exam resumed",
+};
+/** The capability a candidate withdrew consent for (#128). */
+const CAPABILITIES: Record<string, string> = {
+  camera: "webcam", screen: "screen sharing", microphone: "microphone", integrity: "laptop integrity checks", snapshot: "phone photos", live_video: "phone video",
+};
+const STREAMS: Record<string, string> ={ "laptop:camera": "Webcam", "laptop:screen_share": "Screen share", "laptop:microphone": "Microphone", "phone:camera": "Phone camera" };
 /**
  * Why the worker raised STREAM_STALLED (ai_worker/stall.py, desk_view.py): a muted or silent track (#119),
  * a required desk view missing from the room (#124), or frozen or dark camera content (#121).
  */
 const STALL_REASONS: Record<string, string> = {
-  muted: "video muted", no_frames: "no video arriving", missing: "phone desk view not in the room",
+  muted: "muted", muted_often: "muted again and again (a large share of the last minutes)", no_frames: "nothing arriving",
+  missing: "required stream not in the room", silent: "microphone sends only silence (muted on the computer or by a switch)",
+  looped: "picture repeating in a loop",
   frozen: "picture frozen (not changing at all)", dark: "picture dark",
 };
 const list = (value:FindingDetailValue | undefined) => Array.isArray(value) ? value.map(String) : [];
@@ -78,11 +89,18 @@ export function describeFindingDetails(type: string, details: Record<string, Fin
       .filter(Boolean).join("; ");
     case "VIRTUAL_CAMERA": return list(details.cameras).length ? `camera devices: ${list(details.cameras).join(", ")}` : "";
     case "HIDDEN_OVERLAY": return list(details.windows).length ? `windows: ${list(details.windows).join("; ")}` : "";
-    case "EXAM_WINDOW_LEFT": return list(details.how).map((how) => how === "hidden" ? "page hidden or another window in front" : "left full screen").join(" and ");
+    case "EXAM_WINDOW_LEFT":
+      if (details.reason === "frequent") {
+        return `left ${plain(Number(details.leaves || 0), "time")} within 5 minutes${typeof details.away_s === "number" ? `, ${formatDuration(details.away_s * 1000)} away in total` : ""}`;
+      }
+      return [list(details.how).map((how) => how === "hidden" ? "page hidden or another window in front" : "left full screen").join(" and "),
+        details.reason === "brief" ? "back within 5 s" : ""].filter(Boolean).join(", ");
     case "CLIPBOARD_ATTEMPT": return typeof details.attempts === "number" ? plain(details.attempts, "attempt") : "";
     case "HINTS_UNAVAILABLE": return HINT_GAPS[String(details.reason)] ?? "";
     case "HINTS_INCONSISTENT": return list(details.fields).length ? `about ${list(details.fields).map((f) => HINT_FIELDS[f] ?? "another value").join(", ")}` : "";
-    case "STREAM_LOST": return STREAMS[String(details.stream)] ?? "";
+    case "STREAM_LOST": return [STREAMS[String(details.stream)] ?? "", STREAM_LOSS[String(details.reason)] ?? ""].filter(Boolean).join(", ")
+      + (details.reason === "intermittent" && typeof details.losses === "number" ? ` (${details.losses} ${details.losses === 1 ? "loss" : "losses"} in 5 minutes)` : "");
+    case "CONSENT_WITHDRAWN": return [CAPABILITIES[String(details.capability)] ?? "", details.device === "phone" ? "on the phone" : ""].filter(Boolean).join(" ");
     case "STREAM_STALLED": return STALL_REASONS[String(details.reason)] ?? "";
     case "PHONE_LOST": return typeof details.silent_s === "number" ? `no contact for ${formatDuration(details.silent_s * 1000)}` : "";
     case "LOOKING_AWAY_PATTERN": return details.direction

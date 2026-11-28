@@ -362,7 +362,10 @@ export function applyWebhook(store: Store, event: WebhookEvent, now = Date.now()
   if (departed.length > LEFT_KEPT) for (const key of departed.sort((a, b) => left[a] - left[b]).slice(0, departed.length - LEFT_KEPT)) delete left[key];
 
   const after = liveStreams(media);
-  const inExam = session.desired === "IN_EXAM" && session.observed === "IN_EXAM";
+  // Loss counts whenever the candidate is meant to be in the exam (#128): also while the laptop is
+  // DEGRADED or reconnecting, or before staff recover it. A stream lost while paused is picked up
+  // when the exam resumes (signals.ts `absentOnResume`).
+  const inExam = session.desired === "IN_EXAM" && !CLOSED.has(session.observed);
   const recorded: string[] = [];
   for (const stream of new Set([...before, ...after])) {
     const was = before.has(stream), is = after.has(stream);
