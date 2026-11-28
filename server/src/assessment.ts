@@ -8,7 +8,7 @@ import { describeIssues } from "./validation.js";
 import { answerEntryHash, answerGenesis, answerValueHash, computeReceipt, walkAnswerChain, type AnswerRevision } from "./integrity.js";
 import { listAnswerRevisions } from "./db/persist.js";
 import { releasedResult } from "./results.js";
-import { EXAM_WINDOW_SIGNALS, noteExamWindowSignal, type ExamWindowSignal } from "./signals.js";
+import { EXAM_WINDOW_SIGNALS, noteExamWindowSignal, parseExamWindowExtra, type ExamWindowSignal } from "./signals.js";
 import { checkPassedSince, requireRescan, rescanSteps, waiveRecheck } from "./prechecks.js";
 import { raiseReviewItem } from "./triage.js";
 import { noteSupervision, supervisionLapsedAt } from "./supervision.js";
@@ -1068,6 +1068,9 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
     const { attempt, state } = assessmentView(enrollmentId);
     const kind = req.body?.kind as ExamWindowSignal;
     if (!EXAM_WINDOW_SIGNALS.includes(kind)) throw assessmentError("Unknown browser signal.", 400);
+    // Page-side facts (#135, #136): when it happened on the page's clock, a fresh state report, a batch of brief blurs.
+    const extra = parseExamWindowExtra(kind, (req.body ?? {}) as Record<string, unknown>);
+    if (!extra) throw assessmentError("Malformed browser signal.", 400);
     // "visible", "fullscreen_entered" and "focus_returned" only end a period away from the page: they are not
     // counted. Focus lost to another window (#133) counts with "hidden" (the page is not what the candidate sees).
     const counted = kind === "focus_lost" ? "hidden" : kind === "hidden" || kind === "fullscreen_left" || kind === "clipboard_blocked" ? kind : undefined;
@@ -1076,7 +1079,8 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
       attempt.lastSignal[counted] = Date.now();
     }
     // Every signal also feeds the triage queue (signals.ts): away beyond a grace period, grouped copy attempts.
-    if (attempt && (state === "active" || !counted)) noteExamWindowSignal(store, attempt.sessionId, kind);
+    // A state report or a batch of brief blurs is fed in any state: signals.ts starts nothing unless the exam is live.
+    if (attempt && (state === "active" || !counted)) noteExamWindowSignal(store, attempt.sessionId, kind, Date.now(), extra);
     res.status(204).end();
   }));
 }

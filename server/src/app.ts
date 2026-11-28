@@ -90,7 +90,7 @@ const OPENAPI = {
     "/api/v1/exams/{id}/worker/baselines": { get: { summary: "AI worker reads a session's baselines after a restart (audited)" },
       put: { summary: "AI worker stores a baseline derived from pre-exam checks (encrypted at rest)" } },
     "/api/v1/exams/{id}/queue": { get: { summary: "Invigilator triage queue, with each item's findings and the AI worker's status" } },
-    "/api/v1/candidate/signal": { post: { summary: "Exam-page signal (hidden, visible, fullscreen_left, fullscreen_entered, focus_lost, focus_returned, clipboard_blocked)" } },
+    "/api/v1/candidate/signal": { post: { summary: "Exam-page signal (hidden, visible, fullscreen_left, fullscreen_entered, focus_lost, focus_returned, clipboard_blocked, state, focus_brief; optional occurred_at and sent_at)" } },
     "/api/v1/candidate/open": { post: { summary: "Open a question (Next question): a checkpointed write recording the furthest question reached" } },
     "/api/v1/sessions/{id}/exam-clock": { post: { summary: "Staff decision on a candidate's exam clock: approve or deny unconfirmed offline or interrupted time, release a gate" } },
     "/api/v1/exams/{id}/results": { get: { summary: "Results per candidate (results.mark)" } },
