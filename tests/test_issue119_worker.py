@@ -389,6 +389,45 @@ def test_a_face_reappearing_or_a_new_face_count_triggers_a_check():
     assert monitor.next_at <= T0 + 205_000
 
 
+def test_triggers_while_a_deferred_check_is_pending_do_not_extend_it():
+    """#130: every trigger inside the gap used to add another whole gap to the deferred check."""
+    monitor = IdentityMonitor(S, rng=random.Random(4))
+    monitor.observe(T0, 0.9)
+    monitor.trigger(T0 + 1_000)
+    assert monitor.next_at == T0 + 5_000  # TRIGGER_MIN_GAP_MS after the last check
+    monitor.observe(T0 + 5_000, 0.9)
+    monitor.trigger(T0 + 6_000)  # inside the gap: deferred to its end
+    assert monitor.next_at == T0 + 16_000
+    for at in range(T0 + 7_000, T0 + 16_000, 1_000):
+        monitor.trigger(at)
+        assert monitor.next_at == T0 + 16_000, "the pending deferred check is not pushed later"
+        assert monitor.next_at <= at + 15_000
+    assert monitor.last_trigger == T0 + 16_000
+    # Whatever the earlier state (frame times stepping back after a track restart), a trigger is
+    # checked no later than now + the gap.
+    monitor.last_trigger = T0 + 600_000
+    monitor.trigger(T0 + 20_000)
+    assert monitor.next_at <= T0 + 35_000 and monitor.last_trigger == T0 + 35_000
+
+
+def test_a_swap_after_face_flicker_is_checked_within_the_gap():
+    """#130 judge note: minutes of face-count flicker (a hand, a turned head) piled deferrals up, so a
+    real seat swap afterwards waited about 8 minutes for its check. It is now checked within the gap."""
+    monitor = IdentityMonitor(S, rng=random.Random(5))
+    monitor.observe(T0, 0.9)
+    t, count = T0, 1
+    while t < T0 + 300_000:  # five minutes of 1 <-> 2 faces every second, checks run when due
+        t += 1_000
+        count = 3 - count
+        monitor.faces_seen(t, count)
+        if monitor.due(t):
+            monitor.observe(t, 0.9)
+    monitor.faces_seen(t + 1_000, 0)  # the candidate leaves ...
+    swap = t + 3_000
+    monitor.faces_seen(swap, 1)  # ... and someone else sits down
+    assert monitor.next_at <= swap + 15_000, f"swap checked {(monitor.next_at - swap) / 1000:.0f} s later"
+
+
 def test_the_laptop_track_passes_tier0_face_counts_to_identity():
     runtime = Tier1Runtime(Tier1Config(audit_rate=0.0))
     track = _laptop_track(runtime)
