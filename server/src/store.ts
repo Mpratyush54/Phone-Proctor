@@ -310,7 +310,9 @@ export class Store {
   leases = new Map<string, { owner: string; until: number }>();
   presence = new Map<string, { online: boolean; ts: number }>();
   /** In-memory signal clocks (signals.ts): AI worker polls and when watching began. Never checkpointed. */
-  liveSignals = { workerSeen: new Map<string, number>(), workerWatch: new Map<string, number>(), hintWatch: new Map<string, number>() };
+  liveSignals = { workerSeen: new Map<string, number>(), workerWatch: new Map<string, number>(), hintWatch: new Map<string, number>(),
+    /** Sharded AI workers (#127): per exam, the shard count of the latest poll and each shard's last poll. */
+    workerShards: new Map<string, { count: number; seen: Map<number, number> }>() };
   agentCapabilities = new Map<string, { allowed: string[]; observationMode: string; deviceId?: string }>();
   assessments = new Map<string, Assessment>();
   candidateAccess = new Map<string, CandidateAccess>();

@@ -10,6 +10,7 @@ import { parseBody } from "./validation.js";
 import { workerChecks } from "./prechecks.js";
 import { baselineKinds } from "./worker-baselines.js";
 import { aiWorkerStatus, deskViewLost, noteWorkerPoll, signalsDue, signalsTick } from "./signals.js";
+import { MAX_WORKER_SHARDS, shardOf } from "./shard.js";
 import { itemStills } from "./stills.js";
 import { clipsForItem, clipView } from "./clips.js";
 
@@ -1041,12 +1042,28 @@ export function installTriage(app: Express, store: Store, cfg: AppConfig, staffF
 
   // What the worker needs to know about each session (no names or other personal data). The
   // worker runs detectors only for sessions with in_exam, and stops when status is not OPEN.
+  /** `?shard=i&shards=n` (both or neither; 0 <= i < n <= MAX_WORKER_SHARDS). Without them: the one and only shard. */
+  const workerShard = (query: Record<string, unknown>) => {
+    if (query.shard === undefined && query.shards === undefined) return { index: 0, count: 1 };
+    const raw = [query.shard, query.shards];
+    if (!raw.every((v) => typeof v === "string" && /^\d{1,3}$/.test(v))) {
+      throw new ApiError("VALIDATION", `shard must be 0..shards-1 and shards 1..${MAX_WORKER_SHARDS}`, 400);
+    }
+    const [index, count] = raw.map(Number);
+    if (count < 1 || count > MAX_WORKER_SHARDS || index >= count) {
+      throw new ApiError("VALIDATION", `shard must be 0..shards-1 and shards 1..${MAX_WORKER_SHARDS}`, 400);
+    }
+    return { index, count };
+  };
   app.get("/api/v1/exams/:id/worker/state", handle((req, res) => {
     const { exam } = worker(req);
-    // The worker's heartbeat: a silent worker raises an exam-wide alarm (signals.ts, #118).
-    noteWorkerPoll(store, exam.id);
+    // Sharded workers (#127): ?shard=i&shards=n lists only the sessions that hash to shard i.
+    const shard = workerShard(req.query);
+    // The worker's heartbeat: a silent worker (or shard) raises an exam-wide alarm (signals.ts, #118).
+    noteWorkerPoll(store, exam.id, Date.now(), shard);
     const policy = mediaPolicy(store, exam.id);
-    const sessions = exam.status !== "OPEN" ? [] : [...store.sessions.values()].filter((s) => s.examId === exam.id && !ended(s)).map((s) => ({
+    const sessions = exam.status !== "OPEN" ? [] : [...store.sessions.values()].filter((s) => s.examId === exam.id && !ended(s)
+      && shardOf(s.id, shard.count) === shard.index).map((s) => ({
       session_id: s.id, lifecycle: s.observed, desired: s.desired, in_exam: inExam(s), placement_accepted_at: s.placementAcceptedAt ?? null,
       /** Current risk score: at or above the worker's threshold it runs Tier 1 detectors (#100). */
       risk: s.risk?.score ?? 0,
@@ -1058,7 +1075,7 @@ export function installTriage(app: Express, store: Store, cfg: AppConfig, staffF
       desk_view_lost: deskViewLost(s),
     }));
     res.json({ exam_id: exam.id, status: exam.status, server_time: Date.now(), screen_code_window_ms: SCREEN_CODE_WINDOW_MS,
-      phone_camera: policy.camera && policy.phoneEvidence, microphone: policy.microphone, sessions });
+      phone_camera: policy.camera && policy.phoneEvidence, microphone: policy.microphone, shard, sessions });
   }));
 
   // Read-only: is `code` this session's current screen code at `observed_at`?
