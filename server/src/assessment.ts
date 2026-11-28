@@ -375,8 +375,6 @@ function releaseGate(store: Store, attempt: ExamAttempt, reason: GateReason, now
 /** Stop and restart the exam clock as the session is paused, interrupted or restored. */
 export function accrueClock(store: Store, attempt: ExamAttempt, now = Date.now()) {
   if (attempt.receipt) return;
-  /** This check follows a server outage (first check after a restart with a gap). */
-  let outage = false;
   /** The hold that was open when the server went down (its cap review carries over if it resumes). */
   let interrupted: { reason: ClockStopReason; capAt?: number } | undefined;
   if (!seenAttempts.has(attempt)) {
@@ -386,7 +384,6 @@ export function accrueClock(store: Store, attempt: ExamAttempt, now = Date.now()
     // not at the last clock check, which may be much older on an idle healthy server.
     const lastAlive = Math.max(attempt.lastAccruedAt ?? 0, store.serverAliveAt ?? 0);
     if (attempt.lastAccruedAt !== undefined && now - lastAlive > OUTAGE_GAP_MS) {
-      outage = true;
       // A hold open when the server went down (a pause, an outage, a gate) ends there (#131): from
       // then on the time is the server's own outage, credited automatically whatever the hold was.
       if (attempt.hold && attempt.hold.reason !== "server_unavailable") {
@@ -420,7 +417,7 @@ export function accrueClock(store: Store, attempt: ExamAttempt, now = Date.now()
   if (offlineNow && !attempt.offline) {
     // Still offline when the server comes back: part of the server's own outage.
     attempt.offline = { since: attempt.hold?.reason === "device_offline" ? attempt.hold.since : now,
-      ...(outage || closed === "server_unavailable" ? { confirmed: true } : {}) };
+      ...(closed === "server_unavailable" ? { confirmed: true } : {}) };
     newlyDown = true;
   } else if (!offlineNow && attempt.offline) {
     endOffline(store, attempt, now);
@@ -434,7 +431,7 @@ export function accrueClock(store: Store, attempt: ExamAttempt, now = Date.now()
     // A laptop still interrupted when the server comes back is part of the server's own outage too.
     attempt.hold = { since: now, reason, ...carried,
       ...(reason === "device_offline" && attempt.offline?.confirmed ? { confirmed: true } : {}),
-      ...(reason === "device_interrupted" && (outage || closed === "server_unavailable") ? { confirmed: true } : {}),
+      ...(reason === "device_interrupted" && closed === "server_unavailable" ? { confirmed: true } : {}),
       ...(!isDeviceHold(reason) && offlineNow ? { offline: true } : {}) };
     if (!continuing) store.recordServerEvent(attempt.sessionId, "EXAM_CLOCK_STOPPED", { reason, stopped_at: now }, now);
     if (isDeviceHold(reason) && !continuing) newlyDown = true;
