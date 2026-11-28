@@ -151,5 +151,28 @@ test("#125 a pause past the time-back limit offers Resume and End; clock items c
   const noEnd = (p: string) => ["session.command", "queue.handle"].includes(p);
   assert.deepEqual(actionsFor(capItem, noEnd).map((s) => s.button), ["Resume exam", "Escalate"]);
   assert.equal(handledLabel({ types: ["CLOCK_HOLD_REVIEW"], action: "dismiss", kind: "alert" }), "Clock decision recorded");
+});
+
+test("#121 with #125: lost supervision past the cap and interrupted laptops render from facts with fitting actions", () => {
+  const lead = (p: string) => ["session.warn", "session.command", "queue.handle", "exam.end"].includes(p);
+  const now = Date.now();
+  const base = { kind: "alert" as const, findings: [], types: ["CLOCK_HOLD_REVIEW"], reason: "x" };
+  const supervision = { offline_ms: null, interrupted_ms: null, paused_since: now - 20 * 60_000, cap_ms: 10 * 60_000, hold_reason: "supervision_lost" };
+  const text = itemSummary({ ...base, review: supervision }, now)!;
+  assert.match(text, /^Live supervision lost since .*past the 10 min time-back limit/);
+  assert.match(text, /not submitted automatically/);
+  assert.deepEqual(actionsFor({ ...base, escalated: false, review: supervision }, lead).map((s) => s.button), ["Resume exam", "End exam", "Escalate"]);
+  const interrupted = { offline_ms: null, interrupted_ms: 125_000, paused_since: null, cap_ms: null };
+  assert.match(itemSummary({ ...base, review: interrupted }, now)!, /^Laptop reported itself interrupted for at least 2 min with no wider outage/);
+  const specs = actionsFor({ ...base, escalated: false, review: interrupted }, lead);
+  assert.deepEqual(specs.map((s) => s.button), ["Add the time back", "Don't add time", "Escalate"]);
+  assert.equal(specs[0].title, "Add the interrupted time back?");
+  const both = { offline_ms: 60_000, interrupted_ms: 60_000, paused_since: null, cap_ms: null };
+  assert.match(itemSummary({ ...base, review: both }, now)!, /^Laptop offline for at least 1 min and reported itself interrupted for at least 1 min/);
+  // Older items without facts are recognised by their wording.
+  assert.equal(actionsFor({ ...base, escalated: false, reason: "Laptop reported itself interrupted for about 2 min with no wider outage" }, lead)[0].clock, "approve_credit");
+  assert.equal(describeFindingDetails("STREAM_STALLED", { reason: "frozen" }), "picture frozen (not changing at all)");
+  assert.equal(describeFindingDetails("STREAM_STALLED", { reason: "dark" }), "picture dark");
+  assert.ok(FINDING_LABELS.LAPTOP_DEGRADED && FINDING_LABELS.STREAM_STALLED);
   assert.equal(handledLabel({ types: [], action: "dismiss", kind: "system" }), "Acknowledged");
 });

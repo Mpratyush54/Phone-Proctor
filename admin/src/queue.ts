@@ -21,8 +21,11 @@ export type QueueItem = {
   clips?: EvidenceClip[];
   /** System items: when the automatic checks stopped, and when they came back (server: signals.ts). */
   alarm?: { kind: "worker_silent"; since: number; recovered_at: number | null };
-  /** Clock-hold items (#118): unconfirmed offline time, or a staff pause past the time-back limit. */
-  review?: { offline_ms: number | null; paused_since: number | null; cap_ms: number | null };
+  /**
+   * Clock-hold items (#118): unconfirmed offline or interrupted time (#121), or a hold past the time-back
+   * limit (`hold_reason`: a staff pause, or lost supervision, #121). Older servers omit the newer fields.
+   */
+  review?: { offline_ms: number | null; interrupted_ms?: number | null; paused_since: number | null; cap_ms: number | null; hold_reason?: string | null };
 };
 /** Whether the AI checks are running for the exam (server: signals.ts aiWorkerStatus). */
 export type AiWorkerStatus = { state: "idle" | "ok" | "down"; last_seen_at: number | null; silent_s?: number };
@@ -35,7 +38,7 @@ export const FINDING_LABELS: Record<string, string> = {
   IDENTITY_MISMATCH: "Face does not match the candidate's check-in photo", SECOND_PERSON: "Another person in view", PHONE_ON_DESK: "A phone in view",
   BOOK_OR_PAPER: "A book in view", LOOKING_AWAY_PATTERN: "Repeatedly looking away the same way",
   PHONE_UNPAIRED: "Phone unpaired during the exam", PHONE_LOST: "Phone stopped responding", STREAM_LOST: "Live webcam, screen or phone desk view stream stopped",
-  LAPTOP_DISCONNECTED: "Laptop disconnected", HIDDEN_OVERLAY: "Laptop reports a window hidden from screen capture", REMOTE_CONTROL: "Laptop reports remote access",
+  LAPTOP_DISCONNECTED: "Laptop disconnected", LAPTOP_DEGRADED: "Laptop reports a problem with its exam app (DEGRADED)", HIDDEN_OVERLAY: "Laptop reports a window hidden from screen capture", REMOTE_CONTROL: "Laptop reports remote access",
   MULTI_MONITOR: "Laptop reports more than one display", VIRTUAL_CAMERA: "Laptop reports a virtual camera", VM: "Laptop reports a virtual machine",
   EXAM_WINDOW_LEFT: "Exam page not in view", CLIPBOARD_ATTEMPT: "Copy or paste attempt (blocked)",
   HINTS_INCONSISTENT: "Laptop checks reported conflicting values", HINTS_UNAVAILABLE: "Laptop checks not reporting",
@@ -52,7 +55,15 @@ const HINT_GAPS: Record<string, string> = {
   probe_failed: "every check failed on the laptop", unreadable: "the report could not be read",
 };
 const STREAMS: Record<string, string> = { "laptop:camera": "Webcam", "laptop:screen_share": "Screen share", "laptop:microphone": "Microphone", "phone:camera": "Phone camera" };
-const list = (value: FindingDetailValue | undefined) => Array.isArray(value) ? value.map(String) : [];
+/**
+ * Why the worker raised STREAM_STALLED (ai_worker/stall.py, desk_view.py): a muted or silent track (#119),
+ * a required desk view missing from the room (#124), or frozen or dark camera content (#121).
+ */
+const STALL_REASONS: Record<string, string> = {
+  muted: "video muted", no_frames: "no video arriving", missing: "phone desk view not in the room",
+  frozen: "picture frozen (not changing at all)", dark: "picture dark",
+};
+const list = (value:FindingDetailValue | undefined) => Array.isArray(value) ? value.map(String) : [];
 const plain = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const clock = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 
@@ -72,6 +83,7 @@ export function describeFindingDetails(type: string, details: Record<string, Fin
     case "HINTS_UNAVAILABLE": return HINT_GAPS[String(details.reason)] ?? "";
     case "HINTS_INCONSISTENT": return list(details.fields).length ? `about ${list(details.fields).map((f) => HINT_FIELDS[f] ?? "another value").join(", ")}` : "";
     case "STREAM_LOST": return STREAMS[String(details.stream)] ?? "";
+    case "STREAM_STALLED": return STALL_REASONS[String(details.reason)] ?? "";
     case "PHONE_LOST": return typeof details.silent_s === "number" ? `no contact for ${formatDuration(details.silent_s * 1000)}` : "";
     case "LOOKING_AWAY_PATTERN": return details.direction
       ? `${Number(details.excursions || 0)} times ${LOOK_DIRECTIONS[String(details.direction)] || String(details.direction)} within 2 minutes` : "";
@@ -104,22 +116,39 @@ export function itemSummary(item: Pick<QueueItem, "kind" | "reason" | "findings"
     const parts: string[] = [];
     if (facts.pastCap) {
       const limit = facts.capMs != null ? `the ${formatDuration(facts.capMs)} time-back limit` : "the time-back limit";
-      parts.push(`${facts.pausedSince != null ? `Paused since ${clock(facts.pausedSince)}` : "Paused"}, past ${limit}: the paper stays locked and no more time is added back. Resume or end the exam.`);
+      const since = facts.pausedSince != null ? ` since ${clock(facts.pausedSince)}` : "";
+      parts.push(facts.supervision
+        ? `Live supervision lost${since}, past ${limit}: the paper stays locked, the candidate is not submitted automatically and no more time is added back. Restore supervision on the live desk, or end the exam.`
+        : `Paused${since}, past ${limit}: the paper stays locked and no more time is added back. Resume or end the exam.`);
     }
-    if (facts.offline) parts.push(`Laptop offline${facts.offlineMs ? ` for at least ${formatDuration(facts.offlineMs)}` : ""} with no wider outage: the time is added back only if you approve it.`);
+    if (facts.offline || facts.interrupted) {
+      const spans = [
+        facts.offline ? `offline${facts.offlineMs ? ` for at least ${formatDuration(facts.offlineMs)}` : ""}` : "",
+        facts.interrupted ? `reported itself interrupted${facts.interruptedMs ? ` for at least ${formatDuration(facts.interruptedMs)}` : ""}` : "",
+      ].filter(Boolean);
+      parts.push(`Laptop ${spans.join(" and ")} with no wider outage: the time is added back only if you approve it.`);
+    }
     return parts.join(" ") || item.reason;
   }
   if (item.findings?.length) return null;
   return item.reason.replace(LEGACY_DURATION, "") || null;
 }
 
-/** What a clock-hold item asks for: approving offline time, deciding a pause past the cap, or both. */
+/**
+ * What a clock-hold item asks for: approving offline or interrupted time (#121), deciding a hold past
+ * the cap (a staff pause, or lost supervision, #121), or both.
+ */
 export function clockFacts(item: Pick<QueueItem, "reason" | "review">) {
   const review = item.review;
   // Items raised before the server sent facts are recognised by their wording.
   const pastCap = review ? review.paused_since != null || review.cap_ms != null : /time-back limit/i.test(item.reason);
-  const offline = review ? review.offline_ms != null : !pastCap;
-  return { pastCap, offline, offlineMs: review?.offline_ms ?? null, pausedSince: review?.paused_since ?? null, capMs: review?.cap_ms ?? null };
+  const interrupted = review ? review.interrupted_ms != null : !pastCap && /interrupt/i.test(item.reason);
+  const offline = review ? review.offline_ms != null : !pastCap && (!interrupted || /offline/i.test(item.reason));
+  const supervision = review ? review.hold_reason === "supervision_lost" : pastCap && /supervision/i.test(item.reason);
+  return {
+    pastCap, offline, interrupted, supervision, offlineMs: review?.offline_ms ?? null, interruptedMs: review?.interrupted_ms ?? null,
+    pausedSince: review?.paused_since ?? null, capMs: review?.cap_ms ?? null,
+  };
 }
 
 const SOURCES: Record<string, string> ={ laptop: "reported by the candidate's laptop", exam_page: "reported by the exam page" };
@@ -184,18 +213,24 @@ export function actionsFor(item: Pick<QueueItem, "types" | "escalated"> & Partia
     const out: ActionSpec[] = [];
     if (facts.pastCap) out.push(
       { action: "dismiss", command: "EXAM_RESUME", button: "Resume exam", title: "Resume this candidate's exam?",
-        description: "The paper reopens and the clock runs again. Time paused beyond the time-back limit is not added back. Say why you are resuming.",
+        description: facts.supervision
+          ? "Restore live supervision on the live desk first: the paper stays locked while nobody can watch the candidate. Once supervision is back, the paper reopens and the clock runs again. Time beyond the time-back limit is not added back. Say why you are resuming."
+          : "The paper reopens and the clock runs again. Time paused beyond the time-back limit is not added back. Say why you are resuming.",
         confirm: "Resume exam", busy: "Resuming…", needsReason: true, permission: "session.command", done: "exam resumed" },
       { action: "dismiss", command: "EXAM_END", button: "End exam", title: "End this candidate's exam?",
         description: "The exam ends now and the answers saved so far are submitted. This can't be undone, and you need to have verified your identity recently. Say why.",
         confirm: "End exam", busy: "Ending…", needsReason: true, danger: true, permission: "exam.end", done: "exam ended" });
-    if (facts.offline) out.push(
-      { action: "dismiss", clock: "approve_credit", button: "Add the time back", title: "Add the offline time back?",
-        description: "The time this laptop was offline is added to the candidate's deadline, within the exam's time-back limit. Say why it was a genuine outage.",
-        confirm: "Add time back", busy: "Saving…", needsReason: true, permission: "session.command", done: "offline time added back" },
-      { action: "dismiss", clock: "deny_credit", button: "Don't add time", title: "Keep the time as used?",
-        description: "The offline time stays counted against the candidate. Say why.", confirm: "Don't add time", busy: "Saving…", needsReason: true,
-        permission: "session.command", done: "offline time not added back" });
+    if (facts.offline || facts.interrupted) {
+      // One decision covers all of the laptop's unconfirmed time, offline and interrupted alike (server: decideClock).
+      const what = facts.offline && facts.interrupted ? "offline or interrupted" : facts.interrupted ? "interrupted" : "offline";
+      out.push(
+        { action: "dismiss", clock: "approve_credit", button: "Add the time back", title: `Add the ${what} time back?`,
+          description: `The time this laptop was ${what} is added to the candidate's deadline, within the exam's time-back limit. Say why it was a genuine ${facts.offline ? "outage" : "interruption"}.`,
+          confirm: "Add time back", busy: "Saving…", needsReason: true, permission: "session.command", done: `${what} time added back` },
+        { action: "dismiss", clock: "deny_credit", button: "Don't add time", title: "Keep the time as used?",
+          description: `The ${what} time stays counted against the candidate. Say why.`, confirm: "Don't add time", busy: "Saving…", needsReason: true,
+          permission: "session.command", done: `${what} time not added back` });
+    }
     if (!item.escalated) out.push({ action: "escalated", button: "Escalate", title: "Escalate to a lead invigilator?",
       description: "The item goes back to the top of the queue for a lead invigilator to decide.", confirm: "Escalate", busy: "Escalating…", note: true });
     return out.filter((spec) => !spec.permission || can(spec.permission));

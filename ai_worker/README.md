@@ -13,6 +13,12 @@ environment in `__main__.py`). It reports findings with evidence pointers; a per
   (`desk_view.py`, #124). A desk view that was live and then unpublished is the server's
   `STREAM_LOST` (queued high at once); while state says `desk_view_lost` the worker stays quiet,
   so one loss is reported once.
+  A separate content check on the laptop camera and the phone's back camera (never the screen
+  share) raises `STREAM_STALLED` with reason `frozen` when the picture does not change at all for
+  20 s (a live camera always has sensor noise) and `dark` after 10 s of dark frames (#121).
+  Black frames from a camera privacy toggle also raise `FACE_ABSENT` / `SCREEN_CODE_MISSING`.
+  Sessions whose laptop reports itself DEGRADED stay in the exam for the worker (`in_exam`).
+  Flag stills persist with the SQLite outbox, so findings restored after a restart keep them.
 * **Tier 1** (triggered and budgeted, `tier1.py`, #100): objects and people (`objects.py`),
   identity (`identity.py`), head pose (`headpose.py`).
 

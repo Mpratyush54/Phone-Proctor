@@ -58,7 +58,7 @@ async function answerAll(c: Awaited<ReturnType<typeof setup>>, right: boolean) {
     const index = attempt.order[number];
     const q = PAPER.questions[index];
     if (q.type === "choice") {
-      const view = await c.candidate(`assessment?number=${number}`);
+      const view = await c.candidate("open", "POST", { number });
       const want = q.options[right ? q.correct : 0];
       await c.answer(number, view.json.question.options.find((o: { text: string }) => o.text === want).id);
     } else await c.answer(number, index === 1 ? "Plants use light." : "Whale");
@@ -348,6 +348,32 @@ function requiredOf(schema: string): string[] {
 function assertShape(body: Record<string, unknown>, schema: string) {
   for (const key of requiredOf(schema)) assert.ok(key in body, `${schema}.${key} is in the response: ${JSON.stringify(body).slice(0, 300)}`);
 }
+
+/** Every route createApp registers, as OpenAPI paths (`:id` → `{id}`; a route with several paths is listed once per path). */
+function appRoutes() {
+  const store = new Store("routes-pepper");
+  const app = createApp(loadConfig({ NODE_ENV: "test" } as NodeJS.ProcessEnv), store);
+  const stack = (app as unknown as { _router: { stack: { route?: { path: string | string[]; methods: Record<string, boolean> } }[] } })._router.stack;
+  return stack.flatMap((layer) => layer.route ? [layer.route.path].flat().flatMap((path) => Object.keys(layer.route!.methods)
+    .filter((method) => method !== "_all").map((method) => ({ path: path.replace(/:(\w+)/g, "{$1}"), method }))) : []);
+}
+
+test("#121 OpenAPI documents every API route in app.ts, and only routes that exist", () => {
+  const routes = appRoutes();
+  // The console's single-page app (static files and its fallback) is not part of the API.
+  const api = routes.filter((route) => route.path.startsWith("/api/") || route.path.startsWith("/health/") || route.path === "/metrics");
+  assert.ok(api.length > 100, `${api.length} routes found`);
+  const missing = api.filter((route) => !documentedMethods(route.path).includes(route.method)).map((route) => `${route.method.toUpperCase()} ${route.path}`);
+  assert.deepEqual(missing, [], "every route is in contracts/v1/openapi.yaml");
+  for (const required of ["post /api/v1/sessions/{id}/exam-clock", "get /api/v1/exams/{id}/worker-credentials", "post /api/v1/exams/{id}/worker-credentials/revoke"]) {
+    const [method, path] = required.split(" ");
+    assert.ok(documentedMethods(path).includes(method), required);
+  }
+  const known = new Set(api.map((route) => `${route.method} ${route.path}`));
+  const documented = [...OPENAPI_YAML.slice(0, OPENAPI_YAML.indexOf("\ncomponents:")).matchAll(/^ {2}(\/\S+):$/gm)].map((m) => m[1]);
+  const stale = documented.flatMap((path) => documentedMethods(path).filter((method) => !known.has(`${method} ${path}`)).map((method) => `${method.toUpperCase()} ${path}`));
+  assert.deepEqual(stale, [], "no documented route is missing from app.ts");
+});
 
 test("OpenAPI documents every results route and the response shapes they return", async () => {
   const store = new Store("results-pepper");

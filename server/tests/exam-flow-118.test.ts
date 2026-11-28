@@ -143,8 +143,8 @@ test("#118.2 a staff pause past the cap is never auto-submitted; staff are alert
   const items = clockItems(f.store, s.id);
   assert.equal(items.length, 1, "staff get a queue item at the cap");
   assert.equal(items[0].severity, "high");
-  // #125: the console words the decision from facts (Resume / End), not from the text.
-  assert.deepEqual(items[0].review, { pausedSince: attempt.hold!.since, capMs: 60_000 });
+  // #125: the console words the decision from facts (Resume / End), not from the text. The merge with #121 adds which hold it is (lost supervision is worded apart).
+  assert.deepEqual(items[0].review, { pausedSince: attempt.hold!.since, capMs: 60_000, holdReason: "paused_by_staff" });
   // Not due every tick while it stays paused (a full checkpoint per second otherwise).
   assert.equal(tickDue(f.store, late + 5_000), false);
   // Ending the paused session finalizes it with the hold closed and its (capped) credit on record.
@@ -375,8 +375,11 @@ test("#118.5 the candidate page cannot fetch questions ahead: at most one past t
     const attempt = f.store.examAttempts.get(f.candidates[0].enrollment.id)!;
     const leak = await call("PATCH", "/candidate/answer", h, { number: 2, version: attempt.version, value: "x" });
     assert.equal(leak.status, 409, "an answer to an unseen question cannot be used to read it");
-    assert.equal((await call("GET", "/candidate/assessment?number=1", h)).status, 200, "Next works");
-    assert.equal((await call("GET", "/candidate/assessment?number=2", h)).status, 200);
+    // Next question is a write (#121 J3): POST /candidate/open records how far the candidate got.
+    assert.equal((await call("POST", "/candidate/open", h, { number: 2 })).status, 409, "opening is one ahead at most too");
+    assert.equal((await call("POST", "/candidate/open", h, { number: 1 })).status, 200, "Next works");
+    assert.equal((await call("POST", "/candidate/open", h, { number: 2 })).status, 200);
+    assert.equal((await call("GET", "/candidate/assessment?number=2", h)).status, 200, "a reached question can be read");
     assert.equal((await call("GET", "/candidate/assessment?number=0", h)).status, 200, "Previous works");
   } finally { await close(); }
 });

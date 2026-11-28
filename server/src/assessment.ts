@@ -59,15 +59,25 @@ export type ExamAttempt = {
   /** Time not charged to the candidate (staff pause, device or server unavailable). Included in deadline. */
   creditedMs?: number;
   /**
-   * An interruption in progress; its time is credited when it ends. A `device_offline` hold is
-   * credited automatically only when the outage is server-confirmed (`confirmed`); otherwise its
-   * time waits for staff approval (`pendingCredits`). `reviewAt` / `capAt`: when the staff queue
-   * item for a long unconfirmed outage / a hold past the extension cap was raised.
+   * An interruption in progress; its time is credited when it ends. A device hold
+   * (`device_offline`, `device_interrupted`) is credited automatically only when it is
+   * server-confirmed (`confirmed`); otherwise its time waits for staff approval (`pendingCredits`).
+   * `reviewAt` / `capAt`: when the staff queue item for a long unconfirmed device hold / a hold
+   * past the extension cap was raised. `offline`: the laptop was offline for this whole stretch of
+   * another hold (staff pause, phone, re-scan, supervision), whose time then counts like offline
+   * time (#121 J1); a hold is split where the laptop goes offline or comes back.
    */
-  hold?: { since: number; reason: ClockStopReason; confirmed?: boolean; reviewAt?: number; capAt?: number };
+  hold?: { since: number; reason: ClockStopReason; confirmed?: boolean; reviewAt?: number; capAt?: number; offline?: boolean };
+  /**
+   * The laptop's loss of connectivity, tracked apart from the top hold (#121 J1): a phone gate or a
+   * staff pause may pre-empt `device_offline`, but its time is still offline time, credited only when
+   * `confirmed` (gateway-wide outage, #124, or part of a server outage) or approved by staff, and the re-scan
+   * threshold runs from `since`. `reviewAt`: when the staff queue item was raised.
+   */
+  offline?: { since: number; confirmed?: boolean; reviewAt?: number };
   lastAccruedAt?: number;
   adjustments?: { from: number; to: number; creditedMs: number; reason: ClockStopReason; capReached: boolean; pendingMs?: number; approvedBy?: string }[];
-  /** Unconfirmed offline time that is added back only when staff approve it (#118). */
+  /** Unconfirmed offline or interrupted time that is added back only when staff approve it (#118, #121). */
   pendingCredits?: { from: number; to: number; ms: number; reason: ClockStopReason }[];
   /**
    * Conditions that keep the paper locked (and the clock stopped, credited) until they clear (#118):
@@ -171,11 +181,27 @@ function interruption(store: Store, attempt: ExamAttempt, now = Date.now()): Clo
 }
 
 /**
- * Credit a closed hold without asking anyone: everything but a device outage the server did not
+ * Holds the laptop's own state decides (#118, #121): offline, or interrupted (DEGRADED, reported by
+ * the laptop itself). Either can be caused on purpose, so their time is credited automatically only
+ * when the server confirms it (a gateway-wide drop, #124, or part of a server outage);
+ * otherwise it waits for staff approval through POST /sessions/:id/exam-clock.
+ */
+const DEVICE_HOLDS = new Set<ClockStopReason>(["device_offline", "device_interrupted"]);
+const isDeviceHold = (reason: ClockStopReason | undefined) => reason !== undefined && DEVICE_HOLDS.has(reason);
+
+/**
+ * Credit a closed hold without asking anyone: everything but a device hold the server did not
  * confirm. That includes `supervision_lost` (#117): missing live coverage is a server-side
  * condition the candidate cannot cause, so its time comes back automatically (up to the cap).
  */
-const automaticCredit = (hold: NonNullable<ExamAttempt["hold"]>) => hold.reason !== "device_offline" || hold.confirmed === true;
+function automaticCredit(attempt: ExamAttempt, hold: NonNullable<ExamAttempt["hold"]>) {
+  if (hold.confirmed === true) return true;
+  // Offline time under any hold is credited only when the outage is confirmed (or approved).
+  if (hold.reason === "device_offline" || hold.offline) return attempt.offline?.confirmed === true;
+  return hold.reason !== "device_interrupted";
+}
+/** The kind of time a hold stands for when it waits for staff approval. */
+const pendingReason = (hold: NonNullable<ExamAttempt["hold"]>): ClockStopReason => hold.offline ? "device_offline" : hold.reason;
 
 function roomLeft(store: Store, attempt: ExamAttempt) {
   const session = store.sessions.get(attempt.sessionId);
@@ -203,29 +229,38 @@ function closeHold(store: Store, attempt: ExamAttempt, now: number, opts: { fina
   if (!hold) return;
   const session = store.sessions.get(attempt.sessionId);
   const span = Math.max(0, now - hold.since);
-  const automatic = automaticCredit(hold);
+  const automatic = automaticCredit(attempt, hold);
   const credit = automatic ? openCredit(store, attempt, now) : 0;
   attempt.hold = undefined;
   attempt.creditedMs = (attempt.creditedMs || 0) + credit;
   attempt.deadline += credit;
   const capReached = automatic && credit < span;
   const pendingMs = automatic ? 0 : span;
-  if (pendingMs > 0) (attempt.pendingCredits ??= []).push({ from: hold.since, to: now, ms: pendingMs, reason: hold.reason });
+  if (pendingMs > 0) (attempt.pendingCredits ??= []).push({ from: hold.since, to: now, ms: pendingMs, reason: pendingReason(hold) });
   (attempt.adjustments ??= []).push({ from: hold.since, to: now, creditedMs: credit, reason: hold.reason, capReached, ...(pendingMs ? { pendingMs } : {}) });
   if (!session) return;
   store.recordServerEvent(session.id, "EXAM_CLOCK_ADJUSTED", {
     reason: hold.reason, stopped_at: hold.since, resumed_at: now, credited_ms: credit,
     total_credited_ms: attempt.creditedMs, cap_reached: capReached, deadline: attempt.deadline,
-    ...(pendingMs ? { pending_approval_ms: pendingMs } : {}),
+    ...(pendingMs ? { pending_approval_ms: pendingMs } : {}), ...(hold.offline ? { laptop_offline: true } : {}),
   }, now);
   if (opts.finalizing) return;
   // Repeated short unconfirmed outages add up: staff see them once they reach a minute.
   if (pendingMs > 0 && pendingTotal(attempt) >= HOLD_REVIEW_AFTER_MS) {
-    raiseReviewItem(store, session, "CLOCK_HOLD_REVIEW", CLOCK_REVIEW_REASON, "medium", now, { offlineMs: clockReviewOfflineMs(attempt, now) });
+    raiseDeviceReview(store, session, attempt, now);
   }
+}
+
+/** The laptop is back online: a long outage, measured from the loss of connectivity, needs a fresh room scan. */
+function endOffline(store: Store, attempt: ExamAttempt, now: number) {
+  const offline = attempt.offline;
+  attempt.offline = undefined;
+  const session = store.sessions.get(attempt.sessionId);
+  if (!offline || !session) return;
+  const span = Math.max(0, now - offline.since);
   // A long outage: the room and the phone's placement are checked again before the paper reopens.
   const rescanAfter = rescanAfterMs(store, session.examId);
-  if (hold.reason === "device_offline" && rescanAfter > 0 && span >= rescanAfter && attempt.gates?.rescan_required === undefined) {
+  if (rescanAfter > 0 && span >= rescanAfter && attempt.gates?.rescan_required === undefined) {
     const steps = requireRescan(store, session, now);
     if (steps.length) {
       (attempt.gates ??= {}).rescan_required = now;
@@ -234,30 +269,38 @@ function closeHold(store: Store, attempt: ExamAttempt, now: number, opts: { fina
   }
 }
 
+/** Laptop offline (whatever hold is on top) or interrupted: the device conditions a gateway-wide outage confirms. */
+const deviceDown = (attempt: ExamAttempt) => attempt.offline !== undefined || isDeviceHold(attempt.hold?.reason);
+const deviceConfirmed = (attempt: ExamAttempt) =>
+  (attempt.offline === undefined || attempt.offline.confirmed === true) && (!isDeviceHold(attempt.hold?.reason) || attempt.hold!.confirmed === true);
+
 /**
- * Offline holds are server-confirmed on a gateway-wide drop (MASS_OUTAGE): many of the started
- * candidates of the whole server, or of the session's organisation, offline together.
+ * Device conditions (laptop offline under any hold, or interrupted: #121) are server-confirmed on a
+ * gateway-wide drop (MASS_OUTAGE, #124): many of the started candidates of the whole server, or of
+ * the session's organisation, offline or interrupted together.
  */
 function confirmGatewayOutage(store: Store, orgId: string, now: number) {
-  const server = { active: 0, offline: [] as ExamAttempt[] };
-  const org = { active: 0, offline: [] as ExamAttempt[] };
+  const server = { active: 0, down: [] as ExamAttempt[] };
+  const org = { active: 0, down: [] as ExamAttempt[] };
   for (const attempt of store.examAttempts.values()) {
     const session = store.sessions.get(attempt.sessionId);
     if (attempt.receipt || !session || isEnded(session) || isBlocked(session)) continue;
-    const offline = attempt.hold?.reason === "device_offline";
+    const down = deviceDown(attempt);
     for (const scope of session.orgId === orgId ? [server, org] : [server]) {
       scope.active += 1;
-      if (offline) scope.offline.push(attempt);
+      if (down) scope.down.push(attempt);
     }
   }
-  const dropped = (scope: typeof server) => scope.offline.length >= MASS_OUTAGE.minSessions && scope.offline.length >= MASS_OUTAGE.fraction * scope.active;
+  const dropped = (scope: typeof server) => scope.down.length >= MASS_OUTAGE.minSessions && scope.down.length >= MASS_OUTAGE.fraction * scope.active;
   const scope = dropped(server) ? server : dropped(org) ? org : undefined;
   if (!scope) return;
-  for (const attempt of scope.offline) {
-    if (attempt.hold!.confirmed) continue;
-    attempt.hold!.confirmed = true;
-    store.recordServerEvent(attempt.sessionId, "EXAM_OUTAGE_CONFIRMED",
-      { offline: scope.offline.length, active: scope.active, scope: scope === server ? "server" : "org", since: attempt.hold!.since }, now);
+  for (const attempt of scope.down) {
+    if (deviceConfirmed(attempt)) continue;
+    if (attempt.offline) attempt.offline.confirmed = true;
+    if (isDeviceHold(attempt.hold?.reason)) attempt.hold!.confirmed = true;
+    const reason = attempt.offline ? "device_offline" : attempt.hold!.reason;
+    store.recordServerEvent(attempt.sessionId, "EXAM_OUTAGE_CONFIRMED", { reason, offline: scope.down.length, active: scope.active,
+      scope: scope === server ? "server" : "org", since: attempt.offline?.since ?? attempt.hold!.since }, now);
   }
 }
 
@@ -323,55 +366,133 @@ export function accrueClock(store: Store, attempt: ExamAttempt, now = Date.now()
     }
   }
   applyGates(store, attempt, now);
+  const offlineNow = laptopOffline(store, attempt);
   let reason = interruption(store, attempt, now);
   let closed: ClockStopReason | undefined;
-  if (attempt.hold && attempt.hold.reason !== reason) {
+  let carried: { capAt?: number } = {};
+  // A hold ends when its reason changes, and a non-device hold is split where the laptop goes
+  // offline or comes back, so each stretch is credited by its own rule (#121 J1).
+  if (attempt.hold && (attempt.hold.reason !== reason || splitDue(attempt, offlineNow))) {
     closed = attempt.hold.reason;
+    if (closed === reason && attempt.hold.capAt !== undefined) carried = { capAt: attempt.hold.capAt };
     closeHold(store, attempt, now);
-    reason = interruption(store, attempt, now);
   }
+  // The laptop's connectivity, tracked apart from the top hold (#121 J1).
+  let newlyDown = false;
+  if (offlineNow && !attempt.offline) {
+    // Still offline when the server comes back: part of the server's own outage.
+    attempt.offline = { since: attempt.hold?.reason === "device_offline" ? attempt.hold.since : now,
+      ...(closed === "server_unavailable" ? { confirmed: true } : {}) };
+    newlyDown = true;
+  } else if (!offlineNow && attempt.offline) {
+    endOffline(store, attempt, now);
+  }
+  // A hold that just closed or an outage that just ended (re-scan gate) may change the reason.
+  reason = interruption(store, attempt, now);
   if (reason && !attempt.hold) {
-    // A device still offline when the server comes back is part of the server's own outage.
-    attempt.hold = { since: now, reason, ...(reason === "device_offline" && closed === "server_unavailable" ? { confirmed: true } : {}) };
-    store.recordServerEvent(attempt.sessionId, "EXAM_CLOCK_STOPPED", { reason, stopped_at: now }, now);
-    if (reason === "device_offline") confirmGatewayOutage(store, store.sessions.get(attempt.sessionId)?.orgId ?? "", now);
+    const continuing = closed === reason;
+    // A laptop still interrupted when the server comes back is part of the server's own outage too.
+    attempt.hold = { since: now, reason, ...carried,
+      ...(reason === "device_offline" && attempt.offline?.confirmed ? { confirmed: true } : {}),
+      ...(reason === "device_interrupted" && closed === "server_unavailable" ? { confirmed: true } : {}),
+      ...(!isDeviceHold(reason) && offlineNow ? { offline: true } : {}) };
+    if (!continuing) store.recordServerEvent(attempt.sessionId, "EXAM_CLOCK_STOPPED", { reason, stopped_at: now }, now);
+    if (isDeviceHold(reason) && !continuing) newlyDown = true;
   }
+  // Offline (under any hold) or interrupted: confirmed only by a gateway-wide drop (#124).
+  if (newlyDown) confirmGatewayOutage(store, store.sessions.get(attempt.sessionId)?.orgId ?? "", now);
   attempt.lastAccruedAt = now;
 }
 
-/** Holds that wait for a person (staff pause, phone back, re-scan): never auto-submitted on time. */
-const STAFF_HOLDS = new Set<ClockStopReason>(["paused_by_staff", "phone_lost", "rescan_required"]);
+/** The laptop is offline while the candidate's exam is still running. */
+function laptopOffline(store: Store, attempt: ExamAttempt) {
+  const session = store.sessions.get(attempt.sessionId);
+  return !!session && !isEnded(session) && !isBlocked(session) && session.connectivity !== "online";
+}
 
-/** Queue items the clock owes staff now: a long unconfirmed outage, a staff hold past the cap. Must not mutate. */
+/** A non-device hold whose offline part no longer matches the laptop. Must not mutate. */
+const splitDue = (attempt: ExamAttempt, offlineNow: boolean) =>
+  !!attempt.hold && !isDeviceHold(attempt.hold.reason) && attempt.hold.reason !== "server_unavailable" && !!attempt.hold.offline !== offlineNow;
+
+/**
+ * Holds that wait for a person (staff pause, phone back, re-scan) or for the server's own live
+ * coverage (`supervision_lost`, #121: the candidate did not cause it): never auto-submitted on
+ * time while they last, and past the cap they raise a CLOCK_HOLD_REVIEW item.
+ */
+const STAFF_HOLDS = new Set<ClockStopReason>(["paused_by_staff", "phone_lost", "rescan_required", "supervision_lost"]);
+const isStaffHold = (attempt: ExamAttempt) => !!attempt.hold && STAFF_HOLDS.has(attempt.hold.reason);
+
+/** Queue items the clock owes staff now: a long unconfirmed device hold, a staff hold past the cap. Must not mutate. */
 function reviewsDue(store: Store, attempt: ExamAttempt, now: number) {
   const hold = attempt.hold;
-  const out: ("offline" | "cap")[] = [];
-  if (!hold) return out;
-  if (hold.reason === "device_offline" && !hold.confirmed && hold.reviewAt === undefined && now - hold.since >= HOLD_REVIEW_AFTER_MS) out.push("offline");
-  if (STAFF_HOLDS.has(hold.reason) && hold.capAt === undefined && now - hold.since >= roomLeft(store, attempt)) out.push("cap");
+  const out: ("offline" | "interrupted" | "cap")[] = [];
+  // Laptop offline, whatever hold is on top (#121 J1).
+  const offline = unconfirmedOffline(attempt);
+  if (offline && offline.reviewAt === undefined && now - offline.since >= HOLD_REVIEW_AFTER_MS) out.push("offline");
+  const interrupted = unconfirmedInterruption(attempt);
+  if (interrupted && interrupted.reviewAt === undefined && now - interrupted.since >= HOLD_REVIEW_AFTER_MS) out.push("interrupted");
+  if (hold && STAFF_HOLDS.has(hold.reason) && hold.capAt === undefined && now - hold.since >= roomLeft(store, attempt)) out.push("cap");
   return out;
 }
 
-/** Unconfirmed offline time waiting for staff, for the queue item's facts (the console words the duration). */
-function clockReviewOfflineMs(attempt: ExamAttempt, now: number) {
-  const open = attempt.hold && !automaticCredit(attempt.hold) ? now - attempt.hold.since : 0;
-  return pendingTotal(attempt) + open;
+/** Laptop offline time still in progress that nobody confirmed or approved. */
+const unconfirmedOffline = (attempt: ExamAttempt) =>
+  attempt.offline && !attempt.offline.confirmed && !(attempt.hold?.reason === "device_offline" && attempt.hold.confirmed) ? attempt.offline : undefined;
+/** A self-reported interruption in progress that nobody confirmed or approved. */
+const unconfirmedInterruption = (attempt: ExamAttempt) =>
+  attempt.hold?.reason === "device_interrupted" && !attempt.hold.confirmed ? attempt.hold : undefined;
+
+/**
+ * Unconfirmed device time waiting for staff, as the queue item's facts (#125: the console words the
+ * durations, never the reason text): laptop offline time (under any hold, #121 J1) and self-reported
+ * interruptions, each pending plus in progress. At least one of the two is always present.
+ */
+function clockReviewFacts(attempt: ExamAttempt, now: number): { offlineMs?: number; interruptedMs?: number } {
+  const pending = (kind: ClockStopReason) => (attempt.pendingCredits ?? []).reduce((sum, row) => sum + (row.reason === kind ? row.ms : 0), 0);
+  const offline = unconfirmedOffline(attempt);
+  const interrupted = unconfirmedInterruption(attempt);
+  const interruptedMs = pending("device_interrupted") + (interrupted ? now - interrupted.since : 0);
+  // Everything else pending is offline time (pendingReason maps any hold with the laptop offline to it).
+  const offlineMs = pendingTotal(attempt) - pending("device_interrupted") + (offline ? now - offline.since : 0);
+  // Both keys are always sent (undefined clears a kind an earlier raise of the same open item reported).
+  return { offlineMs: offlineMs > 0 || interruptedMs <= 0 ? offlineMs : undefined, interruptedMs: interruptedMs > 0 ? interruptedMs : undefined };
 }
-const CLOCK_REVIEW_REASON = "Laptop offline with no wider outage: the time is added back only if you approve it";
+
+/** Constant reason text (#125): durations travel as facts. Worded for the kind of device time waiting (#121). */
+function clockReviewReason(facts: { offlineMs?: number; interruptedMs?: number }) {
+  const what = facts.interruptedMs && facts.offlineMs ? "Laptop offline or interrupted"
+    : facts.interruptedMs ? "Laptop reported itself interrupted" : "Laptop offline";
+  return `${what} with no wider outage: the time is added back only if you approve it`;
+}
+
+/** Raise (or refresh) the item for unconfirmed offline or interrupted time, with numeric facts the console renders. */
+function raiseDeviceReview(store: Store, session: SessionRow, attempt: ExamAttempt, now: number) {
+  const facts = clockReviewFacts(attempt, now);
+  raiseReviewItem(store, session, "CLOCK_HOLD_REVIEW", clockReviewReason(facts), "medium", now, facts);
+}
+
+function capReviewReason(store: Store, attempt: ExamAttempt, examId: string) {
+  const cap = Math.round(extensionCapMs(store, examId) / 60_000);
+  if (attempt.hold?.reason === "supervision_lost") {
+    return `Live supervision lost past the ${cap}-minute time-back limit: the paper stays locked, the candidate is not submitted automatically and no more time is added back. Restore supervision on the live desk, or end the exam`;
+  }
+  return `Paused past the ${cap}-minute time-back limit: the paper stays locked and no more time is added back. Resume or end the exam`;
+}
 
 function raiseReviews(store: Store, attempt: ExamAttempt, now: number) {
   const session = store.sessions.get(attempt.sessionId);
   if (!session) return;
   for (const due of reviewsDue(store, attempt, now)) {
-    if (due === "offline") {
-      attempt.hold!.reviewAt = now;
-      raiseReviewItem(store, session, "CLOCK_HOLD_REVIEW", CLOCK_REVIEW_REASON, "medium", now, { offlineMs: clockReviewOfflineMs(attempt, now) });
+    if (due === "offline" || due === "interrupted") {
+      if (due === "offline") attempt.offline!.reviewAt = now;
+      else attempt.hold!.reviewAt = now;
+      raiseDeviceReview(store, session, attempt, now);
     } else {
       attempt.hold!.capAt = now;
-      const cap = Math.round(extensionCapMs(store, session.examId) / 60_000);
-      raiseReviewItem(store, session, "CLOCK_HOLD_REVIEW",
-        `Paused past the ${cap}-minute time-back limit: the paper stays locked and no more time is added back. Resume or end the exam`, "high", now,
-        { pausedSince: attempt.hold!.since, capMs: extensionCapMs(store, session.examId) });
+      // Facts for the console (#125): which hold, since when, and the limit. `holdReason` lets it word
+      // lost supervision (#121) apart from a staff pause.
+      raiseReviewItem(store, session, "CLOCK_HOLD_REVIEW", capReviewReason(store, attempt, session.examId), "high", now,
+        { pausedSince: attempt.hold!.since, capMs: extensionCapMs(store, session.examId), holdReason: attempt.hold!.reason });
     }
   }
 }
@@ -381,7 +502,7 @@ function finalizeReason(store: Store, attempt: ExamAttempt, now: number): NonNul
   const session = store.sessions.get(attempt.sessionId);
   if (isBlocked(session)) return "removed";
   // A paused attempt is never submitted on time while staff hold it: they resume or end it.
-  const held = !!attempt.hold && STAFF_HOLDS.has(attempt.hold.reason);
+  const held = isStaffHold(attempt);
   if (!held && now >= effectiveDeadline(store, attempt, now) + ANSWER_GRACE_MS) return "time_limit";
   if (isEnded(session)) return "session_ended";
   return undefined;
@@ -393,7 +514,8 @@ export function clockDue(store: Store, attempt: ExamAttempt, now = Date.now()) {
   if (!seenAttempts.has(attempt)) return true;
   const gates = gateChanges(store, attempt);
   if (gates.set.length || gates.clear.length) return true;
-  return (attempt.hold?.reason) !== interruption(store, attempt, now);
+  const offlineNow = laptopOffline(store, attempt);
+  return (attempt.hold?.reason) !== interruption(store, attempt, now) || splitDue(attempt, offlineNow) || !!attempt.offline !== offlineNow;
 }
 
 /** True when settling this attempt now would change anything (worker tickDue). Must not mutate. */
@@ -425,7 +547,7 @@ function finalize(store: Store, attempt: ExamAttempt, reason: NonNullable<ExamAt
 function settle(store: Store, attempt: ExamAttempt, now: number) {
   if (attempt.receipt) return;
   // Staff ending an attempt they held (paused) ends it, whatever the clock says: never "time_limit".
-  const held = !!attempt.hold && STAFF_HOLDS.has(attempt.hold.reason);
+  const held = isStaffHold(attempt);
   accrueClock(store, attempt, now);
   raiseReviews(store, attempt, now);
   // Answers already in flight at the deadline are accepted during a short server-time grace.
@@ -458,7 +580,7 @@ export function settleAssessments(store: Store, now = Date.now()) {
 export type ClockAction = "approve_credit" | "deny_credit" | "release_phone" | "release_rescan";
 
 /**
- * Staff decisions on an attempt's clock (#118): approve or deny unconfirmed offline time, or
+ * Staff decisions on an attempt's clock (#118): approve or deny unconfirmed offline or interrupted time, or
  * override a gate (phone back, re-scan done). The caller checks permission and audits.
  */
 export function decideClock(store: Store, attempt: ExamAttempt, action: ClockAction, by: string, now = Date.now()) {
@@ -466,24 +588,36 @@ export function decideClock(store: Store, attempt: ExamAttempt, action: ClockAct
   accrueClock(store, attempt, now);
   if (action === "approve_credit" || action === "deny_credit") {
     const pending = attempt.pendingCredits ?? [];
-    const open = attempt.hold?.reason === "device_offline" && !attempt.hold.confirmed ? attempt.hold : undefined;
-    if (!pending.length && !open) throw assessmentError("There is no offline time waiting for a decision.");
+    // Still in progress: laptop offline (whatever hold is on top) and a self-reported interruption.
+    const offline = unconfirmedOffline(attempt);
+    const interrupted = unconfirmedInterruption(attempt);
+    const open = offline ?? interrupted;
+    if (!pending.length && !open) throw assessmentError("There is no offline or interrupted time waiting for a decision.");
+    // What the decision is about: one kind of device time, or "device_offline" for a mix.
+    const kinds = new Set<ClockStopReason>([...pending.map((row) => row.reason),
+      ...(offline ? ["device_offline" as const] : []), ...(interrupted ? ["device_interrupted" as const] : [])]);
+    const reason: ClockStopReason = kinds.size === 1 ? [...kinds][0] : "device_offline";
     const ms = pendingTotal(attempt);
     if (action === "approve_credit") {
       const credit = Math.min(ms, roomLeft(store, attempt));
       if (pending.length) {
         attempt.creditedMs = (attempt.creditedMs || 0) + credit;
         attempt.deadline += credit;
-        (attempt.adjustments ??= []).push({ from: pending[0].from, to: pending.at(-1)!.to, creditedMs: credit, reason: "device_offline", capReached: credit < ms, approvedBy: by });
+        (attempt.adjustments ??= []).push({ from: pending[0].from, to: pending.at(-1)!.to, creditedMs: credit, reason, capReached: credit < ms, approvedBy: by });
       }
       // An outage still in progress is credited when it ends, like a confirmed one.
-      if (open) open.confirmed = true;
-      store.recordServerEvent(attempt.sessionId, "EXAM_CLOCK_ADJUSTED", { reason: "device_offline", approved_by: by, credited_ms: credit,
+      if (offline) {
+        offline.confirmed = true;
+        if (attempt.hold?.reason === "device_offline") attempt.hold.confirmed = true;
+      }
+      if (interrupted) interrupted.confirmed = true;
+      store.recordServerEvent(attempt.sessionId, "EXAM_CLOCK_ADJUSTED", { reason, approved_by: by, credited_ms: credit,
         total_credited_ms: attempt.creditedMs, cap_reached: credit < ms, deadline: attempt.deadline, ...(open ? { open_hold_since: open.since } : {}) }, now);
     } else {
       store.recordServerEvent(attempt.sessionId, "EXAM_CLOCK_CREDIT_DENIED", { denied_by: by, pending_ms: ms, ...(open ? { open_hold_since: open.since } : {}) }, now);
       // Denying an outage still in progress: it is not raised again.
-      if (open) open.reviewAt ??= now;
+      if (offline) offline.reviewAt ??= now;
+      if (interrupted) interrupted.reviewAt ??= now;
     }
     attempt.pendingCredits = [];
     return { pending_ms: ms };
@@ -523,7 +657,7 @@ function reachedOf(attempt: ExamAttempt) {
   return Math.max(attempt.reached ?? 0, answered);
 }
 
-function viewAttempt(store: Store, enrollmentId: string, requested: number | undefined, covered: (sessionId: string) => boolean) {
+function viewAttempt(store: Store, enrollmentId: string, requested: number | undefined, covered: (sessionId: string) => boolean, open = false) {
   const enrollment = store.enrollments.get(enrollmentId);
   const exam = enrollment && store.exams.get(enrollment.examId);
   const paper = exam && store.assessments.get(exam.id);
@@ -546,11 +680,19 @@ function viewAttempt(store: Store, enrollmentId: string, requested: number | und
     : readyToOpen && attempt ? "active"
     : session?.desired === "IN_EXAM" ? "reconnecting"
     : session?.connectivity === "online" ? "waiting" : "setup";
-  const state = attempt?.receipt ? "submitted" : attempt && ended ? "finalizing" : attempt && now >= deadline! ? "closing" : live;
+  // A hold that is never auto-submitted (staff pause, phone, re-scan, lost supervision) keeps its own
+  // state past the time-back limit: the candidate is not "closing" while nobody submits them (#121).
+  const state = attempt?.receipt ? "submitted" : attempt && ended ? "finalizing"
+    : attempt && now >= deadline! && !isStaffHold(attempt) ? "closing" : live;
   const number = requested ?? 0;
   // Questions open in order (#118): the next one at most, so the paper cannot be fetched ahead of time.
-  if (state === "active" && attempt && number > reachedOf(attempt) + 1) throw assessmentError("Open the questions in order with Next question.");
-  if (state === "active" && attempt && number > (attempt.reached ?? 0)) attempt.reached = number;
+  // Only a write (`open`: POST /candidate/open, an answer save) opens a new question and records how
+  // far the candidate got, inside the checkpoint; a read serves questions already reached, so a
+  // rolled-back batch or a restart never forgets one the candidate has seen (#121 J3).
+  if (state === "active" && attempt && number > reachedOf(attempt) + (open ? 1 : 0)) {
+    throw assessmentError(open ? "Open the questions in order with Next question." : "Open this question with Next question.");
+  }
+  if (open && state === "active" && attempt && number > (attempt.reached ?? 0)) attempt.reached = number;
   const questionIndex = attempt?.order[number];
   const question = questionIndex === undefined ? undefined : paper.questions[questionIndex];
   const answer = questionIndex === undefined ? "" : attempt?.answers[questionIndex] || "";
@@ -593,7 +735,7 @@ function viewAttempt(store: Store, enrollmentId: string, requested: number | und
 }
 
 export function installAssessments(app: Express, store: Store, cfg: AppConfig, staff: (req: Request) => NonNullable<Request["staff"]>, covered: (sessionId: string) => boolean) {
-  const assessmentView = (enrollmentId: string, number?: number) => viewAttempt(store, enrollmentId, number, covered);
+  const assessmentView = (enrollmentId: string, number?: number, open = false) => viewAttempt(store, enrollmentId, number, covered, open);
   function adminExam(req: Request) {
     const ctx = staff(req);
     store.require(ctx, "exam.write");
@@ -824,10 +966,16 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
     // A released result is shown only to this candidate, and only after staff release it (#88).
     res.json({ ...assessmentView(enrollmentId, number).payload, result: releasedResult(store, enrollmentId), csrf: access.csrf });
   }));
+  // Open a question (Next question): a checkpointed write that records the furthest question reached (#121 J3).
+  app.post("/api/v1/candidate/open", handle((req, res) => {
+    const { enrollmentId, access } = candidate(req, true);
+    const number = position(req.body?.number);
+    res.json({ ...assessmentView(enrollmentId, number, true).payload, result: releasedResult(store, enrollmentId), csrf: access.csrf });
+  }));
   app.patch("/api/v1/candidate/answer", handle((req, res) => {
     const { enrollmentId } = candidate(req, true);
     const number = position(req.body?.number);
-    const { attempt, state, paper, graceOpen } = assessmentView(enrollmentId, number);
+    const { attempt, state, paper, graceOpen } = assessmentView(enrollmentId, number, true);
     if (!attempt || (state !== "active" && !(state === "closing" && graceOpen))) throw assessmentError("Answer editing is paused. Check your session status.");
     if (req.body?.version !== attempt.version) throw assessmentError("Answers changed in another view. Refresh before editing.");
     const index = attempt.order[number];

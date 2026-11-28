@@ -24,6 +24,25 @@ export function pausedMessage(view: PauseView): [string, string] {
   return ["Your exam is paused", `The clock is stopped. Your invigilator will resume your exam.${limit}`];
 }
 
+/**
+ * What the page says while live supervision is lost (#117, #121). It is the server's doing, not the
+ * candidate's: the clock stays stopped and nobody is submitted while it lasts, even past the
+ * time-back limit. Past the limit no more time comes back, so time that ran out before supervision
+ * returns ends the exam then: say so.
+ */
+export function supervisionMessage(view: Pick<PauseView, "clockCapMinutes" | "clockCapReached"> & { started?: boolean }): [string, string] {
+  const cap = view.clockCapMinutes;
+  const why = "Live supervision is not available right now. This is a problem on our side, not something you did.";
+  const open = "Keep this page and the Phone-Proctor app open.";
+  if (view.started === false) return ["Waiting for your invigilator", `${why} Your exam starts once supervision is back; your time has not started. ${open}`];
+  if (view.clockCapReached) {
+    return ["Waiting for your invigilator", `${why} You won't be submitted while you wait, but the time added back has reached the ${plural(cap ?? 0, "minute")} limit, so no more waiting time is added back. Your invigilator will decide how to continue. If supervision returns after your time is used up, your saved answers are submitted. ${open}`];
+  }
+  const limit = cap === undefined ? "Time lost is added back." : cap === 0 ? "Time lost is not added back in this exam."
+    : `Time lost is added back, up to ${plural(cap, "minute")} in total for the whole exam.`;
+  return ["Waiting for your invigilator", `${why} The clock is stopped and you won't be submitted while you wait. ${limit} ${open}`];
+}
+
 /** The receipt card's heading and sentence for each way an attempt is finalized (#118). */
 export function receiptMessage(reason: ReceiptReason, saved: number, total: number): [string, string] {
   const answers = `${saved} of ${plural(total, "answer")}`;

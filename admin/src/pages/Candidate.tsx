@@ -3,7 +3,7 @@ import { ConfirmDialog, Icon } from "../components/ui";
 import { ScreenCodeBadge } from "../components/ScreenCode";
 import { CandidateStatusReads, shouldFlushDraft, watchReleasedResult, type DraftTarget } from "../candidate-status";
 import { candidateMessage, CONNECTION_LOST, CONNECTION_LOST_NOTHING_SAVED } from "../candidate-errors";
-import { pausedMessage, receiptMessage, type ReceiptReason } from "../candidate-copy";
+import { pausedMessage, receiptMessage, supervisionMessage, type ReceiptReason } from "../candidate-copy";
 import { plural, shortDigest, shortReference } from "../labels";
 import { classifySaveFailure, clearDraft, loadDraft, saveLabel, saveRetryDelay, savedNote, storeDraft } from "../autosave";
 import "./candidate.css";
@@ -28,8 +28,7 @@ const guidance: Record<string, [string, string]> = {
   setup: ["Connect the exam app", "Keep the installed Phone-Proctor app open and allow the camera and screen permissions it asks for."],
   waiting: ["Waiting for your invigilator", "Keep this page and the Phone-Proctor app open. Your exam appears here as soon as your invigilator starts it."],
   paused: ["Your exam is paused", "The clock is stopped. Your invigilator will resume your exam."],
-  awaiting_supervision: ["Waiting for your invigilator", "Live supervision is not available right now. The clock is stopped while you wait and any time lost is added back. Keep this page and the Phone-Proctor app open."],
-  reconnecting: ["Reconnecting your laptop", "Keep the Phone-Proctor app open. Time while disconnected is added back only if your invigilator approves it, or if the outage affected the whole exam."],
+  reconnecting: ["Reconnecting your laptop", "Keep the Phone-Proctor app open. Time while disconnected or interrupted is added back only if your invigilator approves it, or if the outage affected the whole exam."],
   blocked: ["Your exam can't start yet", "The laptop camera isn't available or camera consent is missing. Ask your invigilator for help."],
   ended: ["Your exam has ended", "You had not started answering, so there was nothing to submit. Ask your invigilator if you think this is wrong."],
   finalizing: ["Your exam has ended", "Your saved answers are being submitted. Keep this page open — your receipt appears in a moment."],
@@ -71,6 +70,8 @@ export function Candidate() {
   const [dismissed, setDismissed] = React.useState<string[]>([]);
   /** After submission: `closed` once the candidate's access has ended, so the page stops checking for a result. */
   const [resultAccess, setResultAccess] = React.useState<"open" | "closed">("open");
+  /** A result shown on this page was later withdrawn: staff reopened it for review (#121). */
+  const [resultWithdrawn, setResultWithdrawn] = React.useState(false);
   const current = React.useRef({ number: 0, csrf: "", offset: 0 });
   const pending = React.useRef(false);
   const loaded = React.useRef(false);
@@ -123,7 +124,7 @@ export function Candidate() {
     if (!kept || kept.number >= view.total) return;
     void (async () => {
       if (kept.number !== current.current.number) {
-        const next = await request<View>("assessment?number=" + kept.number);
+        const next = await request<View>("open", "POST", { number: kept.number }, current.current.csrf);
         current.current.number = kept.number;
         receive(next);
       }
@@ -134,17 +135,23 @@ export function Candidate() {
   React.useEffect(() => { if (view?.receipt) clearDraft(storage, view.sessionId); }, [view?.receipt, view?.sessionId]);
 
   // After submission the regular status poll stops; check for a released result with backoff instead (#113).
+  // A shown result is still checked every 5 minutes, so one that staff reopen is withdrawn here (#121).
   const receiptId = view?.receipt?.id;
   const hasResult = !!view?.result;
+  const resultShown = React.useRef(false);
   React.useEffect(() => {
-    if (!receiptId || hasResult || resultAccess === "closed") return;
+    if (hasResult) { resultShown.current = true; setResultWithdrawn(false); }
+    else if (resultShown.current) { resultShown.current = false; setResultWithdrawn(true); }
+  }, [hasResult]);
+  React.useEffect(() => {
+    if (!receiptId || resultAccess === "closed") return;
     return watchReleasedResult<View>({
       read: () => request<View>("assessment?number=" + current.current.number),
       failureOf: (err) => err instanceof CandidateError ? { status: err.status, network: err.network } : { status: 0, network: true },
       onView: (next) => { if (!pending.current) receive(next); },
       onClosed: () => setResultAccess("closed"),
     });
-  }, [receiptId, hasResult, resultAccess]);
+  }, [receiptId, resultAccess]);
 
   function report(kind:"hidden" | "visible" | "fullscreen_left" | "fullscreen_entered" | "clipboard_blocked") {
     if (!current.current.csrf || view?.state !== "active") return;
@@ -270,7 +277,8 @@ export function Candidate() {
   function changeQuestion(number: number) {
     void act(async () => {
       await save();
-      const next = await request<View>("assessment?number=" + number);
+      // Opening a question is a write, so the furthest question reached is durable (#121 J3).
+      const next = await request<View>("open", "POST", { number }, current.current.csrf);
       current.current.number = number;
       receive(next);
     });
@@ -297,7 +305,9 @@ export function Candidate() {
   const q = view?.question;
   // Typing continues while the connection is down: the draft is kept on this laptop and autosave retries.
   const writable = view?.state === "active" && remaining !== 0;
-  const message = view && (view.state === "paused" ? pausedMessage(view) : guidance[view.state]);
+  const message = view && (view.state === "paused" ? pausedMessage(view)
+    : view.state === "awaiting_supervision" ? supervisionMessage({ ...view, started: view.deadline !== undefined })
+    : guidance[view.state]);
   const done = view?.receipt && receiptMessage(view.receipt.reason, view.completed.length, view.total);
   function editAnswer(value: string) {
     if (draft === undefined) draftTarget.current = { number: current.current.number, version: view?.version };
@@ -322,13 +332,14 @@ export function Candidate() {
         {(time && !view.receipt) && <div className="candidate-meter"><span>{view.completed.length} of {plural(view.total, "question")} answered</span>
           {writable && <span className="candidate-observation"><Icon name="shield" size={14}/> Your laptop is being observed</span>}
           {!!view.creditedMinutes && <span>{plural(view.creditedMinutes, "minute")} added back for interruptions</span>}
-          {!!view.pendingCreditMinutes && <span>{plural(view.pendingCreditMinutes, "minute")} offline, added back only if your invigilator approves</span>}</div>}
+          {!!view.pendingCreditMinutes && <span>{plural(view.pendingCreditMinutes, "minute")} offline or interrupted, added back only if your invigilator approves</span>}</div>}
         {connectionLost && !view.receipt && <div className="notice notice-warning" role="status"><span>{draft !== undefined ? "Connection lost — your last change isn't saved yet; retrying…" : view.completed.length ? CONNECTION_LOST : CONNECTION_LOST_NOTHING_SAVED}</span><button onClick={() => void load()}>Reconnect now</button></div>}
         {view.receipt && done ? <section className="candidate-card candidate-done"><span className="candidate-done-icon"><Icon name="check" size={22}/></span><h2>{done[0]}</h2>
           <p>{done[1]}</p>
           <p className="candidate-reference">Reference <code title={view.receipt.id}>{shortReference(view.receipt.id)}</code> · {new Date(view.receipt.at).toLocaleString()}</p>
           {view.receipt.digest && <ReceiptDigest digest={view.receipt.digest}/>}
           {view.result ? <p role="status"><strong>Your result: {Math.round(view.result.points * 100) / 100} / {Math.round(view.result.total * 100) / 100}</strong></p>
+            : resultWithdrawn && resultAccess !== "closed" ? <p className="field-help" role="status">Your result has been withdrawn for review. If you keep this page open, the result appears here again once it is released.</p>
             : resultAccess === "closed" ? <p className="field-help" role="status">This page has stopped checking for your result. Your exam organiser will tell you how to see it.</p>
             : <p className="field-help" role="status">If you keep this page open, your result appears here once it is released.</p>}
           <p className="field-help">You can close this page.</p></section>

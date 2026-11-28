@@ -9,6 +9,7 @@ import { once } from "node:events";
 import { createApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { Store } from "../src/store.js";
+import { grantConsent } from "../tests/helpers/consent.js";
 import { liveKitRoomService, processRevocations, reconcileGrants } from "../src/media-revoke.js";
 
 const cfg = loadConfig({ ...process.env, NODE_ENV: "test" });
@@ -22,6 +23,8 @@ store.openExam(ctx, exam.id);
 const enrollment = [...store.enrollments.values()][0];
 const laptop = store.redeemEnrollment(store.issueToken(ctx, enrollment.id).token, "livekit-test");
 const session = store.sessions.get(laptop.session_id)!;
+// The candidate consented to every laptop notice: the server refuses media without it (#123).
+grantConsent(store, session.id, laptop.device_credential_id);
 session.connectivity = "online";
 session.desired = session.observed = "IN_EXAM";
 

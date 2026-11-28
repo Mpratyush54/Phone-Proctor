@@ -38,6 +38,8 @@ export const SIGNAL_TIMING = {
   clipboardMergeMs: 2 * 60_000,
   /** A laptop disconnect counts after this long (a short network blip does not). */
   disconnectGraceMs: 30_000,
+  /** A laptop reporting itself DEGRADED in the exam counts after this long (#121). */
+  degradedGraceMs: 30_000,
   /** A lost webcam or screen stream counts after this long (a quick republish does not). */
   streamGraceMs: 15_000,
   /** No AI worker poll for longer than this during a live exam raises the alarm. */
@@ -61,6 +63,8 @@ const SPECS: Record<string, Spec> = {
   PHONE_UNPAIRED: { type: "PHONE_UNPAIRED", source: "server", detector: "phone-presence", openAfterMs: 0, closeAfterMs: 0, confidence: 1 },
   LAPTOP_DISCONNECTED: { type: "LAPTOP_DISCONNECTED", source: "server", detector: "laptop-presence", openAfterMs: T.disconnectGraceMs, closeAfterMs: 0, confidence: 1 },
   STREAM_LOST: { type: "STREAM_LOST", source: "server", detector: "media-webhook", openAfterMs: T.streamGraceMs, closeAfterMs: 0, confidence: 1 },
+  // The laptop's own report, so not full confidence; the server sees it held (lifecycle state).
+  LAPTOP_DEGRADED: { type: "LAPTOP_DEGRADED", source: "laptop", detector: "laptop-lifecycle", openAfterMs: T.degradedGraceMs, closeAfterMs: 0, confidence: 0.9 },
 };
 const DETECTOR_VERSION = "1";
 const specOf = (key: string) => SPECS[key.split(":")[0]];
@@ -454,6 +458,16 @@ function sessionWork(store: Store, s: SessionRow, now: number, apply: boolean) {
     if (ended(s) && (st.window || st.clipboard)) {
       due = true;
       if (apply) { delete st.window; delete st.clipboard; }
+    }
+  }
+  // A laptop in the exam reporting itself DEGRADED (#121): held from the first tick that sees it.
+  const degraded = s.observed === "DEGRADED" && live(store, s);
+  const degradedOpen = !!s.signals?.conditions.LAPTOP_DEGRADED;
+  if (degraded !== degradedOpen) {
+    due = true;
+    if (apply) {
+      if (degraded) hold(store, s, "LAPTOP_DEGRADED", now, {}, now);
+      else release(store, s, "LAPTOP_DEGRADED", now);
     }
   }
   const overdue = hintsOverdue(store, s, now);

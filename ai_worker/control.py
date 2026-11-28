@@ -239,9 +239,60 @@ class OutboxStore:
             );
             CREATE TABLE IF NOT EXISTS outbox_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
             INSERT OR IGNORE INTO outbox_meta(k, v) VALUES ('dropped', '0');
+            CREATE TABLE IF NOT EXISTS outbox_still (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                finding_id TEXT NOT NULL UNIQUE,
+                state TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                meta TEXT NOT NULL,
+                jpeg BLOB NOT NULL
+            );
             """
         )
         self._conn.commit()
+
+    # Flag stills (#121): the frame of a finding still in the outbox (``pending``) or accepted and
+    # waiting for its upload (``queued``), so a restarted worker can still send it.
+
+    def put_still(self, finding_id: str, state: str, created_at: int, meta: dict[str, Any], jpeg: bytes,
+                  max_rows: int, max_bytes: int) -> list[str]:
+        """Store one still, then evict the oldest beyond ``max_rows`` / ``max_bytes``. Returns the evicted ids."""
+        with self._lock, self._conn:
+            self._conn.execute("INSERT OR REPLACE INTO outbox_still(finding_id, state, created_at, meta, jpeg) VALUES (?, ?, ?, ?, ?)",
+                               (finding_id, state, created_at, json.dumps(meta, separators=(",", ":")), sqlite3.Binary(jpeg)))
+            rows = self._conn.execute("SELECT finding_id, length(jpeg) FROM outbox_still ORDER BY seq DESC").fetchall()
+            evicted: list[str] = []
+            total = 0
+            for index, (fid, size) in enumerate(rows):
+                total += size
+                if index >= max_rows or total > max_bytes:
+                    evicted.append(fid)
+            self._delete_stills(evicted)
+            return evicted
+
+    def still_state(self, finding_id: str, state: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("UPDATE outbox_still SET state = ? WHERE finding_id = ?", (state, finding_id))
+
+    def remove_stills(self, ids: list[str]) -> None:
+        with self._lock, self._conn:
+            self._delete_stills(ids)
+
+    def clear_stills(self) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM outbox_still")
+
+    def load_stills(self, expired_before: int) -> list[tuple[str, str, int, dict[str, Any], bytes]]:
+        """Delete stills created before ``expired_before`` (ms) and return the rest, oldest first."""
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM outbox_still WHERE created_at < ?", (expired_before,))
+            rows = self._conn.execute("SELECT finding_id, state, created_at, meta, jpeg FROM outbox_still ORDER BY seq").fetchall()
+        return [(fid, state, created, json.loads(meta), bytes(jpeg)) for fid, state, created, meta, jpeg in rows]
+
+    def _delete_stills(self, ids: list[str]) -> None:
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            self._conn.execute(f"DELETE FROM outbox_still WHERE finding_id IN ({','.join('?' * len(chunk))})", chunk)
 
     def load(self) -> tuple[list[StoredFinding], int]:
         with self._lock:
@@ -309,6 +360,11 @@ class Outbox:
 
     def __len__(self) -> int:
         return len(self._queue)
+
+    @property
+    def store(self) -> OutboxStore | None:
+        """The SQLite store (None when memory only); flag stills persist in it as well (stills.py)."""
+        return self._store
 
     def put(self, findings: list[Finding]) -> None:
         if self.closed:

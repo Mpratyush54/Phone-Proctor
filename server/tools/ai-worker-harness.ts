@@ -13,6 +13,7 @@ import { createApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { Store } from "../src/store.js";
 import { screenCode } from "../src/media.js";
+import { grantConsent } from "../tests/helpers/consent.js";
 
 const workerToken = randomBytes(24).toString("hex");
 const cfg = loadConfig({ ...process.env, NODE_ENV: "test", WORKER_SERVICE_TOKEN: workerToken });
@@ -34,6 +35,10 @@ const preLaptop = store.redeemEnrollment(store.issueToken(ctx, preEnrollment.id)
 const preSession = store.sessions.get(preLaptop.session_id)!;
 preSession.connectivity = "online";
 const prePhone = store.redeemPhonePairing(preSession.id, store.issuePairingToken(ctx, preSession.id).token);
+// Both candidates consented to every laptop and phone notice: the server refuses media without it (#123).
+for (const [id, devices] of [[session.id, [laptop, phone]], [preSession.id, [preLaptop, prePhone]]] as const) {
+  for (const device of devices) grantConsent(store, id, device.device_credential_id);
+}
 
 const api = createApp(cfg, store);
 const server = http.createServer((req, res) => {
