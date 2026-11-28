@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import math
 import sys
 import time
 import wave
@@ -39,6 +40,26 @@ LOW_WATER = 2
 FETCH_COUNT = 5
 # At most one schedule request this often, whatever the queue looks like.
 MIN_FETCH_GAP_S = 5.0
+# A served schedule is clamped to what a laptop can play: tone length, and a frequency below the
+# 48 kHz output's Nyquist limit and above the speech band.
+MIN_CHIRP_MS, MAX_CHIRP_MS = 20, 1000
+MIN_FREQ_HZ, MAX_FREQ_HZ = 1_000.0, 23_000.0
+
+
+def _finite(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _frequency(value: Any) -> bool:
+    return _finite(value) and MIN_FREQ_HZ <= value <= MAX_FREQ_HZ
+
+
+def chirp_duration_ms(chirp: dict[str, Any]) -> int:
+    """The chirp's length, clamped; the default when missing or not a positive finite number."""
+    value = chirp.get("duration_ms")
+    if not _finite(value) or value <= 0:
+        return CHIRP_MS
+    return int(min(MAX_CHIRP_MS, max(MIN_CHIRP_MS, value)))
 
 
 def chirp_samples(freq_hz: float, duration_ms: int = CHIRP_MS, *, rate: int = SAMPLE_RATE, fade_ms: int = FADE_MS,
@@ -162,10 +183,13 @@ class BeaconPlayer:
         self.unavailable_reported = False
 
     def _accept(self, schedule: dict[str, Any], sent: float, received: float) -> None:
+        if not _finite(schedule.get("server_time")) or not isinstance(schedule.get("chirps"), list):
+            raise ValueError("beacon schedule is malformed")
         self.offset_ms = float(schedule["server_time"]) - (sent + received) / 2 * 1000
         self.audible = schedule.get("audible_fallback") is True
         for chirp in schedule["chirps"]:
-            if not isinstance(chirp, dict) or not isinstance(chirp.get("seq"), int) or not isinstance(chirp.get("at"), (int, float)):
+            if (not isinstance(chirp, dict) or type(chirp.get("seq")) is not int or not _finite(chirp.get("at"))
+                    or not _frequency(chirp.get("fallback_freq_hz") if self.audible else chirp.get("freq_hz"))):
                 continue
             if chirp["seq"] not in self.done and all(queued["seq"] != chirp["seq"] for queued in self.queue):
                 self.queue.append(chirp)
@@ -184,18 +208,18 @@ class BeaconPlayer:
         self.next_fetch = sent + MIN_FETCH_GAP_S
         try:
             schedule = await asyncio.to_thread(self.fetch)
+            self._accept(schedule, sent, self.clock())
         except Exception as error:
             log.info("Beacon schedule unavailable (%s)", type(error).__name__)
             return False
-        self._accept(schedule, sent, self.clock())
         return True
 
     async def play_due(self, chirp: dict[str, Any]) -> dict[str, Any] | None:
         audible = self.audible
         frequency = chirp.get("fallback_freq_hz") if audible else chirp.get("freq_hz")
-        if not isinstance(frequency, (int, float)) or self.sink is None:
+        if not _frequency(frequency) or self.sink is None:
             return None
-        samples = chirp_samples(frequency, int(chirp.get("duration_ms") or CHIRP_MS), level=AUDIBLE_LEVEL if audible else ULTRASONIC_LEVEL)
+        samples = chirp_samples(frequency, chirp_duration_ms(chirp), level=AUDIBLE_LEVEL if audible else ULTRASONIC_LEVEL)
         started = await asyncio.to_thread(self.sink.play, samples, SAMPLE_RATE)
         if started is None:
             return None
@@ -237,8 +261,11 @@ class BeaconPlayer:
             if self.sink is None:
                 if not self.unavailable_reported:
                     self.unavailable_reported = True
-                    self.report({"event_type": "OBSERVATION_UNAVAILABLE", "capability": "beacon", "reason": "no_audio_output",
-                                 "observed_at": self.clock()})
+                    try:
+                        self.report({"event_type": "OBSERVATION_UNAVAILABLE", "capability": "beacon", "reason": "no_audio_output",
+                                     "observed_at": self.clock()})
+                    except Exception as error:
+                        log.warning("Beacon unavailability could not be journaled (%s)", type(error).__name__)
                 continue
             try:
                 await self.play_due(chirp)
