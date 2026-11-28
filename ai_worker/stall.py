@@ -333,7 +333,7 @@ class SilenceMonitor:
 # noise or a periodic brightness blip on top), repeats in a loop, or is dark (a privacy shutter or a
 # covered lens).
 #
-# Frozen (#128): each sampled frame is reduced to a small grey thumbnail, blurred, and compared with
+# Frozen (#128): each sampled frame is reduced to a small grey (area-averaged) thumbnail, blurred, and compared with
 # the previous sample and with a reference from 5-10 s earlier. A comparison is "static" when, after
 # removing any global brightness change (the median difference), almost no pixel (below
 # STATIC_FRACTION) differs by more than max(CHANGE_LEVEL_MIN, CHANGE_LEVEL_K x the noise level),
@@ -348,8 +348,11 @@ class SilenceMonitor:
 # (FROZEN_DARK_MEAN, #139) with too little contrast for its noise (FROZEN_MIN_CONTRAST, FROZEN_MIN_SNR) is not judged
 # frozen at all (a dim still through that much noise looks the same; the dark check and the quality signals cover it),
 # and below FROZEN_MIN_CONTRAST the change floor shrinks with the contrast. A dim still with little noise is still
-# frozen, and so is a washed-out still in normal light, however noisy. A change of resolution (#139) drops the earlier
-# thumbnails, which cannot be compared with the new ones; the frozen, dark and loop times carry on.
+# frozen, and so is a washed-out still in normal light, however noisy. The frozen check compares area-averaged
+# thumbnails (frozen_thumbnail(), #140): in a dim but not dark room with a noisy webcam, a person's small movements stand
+# out of the averaged noise. Each thumbnail shape (#139, #140) is compared only with its own earlier samples, so a change
+# of resolution starts that shape's comparisons over and a still alternating between two shapes is still compared; the
+# frozen, dark and loop times carry on.
 #
 # Looped (#128, #133, #134): the central area of each sample's blurred thumbnail (LOOP_REGION, where the
 # candidate sits), reduced to LOOP_SIZE without its brightness, is kept for LOOP_HISTORY_MS and compared
