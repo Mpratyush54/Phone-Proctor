@@ -3,7 +3,7 @@ import http from "node:http";
 import test from "node:test";
 import { createApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
-import { ApiError, Store } from "../src/store.js";
+import { ApiError, RETENTION, Store } from "../src/store.js";
 
 function fixture() {
   const store = new Store("test-pepper");
@@ -128,13 +128,18 @@ test("event cursor fills gaps and evidence is preserved beyond the old truncatio
   assert.throws(() => f.store.ingestEvent(sid, 3, "bad", "invalid", payload));
   // The old fixed 5000-row truncation is gone. Memory now keeps a bounded recent
   // window per session (PostgreSQL holds full history; see phase0-durability tests),
-  // and nothing is dropped below the compaction threshold.
-  for (let i = 0; i < 5000; i++) f.store.ingestEvent(sid, i + 3, `batch-${i}`, "c".repeat(64), payload);
-  f.store.ingestEvent(sid, 5003, "after-threshold", "d".repeat(64), payload);
-  assert.equal(f.store.events.length, 5003);
-  assert.equal(f.store.eventsIngested, 5003);
+  // and nothing is dropped below the compaction threshold (#127: it scales with the
+  // sessions, RETENTION.eventsMin for a single one).
+  const below = RETENTION.eventsMin - 2;
+  for (let i = 0; i < below; i++) f.store.ingestEvent(sid, i + 3, `batch-${i}`, "c".repeat(64), payload);
+  assert.equal(f.store.events.length, RETENTION.eventsMin);
   assert.equal(f.store.events[0].batchId, "second");
+  for (let i = below; i < 5000; i++) f.store.ingestEvent(sid, i + 3, `batch-${i}`, "c".repeat(64), payload);
+  f.store.ingestEvent(sid, 5003, "after-threshold", "d".repeat(64), payload);
+  assert.equal(f.store.eventsIngested, 5003);
   assert.equal(f.store.cursors.get(sid), 5003);
+  assert.equal(f.store.recentEvents(sid).at(-1)?.batchId, "after-threshold", "the recent window is kept");
+  assert.ok(f.store.events.length >= RETENTION.eventsPerSession && f.store.events.length < 5003, `events ${f.store.events.length}`);
 });
 
 test("stream cursors never reset after retention and stale consumers must request a snapshot", () => {
