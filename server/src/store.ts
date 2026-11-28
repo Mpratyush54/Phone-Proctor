@@ -17,6 +17,7 @@ import {
   insertResultWithdrawal,
 } from "./db/persist.js";
 import { mutationContext } from "./db/context.js";
+import { trackerOf } from "./db/tracking.js";
 import { Keyring } from "./keyring.js";
 import type { AnswerRevision } from "./integrity.js";
 import { accrueClock } from "./assessment.js";
@@ -284,6 +285,11 @@ export class Store {
     /** Staff accepted the phone's current view; the AI worker re-baselines its placement reference. */
     placementAcceptedAt?: number;
     /**
+     * When retention or an erasure deleted this session's evidence (#131). privacy.purged keeps the
+     * batch for the retention horizon only; this keeps the session from being selected again after.
+     */
+    evidencePurgedAt?: number;
+    /**
      * #127: the gateway moved this running session from IN_EXAM to DEGRADED because the laptop
      * reconnected. While set, a clean reconnect (the same device credential, the journal replayed
      * through `walThrough`, the agent healthy) resumes it without an invigilator (autoResume()).
@@ -434,10 +440,33 @@ export class Store {
     if (attempt && attempt.sessionId === sessionId && !attempt.receipt) accrueClock(this, attempt, at);
   }
 
-  /** Called after a checkpoint restore replaces collections. */
-  afterRestore() {
-    this.ix = {};
-    if (!this.cameraFlags.size) for (const event of this.events) this.countCamera(event.sessionId, event.payload);
+  /**
+   * Called after a checkpoint restore replaces collections (every derived index is dropped), or after
+   * a rolled-back job with the store fields it touched (#131): only the indexes over those fields are
+   * dropped, so one failed job does not make the next write rebuild every index.
+   */
+  afterRestore(fields?: ReadonlySet<string>) {
+    if (!fields) this.ix = {};
+    else {
+      const touched = (...names: string[]) => names.some((name) => fields.has(name));
+      // The event index also counts rows above each session's cursor.
+      if (touched("events", "cursors")) { this.ix.events = undefined; this.ix.compactedLen = undefined; }
+      if (touched("commands")) this.ix.commands = undefined;
+      if (touched("refreshTokens")) this.ix.refresh = undefined;
+      if (touched("staffSessions")) this.ix.staff = undefined;
+      if (touched("examStream")) this.ix.stream = undefined;
+    }
+    if (!this.cameraFlags.size) for (const event of this.plain(this.events)) this.countCamera(event.sessionId, event.payload);
+  }
+
+  /**
+   * The plain collection behind write tracking's proxy (db/tracking.ts). Derived indexes are built
+   * from it: reading every row through the proxy inside a job would record (snapshot) all of them,
+   * and the incremental checkpoint would then compare them all (#131). An index only reads; rows it
+   * hands out that callers change are resolved through the tracked collection (see sessionCommands).
+   */
+  private plain<T>(value: T): T {
+    return trackerOf(this)?.plain(value) ?? value;
   }
 
   private eventIndex() {
@@ -447,12 +476,13 @@ export class Store {
     const byBatch = new Map<string, EventRow>();
     const sizes = new WeakMap<EventRow, number>();
     let pending = 0, pendingBytes = 0;
-    for (const event of this.events) {
+    const cursors = this.plain(this.cursors);
+    for (const event of this.plain(this.events)) {
       let seqs = bySession.get(event.sessionId);
       if (!seqs) bySession.set(event.sessionId, seqs = new Map());
       seqs.set(event.seq, event);
       byBatch.set(event.batchId, event);
-      if (event.seq > (this.cursors.get(event.sessionId) || 0)) {
+      if (event.seq > (cursors.get(event.sessionId) || 0)) {
         const bytes = eventBytes(event.payload);
         sizes.set(event, bytes);
         pending += 1;
@@ -471,7 +501,7 @@ export class Store {
     const cur = this.ix.commands;
     if (cur && cur.ref === this.commands && cur.size === this.commands.size) return cur;
     const bySession = new Map<string, CommandRow[]>();
-    for (const command of this.commands.values()) {
+    for (const command of this.plain(this.commands).values()) {
       let rows = bySession.get(command.sessionId);
       if (!rows) bySession.set(command.sessionId, rows = []);
       rows.push(command);
@@ -490,7 +520,7 @@ export class Store {
     if (cur && cur.ref === this.refreshTokens && cur.size === this.refreshTokens.size) return cur;
     // Keys, not records: an overwritten key is re-read from the live map.
     const byFamily = new Map<string, string[]>();
-    for (const [key, record] of this.refreshTokens) {
+    for (const [key, record] of this.plain(this.refreshTokens)) {
       let keys = byFamily.get(record.familyId);
       if (!keys) byFamily.set(record.familyId, keys = []);
       keys.push(key);
@@ -502,7 +532,7 @@ export class Store {
     const cur = this.ix.staff;
     if (cur && cur.ref === this.staffSessions && cur.size === this.staffSessions.size) return cur;
     const byHash = new Map<string, StaffSessionRow>();
-    for (const session of this.staffSessions.values()) byHash.set(session.sessionHash, session);
+    for (const session of this.plain(this.staffSessions).values()) byHash.set(session.sessionHash, session);
     return this.ix.staff = { ref: this.staffSessions, size: this.staffSessions.size, byHash };
   }
 
@@ -510,7 +540,7 @@ export class Store {
     const cur = this.ix.stream;
     if (cur && cur.ref === this.examStream && cur.len === this.examStream.length) return cur;
     const byExam = new Map<string, StreamRow[]>();
-    for (const row of this.examStream) {
+    for (const row of this.plain(this.examStream)) {
       let rows = byExam.get(row.examId);
       if (!rows) byExam.set(row.examId, rows = []);
       rows.push(row);

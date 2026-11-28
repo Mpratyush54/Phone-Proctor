@@ -11,7 +11,7 @@ import { releasedResult } from "./results.js";
 import { EXAM_WINDOW_SIGNALS, noteExamWindowSignal, type ExamWindowSignal } from "./signals.js";
 import { checkPassedSince, requireRescan, rescanSteps, waiveRecheck } from "./prechecks.js";
 import { raiseReviewItem } from "./triage.js";
-import { supervisionLapsedAt } from "./supervision.js";
+import { noteSupervision, supervisionLapsedAt } from "./supervision.js";
 
 const questionSchema = z.discriminatedUnion("type", [
   z.object({
@@ -67,14 +67,18 @@ export type ExamAttempt = {
    * another hold (staff pause, phone, re-scan, supervision), whose time then counts like offline
    * time (#121 J1); a hold is split where the laptop goes offline or comes back.
    */
-  hold?: { since: number; reason: ClockStopReason; confirmed?: boolean; reviewAt?: number; capAt?: number; offline?: boolean };
+  hold?: { since: number; reason: ClockStopReason; confirmed?: boolean; reviewAt?: number; capAt?: number; offline?: boolean;
+    /** `device_interrupted`: staff denied the time up to here while it was in progress (#131); only later time counts. */
+    deniedUntil?: number };
   /**
    * The laptop's loss of connectivity, tracked apart from the top hold (#121 J1): a phone gate or a
    * staff pause may pre-empt `device_offline`, but its time is still offline time, credited only when
    * `confirmed` (gateway-wide outage, #124, or part of a server outage) or approved by staff, and the re-scan
    * threshold runs from `since`. `reviewAt`: when the staff queue item was raised.
    */
-  offline?: { since: number; confirmed?: boolean; reviewAt?: number };
+  offline?: { since: number; confirmed?: boolean; reviewAt?: number;
+    /** Staff denied this outage up to here while it was in progress (#131): only later offline time counts. */
+    deniedUntil?: number };
   lastAccruedAt?: number;
   adjustments?: { from: number; to: number; creditedMs: number; reason: ClockStopReason; capReached: boolean; pendingMs?: number; approvedBy?: string }[];
   /** Unconfirmed offline or interrupted time that is added back only when staff approve it (#118, #121). */
@@ -169,6 +173,9 @@ const inExamNow = (s: SessionRow | undefined) => s?.desired === "IN_EXAM" && s?.
 
 function interruption(store: Store, attempt: ExamAttempt, now = Date.now()): ClockStopReason | undefined {
   const session = store.sessions.get(attempt.sessionId);
+  // Coverage is noted before any other hold decides (#131): the supervision grace then runs from
+  // the last covered moment, also when that was during a pause, an outage or a gate.
+  if (session) noteSupervision(store, session.id, now);
   if (!session || isEnded(session) || isBlocked(session)) return undefined;
   if (session.desired === "PAUSED" || session.observed === "PAUSED") return "paused_by_staff";
   if (attempt.gates?.phone_lost !== undefined) return "phone_lost";
@@ -208,9 +215,21 @@ function roomLeft(store: Store, attempt: ExamAttempt) {
   return Math.max(0, extensionCapMs(store, session?.examId || "") - (attempt.creditedMs || 0));
 }
 
+/** The hold stands for laptop offline time (a device_offline hold, or another hold while the laptop is offline). */
+const offlineHold = (hold: NonNullable<ExamAttempt["hold"]>) => hold.reason === "device_offline" || !!hold.offline;
+
+/**
+ * Where a hold's time starts to count (#131): staff who deny device time still in progress deny it
+ * up to that moment (`deniedUntil`), so only what comes after can be credited or wait for approval.
+ */
+function holdFrom(attempt: ExamAttempt, hold: NonNullable<ExamAttempt["hold"]>) {
+  const denied = hold.reason === "device_interrupted" ? hold.deniedUntil : offlineHold(hold) ? attempt.offline?.deniedUntil : undefined;
+  return denied === undefined ? hold.since : Math.max(hold.since, denied);
+}
+
 function openCredit(store: Store, attempt: ExamAttempt, now: number) {
   if (!attempt.hold) return 0;
-  return Math.min(Math.max(0, now - attempt.hold.since), roomLeft(store, attempt));
+  return Math.min(Math.max(0, now - holdFrom(attempt, attempt.hold)), roomLeft(store, attempt));
 }
 
 /**
@@ -228,7 +247,9 @@ function closeHold(store: Store, attempt: ExamAttempt, now: number, opts: { fina
   const hold = attempt.hold;
   if (!hold) return;
   const session = store.sessions.get(attempt.sessionId);
-  const span = Math.max(0, now - hold.since);
+  // Time staff already denied while it was in progress never comes back (#131).
+  const from = holdFrom(attempt, hold);
+  const span = Math.max(0, now - from);
   const automatic = automaticCredit(attempt, hold);
   const credit = automatic ? openCredit(store, attempt, now) : 0;
   attempt.hold = undefined;
@@ -236,7 +257,7 @@ function closeHold(store: Store, attempt: ExamAttempt, now: number, opts: { fina
   attempt.deadline += credit;
   const capReached = automatic && credit < span;
   const pendingMs = automatic ? 0 : span;
-  if (pendingMs > 0) (attempt.pendingCredits ??= []).push({ from: hold.since, to: now, ms: pendingMs, reason: pendingReason(hold) });
+  if (pendingMs > 0) (attempt.pendingCredits ??= []).push({ from, to: now, ms: pendingMs, reason: pendingReason(hold) });
   (attempt.adjustments ??= []).push({ from: hold.since, to: now, creditedMs: credit, reason: hold.reason, capReached, ...(pendingMs ? { pendingMs } : {}) });
   if (!session) return;
   store.recordServerEvent(session.id, "EXAM_CLOCK_ADJUSTED", {
@@ -354,15 +375,29 @@ function releaseGate(store: Store, attempt: ExamAttempt, reason: GateReason, now
 /** Stop and restart the exam clock as the session is paused, interrupted or restored. */
 export function accrueClock(store: Store, attempt: ExamAttempt, now = Date.now()) {
   if (attempt.receipt) return;
+  /** The hold that was open when the server went down (its cap review carries over if it resumes). */
+  let interrupted: { reason: ClockStopReason; capAt?: number } | undefined;
   if (!seenAttempts.has(attempt)) {
     seenAttempts.add(attempt);
     // First check after a restart: the gap since the last durable check was server downtime.
     // The outage starts when the server was last known alive (its durable heartbeat),
     // not at the last clock check, which may be much older on an idle healthy server.
     const lastAlive = Math.max(attempt.lastAccruedAt ?? 0, store.serverAliveAt ?? 0);
-    if (!attempt.hold && attempt.lastAccruedAt !== undefined && now - lastAlive > OUTAGE_GAP_MS) {
-      attempt.hold = { since: lastAlive, reason: "server_unavailable" };
-      store.recordServerEvent(attempt.sessionId, "EXAM_CLOCK_STOPPED", { reason: "server_unavailable", stopped_at: lastAlive }, now);
+    if (attempt.lastAccruedAt !== undefined && now - lastAlive > OUTAGE_GAP_MS) {
+      // A hold open when the server went down (a pause, an outage, a gate) ends there (#131): from
+      // then on the time is the server's own outage, credited automatically whatever the hold was.
+      if (attempt.hold && attempt.hold.reason !== "server_unavailable") {
+        interrupted = { reason: attempt.hold.reason, ...(attempt.hold.capAt !== undefined ? { capAt: attempt.hold.capAt } : {}) };
+        closeHold(store, attempt, Math.max(lastAlive, attempt.hold.since));
+      }
+      if (!attempt.hold) {
+        attempt.hold = { since: lastAlive, reason: "server_unavailable" };
+        store.recordServerEvent(attempt.sessionId, "EXAM_CLOCK_STOPPED", { reason: "server_unavailable", stopped_at: lastAlive }, now);
+      }
+      // A laptop that was offline when the server went down and is still offline now: from here on its
+      // outage is part of the server's own (as for one that went offline during it), so it is confirmed.
+      // The time before the server went down was settled above by the rule of the hold it was under.
+      if (attempt.offline) attempt.offline.confirmed = true;
     }
   }
   applyGates(store, attempt, now);
@@ -391,6 +426,8 @@ export function accrueClock(store: Store, attempt: ExamAttempt, now = Date.now()
   reason = interruption(store, attempt, now);
   if (reason && !attempt.hold) {
     const continuing = closed === reason;
+    // The hold the server's outage interrupted resumes: its cap review is not raised twice.
+    if (interrupted?.reason === reason && interrupted.capAt !== undefined) carried = { capAt: interrupted.capAt };
     // A laptop still interrupted when the server comes back is part of the server's own outage too.
     attempt.hold = { since: now, reason, ...carried,
       ...(reason === "device_offline" && attempt.offline?.confirmed ? { confirmed: true } : {}),
@@ -451,9 +488,13 @@ function clockReviewFacts(attempt: ExamAttempt, now: number): { offlineMs?: numb
   const pending = (kind: ClockStopReason) => (attempt.pendingCredits ?? []).reduce((sum, row) => sum + (row.reason === kind ? row.ms : 0), 0);
   const offline = unconfirmedOffline(attempt);
   const interrupted = unconfirmedInterruption(attempt);
-  const interruptedMs = pending("device_interrupted") + (interrupted ? now - interrupted.since : 0);
+  const hold = attempt.hold;
+  const interruptedMs = pending("device_interrupted") + (interrupted ? Math.max(0, now - holdFrom(attempt, interrupted)) : 0);
+  // Offline time in progress is the open hold's (#131): earlier stretches of the same outage, under a
+  // hold that already ended (a device hold pre-empted by a pause or a gate), are in pendingCredits.
+  const offlineOpen = offline && hold && offlineHold(hold) ? Math.max(0, now - holdFrom(attempt, hold)) : 0;
   // Everything else pending is offline time (pendingReason maps any hold with the laptop offline to it).
-  const offlineMs = pendingTotal(attempt) - pending("device_interrupted") + (offline ? now - offline.since : 0);
+  const offlineMs = pendingTotal(attempt) - pending("device_interrupted") + offlineOpen;
   // Both keys are always sent (undefined clears a kind an earlier raise of the same open item reported).
   return { offlineMs: offlineMs > 0 || interruptedMs <= 0 ? offlineMs : undefined, interruptedMs: interruptedMs > 0 ? interruptedMs : undefined };
 }
@@ -615,9 +656,10 @@ export function decideClock(store: Store, attempt: ExamAttempt, action: ClockAct
         total_credited_ms: attempt.creditedMs, cap_reached: credit < ms, deadline: attempt.deadline, ...(open ? { open_hold_since: open.since } : {}) }, now);
     } else {
       store.recordServerEvent(attempt.sessionId, "EXAM_CLOCK_CREDIT_DENIED", { denied_by: by, pending_ms: ms, ...(open ? { open_hold_since: open.since } : {}) }, now);
-      // Denying an outage still in progress: it is not raised again.
-      if (offline) offline.reviewAt ??= now;
-      if (interrupted) interrupted.reviewAt ??= now;
+      // Denying an outage still in progress denies it up to now (#131): that part is never credited
+      // or raised again when it ends; only time after the decision can still be.
+      if (offline) { offline.reviewAt ??= now; offline.deniedUntil = now; }
+      if (interrupted) { interrupted.reviewAt ??= now; interrupted.deniedUntil = now; }
     }
     attempt.pendingCredits = [];
     return { pending_ms: ms };
@@ -685,11 +727,16 @@ function viewAttempt(store: Store, enrollmentId: string, requested: number | und
   const state = attempt?.receipt ? "submitted" : attempt && ended ? "finalizing"
     : attempt && now >= deadline! && !isStaffHold(attempt) ? "closing" : live;
   const number = requested ?? 0;
+  // Grace covers saves in flight at the deadline from a candidate who was still allowed to
+  // write: the session must still be supervised, in exam and connected, exactly as when active.
+  const graceOpen = !!attempt && !attempt.receipt && !ended && live === "active" && !attempt.hold
+    && deadline !== undefined && now >= deadline && now < deadline + ANSWER_GRACE_MS;
   // Questions open in order (#118): the next one at most, so the paper cannot be fetched ahead of time.
   // Only a write (`open`: POST /candidate/open, an answer save) opens a new question and records how
   // far the candidate got, inside the checkpoint; a read serves questions already reached, so a
-  // rolled-back batch or a restart never forgets one the candidate has seen (#121 J3).
-  if (state === "active" && attempt && number > reachedOf(attempt) + (open ? 1 : 0)) {
+  // rolled-back batch or a restart never forgets one the candidate has seen (#121 J3). In the
+  // post-deadline grace nothing new opens: only questions already reached take a save (#131).
+  if (attempt && (state === "active" || graceOpen) && number > reachedOf(attempt) + (open && state === "active" ? 1 : 0)) {
     throw assessmentError(open ? "Open the questions in order with Next question." : "Open this question with Next question.");
   }
   if (open && state === "active" && attempt && number > (attempt.reached ?? 0)) attempt.reached = number;
@@ -707,10 +754,6 @@ function viewAttempt(store: Store, enrollmentId: string, requested: number | und
       const message = (c.body as { message?: unknown } | undefined)?.message;
       return { id: c.id, at: c.createdAt, message: typeof message === "string" && message.trim() ? message.trim() : DEFAULT_WARNING };
     }) : [];
-  // Grace covers saves in flight at the deadline from a candidate who was still allowed to
-  // write: the session must still be supervised, in exam and connected, exactly as when active.
-  const graceOpen = !!attempt && !attempt.receipt && !ended && live === "active" && !attempt.hold
-    && deadline !== undefined && now >= deadline && now < deadline + ANSWER_GRACE_MS;
   return {
     enrollment, exam, paper, attempt, state, number, graceOpen,
     payload: {

@@ -5,7 +5,7 @@ import { asKeyring, type Keyring } from "../keyring.js";
 import pg from "pg";
 import type { Request, RequestHandler } from "express";
 import { Store } from "../store.js";
-import { mutationContext, drainMutationWrites } from "./context.js";
+import { assertJobLive, mutationContext, drainMutationWrites, settledError } from "./context.js";
 import { runMigrations } from "./migrate.js";
 import { auditEntryHash, auditGenesis } from "../integrity.js";
 import { accrueClock } from "../assessment.js";
@@ -31,6 +31,8 @@ const PUBLIC_QUEUE_LIMIT = 32;
 const RESERVED_SLOTS = 16;
 /** A checkpointed request that has not finished by then is cancelled and rolled back. */
 const REQUEST_TIMEOUT_MS = 30_000;
+/** How long a cancelled request may still take to finish before its batch fails and the instance restarts (#131). */
+const REQUEST_GRACE_MS = 15_000;
 const READ_WAIT_LIMIT = 4096;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NIL_UUID = "00000000-0000-0000-0000-000000000000";
@@ -205,6 +207,29 @@ const cancelledError = () => Object.assign(new Error("request was cancelled befo
 const lostError = () => Object.assign(new Error("Database ownership lost; restart required"), { code: "UNAVAILABLE" });
 
 /**
+ * A job that could not be stopped (#131): rejecting with this fails its whole batch and stops the
+ * instance (onFatal), because whatever the job still does to memory can no longer be undone.
+ */
+export const fatalJobError = (message: string) => Object.assign(new Error(message), { code: "WRITE_TIMEOUT", fatal: true as const });
+const isFatalJobError = (error: unknown) => !!error && typeof error === "object" && (error as { fatal?: unknown }).fatal === true;
+
+/** The job's view of the transaction's client: every query throws once the job has settled (#131). */
+function guardedClient(client: pg.Client, token: { settled: boolean }): pg.Client {
+  return new Proxy(client, {
+    get(target, property) {
+      if (property === "query") {
+        return (...args: unknown[]) => {
+          if (token.settled) throw settledError();
+          return (target.query as (...a: unknown[]) => unknown)(...args);
+        };
+      }
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+/**
  * Single-writer coordinator. Exactly one instance owns the database (session advisory lock);
  * a second instance either refuses to start or, in STANDBY, waits for the lock and takes over.
  *
@@ -306,7 +331,7 @@ export class DurableStore {
       this.committedStamp = saved.rows[0]?.stamp;
       const alive = saved.rows[0]?.alive;
       this.store.serverAliveAt = typeof alive === "number" && Number.isFinite(alive) ? Math.round(alive) : undefined;
-      this.tracker = new StoreTracker(this.store, CHECKPOINT_EXCLUDED).install();
+      this.tracker = this.installTracker();
       this.model = new IncrementalModel(this.tracker, this.secret);
       // No manifest (empty database, a deleted checkpoint or a legacy whole-store checkpoint) or rows
       // sealed with an older key: the first write rewrites every row with the current key.
@@ -387,6 +412,13 @@ export class DurableStore {
     await this.client.query("UPDATE control_checkpoint SET alive_at = to_timestamp($1::double precision / 1000) WHERE id = 1", [at]);
   }
 
+  /** Write tracking over the store, refusing changes from jobs that already settled (#131). */
+  private installTracker(): StoreTracker {
+    const tracker = new StoreTracker(this.store, CHECKPOINT_EXCLUDED).install();
+    tracker.guard = () => assertJobLive();
+    return tracker;
+  }
+
   /** Serialize the whole checkpointed state (CHECKPOINT_VERIFY only: the write path never does). */
   private capture(): string {
     return serializeStore(this.store);
@@ -453,7 +485,7 @@ export class DurableStore {
   private async runBatch(jobs: Job[]): Promise<void> {
     const store = this.store;
     // Normally installed by initialize (tests may drive an instance they marked as owned).
-    const tracker = this.tracker ??= new StoreTracker(store, CHECKPOINT_EXCLUDED).install();
+    const tracker = this.tracker ??= this.installTracker();
     const model = this.model ??= new IncrementalModel(tracker, this.secret);
     const done: Array<{ job: Job; result: unknown; undo: Array<() => Promise<void>> }> = [];
     const settled = new Set<Job>();
@@ -476,6 +508,7 @@ export class DurableStore {
     const dirty = new Dirty();
     let outside: Dirty | undefined;
     let committing = false;
+    let fatalJob: unknown;
     try {
       await this.client.query("BEGIN");
       for (let index = 0; index < runnable.length; index++) {
@@ -489,14 +522,20 @@ export class DurableStore {
         const before = this.verify ? this.capture() : undefined;
         await this.client.query("SAVEPOINT pp_job");
         const recorder = tracker.begin();
+        // The job's cancel token (#131): once the job has settled, code still running in its async
+        // context (a handler cut off at its deadline, a callback it scheduled) can neither query
+        // through its client nor change tracked state, so nothing it does lands in a later job.
+        const token = { settled: false };
         try {
-          const result = await job.context(() => mutationContext.run({ client: this.client, pending: [], rollback: undo }, async () => {
+          const context = { client: guardedClient(this.client, token), pending: [], rollback: undo, settled: () => token.settled };
+          const result = await job.context(() => mutationContext.run(context, async () => {
             entered = mutationContext.getStore();
             if (entered) this.active.add(entered);
             const value = await job.operation();
             await drainMutationWrites();
             return value;
           }));
+          token.settled = true;
           tracker.end();
           await this.client.query("RELEASE SAVEPOINT pp_job");
           done.push({ job, result, undo });
@@ -504,7 +543,18 @@ export class DurableStore {
           tracker.absorb(recorder, dirty);
           this.stats.jobs += 1;
         } catch (error) {
+          token.settled = true;
           tracker.end();
+          if (isFatalJobError(error)) {
+            // The job could not be stopped: its handler may still change memory through references it
+            // holds, which no undo record sees. Undo what it recorded and fail the whole batch; the
+            // instance then stops (onFatal) and restarts from the last commit.
+            this.undo([recorder]);
+            Object.assign(store, ephemeral);
+            await Promise.allSettled(undo.map((step) => step()));
+            fatalJob = error;
+            throw error;
+          }
           // Undo only this job: its savepoint, its files and what it changed in memory.
           const undone = await this.client.query("ROLLBACK TO SAVEPOINT pp_job").then(() => true, () => false);
           this.undo([recorder]);
@@ -561,7 +611,8 @@ export class DurableStore {
       if (outside) tracker.pending.absorb(outside);
       // Every job of the batch not yet answered fails with it: nothing of this batch was committed.
       for (const job of runnable) fail(job, error);
-      if (!rolledBack || committing) this.lost();
+      if (fatalJob !== undefined) this.fatal(error instanceof Error ? error : new Error(String(error)));
+      else if (!rolledBack || committing) this.lost();
     } finally {
       this.writing = false;
       // Readers waiting for a consistent view run before the next write starts.
@@ -569,15 +620,18 @@ export class DurableStore {
     }
   }
 
-  /** Undo recorded changes, newest first; derived indexes are rebuilt when anything was touched. */
+  /**
+   * Undo recorded changes, newest first. Only the derived indexes over the fields the undone jobs
+   * touched are dropped (#131): the others still describe the store exactly.
+   */
   private undo(recorders: Recorder[]) {
-    let touched = false;
+    const touched = new Set<string>();
     for (const recorder of recorders) {
       if (recorder.empty) continue;
       this.tracker!.undo(recorder);
-      touched = true;
+      for (const field of this.tracker!.touched(recorder)) touched.add(field);
     }
-    if (touched) this.store.afterRestore();
+    if (touched.size) this.store.afterRestore(touched);
   }
 
   private mismatch(what: string, detail: string) {
@@ -749,8 +803,12 @@ export class DurableStore {
       if (!this.available) throw new Error("Database ownership lost; restart required");
       return operation();
     };
-    // A read issued from inside the running write (same async context) must not wait on itself.
-    if (!this.writing || mutationContext.getStore()) {
+    // A read issued from inside the running write (same async context) must not wait on itself. A
+    // callback left behind by an earlier job (it inherits that job's context, e.g. the gateway's
+    // command pump woken during a write) waits like any other read (#131): it must not see the
+    // open batch's uncommitted state.
+    const context = mutationContext.getStore();
+    if (!this.writing || (context && this.active.has(context))) {
       try { return Promise.resolve(execute()); } catch (error) { return Promise.reject(error); }
     }
     if (this.readers.length >= READ_WAIT_LIMIT) return Promise.reject(new Error("control-plane read queue is full"));
@@ -830,9 +888,10 @@ export function isCheckpointedRequest(method: string, rawPath: string): boolean 
  * serialized checkpoint transaction.
  */
 export function checkpointMiddleware(gate: Pick<DurableStore, "run" | "read">, admit?: Admit,
-  settings: { timeoutMs?: number; queueWaitMs?: number } = {}): RequestHandler {
+  settings: { timeoutMs?: number; queueWaitMs?: number; graceMs?: number } = {}): RequestHandler {
   const timeoutMs = settings.timeoutMs ?? REQUEST_TIMEOUT_MS;
   const queueWaitMs = settings.queueWaitMs ?? QUEUE_MAX_WAIT_MS;
+  const graceMs = settings.graceMs ?? REQUEST_GRACE_MS;
   return (req, res, next) => {
     const key = routeKey(req.path);
     if (!key.startsWith("/api/")) return next();
@@ -856,19 +915,25 @@ export function checkpointMiddleware(gate: Pick<DurableStore, "run" | "read">, a
     const options: RunOptions = { maxWaitMs: queueWaitMs, cancelled: () => gone || req.aborted || !!req.socket?.destroyed };
     void gate.run(() => new Promise<void>((resolve, reject) => {
       let cancelled = req.aborted;
+      let hard: NodeJS.Timeout | undefined;
       // Disconnecting a caller must not detach an in-flight async handler from
       // its transaction: keep ownership until it completes, then roll it back.
-      // A handler that never completes is cut off at the deadline and rolled back,
-      // so one stuck request cannot hold the single write queue forever.
+      // At the deadline the caller is cut off (connection reset) and the job is cancelled, but
+      // it keeps the write queue until the handler actually finishes (#131): everything the
+      // handler still changes is then recorded and rolled back with its job, and none of its SQL
+      // can land in the next job's transaction. A handler that does not finish within the grace
+      // either cannot be stopped: the batch fails and the instance restarts from the last commit
+      // (fatalJobError), so one stuck request cannot hold the single write queue forever.
       const timeout = setTimeout(() => {
         cancelled = true;
         res.destroy();
-        reject(new Error(`request exceeded ${timeoutMs} ms inside the write transaction`));
+        hard = setTimeout(() => reject(fatalJobError(`request did not finish within ${timeoutMs} ms plus a ${graceMs} ms grace inside the write transaction`)), graceMs);
       }, timeoutMs);
       req.once("aborted", () => { cancelled = true; });
       res.end = ((...endArgs: unknown[]) => {
         args = endArgs;
         clearTimeout(timeout);
+        if (hard) clearTimeout(hard);
         if (cancelled || res.statusCode >= 500) reject(new Error("request cancelled or failed before commit"));
         else resolve();
         return res;

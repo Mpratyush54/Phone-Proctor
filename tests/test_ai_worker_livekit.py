@@ -24,7 +24,11 @@ from tests.test_livekit_integration import _binary, _wait_port
 pytestmark = pytest.mark.skipif(os.environ.get("PROCTOR_TEST_LIVEKIT") != "1", reason="set PROCTOR_TEST_LIVEKIT=1 to run against livekit-server")
 
 ROOT = Path(__file__).resolve().parents[1]
-LK_PORT, LK_TCP, LK_UDP = 17890, 17891, 17892
+# PROCTOR_TEST_LIVEKIT_PORT moves the three ports (base, +1, +2) so parallel runs do not collide.
+_LK_BASE = int(os.environ.get("PROCTOR_TEST_LIVEKIT_PORT", "17890"))
+LK_PORT, LK_TCP, LK_UDP = _LK_BASE, _LK_BASE + 1, _LK_BASE + 2
+#: Frame rate of the in-process phone publisher in the room-scan test.
+SCAN_FPS = 8
 KEY, SECRET = "devkey", "secret"
 
 
@@ -227,6 +231,7 @@ def test_worker_verifies_pre_exam_placement_and_flags_a_short_room_scan(stack):
     from livekit import rtc
     from agent.live_publisher import fetch_media_token
     from ai_worker.control import WorkerConfig
+    from ai_worker.findings import now_ms
     from ai_worker.service import AiWorker
     info, log_path = stack
     api, pre = info["api"], info["pre"]
@@ -252,7 +257,7 @@ def test_worker_verifies_pre_exam_placement_and_flags_a_short_room_scan(stack):
                 current["at"] = time.monotonic()
             return placement_frame(current["code"])
         if phase["name"] == "scan":
-            index = int((time.monotonic() - phase["started"]) * 8)
+            index = int((time.monotonic() - phase["started"]) * SCAN_FPS)
             return scan[min(index, len(scan) - 1)]
         frame = np.full((480, 640, 4), 255, np.uint8)
         frame[:, :, :3] = 110
@@ -264,12 +269,26 @@ def test_worker_verifies_pre_exam_placement_and_flags_a_short_room_scan(stack):
         await room.connect(grant["url"], grant["token"], rtc.RoomOptions(auto_subscribe=False))
         source = rtc.VideoSource(640, 480)
         track = rtc.LocalVideoTrack.create_video_track("camera", source)
-        await room.local_participant.publish_track(track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_CAMERA))
+        # One fixed layer at a fixed rate (#131): with simulcast the subscriber's layer can flip mid-scan,
+        # and under the default degradation preference the encoder drops frames to keep resolution, so
+        # frames reached the worker too sparsely to measure the pan.
+        options = rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_CAMERA, simulcast=False,
+                                          video_encoding=rtc.VideoEncoding(max_framerate=SCAN_FPS, max_bitrate=1_500_000))
+        options.degradation_preference = rtc.DegradationPreference.MAINTAIN_FRAMERATE
+        await room.local_participant.publish_track(track, options)
+        next_at = time.monotonic()
         while not stop.is_set():
             rgba = await phone_view(0)
             source.capture_frame(rtc.VideoFrame(640, 480, rtc.VideoBufferType.RGBA, rgba.tobytes()))
-            await asyncio.sleep(1 / 8)
+            # A steady frame clock (sleep to the next tick, not a fixed pause after the work).
+            next_at += 1 / SCAN_FPS
+            await asyncio.sleep(max(0.0, next_at - time.monotonic()))
         await room.disconnect()
+
+    def samples_since(worker, since_ms):
+        """Phone-camera observations the worker recorded for this session since `since_ms` (worker clock)."""
+        with worker.prechecks._lock:
+            return [o for o in worker.prechecks.observations.get((session_id, "phone:camera"), ()) if o.at >= since_ms]
 
     async def wait_for(predicate, seconds, what):
         deadline = time.monotonic() + seconds
@@ -283,6 +302,9 @@ def test_worker_verifies_pre_exam_placement_and_flags_a_short_room_scan(stack):
         await asyncio.to_thread(post, step, "start")
         # The worker learns of the open window from its state poll before the evidence is shown.
         await wait_for(lambda: worker.prechecks.watching(session_id, "phone:camera"), 10, f"{step} window")
+        # ... and samples the phone at the check rate (check_fps 4) before the evidence starts, so a
+        # stream still settling (first keyframes, bandwidth estimate) does not thin out the scan (#131).
+        await wait_for(lambda: len(samples_since(worker, now_ms() - 2000)) >= 6, 15, f"{step} samples at the check rate")
         phase.update(name=name, started=time.monotonic())
         await asyncio.sleep(seconds)
         await asyncio.to_thread(post, step, "complete")
@@ -298,7 +320,7 @@ def test_worker_verifies_pre_exam_placement_and_flags_a_short_room_scan(stack):
         publisher = asyncio.create_task(publish(published))
         await asyncio.sleep(3)
         placement = await run_step(worker, "placement", "placement", 4)
-        room_scan = await run_step(worker, "room_scan", "scan", len(scan) / 8 + 0.5)
+        room_scan = await run_step(worker, "room_scan", "scan", len(scan) / SCAN_FPS + 0.5)
         published.set()
         await publisher
         stop.set()

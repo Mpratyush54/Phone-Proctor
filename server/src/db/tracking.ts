@@ -211,6 +211,11 @@ export class StoreTracker {
   recorder?: Recorder;
   /** Changes made through the collections outside any job, for the next batch. */
   pending = new Dirty();
+  /**
+   * Called before every change through the tracked fields and collections; throwing refuses it. The
+   * durable store refuses changes from the async context of a write job that already settled (#131).
+   */
+  guard?: () => void;
   private raw = new Map<string, unknown>();
   private kinds = new Map<string, Kind>();
   private proxies = new WeakMap<object, object>();
@@ -275,6 +280,7 @@ export class StoreTracker {
   }
 
   private write(field: string, value: unknown) {
+    this.guard?.();
     const kind = this.kinds.get(field);
     const previous = this.raw.get(field);
     const recorder = this.recorder;
@@ -319,6 +325,7 @@ export class StoreTracker {
     const methods: Record<string | symbol, unknown> = {
       get(key: unknown) { tracker.recorder?.mapKey(map, key); return map.get(key); },
       set(key: unknown, value: unknown) {
+        tracker.guard?.();
         const recorder = tracker.recorder;
         if (recorder) recorder.mapKey(map, key); else pendingKey(key);
         map.set(key, tracker.plain(value));
@@ -326,6 +333,7 @@ export class StoreTracker {
       },
       delete(key: unknown) {
         if (!map.has(key)) return false;
+        tracker.guard?.();
         const recorder = tracker.recorder;
         if (recorder) { recorder.mapKey(map, key); recorder.mapOrder(map).deleted.add(key); } else {
           const field = tracker.field(map);
@@ -335,6 +343,7 @@ export class StoreTracker {
       },
       clear() {
         if (!map.size) return;
+        tracker.guard?.();
         const recorder = tracker.recorder;
         if (recorder) recorder.mapOrder(map).cleared = true; else {
           const field = tracker.field(map);
@@ -369,6 +378,7 @@ export class StoreTracker {
     const tracker = this;
     let proxy: Set<unknown>;
     const touch = (mutating: boolean) => {
+      if (mutating) tracker.guard?.();
       const recorder = tracker.recorder;
       if (recorder) recorder.set(set);
       else if (mutating) { const field = tracker.field(set); if (field) tracker.pending.other(field, undefined); }
@@ -401,7 +411,7 @@ export class StoreTracker {
   private arrayProxy(array: unknown[]): object {
     const tracker = this;
     const pending = () => { const field = tracker.field(array); if (field) tracker.pending.arrays.add(field); };
-    const shape = () => { const recorder = tracker.recorder; if (recorder) recorder.arrayShape(array); else pending(); };
+    const shape = () => { tracker.guard?.(); const recorder = tracker.recorder; if (recorder) recorder.arrayShape(array); else pending(); };
     const removed = <T>(items: T): T => {
       const recorder = tracker.recorder;
       if (recorder) for (const item of (Array.isArray(items) ? items : [items])) if (isObject(item)) recorder.element(array, item);
@@ -409,6 +419,7 @@ export class StoreTracker {
     };
     const plainOf = (items: unknown[]) => items.map((item) => tracker.plain(item));
     const reorder = (name: "sort" | "reverse" | "fill" | "copyWithin") => function (this: unknown, ...args: unknown[]) {
+      tracker.guard?.();
       const recorder = tracker.recorder;
       if (recorder) for (const item of array) if (isObject(item)) recorder.element(array, item);
       shape();
@@ -417,6 +428,7 @@ export class StoreTracker {
     };
     const mutators: Record<string, unknown> = {
       push(...items: unknown[]) {
+        tracker.guard?.();
         const recorder = tracker.recorder;
         if (recorder) recorder.arrayAppend(array); else pending();
         return array.push(...plainOf(items));
@@ -506,6 +518,16 @@ export class StoreTracker {
       for (const item of items) set.add(item);
     }
     for (const [field, held] of recorder.values) this.adopt(field, held.v);
+  }
+
+  /** The store fields a job touched: what undoing it can change (derived indexes over them are stale). */
+  touched(recorder: Recorder): Set<string> {
+    const out = new Set<string>([...recorder.fields.keys(), ...recorder.values.keys()]);
+    for (const collection of [...recorder.maps.keys(), ...recorder.arrays.keys(), ...recorder.sets.keys()]) {
+      const field = this.field(collection);
+      if (field) out.add(field);
+    }
+    return out;
   }
 
   /** What a committed job changed, as checkpoint rows to rewrite. */
