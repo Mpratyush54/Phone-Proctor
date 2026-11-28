@@ -2,7 +2,7 @@ import type { PoolClient } from "pg";
 import { createLogger } from "../log.js";
 import { getPool } from "./pool.js";
 import { withTransaction } from "./transaction.js";
-import { mutationContext, drainMutationWrites } from "./context.js";
+import { assertJobLive, mutationContext, drainMutationWrites } from "./context.js";
 import type { AnswerRevision } from "../integrity.js";
 
 const log = createLogger("persist");
@@ -42,6 +42,9 @@ export async function ping(): Promise<PostgresHealth> {
 export function enqueuePersist(work: () => Promise<void>): void {
   const context = mutationContext.getStore();
   if (context) {
+    // Queued after its job settled, the write would never run (nothing drains the context any more)
+    // or would run on a later job's transaction: refuse it loudly (#131).
+    assertJobLive(context);
     context.pending.push(work);
     return;
   }

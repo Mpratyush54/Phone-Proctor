@@ -165,10 +165,10 @@ test("F4: out-of-order events share a global budget and compaction is rate limit
 
 // ---------------------------------------------------------------- Finding 5
 /** DurableStore queue semantics with the PostgreSQL transaction replaced by an in-memory one. */
-function fakeDurable(store: Store) {
+function fakeDurable(store: Store, onFatal?: (error: Error) => void) {
   const client = { connect: async () => undefined, end: async () => undefined, on: () => client,
     query: async () => ({ rows: [] }) };
-  const durable = new DurableStore(store, "postgres://unused@127.0.0.1:1/none", "secret", { client: () => client as never, groupCommitMs: 0 });
+  const durable = new DurableStore(store, "postgres://unused@127.0.0.1:1/none", "secret", { client: () => client as never, groupCommitMs: 0, ...(onFatal ? { onFatal } : {}) });
   (durable as unknown as { owned: boolean }).owned = true;
   return durable;
 }
@@ -183,7 +183,8 @@ test("F5: route aliases are classified like Express routes them", () => {
 
 test("F5: nested writes fail fast and a hung request releases the write queue", async () => {
   const store = new Store("pepper");
-  const durable = fakeDurable(store);
+  const fatal: Error[] = [];
+  const durable = fakeDurable(store, (error) => fatal.push(error));
   await assert.rejects(durable.run(() => durable.run(() => 1)), /nested/i);
   assert.equal(await durable.run(() => 2), 2, "queue keeps working after a nested write");
 
@@ -191,7 +192,7 @@ test("F5: nested writes fail fast and a hung request releases the write queue", 
   const cfg = loadConfig({ NODE_ENV: "test", DEV_LOGIN_ENABLED: "true", DEV_LOGIN_SECRET: "review-fixes-dev-secret" } as NodeJS.ProcessEnv);
   const app = express();
   app.use(express.json());
-  app.use(checkpointMiddleware(durable, admitMutation(store), { timeoutMs: 300 }));
+  app.use(checkpointMiddleware(durable, admitMutation(store), { timeoutMs: 300, graceMs: 300 }));
   app.post("/api/test/hang", () => { /* never responds */ });
   app.use(createApp(cfg, store, undefined, { mutate: (work) => durable.run(work) }));
   const server = http.createServer(app);
@@ -209,12 +210,16 @@ test("F5: nested writes fail fast and a hung request releases the write queue", 
     assert.equal(stepUp, 404);
     const direct = await fetch(base + "/api/v1/auth/step-up", { method: "POST", headers: { cookie, "x-csrf-token": csrf, "content-type": "application/json" }, body: "{}" });
     assert.equal(direct.status, 200);
-    // A handler that never ends must not hold the transaction forever.
+    // A handler that never ends must not hold the transaction forever. It cannot be stopped either, so
+    // after its grace (#131) its batch fails and the instance stops to restart from the last commit:
+    // the queue does not hang, writes fail fast until then.
     const session = store.createStaffSession([...store.orgs.keys()][0], [...store.users.keys()][0]);
     const hung = fetch(base + "/api/test/hang", { method: "POST", headers: { cookie: `pp_session=${session.raw}`, "x-csrf-token": session.csrf } }).catch(() => "reset");
     await new Promise((resolve) => setTimeout(resolve, 50));
-    const after = await Promise.race([durable.run(() => "free"), new Promise((resolve) => setTimeout(() => resolve("stuck"), 3000))]);
-    assert.equal(after, "free");
+    const after = await Promise.race([durable.run(() => "free").catch((error: { code?: string }) => error.code),
+      new Promise((resolve) => setTimeout(() => resolve("stuck"), 3000))]);
+    assert.equal(after, "UNAVAILABLE");
+    assert.match(fatal[0]?.message ?? "", /did not finish/);
     await hung;
   } finally { await close(server); }
 });
