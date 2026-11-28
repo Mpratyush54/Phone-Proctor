@@ -10,6 +10,7 @@ import type { SessionChecks } from "./prechecks.js";
 import { ApiError, type StaffContext, type Store } from "./store.js";
 import type { CheckStep } from "./validation.js";
 import { isReviewItem } from "./triage.js";
+import { streamConsented } from "./consent-gate.js";
 
 /**
  * Evidence clips (#107) recorded with LiveKit Track Egress.
@@ -22,6 +23,10 @@ import { isReviewItem } from "./triage.js";
  * - a pre-exam check that is recorded (room scan, desk sweep, ear check, phone placement, ID and
  *   face): the device's camera tracks are recorded from the moment the track is seen during the
  *   check window until the window closes (plus a short tail), at most CHECK_CLIP_MAX_SECONDS.
+ *
+ * Consent (#123): a track is recorded only while the candidate's latest answer to its notice is a
+ * yes (laptop camera / microphone, phone live video; consent-gate.ts). A withdrawal stops the
+ * running recordings of that track at once (`stopWithdrawnClips`, also re-checked every tick).
  *
  * LiveKit egress cannot record the past, and this module never keeps a rolling recording of
  * every candidate (that would record everyone all the time, contrary to the consent notices, and
@@ -157,7 +162,8 @@ export function planClips(store: Store, settings: ClipSettings, now = Date.now()
     if (planned[`skip:item:${item.id}`] !== undefined) continue;
     const session = store.sessions.get(item.sessionId);
     if (!session || store.exams.get(session.examId)?.status !== "OPEN") continue;
-    const wanted = flagTracks(session, item.types).filter((t) => planned[`item:${item.id}:${t.sid}`] === undefined);
+    const wanted = flagTracks(session, item.types).filter((t) => planned[`item:${item.id}:${t.sid}`] === undefined
+      && streamConsented(store, session.id, t.stream));
     if (!wanted.length) continue;
     if (dryRun) return 1;
     const recent = jobs(store).filter((j) => j.sessionId === session.id && j.reason === "flag" && now - j.requestedAt < 3600_000).length;
@@ -190,7 +196,7 @@ export function planClips(store: Store, settings: ClipSettings, now = Date.now()
       if (!record || record.state !== "in_progress" || record.startedAt === undefined) continue;
       if (now - record.startedAt >= settings.checkMaxMs) continue;
       const device = CHECK_DEVICE[step];
-      for (const track of liveTracks(session).filter((t) => t.kind === device && t.source === "camera")) {
+      for (const track of liveTracks(session).filter((t) => t.kind === device && t.source === "camera" && streamConsented(store, session.id, t.stream))) {
         const key = `check:${session.id}:${step}:${record.attempt}:${track.sid}`;
         if (planned[key] !== undefined) continue;
         if (dryRun) return 1;
@@ -200,6 +206,15 @@ export function planClips(store: Store, settings: ClipSettings, now = Date.now()
         mark(key);
       }
     }
+  }
+
+  // Consent withdrawn while recording (#123): stop now. consent.ts also does this at the withdrawal.
+  for (const job of jobs(store)) {
+    if (!ACTIVE.includes(job.status) || streamConsented(store, job.sessionId, job.stream)) continue;
+    if (job.stopAt <= now && job.status === "recording") continue;
+    if (dryRun) return 1;
+    stopJob(job, now);
+    changes += 1;
   }
 
   // A check window that closed ends its recordings shortly after.
@@ -228,6 +243,31 @@ export function planClips(store: Store, settings: ClipSettings, now = Date.now()
 }
 
 export const clipsDue = (store: Store, settings: ClipSettings, now = Date.now()) => planClips(store, settings, now, true) > 0;
+
+/** End a recording now: a running egress is stopped by the processor; one not started yet is dropped. */
+function stopJob(job: ClipJob, now: number) {
+  if (job.status === "requested") {
+    job.status = "cancelled"; job.purge = true; job.itemIds = []; job.nextAt = 0;
+    return;
+  }
+  job.stopAt = Math.min(job.stopAt, now);
+  job.maxStopAt = job.stopAt;
+}
+
+/**
+ * The candidate withdrew a notice (consent.ts, #123): stop the session's recordings of every track
+ * that notice covered, at once. What was recorded before the withdrawal stays evidence of the
+ * session (it was recorded with consent) and follows its retention. Returns how many jobs changed.
+ */
+export function stopWithdrawnClips(store: Store, sessionId: string, now = Date.now()) {
+  let count = 0;
+  for (const job of jobs(store)) {
+    if (job.sessionId !== sessionId || !ACTIVE.includes(job.status) || streamConsented(store, sessionId, job.stream)) continue;
+    stopJob(job, now);
+    count += 1;
+  }
+  return count;
+}
 
 /**
  * Erasure and retention: stop and discard the clips of these sessions. Finished jobs are removed

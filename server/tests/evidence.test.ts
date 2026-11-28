@@ -11,6 +11,7 @@ import { once } from "node:events";
 import { Store } from "../src/store.js";
 import { createApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
+import { grantConsent } from "./helpers/consent.js";
 
 test("snapshot requires matching digest, canonical base64, JPEG decoding and bounded dimensions", async () => {
   const blob = await sharp({ create: { width: 20, height: 20, channels: 3, background: "white" } }).jpeg().toBuffer();
@@ -57,6 +58,7 @@ test("phone HTTP flow rejects forged, laptop, cross-session and revoked credenti
   const enrollment = [...store.enrollments.values()][0];
   const laptop = store.redeemEnrollment(store.issueToken(ctx, enrollment.id).token, "test");
   const phone = store.redeemPhonePairing(laptop.session_id, store.issuePairingToken(ctx, laptop.session_id).token);
+  grantConsent(store, laptop.session_id, phone.device_credential_id); // #123: snapshots need the phone notices
   const session = store.sessions.get(laptop.session_id)!;
   const cfg = loadConfig({ NODE_ENV: "test" });
   const server = http.createServer(createApp(cfg, store));

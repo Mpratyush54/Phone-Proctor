@@ -31,17 +31,18 @@ const answer = (id: string, granted = true) => {
   return { notice_id: id, notice_sha256: noticeHash(found.notice.text.en), granted };
 };
 
-test("notice files: v1 is unchanged, v2 is published, and an id never changes its text", () => {
-  assert.equal(NOTICE_FILES.length, 2);
+test("notice files: v1 is unchanged, the newest file is published, and an id never changes its text", () => {
+  // v3 (#123) is the published file; tests/privacy-123.test.ts pins the v2 texts the same way.
+  assert.equal(NOTICE_FILES.length, 3);
   const v1 = noticeFiles()[0];
   assert.equal(v1.version, "v1");
   // Pin: editing v1 in place would orphan the records that name its texts.
   assert.deepEqual(Object.fromEntries(v1.notices.map((n) => [n.id, noticeHash(n.text.en)])), V1_TEXTS);
   assert.ok(readFileSync(NOTICE_FILES[0], "utf8").includes("short clips around a moment the system flags"), "v1 keeps its original wording");
-  assert.equal(notices().version, "v2");
+  assert.equal(notices().version, "v3");
   const published = publishedNotices();
-  assert.equal(published.version, "v2");
-  assert.deepEqual(published.notices.map((n) => n.id), ["laptop.camera.v2", "laptop.screen.v1", "laptop.microphone.v2", "phone.snapshot.v1", "phone.live_video.v2"]);
+  assert.equal(published.version, "v3");
+  assert.deepEqual(published.notices.map((n) => n.id), ["laptop.camera.v3", "laptop.screen.v1", "laptop.microphone.v2", "laptop.integrity.v1", "phone.snapshot.v1", "phone.live_video.v3"]);
   // Each capability is described by exactly one published notice per device (the phone app picks one per capability).
   const keys = published.notices.flatMap((n) => n.capabilities.map((c) => `${n.device}:${c}`));
   assert.equal(new Set(keys).size, keys.length);
@@ -73,7 +74,7 @@ test("a replaced notice is refused for new consent but accepted again from a ses
     (error: ApiError) => error.code === "NOTICE_RETIRED" && error.status === 409);
   assert.equal(store.consents.size, 0, "nothing is recorded");
   // A session that consented under v1 before the update (simulated as the record the v1 server stored).
-  const [earlier] = recordConsent(store, b.session_id, b.device_credential_id, { consents: [answer("laptop.camera.v2")] });
+  const [earlier] = recordConsent(store, b.session_id, b.device_credential_id, { consents: [answer("laptop.camera.v3")] });
   const record = store.consents.get(earlier.id) as { noticeId: string; noticeVersion: string; noticeSha256: string };
   Object.assign(record, { noticeId: "laptop.microphone.v1", noticeVersion: "v1", noticeSha256: answer("laptop.microphone.v1").notice_sha256 });
   const repeated = recordConsent(store, b.session_id, b.device_credential_id, { consents: [answer("laptop.microphone.v1", false)] });
@@ -83,6 +84,6 @@ test("a replaced notice is refused for new consent but accepted again from a ses
   assert.throws(() => recordConsent(store, a.session_id, a.device_credential_id, { consents: [answer("laptop.microphone.v1")] }),
     (error: ApiError) => error.code === "NOTICE_RETIRED");
   // Unchanged notices keep their id and stay current.
-  assert.equal(recordConsent(store, a.session_id, a.device_credential_id, { consents: [answer("laptop.screen.v1")] })[0].notice_version, "v2");
+  assert.equal(recordConsent(store, a.session_id, a.device_credential_id, { consents: [answer("laptop.screen.v1")] })[0].notice_version, "v3");
   assert.equal(findNotice("laptop.camera.v9"), undefined);
 });

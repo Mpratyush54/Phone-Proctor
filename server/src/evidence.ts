@@ -8,6 +8,7 @@ import { ApiError, type Store } from "./store.js";
 import type { AppConfig } from "./config.js";
 import { mutationContext } from "./db/context.js";
 import { createLogger } from "./log.js";
+import { consentGranted, requireConsent } from "./consent-gate.js";
 
 const MAX_BYTES = 300_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -259,9 +260,13 @@ export function installPhoneEvidence(app: Express, cfg: AppConfig, store: Store)
       const policy = store.capturePolicy(session.examId);
       const enabled = policy.open && policy.camera && policy.phoneEvidence;
       const deviceReady = session.connectivity === "online" && store.agentCapabilities.get(session.id)?.allowed.includes("camera") === true;
+      // What the server will accept from this phone, from the candidate's latest answers (#123).
+      const consent = { snapshot: consentGranted(store, session.id, "phone", "snapshot"), live_video: consentGranted(store, session.id, "phone", "live_video") };
+      const enrollment = store.enrollments.get(session.enrollmentId);
+      const guardianMissing = !!enrollment?.minor && !enrollment.guardianConsentRef;
       res.json({ desired: session.desired, observed: session.observed, camera_enabled: enabled,
-        laptop_ready: deviceReady, storage_configured: !!storage,
-        may_capture: !!storage && enabled && deviceReady && session.desired === "IN_EXAM" && session.observed === "IN_EXAM" });
+        laptop_ready: deviceReady, storage_configured: !!storage, consent, guardian_consent_required: guardianMissing,
+        may_capture: !!storage && enabled && deviceReady && consent.snapshot && !guardianMissing && session.desired === "IN_EXAM" && session.observed === "IN_EXAM" });
     } catch (error) { next(error); }
   });
   // Contract (Android app): POST with Authorization: Bearer <refresh_token> and
@@ -281,6 +286,8 @@ export function installPhoneEvidence(app: Express, cfg: AppConfig, store: Store)
         || !store.agentCapabilities.get(session.id)?.allowed.includes("camera") || !policy.open || !policy.camera || !policy.phoneEvidence) {
         throw new ApiError("CONFLICT", "camera capture requires an active exam and enabled camera policy", 409);
       }
+      store.requireGuardianConsent(session.enrollmentId);
+      requireConsent(store, session.id, "phone", "snapshot");
       if (!storage) throw new ApiError("UNAVAILABLE", "private evidence storage is not configured", 503);
       const now = Date.now();
       for (const [device, timestamp] of uploaded) if (now - timestamp > 60_000) uploaded.delete(device);

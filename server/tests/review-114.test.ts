@@ -11,6 +11,7 @@ import { checkRecord, completeCheck, MIN_WINDOW_MS, startCheck } from "../src/pr
 import { Store } from "../src/store.js";
 import { mintWorkerCredential } from "../src/triage.js";
 import { readZip } from "../src/zip.js";
+import { grantConsent } from "./helpers/consent.js";
 
 /**
  * Third independent review (#114): erasure and export of pre-check data, worker verdicts bound to
@@ -34,6 +35,8 @@ function fixture(candidates = 2) {
     const laptop = store.redeemEnrollment(store.issueToken(ctx, enrollment.id).token, "fp-" + enrollment.id);
     const phone = store.redeemPhonePairing(laptop.session_id, store.issuePairingToken(ctx, laptop.session_id).token);
     const session = store.sessions.get(laptop.session_id)!;
+    grantConsent(store, session.id, laptop.device_credential_id); // #123
+    grantConsent(store, session.id, phone.device_credential_id);
     const device = (cred: { refresh_token: string; device_credential_id: string }) =>
       ({ authorization: `Bearer ${cred.refresh_token}`, "x-device-credential-id": cred.device_credential_id, "content-type": "application/json" });
     return { enrollment, session, laptop: device(laptop), phone: device(phone) };

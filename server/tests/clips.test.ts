@@ -18,6 +18,7 @@ import {
   applyEgressWebhook, byteRange, cancelClips, CHECK_TAIL_MS, clipProcessDue, clipsDue, clipSettings, liveKitEgress, outputFile, parseEgressInfo,
   planClips, processClips, sniffClip, type ClipSettings, type EgressInfo, type EgressResult, type EgressService,
 } from "../src/clips.js";
+import { grantConsent } from "./helpers/consent.js";
 
 /** Evidence clips (#107) with a LiveKit egress test double: planning, processing, storage, access, privacy. */
 
@@ -47,6 +48,10 @@ function fixture() {
   store.openExam(ctx, exam.id);
   const enrollment = [...store.enrollments.values()][0];
   const laptop = store.redeemEnrollment(store.issueToken(ctx, enrollment.id).token, "fp-1");
+  const phone = store.redeemPhonePairing(laptop.session_id, store.issuePairingToken(ctx, laptop.session_id).token);
+  // #123: only tracks whose notice the candidate accepted are recorded.
+  grantConsent(store, laptop.session_id, laptop.device_credential_id);
+  grantConsent(store, laptop.session_id, phone.device_credential_id);
   const session = store.sessions.get(laptop.session_id)!;
   session.connectivity = "online";
   session.desired = session.observed = "IN_EXAM";

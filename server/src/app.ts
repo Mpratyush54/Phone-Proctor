@@ -26,6 +26,7 @@ import { ping as pingPostgres, listSessionEvents } from "./db/persist.js";
 import { examCreateSchema, parseBody, policySchema, SECURE_DEFAULT_POLICY } from "./validation.js";
 import { routeKey } from "./db/checkpoint.js";
 import { Keyring } from "./keyring.js";
+import { requireConsent } from "./consent-gate.js";
 
 const OPENAPI = {
   openapi: "3.1.0",
@@ -692,6 +693,10 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
       const credential = req.headers["x-device-credential-id"];
       const secret = /^Bearer (\S+)$/.exec(String(req.headers.authorization))?.[1];
       if (typeof credential !== "string" || !secret || !store.authenticateDevice(req.params.id, credential, secret)) throw new ApiError("AUTH_DENIED", "invalid device credential", 401);
+      // A device upload is capture: the guardian rule and the device's own notice apply (#123).
+      store.requireGuardianConsent(store.sessions.get(req.params.id)!.enrollmentId);
+      const kind = store.devices.get(credential)!.kind;
+      requireConsent(store, req.params.id, kind, kind === "phone" ? "snapshot" : "camera");
     } else sessionFrom(req, req.params.id, "session.command");
     if (cfg.production) throw new ApiError("UNAVAILABLE", "object storage upload integration is not configured", 503);
     res.json(store.presignUpload(req.params.id, req.body.content_type, req.body.bytes, req.body.sha256, req.body.kind || "snapshot"));

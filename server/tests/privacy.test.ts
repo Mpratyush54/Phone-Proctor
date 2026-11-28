@@ -244,7 +244,7 @@ test("consent records: device credential, published notice hash, device kind enf
   const { store, candidates } = seed(1);
   const { laptop, session } = candidates[0];
   const server = await serve(store);
-  const camera = notices().notices.find((n) => n.id === "laptop.camera.v2")!;
+  const camera = notices().notices.find((n) => n.id === "laptop.camera.v3")!;
   const phone = notices().notices.find((n) => n.id === "phone.snapshot.v1")!;
   const device = { authorization: `Bearer ${laptop.refresh_token}`, "x-device-credential-id": laptop.device_credential_id, "content-type": "application/json" };
   const post = (body: unknown, h: Record<string, string> = device) => fetch(`${server.base}/sessions/${session.id}/consent`, { method: "POST", headers: h, body: JSON.stringify(body) });
@@ -260,7 +260,7 @@ test("consent records: device credential, published notice hash, device kind enf
     const record = (await ok.json()).records[0];
     assert.equal(record.device_kind, "laptop");
     assert.deepEqual(record.capabilities, ["camera"]);
-    assert.equal(record.notice_version, "v2");
+    assert.equal(record.notice_version, "v3");
     assert.ok(store.audit.some((a) => a.action === "consent.recorded"));
     // The phone uses the same endpoint with its own credential.
     const pairing = store.issuePairingToken(store.lookupStaff(store.createStaffSession(session.orgId, [...store.users.keys()][0]).raw)!, session.id);
@@ -308,7 +308,7 @@ test("candidate export: JSON timeline, consent, answers, flags, evidence hashes;
   // The export decrypts with the application's evidence key (set by createApp).
   const asset = await addEvidence(store, new EvidenceStorage(dir, store.keyring), session.id, Buffer.from("not really a jpeg"));
   store.recordServerEvent(session.id, "DISCONNECTED");
-  const camera = notices().notices.find((n) => n.id === "laptop.camera.v2")!;
+  const camera = notices().notices.find((n) => n.id === "laptop.camera.v3")!;
   try {
     await fetch(`${server.base}/sessions/${session.id}/consent`, { method: "POST", headers: { authorization: `Bearer ${laptop.refresh_token}`,
       "x-device-credential-id": laptop.device_credential_id, "content-type": "application/json" },
@@ -322,7 +322,7 @@ test("candidate export: JSON timeline, consent, answers, flags, evidence hashes;
     assert.equal(evidence[0].asset_id, asset);
     assert.equal(evidence[0].sha256, createHash("sha256").update("not really a jpeg").digest("hex"));
     assert.equal(evidence[0].included_in_export, false);
-    assert.equal(JSON.parse(files.get("consent.json")!.toString())[0].notice_id, "laptop.camera.v2");
+    assert.equal(JSON.parse(files.get("consent.json")!.toString())[0].notice_id, "laptop.camera.v3");
     assert.equal(JSON.parse(files.get("sessions.json")!.toString())[0].timeline[0].event_type, "DISCONNECTED");
     const manifest = JSON.parse(files.get("manifest.json")!.toString());
     for (const entry of manifest.files) assert.equal(createHash("sha256").update(files.get(entry.name)!).digest("hex"), entry.sha256);

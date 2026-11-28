@@ -18,6 +18,7 @@ import {
 import {
   SIGNAL_TIMING, aiWorkerStatus, noteExamWindowSignal, noteIntegrityHint, noteWorkerPoll,
 } from "../src/signals.js";
+import { grantConsent } from "./helpers/consent.js";
 
 /**
  * #115 gap 2 and #118: laptop integrity hints, exam-page signals, stream and device loss and AI
@@ -48,6 +49,8 @@ function fixture(candidates = 1, policy: Record<string, unknown> = { camera: tru
     const laptop = store.redeemEnrollment(store.issueToken(ctx, enrollment.id).token, "fp-" + enrollment.id);
     const session = store.sessions.get(laptop.session_id)!;
     session.connectivity = "online";
+    // #123: integrity hints need the laptop.integrity notice.
+    grantConsent(store, session.id, laptop.device_credential_id);
     session.desired = session.observed = "IN_EXAM";
     return session;
   });
@@ -120,9 +123,9 @@ test("integrity hints open findings with their details; the exam app's own prote
   assert.deepEqual(openOf(f, "MULTI_MONITOR")[0].details, { monitors: 2 });
   assert.deepEqual(openOf(f, "REMOTE_CONTROL")[0].details, { tools: ["anydesk.exe"], remote_session: false });
   assert.deepEqual(openOf(f, "VIRTUAL_CAMERA")[0].details, { cameras: ["OBS Virtual Camera"] });
-  assert.deepEqual(openOf(f, "HIDDEN_OVERLAY")[0].details, { windows: ["overlay.exe: Notes"] });
+  assert.deepEqual(openOf(f, "HIDDEN_OVERLAY")[0].details, { windows: ["overlay.exe"] });
   const flags = (f.session.timeline ?? []).filter((e) => e.event_type === "AI_FLAG");
-  assert.ok(flags.some((e) => e.details?.type === "HIDDEN_OVERLAY" && (e.details?.details as { windows: string[] }).windows[0] === "overlay.exe: Notes"));
+  assert.ok(flags.some((e) => e.details?.type === "HIDDEN_OVERLAY" && (e.details?.details as { windows: string[] }).windows[0] === "overlay.exe"));
 
   const g = fixture();
   hint(g, { capture_excluded_windows: [{ title: "Exam", process: "phone-proctor.exe", affinity: 17 }, { title: "Exam", process: "Phone-Proctor-Preview.exe", affinity: 1 }] }, t);
@@ -314,7 +317,7 @@ test("sustained laptop hints reach the queue with plain details, not raw JSON", 
   assert.match(item.reason, /hidden from screen capture/);
   const overlay = item.findings.find((x) => x.type === "HIDDEN_OVERLAY")!;
   assert.equal(overlay.source, "laptop");
-  assert.deepEqual(overlay.details, { windows: ["overlay.exe: Notes"] });
+  assert.deepEqual(overlay.details, { windows: ["overlay.exe"] });
   assert.equal(overlay.ended_at, null);
 });
 

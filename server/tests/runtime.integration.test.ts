@@ -229,6 +229,13 @@ test("unified API and gateway commit events and retain staff, credentials, comma
       const phoneHeaders = { authorization: `Bearer ${phone.refresh_token}`, "x-device-credential-id": phone.device_credential_id, "content-type": "application/json" };
       const phoneStatus = async () => (await fetch(`${base}/api/v1/sessions/${candidateId}/phone-status`, { headers: phoneHeaders })).json();
       assert.equal((await phoneStatus()).may_capture, false);
+      // #123: the phone shows the published notices and records the answers, as the phone app does.
+      const published = await (await fetch(`${base}/api/v1/consent/notices`)).json();
+      const phoneConsents = published.notices.filter((n: { device: string }) => n.device === "phone")
+        .map((n: { id: string; sha256: { en: string } }) => ({ notice_id: n.id, notice_sha256: n.sha256.en, granted: true, locale: "en" }));
+      const consented = await fetch(`${base}/api/v1/sessions/${candidateId}/consent`, { method: "POST", headers: phoneHeaders, body: JSON.stringify({ consents: phoneConsents }) });
+      assert.equal(consented.status, 201);
+      assert.deepEqual((await phoneStatus()).consent, { snapshot: true, live_video: true });
       const batch = (await api(`/api/v1/exams/${realExam.id}/commands/bulk`, { session_ids: [candidateId], type: "EXAM_START", idempotency_key: "ready-batch" })).data;
       assert.equal(batch.all_ok, true);
       const started = await until("server timer after laptop acknowledgment", () => runtime.store.examAttempts.get(candidate().enrollmentId));

@@ -5,6 +5,9 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { insertConsentRecord } from "./db/privacy.js";
 import { enqueuePersist } from "./db/persist.js";
+import { stopWithdrawnClips } from "./clips.js";
+import { consentChanged } from "./consent-gate.js";
+import { reconcileGrants } from "./media-revoke.js";
 import { ApiError, type Store } from "./store.js";
 
 /**
@@ -19,6 +22,12 @@ import { ApiError, type Store } from "./store.js";
  * only from a session that already holds an answer to that same notice: a device that consented
  * before the update can repeat its answer during that session, but nobody new consents to a text
  * that no longer describes what is recorded (409 NOTICE_RETIRED: show the current notice).
+ *
+ * Enforcement (#123, consent-gate.ts): the latest answer per session, device kind and capability
+ * decides what the server accepts. A granted:false after a yes is a withdrawal: live media grants
+ * that include the capability are evicted at once (media-revoke.ts), running clips of it stop, and
+ * further uploads are refused. A candidate under 18 cannot record consent until staff have recorded
+ * the guardian consent reference.
  */
 
 export type Notice = { id: string; device: "laptop" | "phone"; capabilities: string[]; text: Record<string, string> };
@@ -26,7 +35,7 @@ export type NoticeFile = { version: string; default_locale: string; notices: Not
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 /** Every notice file, oldest first. The last one is published. */
-export const NOTICE_FILES = ["notices.v1.json", "notices.v2.json"].map((name) => path.resolve(here, "../consent", name));
+export const NOTICE_FILES = ["notices.v1.json", "notices.v2.json", "notices.v3.json"].map((name) => path.resolve(here, "../consent", name));
 /** The published (current) notice file. */
 export const NOTICES_PATH = NOTICE_FILES[NOTICE_FILES.length - 1];
 
@@ -109,6 +118,7 @@ export function recordConsent(store: Store, sessionId: string, deviceId: string,
   const session = store.sessions.get(sessionId);
   const device = store.devices.get(deviceId);
   if (!session || !device) throw new ApiError("NOT_FOUND", "not found", 404);
+  store.requireGuardianConsent(session.enrollmentId);
   const file = notices();
   const records: ConsentRecord[] = [];
   for (const answer of body.consents) {
@@ -131,6 +141,7 @@ export function recordConsent(store: Store, sessionId: string, deviceId: string,
   }
   for (const record of records) {
     store.consents.set(record.id, record);
+    consentChanged(store);
     if (process.env.DATABASE_URL) {
       enqueuePersist(() => insertConsentRecord({ id: record.id, orgId: record.orgId, enrollmentId: record.enrollmentId, sessionId,
         body: consentBody(record), at: record.recordedAt }));
@@ -138,6 +149,11 @@ export function recordConsent(store: Store, sessionId: string, deviceId: string,
   }
   store.audit.push({ orgId: session.orgId, action: "consent.recorded", payload: { session_id: sessionId, exam_id: session.examId,
     device_kind: device.kind, notices: records.map((r) => ({ id: r.noticeId, granted: r.granted })), record_ids: records.map((r) => r.id) } });
+  // A withdrawal takes effect now: evict live media that included it and stop its recordings.
+  if (records.some((r) => !r.granted)) {
+    reconcileGrants(store, now);
+    stopWithdrawnClips(store, sessionId, now);
+  }
   return records.map(consentBody);
 }
 

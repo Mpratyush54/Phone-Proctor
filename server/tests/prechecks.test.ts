@@ -16,6 +16,7 @@ import { mintWorkerCredential } from "../src/triage.js";
 import { checkRecord, checksDue, checksTick, MIN_WINDOW_MS, requiredSteps, WORKER_VERDICT_TIMEOUT_MS } from "../src/prechecks.js";
 import { policySchema } from "../src/validation.js";
 import { tickDue } from "../src/worker.js";
+import { grantConsent } from "./helpers/consent.js";
 
 const FULL = { camera: true, screen: true, microphone: true, phone_evidence: true, audio_beacon: true, prechecks: true };
 
@@ -40,6 +41,9 @@ function fixture(policy: Record<string, unknown> = FULL, candidates = 2) {
     const phone = store.redeemPhonePairing(laptop.session_id, store.issuePairingToken(ctx, laptop.session_id).token);
     const session = store.sessions.get(laptop.session_id)!;
     session.connectivity = "online";
+    // #123: the recorded checks need the candidate's answers to the device notices.
+    grantConsent(store, session.id, laptop.device_credential_id);
+    grantConsent(store, session.id, phone.device_credential_id);
     const device = (cred: { refresh_token: string; device_credential_id: string }) =>
       ({ authorization: `Bearer ${cred.refresh_token}`, "x-device-credential-id": cred.device_credential_id, "content-type": "application/json" });
     return { session, laptop: device(laptop), phone: device(phone) };
@@ -504,6 +508,8 @@ test("PostgreSQL: every attempt is a precheck_step row and check state survives 
       const enrollment = [...store.enrollments.values()].find((e) => e.examId === exam.id)!;
       const laptop = store.redeemEnrollment(store.issueToken(ctx, enrollment.id).token, "fp-db");
       const session = store.sessions.get(laptop.session_id)!;
+      const phone = store.redeemPhonePairing(session.id, store.issuePairingToken(ctx, session.id).token);
+      grantConsent(store, session.id, phone.device_credential_id);
       startCheck(store, session, "room_scan", "phone");
       completeCheck(store, session, "room_scan", "phone", {}, undefined);
       workerVerdict(store, exam.id, { session_id: session.id, step: "room_scan", verdict: "fail", reasons: ["coverage_low"], detector_version: "prechecks@1",

@@ -13,6 +13,7 @@ import { applyWebhook, screenCode, SCREEN_CODE_SKEW_MS, SCREEN_CODE_WINDOW_MS, v
 import { checkRecord, checksTick, completeCheck, requiredSteps, startCheck, WORKER_VERDICT_TIMEOUT_MS, workerChecks } from "../src/prechecks.js";
 import { tickDue } from "../src/worker.js";
 import { policySchema, SECURE_DEFAULT_POLICY } from "../src/validation.js";
+import { grantConsent } from "./helpers/consent.js";
 
 /**
  * Regression tests for the exam-flow findings of #118 (correctness and red-team judges). Each test
@@ -40,6 +41,7 @@ function exam(policy: Record<string, unknown>, count = 1) {
     const laptop = store.redeemEnrollment(store.issueToken(ctx, enrollment.id).token, "fp-" + enrollment.id);
     const session = store.sessions.get(laptop.session_id)!;
     session.connectivity = "online";
+    grantConsent(store, session.id, laptop.device_credential_id); // #123
     store.agentCapabilities.set(session.id, { allowed: ["camera", "screen", "microphone"], observationMode: "desktop-v1", deviceId: laptop.device_credential_id });
     store.candidateAccess.set(enrollment.id, { codeHash: "used", codeExpires: 0, browserHash: "joined", browserExpires: Date.now() + 3_600_000, deviceId: laptop.device_credential_id });
     return { enrollment, laptop, session };
@@ -312,6 +314,7 @@ test("#118.5 a long outage needs a fresh room scan and placement check before th
   const c = f.candidates[0];
   const s = c.session;
   const phone = f.store.redeemPhonePairing(s.id, f.store.issuePairingToken(f.ctx, s.id).token);
+  grantConsent(f.store, s.id, phone.device_credential_id);
   const attempt = f.start(s);
   // Pre-exam checks passed before the start.
   for (const step of ["room_scan", "placement"] as const) {
@@ -373,6 +376,7 @@ test("#118.6 unpairing the phone mid-exam locks the paper with a credited phone_
   const c = f.candidates[0];
   const s = c.session;
   const phone = f.store.redeemPhonePairing(s.id, f.store.issuePairingToken(f.ctx, s.id).token);
+  grantConsent(f.store, s.id, phone.device_credential_id);
   const { call, close } = await serve(f.store);
   try {
     const h = await join(f, call);
@@ -406,6 +410,7 @@ test("#118.6 a phone that stops polling locks the paper; staff can override the 
   const f = exam({ camera: true, phone_evidence: true, prechecks: false });
   const s = f.candidates[0].session;
   const phone = f.store.redeemPhonePairing(s.id, f.store.issuePairingToken(f.ctx, s.id).token);
+  grantConsent(f.store, s.id, phone.device_credential_id);
   const attempt = f.start(s);
   const t0 = Date.now();
   f.store.notePhoneSeen(s.id, phone.device_credential_id, t0);
@@ -426,6 +431,7 @@ test("#118.6 without a phone requirement, losing the phone does not lock the pap
   const f = exam({ camera: true, phone_evidence: false, prechecks: false });
   const s = f.candidates[0].session;
   const phone = f.store.redeemPhonePairing(s.id, f.store.issuePairingToken(f.ctx, s.id).token);
+  grantConsent(f.store, s.id, phone.device_credential_id);
   const attempt = f.start(s);
   f.store.unpairPhone(s.id, phone.device_credential_id);
   settleAssessments(f.store);
@@ -469,6 +475,7 @@ test("#118.7 pair_phone passes on its own once the phone camera track is live; w
   const live = exam({ camera: true, phone_evidence: true, media_transport: "livekit", prechecks: true });
   const s = live.candidates[0].session;
   const phone = live.store.redeemPhonePairing(s.id, live.store.issuePairingToken(live.ctx, s.id).token);
+  grantConsent(live.store, s.id, phone.device_credential_id);
   s.desired = "READY"; s.observed = "READY";
   applyWebhook(live.store, { event: "track_published", id: "EV_1", createdAt: Math.floor(Date.now() / 1000),
     room: { name: `exam-${live.exam.id}` }, participant: { identity: `${s.id}:${phone.device_credential_id}:phone`, sid: "PA_1" },
@@ -478,6 +485,7 @@ test("#118.7 pair_phone passes on its own once the phone camera track is live; w
   const preview = exam({ camera: true, phone_evidence: true, prechecks: true });
   const p = preview.candidates[0].session;
   const phone2 = preview.store.redeemPhonePairing(p.id, preview.store.issuePairingToken(preview.ctx, p.id).token);
+  grantConsent(preview.store, p.id, phone2.device_credential_id);
   const { call, close } = await serve(preview.store);
   try {
     assert.equal((await call("POST", `/sessions/${p.id}/checks/pair_phone/start`, device(phone2))).status, 200);
