@@ -135,16 +135,16 @@ test("watching for a result: keeps checking with backoff, shows the result witho
 test("#121 a released result that staff reopen is withdrawn from the page, then watched for again", async () => {
   const timers = fakeTimers();
   const shown = { receipt: "r", result: { points: 7 } };
-  const replies: Array<{ receipt?: string; result?: { points: number } }> = [shown, shown, { receipt: "r" }, { receipt: "r" }, { receipt: "r", result: { points: 8 } }];
+  const replies: Array<{ receipt?: string; result?: { points: number } }> = [{ receipt: "r" }, { receipt: "r" }, shown, shown, { receipt: "r" }, { receipt: "r" }, { receipt: "r", result: { points: 8 } }];
   const seen: Array<{ result?: unknown }> = [];
   watchReleasedResult({
     read: async () => replies.shift()!, failureOf: () => ({ status: 0, network: true }), onView: (view) => seen.push(view),
     onClosed: () => undefined, schedule: (fn, ms) => timers.schedule(fn, ms), cancel: (id) => timers.cancel(id), random: () => 0.5,
   });
-  for (let i = 0; i < 5; i++) await timers.tick();
-  assert.deepEqual(seen.map((view) => !!view.result), [true, true, false, false, true], "the withdrawn result reaches the page");
-  // Slow while shown, back to the short backoff once withdrawn, slow again on the new release.
-  assert.deepEqual(timers.delays, [15_000, RESULT_POLL.releasedMs, RESULT_POLL.releasedMs, 15_000, 30_000, RESULT_POLL.releasedMs]);
+  for (let i = 0; i < 7; i++) await timers.tick();
+  assert.deepEqual(seen.map((view) => !!view.result), [false, false, true, true, false, false, true], "the withdrawn result reaches the page");
+  // Slow while shown, back to the short backoff from the start once withdrawn, slow again on the new release.
+  assert.deepEqual(timers.delays, [15_000, 30_000, 60_000, RESULT_POLL.releasedMs, RESULT_POLL.releasedMs, 15_000, 30_000, RESULT_POLL.releasedMs]);
 });
 
 test("#121 the candidate page keeps watching while a result is shown and says when it was withdrawn", () => {
