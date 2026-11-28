@@ -204,6 +204,23 @@ test("#136 brief blurs under the page's grace arrive in a batch and count as lea
   assert.equal(w.total?.leaves, before);
 });
 
+test("#136 a batch from a page whose clock is far off still counts, ending by its arrival", () => {
+  const { store, s } = examWithCandidate();
+  const now = Date.now() - 10 * 60_000;
+  noteExamWindowSignal(store, s.id, "focus_brief", now, { leaves: [{ at: 5, ms: 1_000 }, { at: 2_005, ms: 1_200 }] });
+  const w = s.signals!.window!;
+  assert.equal(w.total?.leaves, 2);
+  assert.equal(w.total?.awayMs, 2_200);
+  assert.deepEqual(w.leaves!.map((span) => [span.from - now, span.to! - now]), [[-3_200, -2_200], [-1_200, 0]], "spacing kept, the last one ending at the arrival");
+});
+
+test("#136 a brief blur is never dated further back than maxBriefBackdateMs", () => {
+  const { store, s } = examWithCandidate();
+  const now = Date.now() - 10 * 60_000;
+  noteExamWindowSignal(store, s.id, "focus_brief", now, { leaves: [{ at: 0, ms: 1_000 }], sent_at: 10 * 60_000 });
+  assert.equal(s.signals!.window!.leaves![0].from, now - SIGNAL_TIMING.maxBriefBackdateMs);
+});
+
 test("#136 a batch of brief blurs is one timeline instant, and bad entries are dropped", () => {
   const { store, s } = examWithCandidate();
   const now = Date.now() - 10 * 60_000;

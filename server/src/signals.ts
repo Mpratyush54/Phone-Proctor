@@ -550,9 +550,16 @@ function noteBriefLeaves(store: Store, s: SessionRow, w: WindowRow, extra: ExamW
   const covering = !!st.conditions.EXAM_WINDOW_FREQUENT || !!st.conditions.EXAM_WINDOW_CUMULATIVE;
   const rows = (extra.leaves ?? []).filter((row) => finite(row.at) && finite(row.ms) && row.ms > 0 && row.ms <= T.windowGraceMs)
     .sort((a, b) => a.at - b.at);
+  if (!rows.length) return;
+  // Page clock to server clock, keeping the blurs' spacing: through the page's send time when it has one
+  // (skew-free); else the page clock as is when it is close to the arrival; else the last blur ends at the
+  // arrival. A brief leave is over before its batch is sent, and none reaches further back than maxBriefBackdateMs.
+  const pageEnd = Math.max(...rows.map((row) => row.at + row.ms));
+  const shift = finite(extra.sent_at) && extra.sent_at >= pageEnd ? now - extra.sent_at
+    : !finite(extra.sent_at) && pageEnd <= now && now - pageEnd <= T.maxBriefBackdateMs ? 0 : now - pageEnd;
   let first: number | undefined, last = 0, awayMs = 0, count = 0;
   for (const row of rows) {
-    const from = signalTime(now, { occurred_at: row.at, sent_at: extra.sent_at ?? now }, w.lastAt, T.maxBriefBackdateMs);
+    const from = Math.max(row.at + shift, now - T.maxBriefBackdateMs, w.lastAt ?? -Infinity);
     const to = Math.min(now, from + row.ms);
     if (to <= from) continue;
     (w.leaves ??= []).push({ from, to });
