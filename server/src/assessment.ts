@@ -8,6 +8,7 @@ import { describeIssues } from "./validation.js";
 import { answerEntryHash, answerGenesis, answerValueHash, computeReceipt, walkAnswerChain, type AnswerRevision } from "./integrity.js";
 import { listAnswerRevisions } from "./db/persist.js";
 import { releasedResult } from "./results.js";
+import { supervisionLapsedAt } from "./supervision.js";
 
 const questionSchema = z.discriminatedUnion("type", [
   z.object({
@@ -58,7 +59,7 @@ export type ExamAttempt = {
   lastAccruedAt?: number;
   adjustments?: { from: number; to: number; creditedMs: number; reason: ClockStopReason; capReached: boolean }[];
 };
-export type ClockStopReason = "paused_by_staff" | "device_offline" | "device_interrupted" | "server_unavailable";
+export type ClockStopReason = "paused_by_staff" | "device_offline" | "device_interrupted" | "server_unavailable" | "supervision_lost";
 
 /** Saves received this long after the deadline (server time) still count. */
 export const ANSWER_GRACE_MS = 5_000;
@@ -107,12 +108,14 @@ function extensionCapMs(store: Store, examId: string) {
   return minutes * 60_000;
 }
 
-function interruption(store: Store, attempt: ExamAttempt): ClockStopReason | undefined {
+function interruption(store: Store, attempt: ExamAttempt, now = Date.now()): ClockStopReason | undefined {
   const session = store.sessions.get(attempt.sessionId);
   if (!session || session.desired === "ENDED" || session.observed === "ENDED") return undefined;
   if (session.desired === "PAUSED" || session.observed === "PAUSED") return "paused_by_staff";
   if (session.connectivity !== "online") return "device_offline";
   if (session.observed === "DEGRADED") return "device_interrupted";
+  // Live coverage gone for longer than the grace period (supervision.ts): stop the clock, credit the time.
+  if (supervisionLapsedAt(store, session.id, attempt.startedAt, now) !== undefined) return "supervision_lost";
   return undefined;
 }
 
@@ -160,7 +163,7 @@ export function accrueClock(store: Store, attempt: ExamAttempt, now = Date.now()
       store.recordServerEvent(attempt.sessionId, "EXAM_CLOCK_STOPPED", { reason: "server_unavailable", stopped_at: lastAlive }, now);
     }
   }
-  const reason = interruption(store, attempt);
+  const reason = interruption(store, attempt, now);
   if (attempt.hold && attempt.hold.reason !== reason) closeHold(store, attempt, now);
   if (reason && !attempt.hold) {
     attempt.hold = { since: now, reason };
@@ -173,7 +176,7 @@ export function accrueClock(store: Store, attempt: ExamAttempt, now = Date.now()
 export function clockDue(store: Store, attempt: ExamAttempt, now = Date.now()) {
   if (attempt.receipt) return false;
   if (!seenAttempts.has(attempt)) return true;
-  return (attempt.hold?.reason) !== interruption(store, attempt);
+  return (attempt.hold?.reason) !== interruption(store, attempt, now);
 }
 
 const receiptInput = (store: Store, attempt: ExamAttempt, submittedAt: number) => {
@@ -254,7 +257,9 @@ function viewAttempt(store: Store, enrollmentId: string, requested: number | und
   const live = ended ? "ended"
     : session?.desired === "BLOCKED" || session?.observed === "BLOCKED" ? "blocked"
     : session?.desired === "PAUSED" || session?.observed === "PAUSED" ? "paused"
-    : readyToOpen && !covered(session.id) ? "awaiting_supervision"
+    // Coverage gates the start. A started attempt keeps going through a coverage gap until the
+    // supervision grace runs out; then the clock stops (supervision_lost) until coverage returns.
+    : readyToOpen && (attempt ? supervisionLapsedAt(store, session.id, attempt.startedAt, now) !== undefined : !covered(session.id)) ? "awaiting_supervision"
     : readyToOpen && attempt ? "active"
     : session?.desired === "IN_EXAM" ? "reconnecting"
     : session?.connectivity === "online" ? "waiting" : "setup";
@@ -283,7 +288,7 @@ function viewAttempt(store: Store, enrollmentId: string, requested: number | und
     payload: {
       state, title: exam.title, instructions: paper.instructions, durationMinutes: paper.durationMinutes,
       sessionId: session?.id, serverTime: now, deadline, version: attempt?.version,
-      clockStopped: !!attempt && !attempt.receipt && (!!attempt.hold || !!interruption(store, attempt)),
+      clockStopped: !!attempt && !attempt.receipt && (!!attempt.hold || !!interruption(store, attempt, now)),
       creditedMinutes: attempt ? Math.floor(((attempt.creditedMs || 0) + (deadline! - attempt.deadline)) / 60_000) : 0,
       warnings,
       total: paper.questions.length, completed: attempt?.order.flatMap((id, index) => attempt.answers[id] ? [index] : []) || [],

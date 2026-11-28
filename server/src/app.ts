@@ -9,6 +9,7 @@ import { createLogger, requestId } from "./log.js";
 import { OidcLogin } from "./oidc.js";
 import { installPhoneEvidence } from "./evidence.js";
 import { finalizeForExamClose, installAssessments } from "./assessment.js";
+import { installSupervision } from "./supervision.js";
 import { installResults } from "./results.js";
 import { installDesktop, managedFingerprint, readDesktop, requireDesktop, safeEqual } from "./desktop.js";
 import { AttemptLimiter } from "./rate-limit.js";
@@ -378,7 +379,10 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   });
 
   installDesktop(app, store, cfg);
-  installAssessments(app, store, cfg, staffFrom, (id) => !cfg.production || live.hasCoverage(id));
+  const covered = (id: string) => !cfg.production || live.hasCoverage(id);
+  // After an attempt starts, a coverage gap only stops the clock once its grace runs out (supervision.ts).
+  installSupervision(store, covered);
+  installAssessments(app, store, cfg, staffFrom, covered);
   installResults(app, store, staffFrom);
   installLiveDesk(app, store, live, staffFrom);
   installMedia(app, store, cfg, staffFrom, { staffMedia: (identity, examId, joined) => live.staffMedia(identity, examId, joined) });

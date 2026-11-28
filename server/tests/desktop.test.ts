@@ -7,7 +7,8 @@ import { loadConfig } from "../src/config.js";
 import { installDesktop, requireDesktop } from "../src/desktop.js";
 import { Store, type StaffContext } from "../src/store.js";
 import { createApp } from "../src/app.js";
-import { startAssessmentForSession } from "../src/assessment.js";
+import { settleAssessments, startAssessmentForSession } from "../src/assessment.js";
+import { installSupervision } from "../src/supervision.js";
 import { LiveDesk } from "../src/live-desk.js";
 
 test("managed desktop access binds valid laptop credentials and proof to the enrolled certificate", async () => {
@@ -124,11 +125,22 @@ test("production requires live supervision to start or serve questions", async (
     assert.equal(inExam.question.prompt, "Sample question");
     assert.ok(inExam.deadline);
     assert.equal((await fetch(path, { method: "DELETE", headers: { ...staffHeaders, "x-live-desk": lease } })).status, 204);
+    // #117: losing coverage after the start does not lock the candidate out: they keep answering
+    // during the supervision grace period while their clock runs.
+    const grace = await read();
+    assert.equal(grace.state, "active");
+    assert.equal(grace.clockStopped, false);
+    assert.equal((await fetch(`${base}/candidate/answer`, { method: "PATCH", headers: joinedHeaders,
+      body: JSON.stringify({ number: 0, value: "answer", version: 0 }) })).status, 200);
+    // Once the grace has run out, answering pauses and the clock stops (and is credited back later).
+    installSupervision(store, (id) => live.hasCoverage(id), { graceMs: 0, now: 0 });
+    settleAssessments(store);
     const waiting = await read();
     assert.equal(waiting.state, "awaiting_supervision");
     assert.equal(waiting.question, undefined);
-    assert.equal(waiting.deadline, inExam.deadline);
+    assert.equal(waiting.clockStopped, true);
+    assert.equal(store.examAttempts.get(session.enrollmentId)?.hold?.reason, "supervision_lost");
     assert.equal((await fetch(`${base}/candidate/answer`, { method: "PATCH", headers: joinedHeaders,
-      body: JSON.stringify({ number: 0, value: "answer", version: 0 }) })).status, 409);
+      body: JSON.stringify({ number: 0, value: "answer 2", version: 1 }) })).status, 409);
   } finally { live.close(); server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve())); }
 });

@@ -33,6 +33,7 @@ const lookDirections: Record<string, string> = { left: "to their left", right: "
 const streamNames: Record<string, string> = { "laptop:camera": "Webcam", "laptop:screen_share": "Screen share", "laptop:microphone": "Microphone", "phone:camera": "Phone camera" };
 const clockReasons: Record<string, string> = {
   paused_by_staff: "paused by staff", device_offline: "laptop offline", device_interrupted: "laptop interrupted", server_unavailable: "exam service unavailable",
+  supervision_lost: "live supervision lost",
 };
 function describeServerEvent(event: ServerEvent) {
   const d = event.details || {};
