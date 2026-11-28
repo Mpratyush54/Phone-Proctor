@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import random
 import re
 import time
@@ -308,6 +309,9 @@ class AiWorker:
             self.counters["state_poll_failures"] += 1
             log.debug("state poll failed", extra={"error": type(error).__name__})
             return
+        if not isinstance(state, dict):
+            self.counters["state_poll_failures"] += 1
+            return
         self.apply_state(state)
         await self.restore_baselines(state)
         await self.post_checks()
@@ -428,19 +432,21 @@ class AiWorker:
             self._close_exam()
             return
         current: set[str] = set()
-        for row in state.get("sessions", []):
-            session_id = row.get("session_id") if isinstance(row, dict) else None
+        listed_rows = state.get("sessions")
+        sessions = [row for row in listed_rows if isinstance(row, dict)] if isinstance(listed_rows, list) else []
+        for row in sessions:
+            session_id = row.get("session_id")
             if not isinstance(session_id, str):
                 continue
-            if row.get("placement_accepted_at"):
-                self.placements[session_id] = int(row["placement_accepted_at"])
+            accepted = row.get("placement_accepted_at")
+            if isinstance(accepted, (int, float)) and not isinstance(accepted, bool) and math.isfinite(accepted) and accepted > 0:
+                self.placements[session_id] = int(accepted)
             # in_exam is authoritative; without it only a session observed and desired IN_EXAM counts.
             in_exam = row.get("in_exam")
             if in_exam is None:
                 in_exam = row.get("lifecycle") == "IN_EXAM" and row.get("desired", "IN_EXAM") == "IN_EXAM"
             if in_exam is True:
                 current.add(session_id)
-        sessions = [row for row in state.get("sessions", []) if isinstance(row, dict)]
         self.prechecks.apply(sessions, state.get("server_time"), now_ms())
         listed_all = {row["session_id"] for row in sessions if isinstance(row.get("session_id"), str)}
         self.baselines.forget(listed_all)
@@ -470,7 +476,15 @@ class AiWorker:
                 pass
             if stop.is_set():
                 return
-            await self.refresh_state()
+            try:
+                await self.refresh_state()
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                # A bug or a malformed state must not end polling for good: the worker would keep
+                # stale in-exam sessions and check windows forever. Log and poll again.
+                self.counters["state_poll_errors"] += 1
+                log.warning("state poll error", extra={"error": type(error).__name__})
             if time.monotonic() - last_stats >= self.config.stats_interval_s:
                 last_stats = time.monotonic()
                 log.info("worker stats", extra=self.stats())
