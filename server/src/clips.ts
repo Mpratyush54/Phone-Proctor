@@ -705,11 +705,34 @@ export function authorizeClip(store: Store, ctx: StaffContext, examId: string) {
   return scoped;
 }
 
+/** A play's seeks within this window are part of the play already logged. */
+export const CLIP_PLAY_WINDOW_MS = 10 * 60_000;
+
+/**
+ * When each person last had a play of each clip logged (process memory). Losing it (a restart,
+ * another API instance) only logs a seek as a new play: never a play without a row.
+ */
+export class ClipPlays {
+  private logged = new Map<string, number>();
+  constructor(private windowMs = CLIP_PLAY_WINDOW_MS, private max = 50_000) {}
+  recent(userId: string, assetId: string, now: number) {
+    const at = this.logged.get(`${userId}|${assetId}`);
+    return at !== undefined && now - at < this.windowMs;
+  }
+  note(userId: string, assetId: string, now: number) {
+    const key = `${userId}|${assetId}`;
+    this.logged.delete(key);
+    this.logged.set(key, now);
+    if (this.logged.size > this.max) for (const [k, at] of this.logged) { if (this.logged.size <= this.max && now - at < this.windowMs) break; this.logged.delete(k); }
+  }
+}
+
 export function installClips(app: Express, store: Store, cfg: AppConfig, staffFrom: (req: Request) => StaffContext,
   services: () => { storage?: EvidenceStorage }) {
   const handle = (fn: (req: Request, res: Response) => unknown): RequestHandler => (req, res, next) => {
     try { Promise.resolve(fn(req, res)).catch(next); } catch (error) { next(error); }
   };
+  const plays = new ClipPlays();
 
   // Clip playback (Range supported, so the console's player can seek). Audited once per play.
   app.get("/api/v1/media/:id/clip", handle(async (req, res) => {
@@ -728,9 +751,14 @@ export function installClips(app: Express, store: Store, cfg: AppConfig, staffFr
     if (createHash("sha256").update(blob).digest("hex") !== asset.sha256) throw new ApiError("UNAVAILABLE", "evidence digest mismatch", 503);
     const range = byteRange(req.get("range"), blob.length);
     if (range === "invalid") { res.status(416).setHeader("Content-Range", `bytes */${blob.length}`); res.end(); return; }
-    if (!range || range.start === 0) {
+    // One access-log row per play (#129): a request from the start, and any request (whatever its
+    // Range, `bytes=1-` included) when this person has no logged play of this clip in the last window.
+    const now = Date.now();
+    if (!range || range.start === 0 || !plays.recent(scoped.userId, asset.id, now)) {
       store.auditAccess({ orgId: scoped.orgId, actorId: scoped.userId, action: "evidence.clip_view",
-        payload: { asset_id: asset.id, clip_id: asset.clipId ?? null, session_id: session.id, exam_id: session.examId } });
+        payload: { asset_id: asset.id, clip_id: asset.clipId ?? null, session_id: session.id, exam_id: session.examId,
+          ...(range ? { range: `${range.start}-${range.end}` } : {}) } });
+      plays.note(scoped.userId, asset.id, now);
     }
     res.setHeader("Cache-Control", "private, no-store");
     res.setHeader("Accept-Ranges", "bytes");
