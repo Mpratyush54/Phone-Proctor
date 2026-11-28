@@ -3,8 +3,11 @@
  * page (server: server/src/stills.ts, server/src/clips.ts).
  */
 import { stepName } from "./checks";
+import { findingLabel, type FindingDetailValue } from "./queue";
 
-export type EvidenceStill = { asset_id: string; url: string; type: string | null; stream: string | null; captured_at: number | null };
+/** `details`: the finding's details, so the caption is worded like the flag itself (#136). Older servers omit them. */
+export type EvidenceStill = { asset_id: string; url: string; type: string | null; stream: string | null; captured_at: number | null;
+  details?: Record<string, FindingDetailValue> | null };
 export type ClipStatus = "requested" | "recording" | "stopping" | "ingesting" | "stored" | "failed" | "cancelled";
 export type EvidenceClip = {
   id: string; asset_id: string | null; reason: "flag" | "check"; step: string | null; stream: string; status: ClipStatus;
@@ -35,16 +38,13 @@ export function stillsConsentNote(withheld: readonly StillsWithheld[] = []): str
   return `${why}, so frames from ${names.length > 1 ? "their" : "its"} flags are not kept. The flags themselves stand and are in the queue.`;
 }
 
-/** Flag names as invigilators read them (server: FINDING_LABELS in triage.ts). */
-export const FLAG_NAMES: Record<string, string> = {
-  FACE_ABSENT: "Face not visible", MULTIPLE_FACES: "More than one face visible", SCREEN_CODE_MISSING: "Phone camera cannot see the screen code",
-  SCREEN_CODE_MISMATCH: "Phone camera shows a wrong or old screen code", PHONE_VIEW_CHANGED: "Phone camera view changed", SPEECH_DETECTED: "Speech detected",
-  IDENTITY_MISMATCH: "Face does not match the candidate's check-in photo", SECOND_PERSON: "Another person in view", PHONE_ON_DESK: "A phone in view",
-  BOOK_OR_PAPER: "A book in view", LOOKING_AWAY_PATTERN: "Repeatedly looking away the same way",
-  // #134: the frame of a frozen or looped camera (the reason is worded on the flag itself).
-  STREAM_STALLED: "Camera picture frozen or repeating",
-};
-export const flagName = (type: string | null | undefined) => (type && FLAG_NAMES[type]) || "Flag";
+/**
+ * A flag still's caption: the flag's own headline (queue.ts findingLabel), worded from its details and
+ * stream (#136), so a still of a slow or looped webcam is not captioned "frozen".
+ */
+export function flagName(type: string | null | undefined, details?: Record<string, FindingDetailValue> | null, stream?: string): string {
+  return type ? findingLabel(type, details ?? {}, stream) : "Flag";
+}
 
 /** Said wherever a flag clip is shown: egress cannot record the past. */
 export const CLIP_STARTS_AT_FLAG = "Clips start when the flag is raised. Nothing before the flag is recorded.";

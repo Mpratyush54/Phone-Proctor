@@ -61,7 +61,8 @@ export function describeServerEvent(event: ServerEvent): string {
       const flagDetails = (d.details || {}) as Record<string, FindingDetailValue>;
       const stream = typeof d.stream === "string" ? d.stream : undefined;
       const label = findingLabel(String(d.type), flagDetails, stream) + (d.type !== "STREAM_STALLED" && flagDetails.view === "room" ? " (Phone – room view)" : "");
-      const detail = describeFindingDetails(String(d.type), (d.details || {}) as Record<string, FindingDetailValue>);
+      // Counts that keep growing are as of this entry ("by then"): the queue shows them now ("so far", #136).
+      const detail = describeFindingDetails(String(d.type), flagDetails, stream, "by_then");
       const from = SOURCES[String(d.source)] ?? "";
       if (d.type === "LOOKING_AWAY_PATTERN" && detail) return `${label}: ${detail}.`;
       const name = detail ? `${label} (${detail})` : label;

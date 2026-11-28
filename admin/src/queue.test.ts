@@ -97,7 +97,8 @@ test("findings read as plain sentences with their details, never raw JSON", () =
     "Screen share not shared: the device isn't sending it · ongoing");
   // #133: whole-exam totals and window focus.
   assert.equal(describeFindingDetails("EXAM_WINDOW_LEFT", { reason: "cumulative", leaves: 11, away_s: 54 }), "left 11 times during the exam, 54 s away in total");
-  assert.equal(describeFindingDetails("EXAM_WINDOW_LEFT", { how: ["focus_lost"] }), "another window had the focus");
+  // #136: the headline names a focus loss ("Another window had the focus over the exam page"), so the details add nothing.
+  assert.equal(describeFindingDetails("EXAM_WINDOW_LEFT", { how: ["focus_lost"] }), "");
   assert.equal(describeFindingDetails("EXAM_WINDOW_LEFT", { how: ["fullscreen_left", "focus_lost"], reason: "brief" }), "left full screen and another window had the focus, back within 5 s");
   assert.equal(describeFinding({ type: "PHONE_UNPAIRED", source: "server", started_at: now, ended_at: null }, now), "Phone unpaired during the exam · ongoing");
   for (const type of Object.keys(FINDING_LABELS)) {

@@ -4,6 +4,9 @@ A plain-language summary for institutions that run exams on Phone-Proctor. It de
 software does today. It is not legal advice: your data protection officer or counsel should review
 it, your consent notices and your retention choices before a live exam (see "Needs legal review").
 
+What the automatic checks can and cannot establish from the candidate's own devices, the thresholds
+they use and the recommended mitigations are in [detection limits](detection-limits.md).
+
 ## Roles
 
 Under India's Digital Personal Data Protection Act, 2023 (DPDP Act):

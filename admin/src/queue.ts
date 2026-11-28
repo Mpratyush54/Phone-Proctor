@@ -88,7 +88,8 @@ export function stallLabel(details: Record<string, FindingDetailValue> = {}, str
     case "silent": return `${named ?? "Microphone"} sends only silence (muted on the computer or with a switch)`;
     case "frozen": return `${video} picture frozen: nothing in it changes`;
     case "looped": return `${video} picture repeats in a loop, like a recording`;
-    case "low_rate": return `${video} sends very few frames, too few to watch`;
+    // #136: the microphone's rate is milliseconds of sound, not frames.
+    case "low_rate": return audio ? `${named ?? "Microphone"} sends sound only now and then, too little to listen to` : `${video} sends very few frames, too few to watch`;
     case "dark": return `${video} picture dark`;
     case "missing": return `${named ?? "A required camera or screen share"} not shared: the device isn't sending it`;
     default: return named ? `${named} stopped working` : FINDING_LABELS.STREAM_STALLED;
@@ -101,6 +102,7 @@ export function stallLabel(details: Record<string, FindingDetailValue> = {}, str
  */
 export function findingLabel(type: string, details: Record<string, FindingDetailValue> = {}, stream?: string): string {
   if (type === "STREAM_STALLED") return stallLabel(details, stream);
+  if (type === "EXAM_WINDOW_LEFT") return windowLabel(details);
   if (type === "IDENTITY_MISMATCH" && (details.main_face === 1 || details.main_face === true)) {
     return "The person at the keyboard doesn't match the check-in photo; another face in view does";
   }
@@ -110,6 +112,39 @@ export function findingLabel(type: string, details: Record<string, FindingDetail
 const WINDOW_HOW: Record<string, string> = {
   hidden: "page hidden or another window in front", fullscreen_left: "left full screen", focus_lost: "another window had the focus",
 };
+/** A single way of leaving the page that the headline itself names (#136): the details then do not repeat it. */
+const WINDOW_LABELS: Record<string, string> = {
+  focus_lost: "Another window had the focus over the exam page", fullscreen_left: "Exam page left full screen",
+};
+
+/**
+ * EXAM_WINDOW_LEFT worded from how the page was left (#136): focus lost to another window is not "not
+ * in view" (an always-on-top window leaves the page visible). Repeated or whole-exam leaving has its own words.
+ */
+function windowLabel(details: Record<string, FindingDetailValue>): string {
+  if (details.reason === "frequent" || details.reason === "cumulative") return "Exam page left again and again";
+  const how = list(details.how);
+  return (how.length === 1 && WINDOW_LABELS[how[0]]) || FINDING_LABELS.EXAM_WINDOW_LEFT;
+}
+
+/**
+ * The AI worker's quality details for a stall (#134, #136): how far apart the samples it judged were,
+ * and for a low rate what arrived against the floor (frames per about 10 s; the microphone in ms of sound).
+ */
+function stallQuality(details: Record<string, FindingDetailValue>, stream?: string): string {
+  const parts: string[] = [];
+  if (details.reason === "low_rate" && typeof details.received === "number" && typeof details.expected_min === "number") {
+    const key = String(details.stream ?? stream ?? "");
+    if (key === "laptop:microphone") {
+      const s = (ms: number) => `${Math.round(ms / 100) / 10} s`;
+      parts.push(`${s(details.received)} of sound received where at least ${s(details.expected_min)} was expected (about 10 s)`);
+    } else {
+      parts.push(`${plain(details.received, "frame")} received where at least ${details.expected_min} ${details.expected_min === 1 ? "was" : "were"} expected (about 10 s)`);
+    }
+  }
+  if (typeof details.sample_gap_ms === "number") parts.push(`judged on samples ${formatDuration(details.sample_gap_ms)} apart`);
+  return parts.join("; ");
+}
 const list = (value:FindingDetailValue | undefined) => Array.isArray(value) ? value.map(String) : [];
 const plain = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const clock = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
@@ -118,7 +153,10 @@ const clock = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "numer
  * A finding's details as one plain sentence fragment (no JSON): "2 displays", "Running: anydesk.exe",
  * "overlay.exe: Notes". Empty when there is nothing to add to the label.
  */
-export function describeFindingDetails(type: string, details: Record<string, FindingDetailValue> = {}): string {
+export function describeFindingDetails(type: string, details: Record<string, FindingDetailValue> = {}, stream?: string,
+  /** For counts that keep growing (frequent, whole-exam leaves): "so far" on an open flag, "by then" in the timeline (#136). */
+  tense: "so_far" | "by_then" | "" = ""): string {
+  const asOf = tense === "so_far" ? " so far" : tense === "by_then" ? " by then" : "";
   switch (type) {
     case "MULTI_MONITOR": return typeof details.monitors === "number" ? `${details.monitors} displays connected` : "";
     case "REMOTE_CONTROL": return [details.remote_session === true ? "remote desktop session" : "", list(details.tools).length ? `running: ${list(details.tools).join(", ")}` : ""]
@@ -127,21 +165,31 @@ export function describeFindingDetails(type: string, details: Record<string, Fin
     case "HIDDEN_OVERLAY": return list(details.windows).length ? `windows: ${list(details.windows).join("; ")}` : "";
     case "EXAM_WINDOW_LEFT":
       if (details.reason === "frequent") {
-        return `left ${plain(Number(details.leaves || 0), "time")} within 5 minutes${typeof details.away_s === "number" ? `, ${formatDuration(details.away_s * 1000)} away in total` : ""}`;
+        return `left ${plain(Number(details.leaves || 0), "time")} within 5 minutes${asOf}${typeof details.away_s === "number" ? `, ${formatDuration(details.away_s * 1000)} away in total` : ""}`;
       }
       if (details.reason === "cumulative") {
-        return `left ${plain(Number(details.leaves || 0), "time")} during the exam${typeof details.away_s === "number" ? `, ${formatDuration(details.away_s * 1000)} away in total` : ""}`;
+        return `left ${plain(Number(details.leaves || 0), "time")} during the exam${asOf}${typeof details.away_s === "number" ? `, ${formatDuration(details.away_s * 1000)} away in total` : ""}`;
       }
-      return [list(details.how).map((how) => WINDOW_HOW[how] ?? "left the exam page").join(" and "),
-        details.reason === "brief" ? "back within 5 s" : ""].filter(Boolean).join(", ");
+      if (details.reason === "brief" && typeof details.leaves === "number" && details.leaves > 1) {
+        // Several short leaves (a batch from the page, or same-cause flags collapsed): one count, one total.
+        return [`${details.leaves} short leaves`, typeof details.away_ms === "number" ? `${formatDuration(details.away_ms)} away in total` : "", "each back within 5 s"]
+          .filter(Boolean).join(", ");
+      }
+      {
+        // The headline already names a single way of leaving (windowLabel).
+        const how = list(details.how);
+        const named = how.length === 1 && WINDOW_LABELS[how[0]] && details.reason !== "frequent" && details.reason !== "cumulative";
+        return [named ? "" : how.map((h) => WINDOW_HOW[h] ?? "left the exam page").join(" and "),
+          details.reason === "brief" ? "back within 5 s" : ""].filter(Boolean).join(", ");
+      }
     case "CLIPBOARD_ATTEMPT": return typeof details.attempts === "number" ? plain(details.attempts, "attempt") : "";
     case "HINTS_UNAVAILABLE": return HINT_GAPS[String(details.reason)] ?? "";
     case "HINTS_INCONSISTENT": return list(details.fields).length ? `about ${list(details.fields).map((f) => HINT_FIELDS[f] ?? "another value").join(", ")}` : "";
     case "STREAM_LOST": return [STREAMS[String(details.stream)] ?? "", STREAM_LOSS[String(details.reason)] ?? ""].filter(Boolean).join(", ")
       + (details.reason === "intermittent" && typeof details.losses === "number" ? ` (${details.losses} ${details.losses === 1 ? "loss" : "losses"} in 5 minutes)` : "");
     case "CONSENT_WITHDRAWN": return [CAPABILITIES[String(details.capability)] ?? "", details.device === "phone" ? "on the phone" : ""].filter(Boolean).join(" ");
-    // The whole sentence is the label (findingLabel).
-    case "STREAM_STALLED": return "";
+    // The label is the sentence (findingLabel); the details add the worker's quality facts (#136).
+    case "STREAM_STALLED": return stallQuality(details, stream);
     case "PHONE_LOST": return typeof details.silent_s === "number" ? `no contact for ${formatDuration(details.silent_s * 1000)}` : "";
     case "LOOKING_AWAY_PATTERN": return details.direction
       ? `${Number(details.excursions || 0)} times ${LOOK_DIRECTIONS[String(details.direction)] || String(details.direction)} within 2 minutes` : "";
@@ -214,13 +262,17 @@ const SOURCES: Record<string, string> ={ laptop: "reported by the candidate's la
 /** One line per flag for the queue: label, details, how long, and who reported it. */
 export function describeFinding(finding: QueueFinding & { repeats?: number }, now: number): string {
   const label = findingLabel(finding.type, finding.details, finding.stream);
-  const detail = describeFindingDetails(finding.type, finding.details);
   // Open flags have no end (null, or omitted by older servers): they are ongoing.
   const open = finding.ended_at == null;
+  const detail = describeFindingDetails(finding.type, finding.details, finding.stream, open ? "so_far" : "");
   const ms = (open ? now : finding.ended_at!) - finding.started_at;
   const length = ms >= 2000 ? formatDuration(ms) : "";
-  const span = open ? (length ? `ongoing for ${length}` : "ongoing") : length ? `for ${length}` : "";
-  const repeats = finding.repeats && finding.repeats > 1 ? `${finding.repeats} times` : "";
+  // Whole-exam totals stay open until the exam ends, and short leaves are many periods: their own counts say it (#136).
+  const counted = finding.type === "EXAM_WINDOW_LEFT" && (finding.details?.reason === "cumulative" || finding.details?.reason === "brief");
+  const span = counted ? "" : open ? (length ? `ongoing for ${length}` : "ongoing") : length ? `for ${length}` : "";
+  // A frequent-leaving flag counts leaves in its details; its repeats are separate bursts, not more leaves (#136).
+  const bursts = finding.type === "EXAM_WINDOW_LEFT" && finding.details?.reason === "frequent";
+  const repeats = finding.repeats && finding.repeats > 1 ? bursts ? `${finding.repeats} separate bursts, the latest shown` : `${finding.repeats} times` : "";
   return [detail ? `${label}: ${detail}` : label, span, repeats, SOURCES[finding.source] ?? ""].filter(Boolean).join(" · ");
 }
 
@@ -229,7 +281,9 @@ function causeKey(finding: QueueFinding): string {
   const details = finding.details ?? {};
   const stream = String(details.stream ?? finding.stream ?? details.view ?? "");
   const variant = finding.type === "STREAM_STALLED" ? String(details.reason ?? "")
-    : finding.type === "IDENTITY_MISMATCH" ? String(details.main_face ?? "") : finding.type === "CONSENT_WITHDRAWN" ? String(details.capability ?? "") : "";
+    : finding.type === "IDENTITY_MISMATCH" ? String(details.main_face ?? "") : finding.type === "CONSENT_WITHDRAWN" ? String(details.capability ?? "")
+    // #136: short leaves, repeated leaving and whole-exam totals are different causes, each with its own count.
+    : finding.type === "EXAM_WINDOW_LEFT" ? [String(details.reason ?? ""), list(details.how).join("+")].join("/") : "";
   return [finding.type, stream, variant, finding.source].join("|");
 }
 
@@ -247,9 +301,21 @@ export function collapseFindings(findings: readonly QueueFinding[], now: number)
   }
   return [...groups.values()].map((group) => {
     const length = (f: QueueFinding) => (f.ended_at ?? now) - f.started_at;
-    const lead = [...group].sort((a, b) => Number(b.ended_at == null) - Number(a.ended_at == null) || length(b) - length(a))[0];
+    // Bursts of frequent leaving: the latest burst leads (its counts are the newest, #136).
+    const latestFirst = group[0].type === "EXAM_WINDOW_LEFT" && group[0].details?.reason === "frequent";
+    const lead = [...group].sort((a, b) => Number(b.ended_at == null) - Number(a.ended_at == null)
+      || (latestFirst ? b.started_at - a.started_at : length(b) - length(a)))[0];
     const open = group.some((f) => f.ended_at == null);
-    return { ...lead, started_at: Math.min(...group.map((f) => f.started_at)), ended_at: open ? null : Math.max(...group.map((f) => f.ended_at!)), repeats: group.length };
+    const merged = { ...lead, started_at: Math.min(...group.map((f) => f.started_at)), ended_at: open ? null : Math.max(...group.map((f) => f.ended_at!)), repeats: group.length };
+    if (lead.type === "EXAM_WINDOW_LEFT" && lead.details?.reason === "brief") {
+      // Short leaves add up into one count (a page batch carries several, #136), not "N times" of something else.
+      const leaves = group.reduce((n, f) => n + (typeof f.details?.leaves === "number" ? f.details.leaves : 1), 0);
+      const timed = group.every((f) => typeof f.details?.away_ms === "number");
+      const details: Record<string, FindingDetailValue> = { ...lead.details, leaves };
+      if (timed) details.away_ms = group.reduce((n, f) => n + Number(f.details!.away_ms), 0); else delete details.away_ms;
+      return { ...merged, details, repeats: 1 };
+    }
+    return merged;
   });
 }
 

@@ -90,7 +90,7 @@ const OPENAPI = {
     "/api/v1/exams/{id}/worker/baselines": { get: { summary: "AI worker reads a session's baselines after a restart (audited)" },
       put: { summary: "AI worker stores a baseline derived from pre-exam checks (encrypted at rest)" } },
     "/api/v1/exams/{id}/queue": { get: { summary: "Invigilator triage queue, with each item's findings and the AI worker's status" } },
-    "/api/v1/candidate/signal": { post: { summary: "Exam-page signal (hidden, visible, fullscreen_left, fullscreen_entered, focus_lost, focus_returned, clipboard_blocked)" } },
+    "/api/v1/candidate/signal": { post: { summary: "Exam-page signal (hidden, visible, fullscreen_left, fullscreen_entered, focus_lost, focus_returned, clipboard_blocked, state, focus_brief; optional occurred_at and sent_at)" } },
     "/api/v1/candidate/open": { post: { summary: "Open a question (Next question): a checkpointed write recording the furthest question reached" } },
     "/api/v1/sessions/{id}/exam-clock": { post: { summary: "Staff decision on a candidate's exam clock: approve or deny unconfirmed offline or interrupted time, release a gate" } },
     "/api/v1/exams/{id}/results": { get: { summary: "Results per candidate (results.mark)" } },
@@ -339,11 +339,13 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
 
   app.post("/api/v1/auth/logout", async (req, res, next) => {
     try {
-      staffFrom(req);
-      // Revoke server-side first; the cookie is only a handle to the revoked row. The route is
-      // checkpointed (it runs inside its own write), so it changes the store directly: a mutate()
-      // here would be a nested write, refused with 503 and the session left live (#133).
-      store.logout(req.rawSession!);
+      // Self-managed (db/checkpoint.ts SELF_MANAGED, #135): revoke server-side first, in a short write
+      // of its own; the cookie is only a handle to the revoked row. The provider's logout URL is
+      // worked out after it, outside the write queue, so a slow identity provider holds no write.
+      await mutate(() => {
+        staffFrom(req);
+        store.logout(req.rawSession!);
+      });
       res.clearCookie("pp_session", { path: "/", httpOnly: true, sameSite: "lax", secure: cfg.production });
       // RP-initiated logout: the console may send the browser here to end the provider session too.
       const logoutUrl = await oidc.logoutUrl();

@@ -845,6 +845,8 @@ export type Admit = (req: Request) => Admission;
 const SELF_MANAGED: Array<[string, RegExp]> = [
   ["GET", /^\/api\/v1\/auth\/callback$/],
   ["POST", /^\/api\/v1\/auth\/step-up$/],
+  // Logout: the revocation is a short write; the provider's logout URL is worked out outside it (#135).
+  ["POST", /^\/api\/v1\/auth\/logout$/],
   // Candidate export: snapshot on the read path, ZIP built outside the queue, audit as a short write (privacy.ts).
   ["POST", /^\/api\/v1\/enrollments\/[^/]+\/export$/],
 ];

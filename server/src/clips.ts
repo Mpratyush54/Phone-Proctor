@@ -789,7 +789,9 @@ export function installClips(app: Express, store: Store, cfg: AppConfig, staffFr
       && (m as { purpose?: string }).purpose === "flag_still").map((m) => {
       const meta = (m as { still?: { episodeId: string; type: string; stream: string; capturedAt: number } }).still;
       return { asset_id: m.id, url: `/api/v1/media/${m.id}/thumbnail`, type: meta?.type ?? episodes.get(meta?.episodeId ?? "")?.type ?? null,
-        stream: meta?.stream ?? null, captured_at: meta?.capturedAt ?? null, episode_id: meta?.episodeId ?? null };
+        stream: meta?.stream ?? null, captured_at: meta?.capturedAt ?? null, episode_id: meta?.episodeId ?? null,
+        // The finding's details (#136), for a caption worded like the flag itself.
+        details: episodes.get(meta?.episodeId ?? "")?.details ?? null };
     }).sort((a, b) => (a.captured_at ?? 0) - (b.captured_at ?? 0));
     // #134: cameras the automatic checks flagged whose recording the candidate hasn't agreed to (or
     // withdrew): their stills are refused (stills.ts), so the console says why there are none.

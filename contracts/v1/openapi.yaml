@@ -1198,6 +1198,16 @@ paths:
         `focus_returned` end a period away and are not counted. Short leaves add up: often
         within 5 minutes (`reason: frequent`), or more than 10 leaves or more than 60 s away
         over the whole exam (`reason: cumulative`), also raise EXAM_WINDOW_LEFT.
+
+        Round 5 (#135, #136): `occurred_at` and `sent_at` (the page's clock, ms) date a
+        signal from the blur or return itself; the server uses `sent_at - occurred_at`
+        (at most 30 s back), never the page's absolute time unless it is within 30 s of the
+        arrival. `state` is the page's fresh report when it becomes active again (after a
+        pause): `visible` and `focused` end or start a leave (starting one only while the
+        exam is live), `fullscreen: true` ends a full-screen leave. Time paused never counts
+        as time away. `focus_brief` carries blurs shorter than the page's 1.5 s grace
+        (`leaves`, at most 50, each `at` on the page clock and `ms` up to 5 s), each counted
+        as a leave toward the frequent and whole-exam rules.
       operationId: candidateSignal
       security:
         - candidateCookie: []
@@ -1211,7 +1221,26 @@ paths:
               type: object
               required: [kind]
               properties:
-                kind: { type: string, enum: [hidden, visible, fullscreen_left, fullscreen_entered, focus_lost, focus_returned, clipboard_blocked] }
+                kind: { type: string, enum: [hidden, visible, fullscreen_left, fullscreen_entered, focus_lost, focus_returned, clipboard_blocked, state, focus_brief] }
+                occurred_at: { type: number, description: "When it happened, page clock (ms)" }
+                sent_at: { type: number, description: "When the page sent it, page clock (ms)" }
+                state:
+                  type: object
+                  description: "`state` only: where the page stands now"
+                  properties:
+                    visible: { type: boolean }
+                    focused: { type: boolean }
+                    fullscreen: { type: boolean }
+                leaves:
+                  type: array
+                  maxItems: 50
+                  description: "`focus_brief` only: blurs under the page's grace"
+                  items:
+                    type: object
+                    required: [at, ms]
+                    properties:
+                      at: { type: number, description: "Blur start, page clock (ms)" }
+                      ms: { type: number, description: "How long focus was away (ms)" }
       responses:
         "204":
           description: Recorded

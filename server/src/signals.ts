@@ -75,6 +75,10 @@ export const SIGNAL_TIMING = {
   examAwayTotalMs: 60_000,
   /** A loss or leave shorter than its grace period is an instant in the timeline with this confidence (little risk on its own). */
   briefConfidence: 0.2,
+  /** A page signal is dated at most this long before its arrival (#136, signalTime). */
+  maxBackdateMs: 30_000,
+  /** A batch of brief blurs may reach this far back (the page sends one at least every few seconds while blurs go on). */
+  maxBriefBackdateMs: 2 * 60_000,
 } as const;
 
 type SessionRow = Store["sessions"] extends Map<string, infer S> ? S : never;
@@ -108,14 +112,19 @@ const DETECTOR_VERSION = "1";
 const specOf = (key: string) => SPECS[key.split(":")[0]];
 
 type Condition = { since: number; details: FindingDetails; episodeId?: string; clearedAt?: number };
-/** A period away (a stream lost, the exam page left): from, and to once it is over. */
-type Span = { from: number; to?: number };
+/**
+ * A period away (a stream lost, the exam page left): from, and to once it is over. `resumed`: the
+ * live clock of a leave that lasted through a pause, restarted on resume (#135); not a new leave.
+ */
+type Span = { from: number; to?: number; resumed?: boolean };
 export type SignalState = {
   conditions: Record<string, Condition>;
   hints?: { lastAt: number; lastSeq: number; last: Record<string, unknown>; conflict?: { fields: string[]; at: number } };
   /** `leaves`: recent periods away from the exam page (#128), for the frequency and cumulative rule. */
   /** `focus`: the exam window lost focus (another window in front, #133). `total`: whole-exam leaves and time away (closed leaves). */
-  window?: { hidden?: number; fullscreen?: number; focus?: number; leaves?: Span[]; total?: { leaves: number; awayMs: number; first: number } };
+  /** `paused`: a leave's live clock stopped while the exam was not live (#135). `lastAt`: the latest page signal's time (#136). */
+  window?: { hidden?: number; fullscreen?: number; focus?: number; leaves?: Span[]; total?: { leaves: number; awayMs: number; first: number };
+    paused?: boolean; lastAt?: number };
   /** Recent losses per watched stream (#128), for the intermittent rule. */
   streams?: Record<string, Span[]>;
   clipboard?: { episodeId: string; firstAt: number; lastAt: number; count: number };
@@ -234,8 +243,10 @@ function frequentFacts(spans: readonly Span[] | undefined, now: number): Facts |
   if (!spans?.length) return undefined;
   const recent = spans.filter((span) => span.from <= now && (span.to ?? Infinity) > now - T.windowFrequentWindowMs);
   const away = covered(recent, now - T.windowFrequentWindowMs, now);
-  if (recent.length < T.windowFrequentCount && !(recent.length >= 3 && away > T.windowAwayCumulativeMs)) return undefined;
-  return { since: recent[0].from, details: { reason: "frequent", leaves: recent.length, away_s: Math.round(away / 1000) } };
+  // A leave's clock restarted after a pause is the same leave (#135).
+  const count = recent.filter((span) => !span.resumed).length;
+  if (count < T.windowFrequentCount && !(count >= 3 && away > T.windowAwayCumulativeMs)) return undefined;
+  return { since: recent[0].from, details: { reason: "frequent", leaves: count, away_s: Math.round(away / 1000) } };
 }
 
 type WindowState = NonNullable<SignalState["window"]>;
@@ -398,13 +409,181 @@ export function noteIntegrityHint(store: Store, sessionId: string, seq: number, 
 /**
  * `focus_lost` / `focus_returned` (#133): the exam window lost keyboard focus to another window
  * (an always-on-top window over the full-screen page hides nothing and leaves full screen alone).
- * The page reports them after its own short grace (admin Candidate.tsx); here they count like `hidden`.
+ * The page reports them after its own short grace, or at once when its unfocused time adds up
+ * (admin window-focus.ts); here they count like `hidden`.
+ *
+ * Round 5 (#135, #136):
+ * - `state`: the page's fresh report of where it stands (visible, focused, in full screen), sent when
+ *   it becomes active again (after a pause or a clock gate, when its listeners were off). It replaces
+ *   the away flags: what it reports as back ends a leave reported before; what it reports as away
+ *   starts one (only while the exam is live). `fullscreen: false` says nothing (the page may never
+ *   have been in full screen), only `true` ends a full-screen leave.
+ * - `focus_brief`: blurs shorter than the page's grace, batched (`leaves`: when each began on the
+ *   page's clock and how long it lasted). Each counts as a leave for the frequency and whole-exam
+ *   rules; the batch is one instant in the timeline.
+ * - `occurred_at` / `sent_at` (page clock, ms): a signal is dated from the blur or return itself,
+ *   not from its arrival (signalTime).
  */
-export type ExamWindowSignal = "hidden" | "visible" | "fullscreen_left" | "fullscreen_entered" | "focus_lost" | "focus_returned" | "clipboard_blocked";
-export const EXAM_WINDOW_SIGNALS: readonly ExamWindowSignal[] = ["hidden", "visible", "fullscreen_left", "fullscreen_entered", "focus_lost", "focus_returned", "clipboard_blocked"];
+export type ExamWindowSignal = "hidden" | "visible" | "fullscreen_left" | "fullscreen_entered" | "focus_lost" | "focus_returned" | "clipboard_blocked"
+  | "state" | "focus_brief";
+export const EXAM_WINDOW_SIGNALS: readonly ExamWindowSignal[] = ["hidden", "visible", "fullscreen_left", "fullscreen_entered", "focus_lost", "focus_returned",
+  "clipboard_blocked", "state", "focus_brief"];
 
-/** One signal from the candidate's exam page. */
-export function noteExamWindowSignal(store: Store, sessionId: string, kind: ExamWindowSignal, now = Date.now()) {
+/** What a signal may carry besides its kind (POST /candidate/signal body). */
+export type ExamWindowExtra = {
+  /** When it happened and when the page sent it, both on the page's clock (ms). */
+  occurred_at?: number; sent_at?: number;
+  /** `state`: where the page stands now. */
+  state?: { visible?: boolean; focused?: boolean; fullscreen?: boolean };
+  /** `focus_brief`: blurs under the page's grace, each from `at` (page clock, ms) for `ms`. */
+  leaves?: Array<{ at: number; ms: number }>;
+};
+/** At most this many brief blurs per batch (the page sends a batch well before it fills). */
+export const MAX_BRIEF_LEAVES = 50;
+
+const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+
+/**
+ * When a page signal happened (#136), on this server's clock. The page's own difference between the
+ * event and its send time (`sent_at - occurred_at`) is free of clock skew; it is bounded to
+ * [0, maxBackMs]. Without `sent_at` the page time is compared with the arrival and used only when it
+ * lies within the same bound. Never in the future, never before `floor` (the previous signal).
+ */
+export function signalTime(now: number, extra: Pick<ExamWindowExtra, "occurred_at" | "sent_at">, floor = -Infinity, maxBackMs: number = T.maxBackdateMs) {
+  let at = now;
+  if (finite(extra.occurred_at)) {
+    if (finite(extra.sent_at)) {
+      const ago = extra.sent_at - extra.occurred_at;
+      if (ago >= 0) at = now - Math.min(ago, maxBackMs);
+    } else {
+      const ago = now - extra.occurred_at;
+      if (ago >= 0 && ago <= maxBackMs) at = extra.occurred_at;
+    }
+  }
+  return Math.min(now, Math.max(at, floor));
+}
+
+/** Parse a signal body's extras (POST /candidate/signal). Undefined when they are malformed. */
+export function parseExamWindowExtra(kind: ExamWindowSignal, body: Record<string, unknown>): ExamWindowExtra | undefined {
+  const extra: ExamWindowExtra = {};
+  if (finite(body.occurred_at)) extra.occurred_at = body.occurred_at;
+  if (finite(body.sent_at)) extra.sent_at = body.sent_at;
+  if (kind === "state") {
+    const st = body.state;
+    if (!st || typeof st !== "object" || Array.isArray(st)) return undefined;
+    const row = st as Record<string, unknown>;
+    extra.state = {};
+    for (const key of ["visible", "focused", "fullscreen"] as const) {
+      if (row[key] === undefined) continue;
+      if (typeof row[key] !== "boolean") return undefined;
+      extra.state[key] = row[key] as boolean;
+    }
+  }
+  if (kind === "focus_brief") {
+    if (!Array.isArray(body.leaves) || body.leaves.length > MAX_BRIEF_LEAVES) return undefined;
+    // Malformed entries are dropped (noteExamWindowSignal checks each).
+    extra.leaves = body.leaves.filter((row): row is { at: number; ms: number } => !!row && typeof row === "object");
+  }
+  return extra;
+}
+
+type WindowRow = NonNullable<SignalState["window"]>;
+const away = (w: WindowRow) => w.hidden !== undefined || w.fullscreen !== undefined || w.focus !== undefined;
+const howAway = (w: WindowRow) => [...(w.hidden !== undefined ? ["hidden"] : []), ...(w.fullscreen !== undefined ? ["fullscreen_left"] : []),
+  ...(w.focus !== undefined ? ["focus_lost"] : [])];
+const openLeave = (w: WindowRow | undefined) => { const last = w?.leaves?.at(-1); return last && last.to === undefined ? last : undefined; };
+
+/**
+ * The exam stopped being live during a leave (#135): the leave's clock stops at `now` (its live time
+ * counts), and a leave not yet past its grace period does not open while paused.
+ */
+function pauseLeave(s: SessionRow, w: WindowRow, now: number) {
+  const open = openLeave(w);
+  if (open) {
+    open.to = Math.max(open.from, now);
+    if (w.total) w.total.awayMs += open.to - open.from;
+  }
+  w.paused = true;
+  const c = s.signals?.conditions.EXAM_WINDOW_LEFT;
+  if (c && !c.episodeId) delete s.signals!.conditions.EXAM_WINDOW_LEFT;
+}
+
+/** The exam is live again and the page is still away (#135): the same leave's clock restarts at `now`. */
+function resumeLeave(store: Store, s: SessionRow, w: WindowRow, now: number) {
+  delete w.paused;
+  if (!away(w)) return;
+  (w.leaves ??= []).push({ from: now, resumed: true });
+  hold(store, s, "EXAM_WINDOW_LEFT", now, { how: howAway(w) }, now);
+}
+
+/** Whether the paused-leave bookkeeping has work at `now` (a read, for signalsDue). */
+function leaveClockDue(store: Store, s: SessionRow) {
+  const w = s.signals?.window;
+  if (!w) return false;
+  if (!live(store, s)) return !!openLeave(w);
+  return !!w.paused;
+}
+
+function followLeaveClock(store: Store, s: SessionRow, now: number) {
+  const w = s.signals?.window;
+  if (!w) return;
+  if (!live(store, s)) { if (openLeave(w)) pauseLeave(s, w, now); return; }
+  if (w.paused) resumeLeave(store, s, w, now);
+}
+
+/** Recompute the rule-driven leave conditions after a change at `now`. */
+function followLeaveRules(store: Store, s: SessionRow, w: WindowRow, now: number) {
+  const leaves = w.leaves ??= [];
+  trimSpans(leaves, now, T.windowFrequentWindowMs);
+  const facts = frequentFacts(leaves, now);
+  if (facts) hold(store, s, "EXAM_WINDOW_FREQUENT", facts.since, facts.details, now);
+  else release(store, s, "EXAM_WINDOW_FREQUENT", now);
+  // Whole-exam totals (#133): never released (the totals only grow); the details follow each leave.
+  const total = cumulativeFacts(w, now);
+  if (total) hold(store, s, "EXAM_WINDOW_CUMULATIVE", total.since, total.details, now);
+}
+
+/** Brief blurs under the page's grace (#136): each a counted leave, the batch one timeline instant. */
+function noteBriefLeaves(store: Store, s: SessionRow, w: WindowRow, extra: ExamWindowExtra, now: number) {
+  if (!live(store, s) || away(w)) return;
+  const st = state(s);
+  const covering = !!st.conditions.EXAM_WINDOW_FREQUENT || !!st.conditions.EXAM_WINDOW_CUMULATIVE;
+  const rows = (extra.leaves ?? []).filter((row) => finite(row.at) && finite(row.ms) && row.ms > 0 && row.ms <= T.windowGraceMs)
+    .sort((a, b) => a.at - b.at);
+  if (!rows.length) return;
+  // Page clock to server clock, keeping the blurs' spacing: through the page's send time when it has one
+  // (skew-free); else the page clock as is when it is close to the arrival; else the last blur ends at the
+  // arrival. A brief leave is over before its batch is sent, and none reaches further back than maxBriefBackdateMs.
+  const pageEnd = Math.max(...rows.map((row) => row.at + row.ms));
+  const shift = finite(extra.sent_at) && extra.sent_at >= pageEnd ? now - extra.sent_at
+    : !finite(extra.sent_at) && pageEnd <= now && now - pageEnd <= T.maxBriefBackdateMs ? 0 : now - pageEnd;
+  let first: number | undefined, last = 0, awayMs = 0, count = 0;
+  for (const row of rows) {
+    const from = Math.max(row.at + shift, now - T.maxBriefBackdateMs, w.lastAt ?? -Infinity);
+    const to = Math.min(now, from + row.ms);
+    if (to <= from) continue;
+    (w.leaves ??= []).push({ from, to });
+    const total = w.total ??= { leaves: 0, awayMs: 0, first: from };
+    total.leaves += 1;
+    total.awayMs += to - from;
+    awayMs += to - from;
+    count += 1;
+    first ??= from;
+    last = to;
+    w.lastAt = to;
+  }
+  if (!count) return;
+  w.leaves!.sort((a, b) => a.from - b.from);
+  // Not once the frequent or whole-exam episode is open: it covers them (#128).
+  if (!covering) {
+    instant(store, s, "EXAM_WINDOW_LEFT", "exam_page", "exam-page", first!, { how: ["focus_lost"], reason: "brief", leaves: count, away_ms: awayMs }, now,
+      T.briefConfidence, last);
+  }
+  followLeaveRules(store, s, w, now);
+}
+
+/** One signal from the candidate's exam page. `now` is its arrival; `extra` its page-side facts (#136). */
+export function noteExamWindowSignal(store: Store, sessionId: string, kind: ExamWindowSignal, now = Date.now(), extra: ExamWindowExtra = {}) {
   const s = store.sessions.get(sessionId);
   if (!s || ended(s)) return;
   const st = state(s);
@@ -420,45 +599,57 @@ export function noteExamWindowSignal(store: Store, sessionId: string, kind: Exam
     return;
   }
   const w = st.window ??= {};
-  const wasAway = w.hidden !== undefined || w.fullscreen !== undefined || w.focus !== undefined;
-  if (kind === "hidden") w.hidden ??= now;
+  // The live clock first (#135): a pause the tick has not seen yet stops it here, a resume restarts it.
+  followLeaveClock(store, s, now);
+  if (kind === "focus_brief") { noteBriefLeaves(store, s, w, extra, now); return; }
+  const at = signalTime(now, extra, w.lastAt);
+  w.lastAt = at;
+  const isLive = live(store, s);
+  const wasAway = away(w);
+  if (kind === "state") {
+    const report = extra.state ?? {};
+    // A fresh report replaces the flags: back ends them at once; away starts them only while live.
+    if (report.visible === true) delete w.hidden;
+    else if (report.visible === false && isLive) w.hidden ??= at;
+    if (report.focused === true) delete w.focus;
+    else if (report.focused === false && isLive) w.focus ??= at;
+    if (report.fullscreen === true) delete w.fullscreen;
+  }
+  if (kind === "hidden") w.hidden ??= at;
   if (kind === "visible") delete w.hidden;
-  if (kind === "fullscreen_left") w.fullscreen ??= now;
+  if (kind === "fullscreen_left") w.fullscreen ??= at;
   if (kind === "fullscreen_entered") delete w.fullscreen;
-  if (kind === "focus_lost") w.focus ??= now;
+  if (kind === "focus_lost") w.focus ??= at;
   if (kind === "focus_returned") delete w.focus;
-  const how = [...(w.hidden !== undefined ? ["hidden"] : []), ...(w.fullscreen !== undefined ? ["fullscreen_left"] : []),
-    ...(w.focus !== undefined ? ["focus_lost"] : [])];
+  const how = howAway(w);
   // Every period away is kept for the frequency and cumulative rule (#128), not only those past the grace period.
   const leaves = w.leaves ??= [];
   if (how.length) {
-    if (!wasAway && live(store, s)) {
-      leaves.push({ from: now });
-      const total = w.total ??= { leaves: 0, awayMs: 0, first: now };
+    if (!wasAway && isLive) {
+      leaves.push({ from: at });
+      const total = w.total ??= { leaves: 0, awayMs: 0, first: at };
       total.leaves += 1;
     }
-    hold(store, s, "EXAM_WINDOW_LEFT", Math.min(w.hidden ?? Infinity, w.fullscreen ?? Infinity, w.focus ?? Infinity), { how }, now);
+    if (isLive || st.conditions.EXAM_WINDOW_LEFT) {
+      const since = st.conditions.EXAM_WINDOW_LEFT?.since ?? Math.min(w.hidden ?? Infinity, w.fullscreen ?? Infinity, w.focus ?? Infinity);
+      hold(store, s, "EXAM_WINDOW_LEFT", since, { how }, now);
+    }
   } else if (wasAway) {
-    const open = leaves.at(-1);
-    if (open && open.to === undefined) {
-      open.to = Math.max(open.from, now);
+    delete w.paused;
+    const open = openLeave(w);
+    if (open) {
+      open.to = Math.max(open.from, at);
       if (w.total) w.total.awayMs += open.to - open.from;
     }
     const c = st.conditions.EXAM_WINDOW_LEFT;
     // Not once the frequent episode is open: it covers them, and instants must not crowd older findings out.
-    if (c && !c.episodeId && now - c.since < T.windowGraceMs && !st.conditions.EXAM_WINDOW_FREQUENT && !st.conditions.EXAM_WINDOW_CUMULATIVE) {
+    if (c && !c.episodeId && at - c.since < T.windowGraceMs && !st.conditions.EXAM_WINDOW_FREQUENT && !st.conditions.EXAM_WINDOW_CUMULATIVE) {
       // Back within the grace period: no episode, but an instant in the timeline (#128).
-      instant(store, s, "EXAM_WINDOW_LEFT", "exam_page", "exam-page", c.since, { ...c.details, reason: "brief" }, now, T.briefConfidence, now);
+      instant(store, s, "EXAM_WINDOW_LEFT", "exam_page", "exam-page", c.since, { ...c.details, reason: "brief" }, now, T.briefConfidence, at);
     }
-    release(store, s, "EXAM_WINDOW_LEFT", now);
+    release(store, s, "EXAM_WINDOW_LEFT", at);
   }
-  trimSpans(leaves, now, T.windowFrequentWindowMs);
-  const facts = frequentFacts(leaves, now);
-  if (facts) hold(store, s, "EXAM_WINDOW_FREQUENT", facts.since, facts.details, now);
-  else release(store, s, "EXAM_WINDOW_FREQUENT", now);
-  // Whole-exam totals (#133): never released (the totals only grow); the details follow each leave.
-  const total = cumulativeFacts(w, now);
-  if (total) hold(store, s, "EXAM_WINDOW_CUMULATIVE", total.since, total.details, now);
+  followLeaveRules(store, s, w, now);
 }
 
 // ---------------------------------------------------------------- server-observed loss
@@ -758,6 +949,11 @@ function sessionWork(store: Store, s: SessionRow, now: number, apply: boolean) {
     if (apply) hold(store, s, "HINTS_UNAVAILABLE", overdue.at, { reason: overdue.reason }, now);
   }
   if (ended(s)) return due;
+  // A leave's live clock stops while the exam is not live and restarts on resume (#135).
+  if (leaveClockDue(store, s)) {
+    due = true;
+    if (apply) followLeaveClock(store, s, now);
+  }
   // Back in the exam with a required stream still down (lost while paused or before the exam, #128):
   // the loss is recorded now and counts after the usual grace period.
   for (const stream of absentOnResume(store, s)) {

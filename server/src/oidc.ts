@@ -33,6 +33,12 @@ export interface OidcOptions {
   jwksTtlMs?: number;
   /** Minimum interval between JWKS refetches triggered by an unknown key ID. */
   jwksCooldownMs?: number;
+  /** After a failed discovery request, how long the failure is remembered before the provider is asked again (#135). */
+  discoveryRetryMs?: number;
+  /** How long logout waits for discovery when nothing is cached (#135); the session is already revoked by then. */
+  logoutWaitMs?: number;
+  /** Timeout of each request to the provider. */
+  fetchTimeoutMs?: number;
   /** Clock for caches and claim checks (tests). */
   now?: () => number;
 }
@@ -71,12 +77,17 @@ export class OidcLogin {
   private pending = new Map<string, Transaction>();
   private discovery?: { value: Discovery; fetchedAt: number };
   private discovering?: Promise<Discovery>;
+  /** The last discovery failure (#135): within discoveryRetryMs it is answered from here, not the provider. */
+  private discoveryFailure?: { at: number; error: unknown };
   private jwks?: { uri: string; set: ReturnType<typeof createLocalJWKSet>; fetchedAt: number };
   private jwksLoading?: Promise<NonNullable<OidcLogin["jwks"]>>;
   private readonly now: () => number;
   private readonly discoveryTtl: number;
   private readonly jwksTtl: number;
   private readonly jwksCooldown: number;
+  private readonly discoveryRetry: number;
+  private readonly logoutWait: number;
+  private readonly fetchTimeout: number;
   /** Network fetch counters (diagnostics and tests). */
   readonly fetches = { discovery: 0, jwks: 0 };
 
@@ -85,6 +96,9 @@ export class OidcLogin {
     this.discoveryTtl = options.discoveryTtlMs ?? 3600_000;
     this.jwksTtl = options.jwksTtlMs ?? 600_000;
     this.jwksCooldown = options.jwksCooldownMs ?? 30_000;
+    this.discoveryRetry = options.discoveryRetryMs ?? 30_000;
+    this.logoutWait = options.logoutWaitMs ?? 2_000;
+    this.fetchTimeout = options.fetchTimeoutMs ?? 10_000;
   }
 
   private get issuer() { return normalizeIssuer(this.cfg.OIDC_ISSUER); }
@@ -99,7 +113,7 @@ export class OidcLogin {
   }
 
   private async fetchJson(url: string, init: RequestInit = {}) {
-    const response = await fetch(url, { ...init, redirect: "error", signal: AbortSignal.timeout(10_000),
+    const response = await fetch(url, { ...init, redirect: "error", signal: AbortSignal.timeout(this.fetchTimeout),
       headers: { accept: "application/json", ...(init.headers as Record<string, string> | undefined) } });
     const text = await response.text();
     if (text.length > MAX_RESPONSE_BYTES) throw new Error("provider response too large");
@@ -109,9 +123,26 @@ export class OidcLogin {
     return { status: response.status, ok: response.ok, body: body as Record<string, unknown> };
   }
 
-  /** Discovery document, cached for discoveryTtlMs. Concurrent callers share one request. */
+  /**
+   * Discovery document, cached for discoveryTtlMs. Concurrent callers share one request. When the
+   * provider fails, an expired document is served stale (#135), and the failure is remembered for
+   * discoveryRetryMs: within it callers get the stale document, or the failure, without a request.
+   */
   async config(): Promise<Discovery> {
     if (this.discovery && this.now() - this.discovery.fetchedAt < this.discoveryTtl) return this.discovery.value;
+    const failure = this.discoveryFailure;
+    if (failure && this.now() - failure.at < this.discoveryRetry) {
+      if (this.discovery) return this.discovery.value;
+      throw failure.error;
+    }
+    return this.refreshDiscovery().catch((error) => {
+      if (this.discovery) return this.discovery.value;
+      throw error;
+    });
+  }
+
+  /** One discovery request (shared by concurrent callers); a failure is remembered for discoveryRetryMs. */
+  private refreshDiscovery(): Promise<Discovery> {
     this.discovering ??= (async () => {
       try {
         this.fetches.discovery += 1;
@@ -139,7 +170,11 @@ export class OidcLogin {
           throw new Error("provider signs ID tokens with no accepted algorithm");
         }
         this.discovery = { value, fetchedAt: this.now() };
+        this.discoveryFailure = undefined;
         return value;
+      } catch (error) {
+        this.discoveryFailure = { at: this.now(), error };
+        throw error;
       } finally { this.discovering = undefined; }
     })();
     return this.discovering;
@@ -302,11 +337,24 @@ export class OidcLogin {
     return { stepUp: false as const, session: this.store.createStaffSession(memberships[0].orgId, user.id, { issuer, subject: claims.sub }), destination: tx.destination };
   }
 
-  /** RP-initiated logout URL when the provider publishes end_session_endpoint. Never throws. */
+  /**
+   * RP-initiated logout URL when the provider publishes end_session_endpoint. Never throws. Runs
+   * outside the write queue (#135) and prefers the cached discovery document, even an expired one
+   * (refreshed in the background); with nothing cached it waits at most logoutWaitMs for it.
+   */
   async logoutUrl(): Promise<string | undefined> {
     if (!this.cfg.oidcEnabled) return undefined;
     try {
-      const discovery = await this.config();
+      let discovery = this.discovery?.value;
+      if (discovery) void this.config().catch(() => undefined);
+      else {
+        let timer: NodeJS.Timeout | undefined;
+        const waited = new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), this.logoutWait); timer.unref?.(); });
+        const pending = this.config();
+        pending.catch(() => undefined);
+        discovery = await Promise.race([pending, waited]).finally(() => clearTimeout(timer));
+      }
+      if (!discovery) return undefined;
       if (!discovery.end_session_endpoint) return undefined;
       const url = new URL(discovery.end_session_endpoint);
       url.searchParams.set("client_id", this.cfg.OIDC_CLIENT_ID);

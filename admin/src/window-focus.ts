@@ -1,48 +1,122 @@
 /** Exam-page signals the candidate page reports (server: signals.ts `EXAM_WINDOW_SIGNALS`). */
-export type ExamPageSignal = "hidden" | "visible" | "fullscreen_left" | "fullscreen_entered" | "focus_lost" | "focus_returned" | "clipboard_blocked";
+export type ExamPageSignal = "hidden" | "visible" | "fullscreen_left" | "fullscreen_entered" | "focus_lost" | "focus_returned" | "clipboard_blocked"
+  | "state" | "focus_brief";
+
+/** What a signal carries besides its kind (server: signals.ts `ExamWindowExtra`). Times are this page's clock (ms). */
+export type SignalExtra = {
+  /** When it happened: the blur, the return, the visibility change. */
+  occurred_at?: number;
+  /** `state`: where the page stands now. */
+  state?: { visible: boolean; focused: boolean; fullscreen: boolean };
+  /** `focus_brief`: blurs under the grace, each from `at` for `ms`. */
+  leaves?: Array<{ at: number; ms: number }>;
+};
 
 /** Focus may be away this long before the page reports it: its own file pickers, dialogs and frames come back sooner. */
 export const FOCUS_GRACE_MS = 1_500;
+/** Unfocused time allowed within FOCUS_BUDGET_WINDOW_MS, counting every blur (#136, like the phone's LeaveDetector #14). */
+export const FOCUS_BUDGET_MS = 5_000;
+export const FOCUS_BUDGET_WINDOW_MS = 60_000;
+/** Brief blurs are sent in batches: at most this long after the first one waits, or once this many wait. */
+export const BRIEF_FLUSH_MS = 10_000;
+export const BRIEF_BATCH_MAX = 20;
 
 type FocusTarget = {
   addEventListener(type: "blur" | "focus", listener: () => void): void;
   removeEventListener(type: "blur" | "focus", listener: () => void): void;
   document: { hasFocus(): boolean };
 };
-type Timers = { set: (fn: () => void, ms: number) => unknown; clear: (handle: unknown) => void };
-const defaultTimers: Timers = { set: (fn, ms) => setTimeout(fn, ms), clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>) };
+type Timers = { set: (fn: () => void, ms: number) => unknown; clear: (handle: unknown) => void; now?: () => number };
+const defaultTimers: Timers = { set: (fn, ms) => setTimeout(fn, ms), clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>), now: () => Date.now() };
+
+/**
+ * Whether a loss reported to the server is still open, per window (#135). It outlives one watcher:
+ * the page stops watching while the exam is paused, and the next watcher must end that loss.
+ */
+const reported = new WeakMap<object, { lost: boolean }>();
 
 /**
  * Report the exam window losing focus to another window (#133): an always-on-top window over the
- * full-screen page neither hides the page nor leaves full screen, so only focus shows it. A blur
- * becomes `focus_lost` once focus has stayed away for `graceMs` (the page's own frames keep
- * `document.hasFocus()`); `focus_returned` follows only a reported loss. Returns the cleanup.
+ * full-screen page neither hides the page nor leaves full screen, so only focus shows it.
+ *
+ * - A blur becomes `focus_lost` once focus has stayed away for `graceMs` (the page's own frames keep
+ *   `document.hasFocus()`), or at once when the rolling budget runs out (#136): every blur's
+ *   unfocused time counts, and more than FOCUS_BUDGET_MS within FOCUS_BUDGET_WINDOW_MS is reported
+ *   however short each blur is. `focus_returned` follows only a reported loss.
+ * - A blur shorter than the grace is a brief leave: sent in batches (`focus_brief`), never on its own.
+ * - Every report says when it happened (`occurred_at`): a loss is dated from its blur.
+ * - Starting again (after a pause) with focus back ends a loss reported before (#135).
+ *
+ * Returns the cleanup, which sends brief leaves still waiting.
  */
-export function watchWindowFocus(target: FocusTarget, report: (kind: ExamPageSignal) => void, graceMs = FOCUS_GRACE_MS, timers: Timers = defaultTimers) {
+export function watchWindowFocus(target: FocusTarget, report: (kind: ExamPageSignal, extra?: SignalExtra) => void, graceMs = FOCUS_GRACE_MS,
+  timers: Timers = defaultTimers) {
+  const now = timers.now ?? (() => Date.now());
+  const memo = reported.get(target) ?? { lost: false };
+  reported.set(target, memo);
   let pending: unknown;
-  let lost = false;
+  let flushTimer: unknown;
+  let blurAt: number | undefined;
+  /** Unfocused periods within the budget window. */
+  const history: Array<{ from: number; to: number }> = [];
+  let brief: Array<{ at: number; ms: number }> = [];
+
   const cancel = () => { if (pending !== undefined) { timers.clear(pending); pending = undefined; } };
+  const budgetLeft = (at: number) => {
+    const from = at - FOCUS_BUDGET_WINDOW_MS;
+    while (history.length && history[0].to <= from) history.shift();
+    return FOCUS_BUDGET_MS - history.reduce((sum, span) => sum + Math.max(0, span.to - Math.max(span.from, from)), 0);
+  };
+  const flush = () => {
+    if (flushTimer !== undefined) { timers.clear(flushTimer); flushTimer = undefined; }
+    if (!brief.length) return;
+    const leaves = brief;
+    brief = [];
+    report("focus_brief", { leaves });
+  };
+  const lose = (at: number) => {
+    if (memo.lost) return;
+    memo.lost = true;
+    flush(); // earlier brief leaves first, so the server gets them in order
+    report("focus_lost", { occurred_at: at });
+  };
   const blur = () => {
     cancel();
+    // Focus moved into the page's own frame: the document still has it.
+    if (target.document.hasFocus() || memo.lost) return;
+    const at = now();
+    blurAt = at;
     pending = timers.set(() => {
       pending = undefined;
-      if (lost || target.document.hasFocus()) return;
-      lost = true;
-      report("focus_lost");
-    }, graceMs);
+      if (target.document.hasFocus()) return;
+      lose(at);
+    }, Math.max(0, Math.min(graceMs, budgetLeft(at))));
   };
   const focus = () => {
     cancel();
-    if (!lost) return;
-    lost = false;
-    report("focus_returned");
+    const at = now();
+    if (blurAt !== undefined) {
+      history.push({ from: blurAt, to: at });
+      if (!memo.lost && at > blurAt) {
+        brief.push({ at: blurAt, ms: at - blurAt });
+        if (brief.length >= BRIEF_BATCH_MAX) flush();
+        else flushTimer ??= timers.set(() => { flushTimer = undefined; flush(); }, BRIEF_FLUSH_MS);
+      }
+      blurAt = undefined;
+    }
+    if (!memo.lost) return;
+    memo.lost = false;
+    report("focus_returned", { occurred_at: at });
   };
   target.addEventListener("blur", blur);
   target.addEventListener("focus", focus);
-  // Already unfocused when the exam starts (opened behind another window): same rule.
-  if (!target.document.hasFocus()) blur();
+  if (target.document.hasFocus()) {
+    // Back while nobody was watching (a pause): end the loss reported before.
+    if (memo.lost) { memo.lost = false; report("focus_returned", { occurred_at: now() }); }
+  } else if (!memo.lost) blur(); // Already unfocused when the exam starts (opened behind another window): same rule.
   return () => {
     cancel();
+    flush();
     target.removeEventListener("blur", blur);
     target.removeEventListener("focus", focus);
   };

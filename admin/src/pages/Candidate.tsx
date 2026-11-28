@@ -6,7 +6,7 @@ import { candidateMessage, CONNECTION_LOST, CONNECTION_LOST_NOTHING_SAVED } from
 import { pausedMessage, receiptMessage, supervisionMessage, type ReceiptReason } from "../candidate-copy";
 import { plural, shortDigest, shortReference } from "../labels";
 import { classifySaveFailure, clearDraft, loadDraft, saveLabel, saveRetryDelay, savedNote, storeDraft } from "../autosave";
-import { watchWindowFocus, type ExamPageSignal } from "../window-focus";
+import { watchWindowFocus, type ExamPageSignal, type SignalExtra } from "../window-focus";
 import "./candidate.css";
 
 type View = {
@@ -154,9 +154,10 @@ export function Candidate() {
     });
   }, [receiptId, resultAccess]);
 
-  function report(kind: ExamPageSignal) {
+  function report(kind: ExamPageSignal, extra: SignalExtra = {}) {
     if (!current.current.csrf || view?.state !== "active") return;
-    void request("signal", "POST", { kind }, current.current.csrf).catch(() => undefined);
+    // sent_at with occurred_at lets the server date the event on this page's own clock difference (#136).
+    void request("signal", "POST", { kind, ...extra, sent_at: Date.now() }, current.current.csrf).catch(() => undefined);
   }
   React.useEffect(() => {
     // The packaged desktop page uses the same candidate signal/CSRF path.
@@ -172,10 +173,14 @@ export function Candidate() {
   React.useEffect(() => {
     if (view?.state !== "active") return;
     // Returning is reported too, so a brief glance away ends within the server's grace period.
-    const hidden = () => report(document.hidden ? "hidden" : "visible");
-    const fullscreen = () => report(document.fullscreenElement ? "fullscreen_entered" : "fullscreen_left");
+    const hidden = () => report(document.hidden ? "hidden" : "visible", { occurred_at: Date.now() });
+    const fullscreen = () => report(document.fullscreenElement ? "fullscreen_entered" : "fullscreen_left", { occurred_at: Date.now() });
+    // Active again (the exam started or resumed): nothing listened while it was not, so say where the page
+    // stands now. The server ends a leave reported before the pause, or starts one (#135).
+    report("state", { state: { visible: !document.hidden, focused: document.hasFocus(), fullscreen: !!document.fullscreenElement } });
     // Another window in front without hiding the page or leaving full screen (an always-on-top window, #133):
-    // reported after a short grace so the page's own pickers and dialogs do not count.
+    // reported after a short grace so the page's own pickers and dialogs do not count; shorter switches are
+    // sent in batches and count once they add up (#136).
     const focus = watchWindowFocus(window, report);
     document.addEventListener("visibilitychange", hidden);
     document.addEventListener("fullscreenchange", fullscreen);
@@ -349,7 +354,7 @@ export function Candidate() {
             : <p className="field-help" role="status">If you keep this page open, your result appears here once it is released.</p>}
           <p className="field-help">You can close this page.</p></section>
           : message ? <section className="candidate-card"><h2>{message[0]}</h2><p>{SAVED_NOTE_STATES.has(view.state) ? `${savedNote(draft !== undefined, view.completed.length)} ${message[1]}` : message[1]}</p>
-            <p>Time allowed: {plural(view.durationMinutes, "minute")}. During the exam, this page lets your invigilator know if it is hidden or leaves full screen.</p>
+            <p>Time allowed: {plural(view.durationMinutes, "minute")}. During the exam, this page lets your invigilator know when it is hidden, leaves full screen or another window has the focus, including short switches that add up.</p>
             {view.sessionId && <p className="candidate-reference">Reference for your invigilator: <code title={view.sessionId}>{shortReference(view.sessionId)}</code></p>}
             <button onClick={() => void load()}>Check again</button></section>
             : q && writable ? <section className="candidate-card">
