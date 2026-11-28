@@ -140,6 +140,11 @@ class EventWal:
             self._conn.commit()
             return seq_no
 
+    def highest_seq(self) -> int:
+        """The highest sequence number ever appended (0 for an empty journal)."""
+        with self._lock:
+            return int(self._conn.execute("SELECT v FROM wal_meta WHERE k='next_seq'").fetchone()[0]) - 1
+
     def acked_through(self) -> int:
         with self._lock:
             return int(self._conn.execute("SELECT v FROM wal_meta WHERE k='acked_through'").fetchone()[0])

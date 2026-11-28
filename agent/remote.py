@@ -615,6 +615,11 @@ class RemoteAgent:
             await send(status, workspace_revision=workspace[1])
         next_flush = next_heartbeat = time.monotonic()
         next_sample = time.monotonic() + self.interval
+        # The server reports what it already holds durably: acks for a previous socket may have
+        # been lost with it. Acknowledge those locally so they are not replayed (and acked later).
+        held = server_state.get("acked_through")
+        if type(held) is int and held > 0:
+            await asyncio.to_thread(self.runtime.wal.ack_through, min(held, self.runtime.wal.highest_seq()))
         self._highest_sent = self.runtime.wal.acked_through()
         self._receipts_sent.clear()
         self._face_condition = None
@@ -744,7 +749,9 @@ class RemoteAgent:
                 demand_until = time.monotonic() + 3.5
             elif kind == "ack":
                 ack = message.get("payload", {}).get("acked_through")
-                if type(ack) is not int or ack < 0 or ack > self._highest_sent:
+                # An ack may run ahead of this socket's sends (events the server got on an earlier
+                # one), but never past the journal: such an ack belongs to another event stream.
+                if type(ack) is not int or ack < 0 or ack > self.runtime.wal.highest_seq():
                     raise PermissionError("Gateway acknowledgment is outside the sent event range")
                 await asyncio.to_thread(self.runtime.wal.ack_through, ack)
                 sent = {seq for seq in sent if seq > ack}
