@@ -115,10 +115,13 @@ const singleLongLeave = (details: Record<string, FindingDetailValue>) => details
 /** How the exam page was left (server signals.ts `how`). */
 const WINDOW_HOW: Record<string, string> = {
   hidden: "page hidden or another window in front", fullscreen_left: "left full screen", focus_lost: "another window had the focus",
+  no_report: "no report from the exam page after the exam resumed",
 };
 /** A single way of leaving the page that the headline itself names (#136): the details then do not repeat it. */
 const WINDOW_LABELS: Record<string, string> = {
   focus_lost: "Another window had the focus over the exam page", fullscreen_left: "Exam page left full screen",
+  // #139 G4: the page did not say where it stood once the exam was live again (it may have been left meanwhile).
+  no_report: "Exam page did not report back after the exam resumed",
 };
 
 /**
@@ -163,6 +166,8 @@ export function describeFindingDetails(type: string, details: Record<string, Fin
   /** For counts that keep growing (frequent, whole-exam leaves): "so far" on an open flag, "by then" in the timeline (#136). */
   tense: "so_far" | "by_then" | "" = ""): string {
   const asOf = tense === "so_far" ? " so far" : tense === "by_then" ? " by then" : "";
+  // #139: these flags are dated when their threshold was crossed; the first leave behind them is a detail.
+  const firstAt = typeof details.first_at === "number" ? `, the first at ${clock(details.first_at)}` : "";
   switch (type) {
     case "MULTI_MONITOR": return typeof details.monitors === "number" ? `${details.monitors} displays connected` : "";
     case "REMOTE_CONTROL": return [details.remote_session === true ? "remote desktop session" : "", list(details.tools).length ? `running: ${list(details.tools).join(", ")}` : ""]
@@ -171,14 +176,14 @@ export function describeFindingDetails(type: string, details: Record<string, Fin
     case "HIDDEN_OVERLAY": return list(details.windows).length ? `windows: ${list(details.windows).join("; ")}` : "";
     case "EXAM_WINDOW_LEFT":
       if (details.reason === "frequent") {
-        return `left ${plain(Number(details.leaves || 0), "time")} within 5 minutes${asOf}${typeof details.away_s === "number" ? `, ${formatDuration(details.away_s * 1000)} away in total` : ""}`;
+        return `left ${plain(Number(details.leaves || 0), "time")} within 5 minutes${asOf}${firstAt}${typeof details.away_s === "number" ? `, ${formatDuration(details.away_s * 1000)} away in total` : ""}`;
       }
       if (singleLongLeave(details)) {
         return [typeof details.away_s === "number" ? `${formatDuration(details.away_s * 1000)} away during the exam${asOf}` : `away during the exam${asOf}`,
           details.leaves === 1 ? "in one leave" : ""].filter(Boolean).join(", ");
       }
       if (details.reason === "cumulative") {
-        return `left ${plain(Number(details.leaves || 0), "time")} during the exam${asOf}${typeof details.away_s === "number" ? `, ${formatDuration(details.away_s * 1000)} away in total` : ""}`;
+        return `left ${plain(Number(details.leaves || 0), "time")} during the exam${asOf}${firstAt}${typeof details.away_s === "number" ? `, ${formatDuration(details.away_s * 1000)} away in total` : ""}`;
       }
       if (details.reason === "brief" && typeof details.leaves === "number" && details.leaves > 1) {
         // Several short leaves (a batch from the page, or same-cause flags collapsed): one count, one total.
@@ -270,7 +275,7 @@ export function clockFacts(item: Pick<QueueItem, "reason" | "review">) {
 const SOURCES: Record<string, string> ={ laptop: "reported by the candidate's laptop", exam_page: "reported by the exam page" };
 
 /** One line per flag for the queue: label, details, how long, and who reported it. */
-export function describeFinding(finding: QueueFinding & { repeats?: number }, now: number): string {
+export function describeFinding(finding: QueueFinding & { repeats?: number; overExamTotal?: boolean }, now: number): string {
   const label = findingLabel(finding.type, finding.details, finding.stream);
   // Open flags have no end (null, or omitted by older servers): they are ongoing.
   const open = finding.ended_at == null;
@@ -283,7 +288,9 @@ export function describeFinding(finding: QueueFinding & { repeats?: number }, no
   // A frequent-leaving flag counts leaves in its details; its repeats are separate bursts, not more leaves (#136).
   const bursts = finding.type === "EXAM_WINDOW_LEFT" && finding.details?.reason === "frequent";
   const repeats = finding.repeats && finding.repeats > 1 ? bursts ? `${finding.repeats} separate bursts, the latest shown` : `${finding.repeats} times` : "";
-  return [detail ? `${label}: ${detail}` : label, span, repeats, SOURCES[finding.source] ?? ""].filter(Boolean).join(" · ");
+  // #139: the whole-exam total reached by this one leave, merged into it (collapseFindings).
+  const total = finding.overExamTotal ? "over the exam's limit for time away" : "";
+  return [detail ? `${label}: ${detail}` : label, span, total, repeats, SOURCES[finding.source] ?? ""].filter(Boolean).join(" · ");
 }
 
 /** What makes two flags the same cause: the type and the stream, and for a stall also its reason (#134). */
@@ -302,7 +309,25 @@ function causeKey(finding: QueueFinding): string {
  * spanning the first start to the last end (ongoing if any is still open), worded from the open one
  * (else the longest), with how many times it was reported. Order follows each cause's first flag.
  */
-export function collapseFindings(findings: readonly QueueFinding[], now: number): Array<QueueFinding & { repeats: number }> {
+export function collapseFindings(findings: readonly QueueFinding[], now: number): Array<QueueFinding & { repeats: number; overExamTotal?: boolean }> {
+  return mergeSingleLeaveTotal(collapseCauses(findings, now));
+}
+
+/** An ongoing leave from the exam page, worded by how it was left (no frequent, whole-exam or brief reason). */
+const ongoingLeave = (f: QueueFinding) => f.type === "EXAM_WINDOW_LEFT" && f.ended_at == null && f.details?.reason === undefined;
+
+/**
+ * One ongoing leave is one line (#139): a whole-exam total reached by that single leave (`leaves` under
+ * two) is not listed again beside it; the leave's line says it went over the limit.
+ */
+function mergeSingleLeaveTotal<T extends QueueFinding & { repeats: number }>(lines: T[]): Array<T & { overExamTotal?: boolean }> {
+  const total = lines.find((f) => f.type === "EXAM_WINDOW_LEFT" && f.ended_at == null && singleLongLeave(f.details ?? {}));
+  const leave = total && lines.find(ongoingLeave);
+  if (!total || !leave) return lines;
+  return lines.filter((f) => f !== total).map((f) => f === leave ? { ...f, overExamTotal: true } : f);
+}
+
+function collapseCauses(findings: readonly QueueFinding[], now: number): Array<QueueFinding & { repeats: number }> {
   const groups = new Map<string, QueueFinding[]>();
   for (const finding of findings) {
     const key = causeKey(finding);

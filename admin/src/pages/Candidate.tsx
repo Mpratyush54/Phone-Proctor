@@ -21,6 +21,8 @@ type View = {
   /** The limit on time added back, whether a hold has reached it, and offline time awaiting approval (#118). */
   clockCapMinutes?: number; clockCapReached?: boolean; pendingCreditMinutes?: number;
   pauseReason?: "staff" | "phone_lost" | "rescan_required";
+  /** The server waits for this page to say where it stands (#139 G4): it reports on this poll. */
+  reportState?: boolean;
   warnings?: { id: string; at: number; message: string }[];
 };
 /** States in which answers exist but cannot be edited right now: their copy says whether everything is saved. */
@@ -170,6 +172,12 @@ export function Candidate() {
       detail: { active: view?.state === "active", restrictClipboard: view?.restrictClipboard === true },
     }));
   }, [view?.state, view?.restrictClipboard]);
+  React.useEffect(() => {
+    // The server has not heard from this page since the exam became live again (#139 G4), for example a
+    // pause shorter than a poll: say where the page stands, or a leave is assumed after a short wait.
+    if (view?.state !== "active" || !view?.reportState) return;
+    report("state", { state: { visible: !document.hidden, focused: document.hasFocus(), fullscreen: !!document.fullscreenElement } });
+  }, [view?.state, view?.reportState, view?.serverTime]);
   React.useEffect(() => {
     if (view?.state !== "active") return;
     // Active again (the exam started or resumed): nothing listened while it was not, so say where the page
