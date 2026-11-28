@@ -5,6 +5,7 @@ import type { SessionChecks } from "./prechecks.js";
 import { ApiError, type Store } from "./store.js";
 import { workerCredentialFor } from "./triage.js";
 import { parseBody } from "./validation.js";
+import { streamConsented } from "./consent-gate.js";
 
 /**
  * AI worker baselines (#113): what the worker derives from a session's pre-exam checks and needs
@@ -29,6 +30,8 @@ import { parseBody } from "./validation.js";
  *
  * Lifetime: deleted when the session ends or is blocked and when the exam closes (server tick and
  * retention job), with the candidate's data on erasure, and listed in the candidate's data export.
+ * A baseline needs the candidate's yes to the notice of the camera it comes from (SLOT_STREAM): it is
+ * refused without it and dropped when that notice is withdrawn (#129).
  */
 
 export const BASELINE_KINDS = ["identity_template", "head_pose", "placement_reference"] as const;
@@ -44,6 +47,10 @@ export const BASELINE_SLOTS = ["identity_template", "head_pose", "placement_refe
 export type BaselineSlot = (typeof BASELINE_SLOTS)[number];
 export const slotOf = (kind: BaselineKind, camera?: PhoneCamera): BaselineSlot =>
   kind === "placement_reference" && camera === "front" ? "placement_reference:front" : kind;
+/** The camera stream each slot is derived from; its consent notice governs the baseline (#129). */
+export const SLOT_STREAM: Record<BaselineSlot, string> = {
+  identity_template: "laptop:camera", head_pose: "laptop:camera", placement_reference: "phone:camera", "placement_reference:front": "phone:front",
+};
 
 export type SealedBaseline = {
   kind: BaselineKind;
@@ -161,6 +168,10 @@ export function putBaseline(store: Store, examId: string, body: BaselinePut, now
   if (closedSession(session)) throw new ApiError("SESSION_CLOSED", "This exam session is closed.", 409);
   const front = body.kind === "placement_reference" && body.camera === "front";
   const slot = slotOf(body.kind, front ? "front" : undefined);
+  // #129: a baseline is derived from a camera stream; the candidate's answer to its notice must be a yes.
+  if (!streamConsented(store, session.id, SLOT_STREAM[slot])) {
+    throw new ApiError("CONSENT_REQUIRED", "The candidate has not agreed to (or withdrew) the camera this baseline comes from.", 403);
+  }
   const existing = store.workerBaselines.get(session.id)?.[slot];
   let attempt: number | undefined, acceptedAt: number | undefined;
   if (body.kind === "placement_reference") {
@@ -224,8 +235,30 @@ function* expired(store: Store) {
   }
 }
 
+/** Stored slots of a session whose camera notice is no longer a yes (#129: withdrawn consent drops them). */
+function withdrawnSlots(store: Store, sessionId: string): BaselineSlot[] {
+  const rows = store.workerBaselines.get(sessionId);
+  return rows ? BASELINE_SLOTS.filter((slot) => rows[slot] && !streamConsented(store, sessionId, SLOT_STREAM[slot])) : [];
+}
+
 export function baselinesDue(store: Store): boolean {
-  return !expired(store).next().done;
+  if (!expired(store).next().done) return true;
+  for (const sessionId of store.workerBaselines.keys()) if (withdrawnSlots(store, sessionId).length) return true;
+  return false;
+}
+
+/**
+ * The candidate withdrew a camera notice (consent.ts, #129): drop the baselines derived from that
+ * camera now (the face template and head pose with the laptop camera, a placement reference with the
+ * phone's video). One audit row, kinds and ids only. Returns how many were dropped.
+ */
+export function dropWithdrawnBaselines(store: Store, sessionId: string, now = Date.now()): number {
+  const slots = withdrawnSlots(store, sessionId);
+  if (!slots.length) return 0;
+  const orgId = Object.values(store.workerBaselines.get(sessionId) ?? {})[0]?.orgId ?? store.sessions.get(sessionId)?.orgId ?? "";
+  const count = dropBaselines(store, sessionId, slots);
+  store.audit.push({ orgId, action: "worker.baselines_deleted", payload: { reason: "consent_withdrawn", session_ids: [sessionId], slots, at: new Date(now).toISOString() } });
+  return count;
 }
 
 /** Delete expired baselines (one audit row per organisation, ids and counts only). Returns the count. */
@@ -240,6 +273,8 @@ export function sweepBaselines(store: Store, now = Date.now()): number {
   for (const [orgId, sessionIds] of byOrg) {
     store.audit.push({ orgId, action: "worker.baselines_deleted", payload: { reason: "session_or_exam_closed", session_ids: sessionIds, at: new Date(now).toISOString() } });
   }
+  // A withdrawal the consent route did not see through (for example one restored from an older checkpoint).
+  for (const sessionId of [...store.workerBaselines.keys()]) count += dropWithdrawnBaselines(store, sessionId, now);
   return count;
 }
 

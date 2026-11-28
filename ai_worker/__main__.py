@@ -20,7 +20,15 @@ Environment:
   AI_WORKER_TIER1_RISK     risk score at which a session gets Tier 1 (default 4)
   AI_WORKER_AUDIT_RATE     share of sessions randomly audited every 5 minutes (default 0.05)
   AI_WORKER_OUTBOX         SQLite file keeping undelivered findings across crashes and restarts
-                           (default .local/ai-worker/outbox-<exam id>.sqlite; "off" keeps them in memory only)
+                           (default .local/ai-worker/outbox-<exam id>.sqlite; "off" keeps them in memory only).
+                           A sharded worker adds -shard<i>of<n> to the file name.
+  AI_WORKER_SHARD          i/n: run as shard i of n workers for this exam (#127, default 0/1). Each
+                           shard watches the sessions whose id hashes to it (rendezvous hashing,
+                           server/src/shard.ts) and subscribes only to their tracks. Start one
+                           process per shard (0/n .. n-1/n); every shard must keep polling, or the
+                           exam's "automatic checks stopped" alarm is raised.
+  AI_WORKER_CV_THREADS     OpenCV threads per worker process (default 1; 0 = OpenCV's default of one
+                           per core, which oversubscribes a host running one worker per core)
 """
 
 from __future__ import annotations
@@ -35,6 +43,7 @@ import sys
 
 from ai_worker.control import WorkerConfig
 from ai_worker.service import AiWorker
+from ai_worker.shard import parse_shard
 
 _STANDARD = set(logging.makeLogRecord({}).__dict__) | {"message", "asctime"}
 
@@ -61,11 +70,23 @@ def config_from(argv: list[str] | None = None, env: dict[str, str] | None = None
     credential = env.get("WORKER_CREDENTIAL", "").strip() or None
     if not token and not credential:
         parser.error("set WORKER_SERVICE_TOKEN (bootstrap) or WORKER_CREDENTIAL (exam credential)")
+    try:
+        shard_index, shard_count = parse_shard(env.get("AI_WORKER_SHARD", ""))
+    except ValueError as error:
+        parser.error(str(error))
+    try:
+        cv_threads = max(0, int(env.get("AI_WORKER_CV_THREADS", "1")))
+    except ValueError:
+        parser.error("AI_WORKER_CV_THREADS must be a whole number")
     outbox = env.get("AI_WORKER_OUTBOX", "").strip()
     if not outbox:
         safe = "".join(c for c in args.exam if c.isalnum() or c in "-_")[:80] or "exam"
         outbox = os.path.join(".local", "ai-worker", f"outbox-{safe}.sqlite")
     outbox_path = None if outbox.lower() in ("off", "0", "false", "none") else outbox
+    if outbox_path and shard_count > 1:
+        # One outbox (and stills store) per shard: two processes never share a SQLite file.
+        root, ext = os.path.splitext(outbox_path)
+        outbox_path = f"{root}-shard{shard_index}of{shard_count}{ext or '.sqlite'}"
     return WorkerConfig(api=args.api, token=token, exam_id=args.exam, livekit_url=env.get("LIVEKIT_URL") or None,
                         sample_fps=max(0.1, min(args.sample_fps, 5.0)), cpu_budget_ms=float(env.get("AI_WORKER_CPU_BUDGET_MS", "250")),
                         model_dir=env.get("AI_WORKER_MODEL_DIR") or None, credential=credential,
@@ -78,7 +99,7 @@ def config_from(argv: list[str] | None = None, env: dict[str, str] | None = None
                         tier1_pose_fps_max=max(0.1, float(env.get("AI_WORKER_POSE_FPS_MAX", "48"))),
                         tier1_risk=float(env.get("AI_WORKER_TIER1_RISK", "4")),
                         audit_rate=min(1.0, max(0.0, float(env.get("AI_WORKER_AUDIT_RATE", "0.05")))),
-                        outbox_path=outbox_path)
+                        outbox_path=outbox_path, shard_index=shard_index, shard_count=shard_count, cv_threads=cv_threads)
 
 
 def main(argv: list[str] | None = None) -> int:

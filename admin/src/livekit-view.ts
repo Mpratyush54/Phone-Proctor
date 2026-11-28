@@ -29,7 +29,8 @@ export const TOKEN_REFRESH_MIN_MS = 5_000;
 export const RECONNECT_CAP_MS = 30_000;
 
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
-const IDENTITY = new RegExp(`^(${UUID}):(${UUID}):(laptop|phone)$`, "i");
+// Since #129 every token has its own identity: `session:device:kind:<hex>`.
+const IDENTITY = new RegExp(`^(${UUID}):(${UUID}):(laptop|phone)(?::[0-9a-f]{8,32})?$`, "i");
 
 /** A device participant's identity, as the control plane issues it (`session:device:kind`). Staff and unknown identities are ignored. */
 export function parseIdentity(identity: string): { sessionId: string; kind: "laptop" | "phone" } | undefined {

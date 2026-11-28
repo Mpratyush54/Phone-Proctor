@@ -102,7 +102,7 @@ test("device media tokens: publish-only, policy-limited sources, only while the 
     const body = await issued.json();
     assert.equal(body.url, MEDIA_ENV.LIVEKIT_URL);
     assert.equal(body.room, `exam-${f.exam.id}`);
-    assert.equal(body.identity, `${f.session.id}:${f.laptop.device_credential_id}:laptop`);
+    assert.match(body.identity, new RegExp(`^${f.session.id}:${f.laptop.device_credential_id}:laptop:[0-9a-f]{12}$`), "session:device:kind plus a per-token suffix (#129)");
     const claims = claimsOf(body.token);
     assert.ok(claims, "signed with the API secret");
     assert.equal(claims.iss, KEY);
@@ -112,7 +112,7 @@ test("device media tokens: publish-only, policy-limited sources, only while the 
       canUpdateOwnMetadata: false, canPublishSources: ["camera", "screen_share", "microphone"] });
 
     const phone = await (await post(deviceHeaders(f.phone))).json();
-    assert.equal(phone.identity, `${f.session.id}:${f.phone.device_credential_id}:phone`);
+    assert.match(phone.identity, new RegExp(`^${f.session.id}:${f.phone.device_credential_id}:phone:[0-9a-f]{12}$`));
     assert.deepEqual(claimsOf(phone.token).video.canPublishSources, ["camera"]);
     assert.equal(claimsOf(phone.token).video.canSubscribe, false);
 

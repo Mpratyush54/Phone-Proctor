@@ -1,0 +1,19 @@
+{
+  "name": "@phone-proctor/loadtest",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Capacity, cost and pipeline measurement harness (see docs/capacity-and-cost.md).",
+  "scripts": {
+    "provision": "tsx provision.ts",
+    "agents": "tsx agents.ts",
+    "latency": "tsx latency.ts",
+    "verify": "tsx verify.ts",
+    "pgstat": "tsx pgstat.ts"
+  },
+  "dependencies": {
+    "pg": "^8.23.0",
+    "tsx": "^4.19.3",
+    "ws": "^8.18.0"
+  }
+}

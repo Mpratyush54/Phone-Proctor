@@ -899,7 +899,7 @@ paths:
     get:
       tags: [Health]
       summary: Health aggregator
-      security: []
+      description: Staff with platform.ops.
       operationId: healthAggregate
       responses:
         "200":
@@ -1196,7 +1196,10 @@ paths:
         EXAM_WINDOW_LEFT and CLIPBOARD_ATTEMPT findings; `visible` and `fullscreen_entered`
         end a period away and are not counted.
       operationId: candidateSignal
-      security: []
+      security:
+        - candidateCookie: []
+          desktopProof: []
+          candidateCsrf: []
       requestBody:
         required: true
         content:
@@ -1825,8 +1828,13 @@ paths:
       tags: [Platform]
       summary: Mint or refresh the AI worker's exam credential (bootstrap token or current credential)
       operationId: mintWorkerCredential
+      description: |
+        A Bearer token (the current worker credential, or the bootstrap WORKER_SERVICE_TOKEN), or, without
+        one, a staff sign-in with platform.ops or exam.end on the exam and a recent step-up.
       security:
         - workerCredential: []
+        - staffCookie: []
+          csrfHeader: []
       parameters:
         - $ref: "#/components/parameters/Id"
       responses:
@@ -1857,6 +1865,16 @@ paths:
         - workerCredential: []
       parameters:
         - $ref: "#/components/parameters/Id"
+        - name: shard
+          in: query
+          required: false
+          description: "Sharded AI workers (#127): this worker's shard, 0..shards-1. Give both shard and shards or neither. Only sessions whose id hashes to this shard (rendezvous hashing, server/src/shard.ts) are listed, and liveness is watched per shard."
+          schema: { type: integer, minimum: 0, maximum: 63 }
+        - name: shards
+          in: query
+          required: false
+          description: "Number of AI worker shards for this exam (1..64)."
+          schema: { type: integer, minimum: 1, maximum: 64 }
       responses:
         "200":
           description: OK
@@ -1922,6 +1940,7 @@ paths:
     put:
       tags: [Platform]
       summary: AI worker stores a baseline derived from pre-exam checks (encrypted at rest)
+      description: 403 CONSENT_REQUIRED unless the notice of the camera the baseline comes from is a yes; a withdrawal drops it.
       operationId: putWorkerBaseline
       security:
         - workerCredential: []
@@ -1949,6 +1968,7 @@ paths:
     post:
       tags: [Platform]
       summary: AI worker sends the frame that triggered a finding (JPEG up to 300 KB)
+      description: 403 CONSENT_REQUIRED unless the camera's notice (phone:front is phone video) is a yes and was not withdrawn at captured_at.
       operationId: workerStill
       security:
         - workerCredential: []
@@ -2289,6 +2309,7 @@ paths:
     get:
       tags: [Media]
       summary: Play an evidence clip (Range supported; audited)
+      description: An access-log row for a request from byte 0, and for any request when the caller has no logged play of the clip in the last 10 minutes.
       operationId: playClip
       parameters:
         - $ref: "#/components/parameters/Id"

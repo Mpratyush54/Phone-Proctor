@@ -5,6 +5,7 @@ import { evidenceServices, validateSnapshot } from "./evidence.js";
 import { ApiError, type Store } from "./store.js";
 import { workerCredentialFor, type TriageItem } from "./triage.js";
 import { parseBody } from "./validation.js";
+import { streamConsentedAt } from "./consent-gate.js";
 
 /**
  * Flag stills (#107, gap 1 of #115). When the AI worker raises a finding (or reports a new
@@ -112,6 +113,11 @@ export function installStills(app: Express, store: Store, cfg: AppConfig, limite
     if (!episode) throw new ApiError("NOT_FOUND", "the finding for this still is not stored", 404);
     const now = Date.now();
     if (body.captured_at < now - 10 * 60_000 || body.captured_at > now + 60_000) throw new ApiError("VALIDATION", "captured_at is outside the accepted window", 400);
+    // Consent (#123, #129): the camera's notice must be a yes now and must not have been withdrawn when
+    // the frame was taken, so a late or outboxed still from after a withdrawal is never stored.
+    if (!streamConsentedAt(store, session.id, body.stream, body.captured_at)) {
+      throw new ApiError("CONSENT_REQUIRED", "The candidate has not agreed to recording from this camera, or withdrew it before this frame.", 403);
+    }
     if ((episode.stills?.length ?? 0) >= STILL_LIMITS.perEpisode) throw new ApiError("QUOTA", "this finding already has its stills", 429);
     const refused = limiter.refused(session.id, now);
     if (refused) throw new ApiError("QUOTA", refused, 429);

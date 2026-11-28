@@ -163,6 +163,12 @@ export async function listWithdrawalRows(orgId: string, enrollmentId: string) {
     WHERE org_id = $1 AND enrollment_id = $2 ORDER BY withdrawn_at, id`, [orgId, enrollmentId])).rows);
 }
 
+/** Durable warnings (WARN commands) sent to some sessions, with their message (export, #129). */
+export async function listWarnRows(orgId: string, sessionIds: string[]) {
+  return withOrg(orgId, async (c) => (await c.query(`SELECT id, session_id, body, status FROM command
+    WHERE org_id = $1 AND session_id = ANY($2::uuid[]) AND command_type = 'WARN' ORDER BY session_id, id`, [orgId, sessionIds])).rows);
+}
+
 /** Durable consent records of one enrollment (export). */
 export async function listConsentRows(orgId: string, enrollmentId: string) {
   return withOrg(orgId, async (c) => (await c.query(`SELECT id, session_id, body, created_at FROM consent_record

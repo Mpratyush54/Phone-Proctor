@@ -367,9 +367,66 @@ export function applyEgressWebhook(store: Store, event: { event?: unknown; egres
   const info = parseEgressInfo(event.egressInfo ?? event.egress_info);
   if (!info) return { applied: false, reason: "not an egress event" };
   const job = jobs(store).find((j) => j.egressId === info.egressId);
-  if (!job) return { applied: false, reason: "unknown egress" };
+  if (!job) return adoptOrphanEgress(store, event.egressInfo ?? event.egress_info, info, now);
   job.egress = { ...info, at: now };
   return { applied: true };
+}
+
+const CLIP_ID = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})[^/\\]*$/i;
+const EXAM_ROOM = /^exam-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+/**
+ * A running egress of ours that no clip job knows (#129): its start was answered after the job was
+ * gone and the answer was lost (a restart between the call and its result, or a start that timed
+ * out here but succeeded in LiveKit). It is adopted as a cancelled job, so the processor stops it
+ * and discards its output. Only egress into an exam room, writing to a clip path, is adopted.
+ */
+function adoptOrphanEgress(store: Store, raw: unknown, info: EgressInfo, now: number) {
+  if (ENDED.includes(info.status)) return { applied: false, reason: "unknown egress" };
+  const value = (raw ?? {}) as Record<string, unknown>;
+  const room = EXAM_ROOM.exec(String(value.room_name ?? value.roomName ?? ""));
+  const exam = room ? store.exams.get(room[1].toLowerCase()) : undefined;
+  const request = (value.track ?? {}) as Record<string, unknown>;
+  const file = (request.file ?? {}) as Record<string, unknown>;
+  const paths = [info.filename, file.filepath, request.filepath].filter((v): v is string => typeof v === "string");
+  const clipId = paths.map((p) => CLIP_ID.exec(p)?.[1]?.toLowerCase()).find(Boolean);
+  if (!exam || !clipId) return { applied: false, reason: "unknown egress" };
+  // A second egress for a clip that has its own (a retried start): stop it, but never touch the clip's file.
+  const known = store.clips.jobs[clipId];
+  const id = known ? `orphan-${info.egressId}` : clipId;
+  if (store.clips.jobs[id]) return { applied: false, reason: "unknown egress" };
+  store.clips.jobs[id] = { id, orgId: exam.orgId, examId: exam.id, sessionId: known?.sessionId ?? "", reason: "flag", itemIds: [], trackSid: "", stream: "",
+    requestedAt: now, stopAt: now, maxStopAt: now, status: "cancelled", purge: true, egressId: info.egressId, egress: { ...info, at: now },
+    attempts: 0, nextAt: 0, polls: 0 };
+  store.audit.push({ orgId: exam.orgId, action: "clips.orphan_egress", payload: { exam_id: exam.id, egress_id: info.egressId, clip_id: id } });
+  return { applied: true, reason: "orphan egress stopped" };
+}
+
+/** Plaintext egress output older than this, and belonging to no clip job, is deleted by the sweep. */
+export const EGRESS_ORPHAN_AGE_MS = 15 * 60_000;
+/** How often the worker sweeps the egress output directory. */
+export const EGRESS_SWEEP_MS = 5 * 60_000;
+
+/**
+ * Delete egress output that belongs to no clip job (#129): a file of an egress that kept writing
+ * after its job was discarded, or of an egress started and lost across a restart. Only regular files
+ * at the top of the directory, untouched for `minAgeMs`, are deleted; a file named after a live job
+ * is that job's to handle. `jobIds` is read from the store in a consistent read by the caller.
+ */
+export async function sweepEgressOutput(jobIds: ReadonlySet<string>, outputDir: string, now = Date.now(), minAgeMs = EGRESS_ORPHAN_AGE_MS) {
+  let deleted = 0;
+  for (const name of await readdir(outputDir).catch(() => [] as string[])) {
+    const owner = CLIP_ID.exec(name)?.[1]?.toLowerCase();
+    if (owner && jobIds.has(owner)) continue;
+    const file = path.join(outputDir, name);
+    try {
+      const info = await stat(file);
+      if (!info.isFile() || now - info.mtimeMs < minAgeMs) continue;
+      await unlink(file);
+      deleted += 1;
+    } catch { /* gone already, or not ours to read */ }
+  }
+  return deleted;
 }
 
 // ---------------------------------------------------------------- processing (outside transactions)
@@ -395,8 +452,11 @@ export type ProcessDeps = {
   now?: () => number;
 };
 
+/** Egress states after which nothing more is written. */
+const ENDED: string[] = ["complete", "failed", "aborted", "limit_reached"];
+
 const ACTIONABLE = (job: ClipJob, now: number) =>
-  job.status === "cancelled"
+  (job.status === "cancelled" && (job.nextAt ?? 0) <= now)
   || (job.status === "requested" && job.nextAt <= now)
   || (job.status === "recording" && (now >= job.stopAt || ["failed", "aborted", "complete", "limit_reached"].includes(job.egress?.status ?? "")))
   || (job.status === "stopping" && (job.nextAt <= now || ["failed", "aborted", "complete", "limit_reached"].includes(job.egress?.status ?? "")))
@@ -483,10 +543,28 @@ export async function processClips(store: Store, deps: ProcessDeps) {
   await Promise.all(due.map(async (job) => {
     const room = roomName(job.examId);
     if (job.status === "cancelled") {
-      if (job.egressId && !["complete", "failed", "aborted", "limit_reached"].includes(job.egress?.status ?? "")) await deps.egress.stop(job.egressId, room);
+      let ended = !job.egressId || ENDED.includes(job.egress?.status ?? "");
+      if (!ended) {
+        const stopped = await deps.egress.stop(job.egressId!, room);
+        if (!stopped.ok && stopped.gone) ended = true;
+      }
       // The file may appear only after the stop: read the latest result once more.
-      if (job.egressId) { const info = await deps.egress.info(job.egressId, room); if (info.ok) job.egress = { ...info.info, at: clock() }; }
+      if (job.egressId) {
+        const info = await deps.egress.info(job.egressId, room);
+        if (info.ok) { job.egress = { ...info.info, at: clock() }; ended ||= ENDED.includes(info.info.status); }
+        else if (info.gone) ended = true;
+      }
       await discard(job, deps);
+      // An egress still finishing keeps its cancelled row, so the file it writes last is discarded too
+      // (#129); after MAX_POLLS the output sweep (sweepEgressOutput) deletes anything left.
+      if (!ended && (job.polls ?? 0) < MAX_POLLS) {
+        await update(job.id, (current) => {
+          if (current.status !== "cancelled") return;
+          current.polls = (current.polls ?? 0) + 1; current.nextAt = clock() + POLL_MS;
+          if (job.egress) current.egress = job.egress;
+        });
+        return;
+      }
       counts.cancelled += 1;
       await mutate(() => { delete store.clips.jobs[job.id]; });
       return;
@@ -494,15 +572,32 @@ export async function processClips(store: Store, deps: ProcessDeps) {
     if (job.status === "requested") {
       if (now >= job.stopAt) { await fail(job, job.lastError ? `not_started: ${job.lastError}` : "not_started"); return; }
       const result = await deps.egress.startTrack({ room, trackSid: job.trackSid, filepath: `${deps.filePrefix.replace(/\/+$/, "")}/${job.id}` });
-      await update(job.id, (current) => {
-        if (current.status !== "requested") return;
-        if (result.ok) {
-          current.status = "recording"; current.egressId = result.info.egressId; current.startedAt = clock(); current.egress = { ...result.info, at: clock() };
-          counts.started += 1;
-        } else {
-          current.attempts += 1; current.lastError = result.error; current.nextAt = clock() + backoff(current.attempts);
+      const outcome = await mutate(() => {
+        const current = store.clips.jobs[job.id];
+        if (current?.status === "requested") {
+          if (result.ok) {
+            current.status = "recording"; current.egressId = result.info.egressId; current.startedAt = clock(); current.egress = { ...result.info, at: clock() };
+            counts.started += 1;
+          } else {
+            current.attempts += 1; current.lastError = result.error; current.nextAt = clock() + backoff(current.attempts);
+          }
+          return "updated";
         }
+        if (!result.ok) return "updated";
+        // The start succeeded after the job was cancelled (consent withdrawn, erasure, retention) or
+        // removed (#129): keep the egress id on a cancelled row so the recording is stopped and its
+        // file discarded when it lands, even though nobody will ever look at this clip.
+        const row: ClipJob = current ?? { ...job, status: "cancelled" };
+        row.status = "cancelled"; row.purge = true; row.itemIds = []; row.egressId = result.info.egressId;
+        row.egress = { ...result.info, at: clock() }; row.nextAt = 0; row.polls = 0;
+        store.clips.jobs[row.id] = row;
+        store.audit.push({ orgId: row.orgId, action: "clips.cancelled_after_start", payload: { session_id: row.sessionId, exam_id: row.examId, clip_id: row.id } });
+        return "orphan";
       });
+      if (outcome === "orphan" && result.ok) {
+        // Stop it now rather than at the next pass; the next pass discards its output.
+        await deps.egress.stop(result.info.egressId, room);
+      }
       return;
     }
     const terminal = job.egress && ["failed", "aborted", "complete", "limit_reached"].includes(job.egress.status);
@@ -610,11 +705,34 @@ export function authorizeClip(store: Store, ctx: StaffContext, examId: string) {
   return scoped;
 }
 
+/** A play's seeks within this window are part of the play already logged. */
+export const CLIP_PLAY_WINDOW_MS = 10 * 60_000;
+
+/**
+ * When each person last had a play of each clip logged (process memory). Losing it (a restart,
+ * another API instance) only logs a seek as a new play: never a play without a row.
+ */
+export class ClipPlays {
+  private logged = new Map<string, number>();
+  constructor(private windowMs = CLIP_PLAY_WINDOW_MS, private max = 50_000) {}
+  recent(userId: string, assetId: string, now: number) {
+    const at = this.logged.get(`${userId}|${assetId}`);
+    return at !== undefined && now - at < this.windowMs;
+  }
+  note(userId: string, assetId: string, now: number) {
+    const key = `${userId}|${assetId}`;
+    this.logged.delete(key);
+    this.logged.set(key, now);
+    if (this.logged.size > this.max) for (const [k, at] of this.logged) { if (this.logged.size <= this.max && now - at < this.windowMs) break; this.logged.delete(k); }
+  }
+}
+
 export function installClips(app: Express, store: Store, cfg: AppConfig, staffFrom: (req: Request) => StaffContext,
   services: () => { storage?: EvidenceStorage }) {
   const handle = (fn: (req: Request, res: Response) => unknown): RequestHandler => (req, res, next) => {
     try { Promise.resolve(fn(req, res)).catch(next); } catch (error) { next(error); }
   };
+  const plays = new ClipPlays();
 
   // Clip playback (Range supported, so the console's player can seek). Audited once per play.
   app.get("/api/v1/media/:id/clip", handle(async (req, res) => {
@@ -633,9 +751,14 @@ export function installClips(app: Express, store: Store, cfg: AppConfig, staffFr
     if (createHash("sha256").update(blob).digest("hex") !== asset.sha256) throw new ApiError("UNAVAILABLE", "evidence digest mismatch", 503);
     const range = byteRange(req.get("range"), blob.length);
     if (range === "invalid") { res.status(416).setHeader("Content-Range", `bytes */${blob.length}`); res.end(); return; }
-    if (!range || range.start === 0) {
+    // One access-log row per play (#129): a request from the start, and any request (whatever its
+    // Range, `bytes=1-` included) when this person has no logged play of this clip in the last window.
+    const now = Date.now();
+    if (!range || range.start === 0 || !plays.recent(scoped.userId, asset.id, now)) {
       store.auditAccess({ orgId: scoped.orgId, actorId: scoped.userId, action: "evidence.clip_view",
-        payload: { asset_id: asset.id, clip_id: asset.clipId ?? null, session_id: session.id, exam_id: session.examId } });
+        payload: { asset_id: asset.id, clip_id: asset.clipId ?? null, session_id: session.id, exam_id: session.examId,
+          ...(range ? { range: `${range.start}-${range.end}` } : {}) } });
+      plays.note(scoped.userId, asset.id, now);
     }
     res.setHeader("Cache-Control", "private, no-store");
     res.setHeader("Accept-Ranges", "bytes");

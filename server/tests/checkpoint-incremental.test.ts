@@ -188,12 +188,12 @@ test("arrays: appends rewrite the last chunk, front trims drop whole chunks, fil
   h.check("append");
   h.job(() => { store.rawOutbox.splice(0, CHUNK * 2 + 3); });
   plan = await h.commit();
-  assert.equal(plan.upserts.length, 0, "a front trim rewrites nothing");
+  assert.equal(plan.upserts.length, 1, "a front trim rewrites only the chunk the array now starts in (#129: no trimmed element stays in it)");
   assert.equal(plan.deletes.length, 2, "and drops the chunks it emptied");
   h.check("front trim");
   h.job(() => { store.rawOutbox = store.rawOutbox.slice(10); store.rawOutbox.push({ eventId: -2, offset: -2, payload: {} }); });
   plan = await h.commit();
-  assert.equal(plan.upserts.length, 1, "slice from the front plus an append: one chunk");
+  assert.equal(plan.upserts.length, 2, "slice from the front plus an append: the chunk it now starts in and the last one");
   h.check("slice");
   h.job(() => { (store.rawOutbox[5].payload as { i: number }).i = -5; });
   plan = await h.commit();

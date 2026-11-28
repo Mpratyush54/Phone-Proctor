@@ -12,6 +12,7 @@ import { loadConfig } from "../src/config.js";
 import { Store, type Role } from "../src/store.js";
 import { ingestFinding, listQueue, mintWorkerCredential, type FindingInput } from "../src/triage.js";
 import { STILL_LIMITS, StillLimiter, stillSchema } from "../src/stills.js";
+import { grantConsent } from "./helpers/consent.js";
 
 /** Flag stills (#107): the worker's triggering frame, stored encrypted and shown in the queue. */
 
@@ -37,6 +38,7 @@ export function fixture() {
   store.openExam(ctx, exam.id);
   const sessions = [...store.enrollments.values()].map((enrollment) => {
     const laptop = store.redeemEnrollment(store.issueToken(ctx, enrollment.id).token, "fp-" + enrollment.id);
+    grantConsent(store, laptop.session_id, laptop.device_credential_id); // #123, #129: stills need the camera notice
     const session = store.sessions.get(laptop.session_id)!;
     session.connectivity = "online";
     session.desired = session.observed = "IN_EXAM";

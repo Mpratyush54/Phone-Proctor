@@ -117,7 +117,7 @@ export const MASS_OUTAGE = { minSessions: 20, fraction: 0.5 } as const;
 /** Default for policy `rescan_after_offline_seconds`. */
 export const DEFAULT_RESCAN_AFTER_OFFLINE_S = 120;
 const seenAttempts = new WeakSet<ExamAttempt>();
-const DEFAULT_WARNING = "Your invigilator has sent you a warning. Please follow the exam rules.";
+export const DEFAULT_WARNING = "Your invigilator has sent you a warning. Please follow the exam rules.";
 
 type CapabilityFlags = {
   camera: { absence: number; multipleFaces: number; unavailable: number };

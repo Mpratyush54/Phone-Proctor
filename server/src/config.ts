@@ -98,8 +98,27 @@ const schema = z.object({
    * instance), retrying every second, then loads the checkpoint and serves. See docs/runbooks/high-availability.md.
    */
   CONTROL_PLANE_STANDBY: z.enum(["true", "false"]).default("false"),
-  GATEWAY_MAX_CONNECTIONS: z.coerce.number().int().min(1).max(10000).default(256),
+  /**
+   * Laptop agent sockets one gateway accepts (#127). Default 1500: 1000 seats plus 50 % headroom,
+   * because during a reconnect wave the dropped socket and its replacement both count until the old
+   * one closes. All upgrades together (agents, staff consoles, sockets still authenticating) are
+   * capped at twice this. Size it at least 1.2 x the largest exam (or exams) served at once;
+   * docs/capacity-and-cost.md has the per-candidate CPU and memory numbers behind a seat count.
+   */
+  GATEWAY_MAX_CONNECTIONS: z.coerce.number().int().min(1).max(10000).default(1500),
+  /**
+   * Agent sockets that have not proved a credential yet, per client address and in total (#127).
+   * The laptop agent authenticates in the upgrade request, so a classroom behind one NAT address is
+   * never limited by these; they bound unauthenticated sockets (older agents send hello/resume first).
+   */
+  GATEWAY_PENDING_PER_ADDRESS: z.coerce.number().int().min(1).max(10000).default(8),
+  GATEWAY_PENDING_TOTAL: z.coerce.number().int().min(1).max(100000).default(128),
   COMMAND_POLL_MS: z.coerce.number().int().min(10).max(60000).default(500),
+  /**
+   * How often the worker lists each open live-media exam's LiveKit room and repairs track state
+   * that missed webhooks left wrong (#127, media-reconcile.ts). 0 switches it off.
+   */
+  MEDIA_RECONCILE_SECONDS: z.coerce.number().int().min(0).max(3600).default(30),
 });
 
 export type AppConfig = z.infer<typeof schema> & {

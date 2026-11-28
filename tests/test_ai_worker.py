@@ -318,6 +318,9 @@ def test_vad_ignores_silence_and_broadband_noise():
 def test_identities_map_to_sessions_and_staff_are_ignored():
     assert parse_identity(f"{SESSION}:{SESSION}:laptop") == (SESSION, "laptop")
     assert parse_identity(f"{SESSION.upper()}:{SESSION}:phone") == (SESSION, "phone")
+    # #129: one LiveKit identity per token, `session:device:kind:<hex>`.
+    assert parse_identity(f"{SESSION}:{SESSION}:phone:0a1b2c3d4e5f") == (SESSION, "phone")
+    assert parse_identity(f"{SESSION}:{SESSION}:laptop:xyz") is None
     assert parse_identity("staff:abc:1234") is None
     assert parse_identity("ai-worker:abcd") is None
 

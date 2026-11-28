@@ -16,7 +16,7 @@ export const CHECKPOINT_EXCLUDED: ReadonlySet<string> = new Set(["pepper", "heal
 // State added after checkpoints already existed: older checkpoints keep the defaults.
 const ADDITIVE_MAPS = new Set(["agentCapabilities", "assessments", "candidateAccess", "examAttempts",
   "eventsIngested", "cameraFlags", "auditFlushed", "triageItems", "triageSampledAt",
-  "mediaGrants", "mediaRevocations", "privacy", "resultMarks", "resultReleases", "workerBaselines", "workerCredentials", "clips"]);
+  "mediaGrants", "mediaRevocations", "mediaTombstones", "privacy", "resultMarks", "resultReleases", "workerBaselines", "workerCredentials", "clips"]);
 /** Audit rows kept in memory after they are committed to audit_action. */
 export const AUDIT_RETAIN = 2000;
 const QUEUE_LIMIT = 128;

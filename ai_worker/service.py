@@ -48,6 +48,7 @@ from ai_worker.findings import Finding, now_ms
 from ai_worker.placement import PlacementMonitor, ViewComparator
 from ai_worker.prechecks import CHECK_DETECTOR, CheckTracker, Observation, PanEstimator, evaluate, evaluate_gaze
 from ai_worker.screen_code import Check, QrReader, ScreenCodeMonitor, cache_fresh
+from ai_worker.shard import shard_of
 from ai_worker.stills import StillSink
 from ai_worker.stall import CONTENT_WATCHED, TICK_S, WATCHED, ContentMonitor, StallMonitor
 from ai_worker.tier1 import Tier1Config, Tier1Runtime, TrackTier1
@@ -55,7 +56,8 @@ from ai_worker.vad import SpeechMonitor, VoiceSampler
 
 log = logging.getLogger("ai_worker.service")
 
-IDENTITY = re.compile(r"^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):([0-9a-f-]{36}):(laptop|phone)$", re.I)
+#: `session:device:kind`, and since #129 a per-token suffix `:<hex>` (one LiveKit identity per token).
+IDENTITY = re.compile(r"^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):([0-9a-f-]{36}):(laptop|phone)(?::[0-9a-f]{8,32})?$", re.I)
 AUDIO_RATE = 16_000
 CODE_CACHE_MS = 6_000
 MAX_INTERVAL_S = 5.0
@@ -68,7 +70,7 @@ PHONE_BACK_TRACK, PHONE_FRONT_TRACK = "phone-back", "phone-front"
 
 
 def parse_identity(identity: str) -> tuple[str, str] | None:
-    """`<session>:<device>:<kind>` -> (session id, kind); staff and workers -> None."""
+    """`<session>:<device>:<kind>[:<token suffix>]` -> (session id, kind); staff and workers -> None."""
     match = IDENTITY.match(identity or "")
     return (match.group(1).lower(), match.group(3).lower()) if match else None
 
@@ -80,6 +82,28 @@ def camera_for(track_name: str | None) -> str:
 
 def not_muted() -> bool:
     return False
+
+
+def frame_to_bgr(frame: Any, kinds: Any) -> np.ndarray:
+    """One sampled frame as BGR (#127). Streams deliver I420, so frames between samples are never
+    converted; a sampled one goes I420 -> BGR in a single OpenCV call. RGB24 (and frames without a
+    type: older SDKs, test doubles) and NV12 are read directly; anything else, or odd sizes, goes
+    through the SDK's own conversion."""
+    import cv2
+    kind = getattr(frame, "type", None)
+    width, height = frame.width, frame.height
+    data = np.frombuffer(frame.data, dtype=np.uint8)
+    rgb24 = getattr(kinds, "RGB24", None)
+    even = width % 2 == 0 and height % 2 == 0
+    if kind is None or kind == rgb24:
+        return cv2.cvtColor(data[:width * height * 3].reshape(height, width, 3), cv2.COLOR_RGB2BGR)
+    if even and kind == getattr(kinds, "I420", None):
+        return cv2.cvtColor(data[:width * height * 3 // 2].reshape(height * 3 // 2, width), cv2.COLOR_YUV2BGR_I420)
+    if even and kind == getattr(kinds, "NV12", None):
+        return cv2.cvtColor(data[:width * height * 3 // 2].reshape(height * 3 // 2, width), cv2.COLOR_YUV2BGR_NV12)
+    converted = frame.convert(rgb24)
+    data = np.frombuffer(converted.data, dtype=np.uint8)
+    return cv2.cvtColor(data[:converted.width * converted.height * 3].reshape(converted.height, converted.width, 3), cv2.COLOR_RGB2BGR)
 
 
 class Pacer:
@@ -174,6 +198,13 @@ class TrackWork:
 class AiWorker:
     def __init__(self, config: WorkerConfig, control: ControlPlane | None = None, rtc_module: Any = None) -> None:
         self.config = config
+        if config.cv_threads > 0:
+            # One OpenCV thread per worker process (#127): the default pool (one thread per core in
+            # every process) oversubscribed hosts running a worker per core, 3-6x slower per call.
+            import cv2
+            cv2.setNumThreads(config.cv_threads)
+        #: Exam sharding (#127): sessions this worker watches (rendezvous hash of the session id).
+        self._owned: dict[str, bool] = {}
         self.control = control or ControlPlane(config)
         self._rtc = rtc_module
         self.counters: Counter[str] = Counter(samples=0, findings=0)
@@ -244,6 +275,21 @@ class AiWorker:
 
     def authorized(self, session_id: str) -> bool:
         return not self.exam_closed and session_id in self.in_exam
+
+    def owns(self, session_id: str) -> bool:
+        """True when this worker's shard watches the session (always, unsharded)."""
+        if self.config.shard_count <= 1:
+            return True
+        owned = self._owned.get(session_id)
+        if owned is None:
+            if len(self._owned) > 100_000:
+                self._owned.clear()
+            owned = self._owned[session_id] = shard_of(session_id, self.config.shard_count) == self.config.shard_index
+        return owned
+
+    def room_options_auto_subscribe(self) -> bool:
+        """An unsharded worker takes every track; a shard subscribes only to its own sessions' tracks."""
+        return self.config.shard_count <= 1
 
     def _close_exam(self) -> None:
         """The exam closed: stop watching. Safe to call from worker threads."""
@@ -337,13 +383,20 @@ class AiWorker:
                 room = self.rtc.Room()
                 disconnected = asyncio.Event()
                 self._wire(room, disconnected)
-                await room.connect(self.config.livekit_url or grant["url"], grant["token"])
-                log.info("joined exam room")
+                url = self.config.livekit_url or grant["url"]
+                if self.room_options_auto_subscribe():
+                    await room.connect(url, grant["token"])
+                else:
+                    # A shard (#127) never receives (or decodes) another shard's tracks.
+                    await room.connect(url, grant["token"], self.rtc.RoomOptions(auto_subscribe=False))
+                log.info("joined exam room", extra={"shard": self.config.shard_index, "shards": self.config.shard_count})
                 attempt = 0
                 for participant in room.remote_participants.values():
                     for publication in participant.track_publications.values():
                         if publication.track is not None:
                             self._track_subscribed(publication.track, publication, participant)
+                        elif not self.room_options_auto_subscribe():
+                            self._track_published(publication, participant)
                 waiter = asyncio.create_task(disconnected.wait())
                 stopper = asyncio.create_task(stop.wait())
                 await asyncio.wait({waiter, stopper}, return_when=asyncio.FIRST_COMPLETED)
@@ -375,6 +428,8 @@ class AiWorker:
 
     def _wire(self, room, disconnected: asyncio.Event) -> None:
         room.on("track_subscribed", self._track_subscribed)
+        if not self.room_options_auto_subscribe():
+            room.on("track_published", self._track_published)
         room.on("track_unsubscribed", lambda track, publication, participant: self._stop_track(publication.sid))
         room.on("participant_disconnected", lambda participant: [self._stop_track(p.sid) for p in participant.track_publications.values()])
         room.on("disconnected", lambda *args: disconnected.set())
@@ -539,7 +594,10 @@ class AiWorker:
             return
         current: set[str] = set()
         listed_rows = state.get("sessions")
-        sessions = [row for row in listed_rows if isinstance(row, dict)] if isinstance(listed_rows, list) else []
+        # A shard keeps only its own sessions, even if the server listed them all (#127): baselines,
+        # check windows, Tier 1 and the desk-view watch then follow the shard too.
+        sessions = [row for row in listed_rows if isinstance(row, dict) and isinstance(row.get("session_id"), str)
+                    and self.owns(row["session_id"])] if isinstance(listed_rows, list) else []
         for row in sessions:
             session_id = row.get("session_id")
             if not isinstance(session_id, str):
@@ -600,11 +658,24 @@ class AiWorker:
 
     # ------------------------------------------------------------ tracks
 
+    def _track_published(self, publication, participant) -> None:
+        """Sharded worker (#127): subscribe to a track only when its session belongs to this shard."""
+        who = parse_identity(participant.identity)
+        if who is None or self.exam_closed or not self.owns(who[0]):
+            return
+        try:
+            publication.set_subscribed(True)
+        except Exception as error:
+            self.counters["subscribe_failures"] += 1
+            log.debug("subscribe failed", extra={"error": type(error).__name__})
+
     def _track_subscribed(self, track, publication, participant) -> None:
         who = parse_identity(participant.identity)
         if who is None or publication.sid in self.tasks or self.exam_closed:
             return
         session_id, kind = who
+        if not self.owns(session_id):
+            return
         rtc = self.rtc
         source = publication.source
         if kind == "laptop" and source == rtc.TrackSource.SOURCE_CAMERA:
@@ -639,7 +710,14 @@ class AiWorker:
             # No frames: no screen code is seen.
             self._watch(work, publication, view.code.stalled)
         elif kind == "laptop" and source == getattr(rtc.TrackSource, "SOURCE_SCREENSHARE", None):
-            # Not analysed; only watched, so a frozen or muted screen share is reported.
+            # Not analysed; only watched, so a frozen or muted screen share is reported. Frame arrival
+            # is all the watchdog needs: take the lowest simulcast layer, not 1280x720 (#127).
+            low = getattr(getattr(rtc, "VideoQuality", None), "VIDEO_QUALITY_LOW", None)
+            if low is not None and hasattr(publication, "set_video_quality"):
+                try:
+                    publication.set_video_quality(low)
+                except Exception as error:
+                    log.debug("screen share quality not set", extra={"error": type(error).__name__})
             work = self._start(publication.sid, session_id, "laptop:screen_share", lambda work: self._drain(work, track), lambda at: [])
             self._watch(work, publication)
         elif kind == "laptop" and source == rtc.TrackSource.SOURCE_MICROPHONE:
@@ -978,12 +1056,14 @@ class AiWorker:
         return started - last >= work.tier1.interval(steps)
 
     async def _video(self, work: TrackWork, track, process: Callable[..., list[Finding]]) -> None:
-        import cv2
         rtc = self.rtc
         pacer = Pacer(self.config.sample_fps, self.config.cpu_budget_ms)
         fast = 1.0 / max(self.config.check_fps, 0.1)
         last = last1 = 0.0
-        stream = rtc.VideoStream(track, format=rtc.VideoBufferType.RGB24, capacity=2)
+        # I420, the decoder's own layout (#127): asking for RGB24 made the SDK convert every frame
+        # (15/s) although about one a second is sampled. Sampled frames convert in frame_to_bgr.
+        kinds = rtc.VideoBufferType
+        stream = rtc.VideoStream(track, format=getattr(kinds, "I420", None) or kinds.RGB24, capacity=2)
         try:
             async for event in stream:
                 if work.stall is not None:
@@ -1001,9 +1081,7 @@ class AiWorker:
                 last1 = started
                 if tier0:
                     last = started
-                frame = event.frame
-                rgb = np.frombuffer(frame.data, dtype=np.uint8).reshape(frame.height, frame.width, 3)
-                bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+                bgr = frame_to_bgr(event.frame, kinds)
                 self.counters["samples" if tier0 else "tier1_samples"] += 1
                 await self._process(work, process, bgr, now_ms(), tier0)
                 if tier0:

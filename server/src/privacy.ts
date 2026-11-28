@@ -6,7 +6,8 @@ import { consentBody, consentSchema, consentsFor, publishedNotices, recordConsen
 import { listAnswerRevisions, listSessionEvents } from "./db/persist.js";
 import { captureStore, restoreStore } from "./db/checkpoint.js";
 import { eraseCandidateRows, listAiFindings, listAuditRows, listConsentRows, listMarkRows, listPrecheckRows, listReleaseRows,
-  listWithdrawalRows } from "./db/privacy.js";
+  listWarnRows, listWithdrawalRows } from "./db/privacy.js";
+import { DEFAULT_WARNING } from "./assessment.js";
 import { assertPolicyChange, dropSessionRecords, evidencePurgedAt, evidenceStorage, policyView, retentionPlan, retentionPolicySchema, setOrgPolicy } from "./retention.js";
 import { consentChanged } from "./consent-gate.js";
 import type { ErasureToken } from "./privacy-state.js";
@@ -228,7 +229,38 @@ export async function buildCandidateExport(store: Store, enrollment: Enrollment,
   });
   // AI worker baselines held for the candidate (face template, head-pose, phone placement reference).
   json("worker_baselines.json", exportBaselines(store, ids));
-  const iso = (at: number | string | Date | null | undefined) => at === null || at === undefined ? null : new Date(at).toISOString();
+  // #129: the devices bound to the enrollment (the managed computer's client fingerprint included),
+  // the exam clock's credits and who approved them, the exam page's signal counts, and the warnings sent.
+  json("devices.json", [...store.devices.values()].filter((d) => d.enrollmentId === enrollment.id).map((d) => ({ device_id: d.id, kind: d.kind,
+    revoked: !!d.revoked, managed_fingerprint: d.managedFingerprint ?? null })));
+  const clockEvents = new Set(["EXAM_CLOCK_ADJUSTED", "EXAM_CLOCK_CREDIT_DENIED"]);
+  json("exam_clock.json", attempt ? {
+    attempt_id: attempt.id ?? null, started_at: isoAt(attempt.startedAt), deadline: isoAt(attempt.deadline), credited_ms: attempt.creditedMs ?? 0,
+    adjustments: (attempt.adjustments ?? []).map((a) => ({ from: isoAt(a.from), to: isoAt(a.to), credited_ms: a.creditedMs, reason: a.reason,
+      cap_reached: a.capReached, pending_ms: a.pendingMs ?? null, approved_by: a.approvedBy ?? null })),
+    pending_credits: (attempt.pendingCredits ?? []).map((p) => ({ from: isoAt(p.from), to: isoAt(p.to), ms: p.ms, reason: p.reason })),
+    // Staff decisions on unconfirmed time, with who made them (approved_by / denied_by).
+    decisions: sessions.flatMap((s) => (s.timeline ?? []).filter((e) => clockEvents.has(e.event_type))
+      .map((e) => ({ session_id: s.id, event_type: e.event_type, at: isoAt(e.at), ...e.details }))),
+  } : null);
+  json("exam_window.json", attempt ? { signals: { ...attempt.signals } } : null);
+  const warnAudit = new Map(store.audit.filter((row) => row.action === "command:WARN")
+    .map((row) => [(row.payload as { id?: string })?.id, row.actorId] as const));
+  const warnings = [...store.commands.values()].filter((c) => c.type === "WARN" && ids.has(c.sessionId)).map((c) => {
+    const message = (c.body as { message?: unknown } | undefined)?.message;
+    return { command_id: c.id, session_id: c.sessionId, message: typeof message === "string" && message.trim() ? message.trim() : null,
+      shown_text: typeof message === "string" && message.trim() ? message.trim() : DEFAULT_WARNING, status: c.status, sent_at: isoAt(c.createdAt),
+      sent_by: warnAudit.get(c.id) ?? null };
+  });
+  const seenWarnings = new Set(warnings.map((w) => w.command_id));
+  for (const row of (await listWarnRows(enrollment.orgId, [...ids])) ?? []) {
+    if (seenWarnings.has(row.id)) continue;
+    const message = (row.body as { message?: unknown } | null)?.message;
+    warnings.push({ command_id: row.id, session_id: row.session_id, message: typeof message === "string" && message.trim() ? message.trim() : null,
+      shown_text: typeof message === "string" && message.trim() ? message.trim() : DEFAULT_WARNING, status: row.status, sent_at: null, sent_by: null });
+  }
+  json("warnings.json", warnings);
+  const iso =(at: number | string | Date | null | undefined) => at === null || at === undefined ? null : new Date(at).toISOString();
   const durableChecks = (await listPrecheckRows(enrollment.orgId, [...ids])) ?? undefined;
   json("prechecks.json", durableChecks
     ? durableChecks.map((r) => ({ session_id: r.session_id, step: r.step, attempt: r.attempt, state: r.state, started_at: iso(r.started_at),

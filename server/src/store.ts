@@ -67,7 +67,12 @@ function nowPlus(ms: number) {
 export const RETENTION = {
   /** Acknowledged events kept in memory per session (dedup window and drawer history). */
   eventsPerSession: 50,
-  /** Compaction starts above this many retained events and aims for eventsLow. */
+  /**
+   * Compaction starts above 2 x eventsPerSession per session that sent events (#127), at least
+   * eventsMin and at most eventsHigh, and aims for eventsLow. A fixed 24 000 kept ~8.5 MB of
+   * events at 50 seats although only the last eventsPerSession per session are ever read.
+   */
+  eventsMin: 4_000,
   eventsHigh: 24_000,
   eventsLow: 16_000,
   /** Out-of-order lookahead accepted beyond the contiguous cursor. */
@@ -83,6 +88,10 @@ export const RETENTION = {
   compactEvery: 1024,
   /** Serialized event payload limit. Live frames use their own message type. */
   eventPayloadBytes: 16 * 1024,
+  /** Exam delta stream rows kept (all exams): streamPerSession per session, at least streamMin, at most streamHigh. */
+  streamMin: 4_000,
+  streamPerSession: 40,
+  streamHigh: 20_000,
   rawOutbox: 1000,
   shadows: 2000,
   rejections: 1000,
@@ -203,7 +212,13 @@ export type MediaGrantRow = {
   credentialId?: string; chain?: string;
   /** Device grants: the track sources the token allows (each needs the candidate's consent, consent-gate.ts). */
   sources?: string[];
+  /** When the token stops being accepted for a join (its `exp`), ms (#129). */
+  expiresAt?: number;
+  /** Signed webhooks: when the participant last joined and left the room (#129). */
+  joinedAt?: number; leftAt?: number;
 };
+/** A revoked identity: a join with its token (still valid until `until`) is evicted again (#129). */
+export type MediaTombstone = { room: string; identity: string; examId: string; orgId: string; kind: MediaGrantRow["kind"]; reason: string; at: number; until: number };
 /** A participant that must be removed from LiveKit, retried until the media server confirms. */
 export type MediaRevocation = {
   id: string; room: string; identity: string; examId: string; orgId: string; reason: string;
@@ -274,11 +289,19 @@ export class Store {
      * batch for the retention horizon only; this keeps the session from being selected again after.
      */
     evidencePurgedAt?: number;
+    /**
+     * #127: the gateway moved this running session from IN_EXAM to DEGRADED because the laptop
+     * reconnected. While set, a clean reconnect (the same device credential, the journal replayed
+     * through `walThrough`, the agent healthy) resumes it without an invigilator (autoResume()).
+     */
+    autoResume?: { deviceId: string; since: number; walThrough?: number };
   }>();
   /** LiveKit grants issued, keyed by `${room}|${identity}` (media.ts, media-revoke.ts). */
   mediaGrants = new Map<string, MediaGrantRow>();
   /** LiveKit participants awaiting removal because their control-plane access ended. */
   mediaRevocations = new Map<string, MediaRevocation>();
+  /** Revoked LiveKit identities, `${room}|${identity}`, kept until their token can no longer join (#129). */
+  mediaTombstones = new Map<string, MediaTombstone>();
   /** Invigilator triage queue (triage.ts). */
   triageItems = new Map<string, TriageItem>();
   /** Last random spot check per exam (triage.ts). */
@@ -310,7 +333,9 @@ export class Store {
   leases = new Map<string, { owner: string; until: number }>();
   presence = new Map<string, { online: boolean; ts: number }>();
   /** In-memory signal clocks (signals.ts): AI worker polls and when watching began. Never checkpointed. */
-  liveSignals = { workerSeen: new Map<string, number>(), workerWatch: new Map<string, number>(), hintWatch: new Map<string, number>() };
+  liveSignals = { workerSeen: new Map<string, number>(), workerWatch: new Map<string, number>(), hintWatch: new Map<string, number>(),
+    /** Sharded AI workers (#127): per exam, the shard count of the latest poll and each shard's last poll. */
+    workerShards: new Map<string, { count: number; seen: Map<number, number> }>() };
   agentCapabilities = new Map<string, { allowed: string[]; observationMode: string; deviceId?: string }>();
   assessments = new Map<string, Assessment>();
   candidateAccess = new Map<string, CandidateAccess>();
@@ -604,6 +629,68 @@ export class Store {
 
   pendingCommands(sessionId: string) {
     return this.sessionCommands(sessionId).filter((c) => c.status === "accepted" || c.status === "dispatched");
+  }
+
+  /**
+   * #127: a laptop reconnected to a running exam. The reconnect still records the interruption
+   * (IN_EXAM -> DEGRADED, the exam clock holds as `device_interrupted`), but the session may come
+   * back without an invigilator if the reconnect turns out to be clean (noteResumeReport).
+   * A session already DEGRADED for another reason is left for staff.
+   */
+  noteReconnect(sessionId: string, deviceId: string, at = Date.now()) {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    if (session.observed === "IN_EXAM") {
+      session.observed = "DEGRADED";
+      session.autoResume = { deviceId, since: at };
+    } else if (session.autoResume) {
+      // Dropped again before it resumed: the same laptop keeps its claim (the agent reports again).
+      if (session.autoResume.deviceId === deviceId && session.observed === "DEGRADED") delete session.autoResume.walThrough;
+      else delete session.autoResume;
+    }
+  }
+
+  /**
+   * #127: the laptop's status after a reconnect. `resume_ready` means the agent's only problem is
+   * the lost connection (camera, display and exam window are fine); `wal_through` is the highest
+   * journal sequence it holds, which must be acknowledged before the session resumes. Any other
+   * report (older agent, a real problem) cancels the automatic resume for this outage.
+   */
+  noteResumeReport(sessionId: string, deviceId: string, ready: unknown, walThrough: unknown, at = Date.now()) {
+    const session = this.sessions.get(sessionId);
+    const claim = session?.autoResume;
+    if (!session || !claim) return;
+    if (ready !== true || claim.deviceId !== deviceId || typeof walThrough !== "number" || !Number.isSafeInteger(walThrough) || walThrough < 0) {
+      delete session.autoResume;
+      return;
+    }
+    claim.walThrough = walThrough;
+    this.autoResume(sessionId, at);
+  }
+
+  /**
+   * #127: resume a cleanly reconnected session (store.noteReconnect / noteResumeReport), the
+   * same EXAM_RESUME an invigilator sends for recovery, queued by the server. Called again as the
+   * journal replay is acknowledged (ingestEvent). The DEGRADED stretch stays on record: the
+   * LAPTOP_DEGRADED signal opens after 30 s as before, and the time waits for staff approval like
+   * any unconfirmed interruption.
+   */
+  autoResume(sessionId: string, at = Date.now()) {
+    const session = this.sessions.get(sessionId);
+    const claim = session?.autoResume;
+    if (!session || !claim || claim.walThrough === undefined) return;
+    if ((this.cursors.get(sessionId) || 0) < claim.walThrough) return;
+    if (session.desired !== "IN_EXAM" || session.observed !== "DEGRADED") { delete session.autoResume; return; }
+    if (session.connectivity !== "online" || this.agentCapabilities.get(sessionId)?.deviceId !== claim.deviceId || !this.assessmentReady(sessionId)) return;
+    const attempt = this.examAttempts.get(session.enrollmentId);
+    if (!attempt || attempt.sessionId !== sessionId || attempt.receipt) return;
+    if (this.pendingCommands(sessionId).some((c) => LIFECYCLE_TYPES.has(c.type))) return;
+    delete session.autoResume;
+    const expected = session.controlGen;
+    this.enqueueControl(session, "EXAM_RESUME", `auto-resume:${sessionId}:${session.connGen}:${expected}`,
+      { expected_control_generation: expected, source: "auto_resume" }, true);
+    this.recordServerEvent(sessionId, "LAPTOP_AUTO_RESUMED", { degraded_ms: Math.max(0, at - claim.since), connection_generation: session.connGen,
+      wal_through: claim.walThrough }, at);
   }
 
   markDispatched(commandId: string) {
@@ -1134,7 +1221,8 @@ export class Store {
     this.countCamera(sessionId, payload);
     // Rate limited: if compaction cannot get below eventsHigh (many sessions at the
     // per-session floor), it must not run again for every new event.
-    if (this.events.length > Math.max(RETENTION.eventsHigh, (this.ix.compactedLen ?? 0) + RETENTION.compactEvery)) this.compactEvents();
+    const high = Math.min(RETENTION.eventsHigh, Math.max(RETENTION.eventsMin, 2 * RETENTION.eventsPerSession * index.bySession.size));
+    if (this.events.length > Math.max(high, (this.ix.compactedLen ?? 0) + RETENTION.compactEvery)) this.compactEvents();
     this.appendStream(session.examId, { op: "event", session_id: sessionId, seq });
     const kind = (payload as { event_type?: string }).event_type;
     if (kind === "BEACON_PLAYED") noteBeaconPlayed(this, sessionId);
@@ -1144,6 +1232,8 @@ export class Store {
       this.appendStream(session.examId, { op: "upsert", session_id: sessionId, patch: { observation_signal: session.observationSignal } });
     }
     this.persist(() => upsertEvent({ ...event, ackedThrough: this.cursors.get(sessionId) || 0 }));
+    // #127: the replay after a clean reconnect may now be complete.
+    if (session.autoResume?.walThrough !== undefined) this.autoResume(sessionId);
     return { duplicate: false, acked_through: this.cursors.get(sessionId) || 0 };
   }
 
@@ -1274,7 +1364,7 @@ export class Store {
     if (type === "RESUME" || type === "EXAM_RESUME") session.desired = "IN_EXAM";
     if (type === "EXAM_END" || type === "END") session.desired = "ENDED";
     if (type === "KICK") session.desired = "BLOCKED";
-    if (lifecycleCommand) { session.controlGen += 1; this.syncExamClock(sessionId); }
+    if (lifecycleCommand) { session.controlGen += 1; delete session.autoResume; this.syncExamClock(sessionId); }
     const id = uuid();
     const cmd = { id, sessionId, type, idempotencyKey, status: "accepted", orgId: session.orgId, createdAt: Date.now(), body, controlGen: session.controlGen, expectedObserved: session.desired };
     const index = this.commandIndex();
@@ -1287,7 +1377,7 @@ export class Store {
       try { listener(sessionId); } catch { /* delivery hints must never fail a command */ }
     }
     this.appendStream(session.examId, { op: "upsert", session_id: sessionId, patch: { last_command: type, desired: session.desired } });
-    this.audit.push({ orgId: session.orgId, actorId, action: "command:" + type, payload: { sessionId, id, source: actorId ? "staff" : "assessment" } });
+    this.audit.push({ orgId: session.orgId, actorId, action: "command:" + type, payload: { sessionId, id, source: actorId ? "staff" : (body as { source?: unknown } | undefined)?.source === "auto_resume" ? "auto_resume" : "assessment" } });
     this.persist(async () => {
       await upsertSession(session);
       await upsertCommand({ ...cmd, body });
@@ -1338,7 +1428,10 @@ export class Store {
     if (!rows) index.byExam.set(examId, rows = []);
     rows.push(row);
     index.len = this.examStream.length;
-    if (this.examStream.length > 20_000) this.examStream = this.examStream.slice(-16_000);
+    // Console delta history (#127): scaled to the seats like the events, 20 000 rows at most. A
+    // console further behind gets SNAPSHOT_REQUIRED and reloads (deltas()).
+    const streamHigh = Math.min(RETENTION.streamHigh, Math.max(RETENTION.streamMin, RETENTION.streamPerSession * this.sessions.size));
+    if (this.examStream.length > streamHigh) this.examStream = this.examStream.slice(-Math.floor(streamHigh * 0.8));
     for (const listener of streamListeners.get(this) || []) {
       try { listener(examId, seq, payload); } catch { /* hints must never fail a write */ }
     }

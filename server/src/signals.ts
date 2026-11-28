@@ -359,9 +359,27 @@ export function notePhoneBack(store: Store, sessionId: string, at: number) {
 
 // ---------------------------------------------------------------- AI worker liveness
 
-/** The AI worker polled /worker/state for this exam (its heartbeat). In memory only: a restart restarts the clock. */
-export function noteWorkerPoll(store: Store, examId: string, now = Date.now()) {
+/**
+ * The AI worker polled /worker/state for this exam (its heartbeat). In memory only: a restart
+ * restarts the clock. A sharded worker (#127) reports its shard: every shard of the latest count
+ * must keep polling, because each one alone watches its sessions.
+ */
+export function noteWorkerPoll(store: Store, examId: string, now = Date.now(), shard?: { index: number; count: number }) {
   store.liveSignals.workerSeen.set(examId, now);
+  const shards = store.liveSignals.workerShards;
+  if (!shard || shard.count <= 1) { shards.delete(examId); return; }
+  let row = shards.get(examId);
+  if (!row || row.count !== shard.count) shards.set(examId, row = { count: shard.count, seen: new Map() });
+  row.seen.set(shard.index, now);
+}
+
+/** The poll time that decides liveness: the oldest across shards (a shard never seen counts as missing). */
+function oldestShardPoll(store: Store, examId: string): number | undefined {
+  const row = store.liveSignals.workerShards.get(examId);
+  if (!row) return store.liveSignals.workerSeen.get(examId);
+  let oldest = Infinity;
+  for (let index = 0; index < row.count; index++) oldest = Math.min(oldest, row.seen.get(index) ?? -Infinity);
+  return Number.isFinite(oldest) ? oldest : undefined;
 }
 
 function watchedExams(store: Store) {
@@ -375,7 +393,7 @@ function watchedExams(store: Store) {
 export function aiWorkerStatus(store: Store, examId: string, now = Date.now(), watched = watchedExams(store)) {
   const seen = store.liveSignals.workerSeen.get(examId);
   if (!watched.has(examId)) return { state: "idle" as const, last_seen_at: seen ?? null };
-  const since = Math.max(seen ?? 0, store.liveSignals.workerWatch.get(examId) ?? now);
+  const since = Math.max(oldestShardPoll(store, examId) ?? 0, store.liveSignals.workerWatch.get(examId) ?? now);
   const silent = now - since;
   return silent > T.workerSilentMs
     ? { state: "down" as const, last_seen_at: seen ?? null, silent_s: Math.round(silent / 1000), since }

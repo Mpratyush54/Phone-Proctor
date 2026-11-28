@@ -45,7 +45,10 @@ test("stale commands expire via worker owner; gateway max connections configured
   assert.equal(store.expireStaleCommands(), 1);
   assert.equal(store.commands.get(cmd.id)?.status, "expired");
   const cfg = loadConfig({ NODE_ENV: "development" } as NodeJS.ProcessEnv);
-  assert.equal(cfg.GATEWAY_MAX_CONNECTIONS, 256);
+  // #127: 1000 seats on one control plane plus 50 % headroom for reconnect overlap (a dropped socket
+  // and its replacement both count until the old one closes).
+  assert.equal(cfg.GATEWAY_MAX_CONNECTIONS, 1500);
+  assert.ok(cfg.GATEWAY_MAX_CONNECTIONS >= 1000 * 1.2);
   // Commands are delivered on enqueue; the poll is only a fallback sweep (Phase 0: 100 ms -> 500 ms).
   assert.ok(cfg.COMMAND_POLL_MS <= 500);
 });
