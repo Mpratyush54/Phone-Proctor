@@ -124,3 +124,34 @@ def test_a_command_ends_the_reconnect_claim(tmp_path, monkeypatch):
         assert "resume_ready" not in agent.status()["payload"]
     finally:
         runtime.close()
+
+
+def test_the_agent_authenticates_in_the_upgrade_request_so_a_shared_nat_is_not_throttled(tmp_path, monkeypatch):
+    """#127: the gateway caps sockets still authenticating at 8 per client address; a classroom
+    behind one NAT reconnecting at once must not queue behind that cap."""
+    runtime = _runtime(tmp_path, monkeypatch)
+    try:
+        seen = {}
+
+        def connector(gateway, *, headers=None):
+            seen["headers"] = headers
+            raise ConnectionError("stop")
+        agent = RemoteAgent(runtime, _credentials(), sensor_factory=_Sensor, connector=connector)
+        monkeypatch.setattr(remote, "reconnect_delay", lambda n, **_: 0)
+        asyncio.run(agent.run(max_connections=1))
+        assert seen["headers"] == {"x-session-id": SESSION, "x-device-credential-id": "22222222-2222-2222-2222-222222222222",
+                                   "authorization": "Bearer secret"}
+    finally:
+        runtime.close()
+
+
+def test_websocket_connector_passes_upgrade_headers(monkeypatch):
+    captured = {}
+    import websockets.asyncio.client as client
+
+    class Fake:
+        def __init__(self, uri, **kwargs):
+            captured.update(kwargs)
+    monkeypatch.setattr(client, "connect", Fake)
+    remote.websocket_connector("wss://gw.example/agent", headers={"x-session-id": SESSION})
+    assert captured["additional_headers"] == {"x-session-id": SESSION}

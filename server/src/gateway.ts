@@ -37,7 +37,7 @@ function validateEventMessage(msg: unknown) {
 
 /** Agents without upgrade credentials must send a valid `resume` within this window. */
 export const FIRST_MESSAGE_AUTH_MS = 3000;
-/** Pending (not yet authenticated) agent sockets per client address and in total. */
+/** Default pending (not yet authenticated) agent sockets per client address and in total (GATEWAY_PENDING_*). */
 export const PENDING_PER_ADDRESS = 8;
 export const PENDING_TOTAL = 128;
 
@@ -246,7 +246,7 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
     }
     const address = addressOf(req);
     const count = pendingByAddress.get(address) || 0;
-    if (count >= PENDING_PER_ADDRESS || pendingTotal >= PENDING_TOTAL) return reject(429, "Too Many Requests");
+    if (count >= cfg.GATEWAY_PENDING_PER_ADDRESS || pendingTotal >= cfg.GATEWAY_PENDING_TOTAL) return reject(429, "Too Many Requests");
     pendingByAddress.set(address, count + 1);
     pendingTotal += 1;
     let released = false;

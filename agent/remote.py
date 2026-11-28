@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -222,7 +223,7 @@ class HaarFaceSensor:
             self.frame = None
 
 
-def websocket_connector(gateway: str, *, cert=None):
+def websocket_connector(gateway: str, *, cert=None, headers: dict[str, str] | None = None):
     from websockets.asyncio.client import connect
     class NoRedirectConnect(connect):
         def process_redirect(self, exc):
@@ -233,6 +234,11 @@ def websocket_connector(gateway: str, *, cert=None):
         context = ssl.create_default_context()
         context.load_cert_chain(*cert)
         settings["ssl"] = context
+    if headers:
+        # The device credential in the upgrade request (#127): the gateway authenticates it before
+        # accepting the socket, so laptops sharing one NAT address are not held by its cap on
+        # sockets still authenticating. The resume message repeats the same credential.
+        settings["additional_headers"] = headers
     return NoRedirectConnect(gateway, proxy=None, open_timeout=10, ping_interval=5, ping_timeout=5,
                              close_timeout=5, max_size=256 * 1024, max_queue=16, **settings)
 
@@ -466,6 +472,19 @@ class RemoteAgent:
             payload["wal_through"] = self.runtime.wal.highest_seq()
         return {"v": 1, "type": "agent-status", "payload": payload}
 
+    def _connect(self):
+        """Open the gateway socket, with the device credential in the upgrade when the connector takes headers."""
+        try:
+            takes_headers = "headers" in inspect.signature(self.connector).parameters
+        except (TypeError, ValueError):
+            takes_headers = False
+        if not takes_headers:
+            return self.connector(self.runtime.gateway)
+        return self.connector(self.runtime.gateway, headers={
+            "x-session-id": str(self.credentials["session_id"]),
+            "x-device-credential-id": str(self.credentials["device_credential_id"]),
+            "authorization": f"Bearer {self.credentials.get('refresh_token')}"})
+
     def reconnect_resolved(self) -> None:
         """A controller command decided the session's state: the reconnect claim is over."""
         self._resume_after_reconnect = False
@@ -610,7 +629,7 @@ class RemoteAgent:
                 connections += 1
                 failures += 1
                 try:
-                    async with self.connector(self.runtime.gateway) as websocket:
+                    async with self._connect() as websocket:
                         await self.connection(websocket)
                         if self.runtime.supervisor.desired_lifecycle_state is LifecycleState.ENDED:
                             return
