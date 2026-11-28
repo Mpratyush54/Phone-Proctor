@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import http from "node:http";
 import test from "node:test";
 import express from "express";
@@ -91,7 +92,10 @@ test("PostgreSQL: marks and released results survive a restart and keep an appen
       const audit = (await admin.query(`SELECT actor_id, action, payload, chain_seq, prev_hash, entry_hash FROM audit_action
         WHERE org_id = $1 AND action = 'result.reopened' AND payload->>'enrollmentId' = $2`, [c.orgId, c.enrollment.id])).rows;
       assert.equal(audit.length, 1);
-      assert.equal(audit[0].payload.reason, "Rubric applied incorrectly");
+      // #142: the access log holds the reason's fingerprint and no score; the text is on result_withdrawal.
+      assert.equal(audit[0].payload.reason, undefined);
+      assert.equal(audit[0].payload.reason_sha256, createHash("sha256").update("Rubric applied incorrectly", "utf8").digest("hex"));
+      assert.deepEqual(Object.keys(audit[0].payload.release).sort(), ["at", "by"]);
       // The reopen entry is hash-chained: its hash covers its contents and links to the previous entry.
       // (Other DB tests share this organisation and deliberately tamper with older rows, so check this link only.)
       const row = audit[0];

@@ -9,7 +9,7 @@ import { answerEntryHash, answerGenesis, answerValueHash, computeReceipt, walkAn
 import { listAnswerRevisions } from "./db/persist.js";
 import { releasedResult } from "./results.js";
 import { EXAM_WINDOW_SIGNALS, noteExamWindowSignal, pageReportOwed, parseExamWindowExtra, type ExamWindowSignal } from "./signals.js";
-import { checkPassedSince, requireRescan, rescanSteps, waiveRecheck } from "./prechecks.js";
+import { checkPassedSince, requireRescan, rescanSteps, textFingerprint, waiveRecheck } from "./prechecks.js";
 import { raiseReviewItem } from "./triage.js";
 import { noteSupervision, supervisionLapsedAt } from "./supervision.js";
 
@@ -364,11 +364,11 @@ function applyGates(store: Store, attempt: ExamAttempt, now: number) {
   for (const reason of clear) releaseGate(store, attempt, reason, now);
 }
 
-function releaseGate(store: Store, attempt: ExamAttempt, reason: GateReason, now: number, by?: string) {
+function releaseGate(store: Store, attempt: ExamAttempt, reason: GateReason, now: number, by?: string, note?: string) {
   const since = attempt.gates?.[reason];
   if (since === undefined) return false;
   delete attempt.gates![reason];
-  store.recordServerEvent(attempt.sessionId, "EXAM_GATE_CLEARED", { reason, since, ...(by ? { by } : {}) }, now);
+  store.recordServerEvent(attempt.sessionId, "EXAM_GATE_CLEARED", { reason, since, ...(by ? { by } : {}), ...(note ? { note } : {}) }, now);
   return true;
 }
 
@@ -624,7 +624,9 @@ export type ClockAction = "approve_credit" | "deny_credit" | "release_phone" | "
  * Staff decisions on an attempt's clock (#118): approve or deny unconfirmed offline or interrupted time, or
  * override a gate (phone back, re-scan done). The caller checks permission and audits.
  */
-export function decideClock(store: Store, attempt: ExamAttempt, action: ClockAction, by: string, now = Date.now()) {
+export function decideClock(store: Store, attempt: ExamAttempt, action: ClockAction, by: string, now = Date.now(), note?: string) {
+  /** Staff's reason for the decision, on the timeline event (never in the access log, #142). */
+  const noted = note ? { note } : {};
   if (attempt.receipt) throw assessmentError("This attempt is already submitted.");
   accrueClock(store, attempt, now);
   if (action === "approve_credit" || action === "deny_credit") {
@@ -653,9 +655,9 @@ export function decideClock(store: Store, attempt: ExamAttempt, action: ClockAct
       }
       if (interrupted) interrupted.confirmed = true;
       store.recordServerEvent(attempt.sessionId, "EXAM_CLOCK_ADJUSTED", { reason, approved_by: by, credited_ms: credit,
-        total_credited_ms: attempt.creditedMs, cap_reached: credit < ms, deadline: attempt.deadline, ...(open ? { open_hold_since: open.since } : {}) }, now);
+        total_credited_ms: attempt.creditedMs, cap_reached: credit < ms, deadline: attempt.deadline, ...(open ? { open_hold_since: open.since } : {}), ...noted }, now);
     } else {
-      store.recordServerEvent(attempt.sessionId, "EXAM_CLOCK_CREDIT_DENIED", { denied_by: by, pending_ms: ms, ...(open ? { open_hold_since: open.since } : {}) }, now);
+      store.recordServerEvent(attempt.sessionId, "EXAM_CLOCK_CREDIT_DENIED", { denied_by: by, pending_ms: ms, ...(open ? { open_hold_since: open.since } : {}), ...noted }, now);
       // Denying an outage still in progress denies it up to now (#131): that part is never credited
       // or raised again when it ends; only time after the decision can still be.
       if (offline) { offline.reviewAt ??= now; offline.deniedUntil = now; }
@@ -665,7 +667,7 @@ export function decideClock(store: Store, attempt: ExamAttempt, action: ClockAct
     return { pending_ms: ms };
   }
   const reason: GateReason = action === "release_phone" ? "phone_lost" : "rescan_required";
-  if (!releaseGate(store, attempt, reason, now, by)) {
+  if (!releaseGate(store, attempt, reason, now, by, note)) {
     throw assessmentError(reason === "phone_lost" ? "The paper is not waiting for the phone." : "The paper is not waiting for a re-scan.");
   }
   (attempt.gateWaived ??= {})[reason] = now;
@@ -955,9 +957,11 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
     if (!parsed.success) throw assessmentError(`Choose a clock action. ${describeIssues(parsed.error)}`, 400);
     const attempt = store.examAttempts.get(session.enrollmentId);
     if (!attempt || attempt.sessionId !== session.id) throw new ApiError("NOT_FOUND", "This candidate has not started the assessment.", 404);
-    const result = decideClock(store, attempt, parsed.data.action, ctx.userId);
+    const note = parsed.data.reason || undefined;
+    const result = decideClock(store, attempt, parsed.data.action, ctx.userId, Date.now(), note);
+    // The reason is on the session timeline (exported, erased with it); the access log has its fingerprint (#142).
     store.audit.push({ orgId: session.orgId, actorId: ctx.userId, action: `exam_clock.${parsed.data.action}`,
-      payload: { sessionId: session.id, ...result, ...(parsed.data.reason ? { reason: parsed.data.reason } : {}) } });
+      payload: { sessionId: session.id, ...result, ...(note ? textFingerprint("reason", note) : {}) } });
     const now = Date.now();
     res.json({ session_id: session.id, deadline: effectiveDeadline(store, attempt, now), credited_ms: attempt.creditedMs ?? 0,
       pending_ms: (attempt.pendingCredits ?? []).reduce((sum, r) => sum + r.ms, 0), gates: Object.keys(attempt.gates ?? {}) });

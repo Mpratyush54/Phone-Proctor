@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import test from "node:test";
 import { createApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
@@ -265,7 +265,13 @@ test("#118.5 a lone candidate's outage is not credited automatically: queued aft
     assert.equal(approved.status, 200, JSON.stringify(approved.body));
     assert.equal(attempt.deadline, deadline + 24 * 60_000 + 59_000, "approved time is added back");
     assert.equal(approved.body.pending_ms, 0);
-    assert.ok(f.store.audit.some((row) => row.action === "exam_clock.approve_credit"));
+    // #142: the staff reason is on the session timeline (erased with it); the access log holds its fingerprint.
+    const clockEntry = f.store.audit.find((row) => row.action === "exam_clock.approve_credit")!;
+    const why = "Confirmed with the candidate's ISP";
+    assert.ok(!JSON.stringify(clockEntry.payload).includes(why), "no staff free text in the access log");
+    assert.deepEqual([(clockEntry.payload as any).reason_sha256, (clockEntry.payload as any).reason_length],
+      [createHash("sha256").update(why, "utf8").digest("hex"), why.length]);
+    assert.equal(s.timeline!.findLast((e) => e.event_type === "EXAM_CLOCK_ADJUSTED")!.details!.note, why);
     const again = await call("POST", `/sessions/${s.id}/exam-clock`, f.staffHeaders, { action: "approve_credit" });
     assert.equal(again.status, 409, "nothing left to approve");
   } finally { await close(); }

@@ -233,17 +233,24 @@ export async function buildCandidateExport(store: Store, enrollment: Enrollment,
   // the exam clock's credits and who approved them, the exam page's signal counts, and the warnings sent.
   json("devices.json", [...store.devices.values()].filter((d) => d.enrollmentId === enrollment.id).map((d) => ({ device_id: d.id, kind: d.kind,
     revoked: !!d.revoked, managed_fingerprint: d.managedFingerprint ?? null })));
-  const clockEvents = new Set(["EXAM_CLOCK_ADJUSTED", "EXAM_CLOCK_CREDIT_DENIED"]);
+  const clockEvents = new Set(["EXAM_CLOCK_ADJUSTED", "EXAM_CLOCK_CREDIT_DENIED", "EXAM_GATE_CLEARED"]);
   json("exam_clock.json", attempt ? {
     attempt_id: attempt.id ?? null, started_at: isoAt(attempt.startedAt), deadline: isoAt(attempt.deadline), credited_ms: attempt.creditedMs ?? 0,
     adjustments: (attempt.adjustments ?? []).map((a) => ({ from: isoAt(a.from), to: isoAt(a.to), credited_ms: a.creditedMs, reason: a.reason,
       cap_reached: a.capReached, pending_ms: a.pendingMs ?? null, approved_by: a.approvedBy ?? null })),
     pending_credits: (attempt.pendingCredits ?? []).map((p) => ({ from: isoAt(p.from), to: isoAt(p.to), ms: p.ms, reason: p.reason })),
-    // Staff decisions on unconfirmed time, with who made them (approved_by / denied_by).
+    // Staff decisions on unconfirmed time and gates, with who made them (approved_by / denied_by / by) and their note (#142).
     decisions: sessions.flatMap((s) => (s.timeline ?? []).filter((e) => clockEvents.has(e.event_type))
       .map((e) => ({ session_id: s.id, event_type: e.event_type, at: isoAt(e.at), ...e.details }))),
   } : null);
   json("exam_window.json", attempt ? { signals: { ...attempt.signals } } : null);
+  // #142: the exam page's leaves (each period away, as the server timed it) and the whole-exam totals.
+  json("exam_page.json", sessions.filter((s) => s.signals?.window).map((s) => {
+    const w = s.signals!.window!;
+    return { session_id: s.id, hidden: w.hidden ?? 0, fullscreen: w.fullscreen ?? 0, focus: w.focus ?? 0,
+      total: w.total ? { leaves: w.total.leaves, away_ms: w.total.awayMs, first_at: isoAt(w.total.first) } : null,
+      leaves: (w.leaves ?? []).map((l) => ({ from: isoAt(l.from), to: isoAt(l.to) })) };
+  }));
   const warnAudit = new Map(store.audit.filter((row) => row.action === "command:WARN")
     .map((row) => [(row.payload as { id?: string })?.id, row.actorId] as const));
   const warnings = [...store.commands.values()].filter((c) => c.type === "WARN" && ids.has(c.sessionId)).map((c) => {

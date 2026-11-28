@@ -279,7 +279,7 @@ function Marking({ examId, enrollmentId, rows, onOpen, onSaved }: { examId: stri
     {leave !== undefined && <ConfirmDialog title="Discard unsaved marks?" description="You entered marks for this candidate that haven't been saved." confirmLabel="Discard" danger
       onConfirm={() => { const target = leave; setLeave(undefined); setDrafts({}); onOpen(target); }} onCancel={() => setLeave(undefined)}/>}
     {reopening && <ConfirmDialog title="Reopen this result?"
-      description={`${data?.displayName ?? "The candidate"} will stop seeing their score straight away. Marks can then be changed, and the result has to be released again. Your name, the time and the reason are kept in the audit log.`}
+      description={`${data?.displayName ?? "The candidate"} will stop seeing their score straight away. Marks can then be changed, and the result has to be released again. The reason is kept with the result's history; the access log records your name, the time and a fingerprint of the reason.`}
       confirmLabel="Reopen result" busyLabel="Reopening…" busy={reopenBusy} danger confirmDisabled={!reopenReason(reason).ok}
       onConfirm={() => void reopen()} onCancel={() => { setReopening(false); setReopenError(null); }}>
       <label className="form-stack">Reason<textarea required minLength={REOPEN_REASON.min} maxLength={REOPEN_REASON.max} rows={3} value={reason} onChange={(e) => setReason(e.target.value)}

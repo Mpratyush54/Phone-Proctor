@@ -523,8 +523,17 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   });
 
   app.get("/api/v1/exams/:id/enrollments", (req, res) => {
-    examFrom(req, req.params.id);
-    res.json({ items: [...store.enrollments.values()].filter((e) => e.examId === req.params.id) });
+    const exam = examFrom(req, req.params.id);
+    // Explicit fields (#142). The guardian consent reference (often a parent's name and ID) is shown
+    // only to roles that record or manage it; everyone else sees whether one is recorded, as on the
+    // consents route.
+    const scoped = store.examContext(req.staff || staffFrom(req), exam.id).permissions;
+    const guardian = scoped.has("roster.import") || scoped.has("privacy.manage");
+    res.json({ items: [...store.enrollments.values()].filter((e) => e.examId === exam.id).map((e) => ({
+      id: e.id, examId: e.examId, studentExternalId: e.studentExternalId, displayName: e.displayName, minor: !!e.minor,
+      guardian_consent_recorded: !!e.guardianConsentRef, erasedAt: e.erasedAt ?? null,
+      ...(guardian && e.guardianConsentRef ? { guardianConsentRef: e.guardianConsentRef, guardianConsentAt: e.guardianConsentAt ?? null } : {}),
+    })) });
   });
 
   app.post("/api/v1/exams/:id/open", (req, res) => {
