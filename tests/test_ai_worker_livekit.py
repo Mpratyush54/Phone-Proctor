@@ -453,3 +453,119 @@ def test_restarted_worker_keeps_the_stored_placement_reference_and_flags_a_phone
     assert b.counters["placement.reference_reused"] >= 1, "B compared with the stored view, not its first frame"
     assert moved_flags(), "the phone moved during the restart is flagged"
     assert len(b.placement_refs) == 0, "references dropped when the worker stops"
+
+
+def test_phone_back_and_front_are_two_views_end_to_end(stack):
+    """#115: the phone publishes `phone-back` (desk view with the screen code) and `phone-front`
+    (room view, with a second person in it). The front camera is muted for a while, as between
+    glances, then shows the same room again. The worker must flag SECOND_PERSON on the room view
+    only, never a missing screen code or a moved phone, and store one placement reference per
+    camera. Then the back track is unpublished while the front one stays: the control plane must
+    report the phone camera stream lost (LiveKit webhook with the track name); the front track
+    going away later is not a lost stream."""
+    import cv2
+    import requests
+    from livekit import rtc
+    from agent.live_publisher import fetch_media_token
+    from ai_worker.control import WorkerConfig
+    from ai_worker.service import AiWorker
+    from tests.synthetic_face import face_frame
+    info, log_path = stack
+    api = info["api"]
+    staff = {"cookie": info["staff"]["cookie"]}
+    room_view = cv2.cvtColor(face_frame(), cv2.COLOR_BGR2RGBA)
+    other_scene = _desk_with_badge(7, "ABCDEF")
+    current = {"code": None, "at": 0.0}
+    phase = {"front_muted": False}
+
+    async def desk_frame():
+        if time.monotonic() - current["at"] > 1:
+            current["code"] = (await asyncio.to_thread(lambda: requests.get(f"{api}/harness/screen-code", timeout=5).json()))["code"]
+            current["at"] = time.monotonic()
+        return _desk_with_badge(1, current["code"])
+
+    def events():
+        return _server_events(api, info, staff)
+
+    def flags():
+        return [e for e in events() if e["event_type"] == "AI_FLAG"]
+
+    async def wait_for(check, seconds):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if await asyncio.to_thread(check):
+                return True
+            await asyncio.sleep(0.5)
+        return False
+
+    async def scenario():
+        stop = asyncio.Event()
+        worker = AiWorker(WorkerConfig(api=api, token=info["worker_token"], exam_id=info["exam_id"], sample_fps=1.0, state_poll_s=1.0, tier1=False))
+        worker_task = asyncio.create_task(worker.run(stop))
+        await asyncio.sleep(2)
+        grant = await asyncio.to_thread(lambda: fetch_media_token(api, info["phone"], kind="phone"))
+        room = rtc.Room()
+        await room.connect(grant["url"], grant["token"], rtc.RoomOptions(auto_subscribe=False))
+        back_source, front_source = rtc.VideoSource(640, 480), rtc.VideoSource(640, 480)
+        back = rtc.LocalVideoTrack.create_video_track("phone-back", back_source)
+        front = rtc.LocalVideoTrack.create_video_track("phone-front", front_source)
+        back_pub = await room.local_participant.publish_track(back, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_CAMERA))
+        front_pub = await room.local_participant.publish_track(front, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_CAMERA))
+        publishing = {"back": True, "front": True}
+
+        async def pump():
+            while publishing["back"] or publishing["front"]:
+                if publishing["back"]:
+                    back_source.capture_frame(rtc.VideoFrame(640, 480, rtc.VideoBufferType.RGBA, (await desk_frame()).tobytes()))
+                if publishing["front"]:
+                    # While muted the phone's camera shows something else; none of it may reach a verdict.
+                    frame = other_scene if phase["front_muted"] else room_view
+                    front_source.capture_frame(rtc.VideoFrame(640, 480, rtc.VideoBufferType.RGBA, frame.tobytes()))
+                await asyncio.sleep(1 / 5)
+
+        pumping = asyncio.create_task(pump())
+        second = lambda: any(e["details"]["type"] == "SECOND_PERSON" and e["details"]["phase"] == "start" for e in flags())
+        assert await wait_for(second, 25), "a face in the room view is a second person"
+        stored = lambda: worker.counters["baseline.stored.placement_reference"] and worker.counters["baseline.stored.placement_reference:front"]
+        assert await wait_for(stored, 15), dict(worker.counters)
+        # Between glances: muted for longer than the placement sustain time, then the same room again.
+        phase["front_muted"] = True
+        front.mute()
+        await asyncio.sleep(14)
+        phase["front_muted"] = False
+        front.unmute()
+        await asyncio.sleep(6)
+        # The back camera goes away while the front one stays published.
+        publishing["back"] = False
+        await room.local_participant.unpublish_track(back_pub.sid)
+        lost = lambda: [e for e in events() if e["event_type"] == "STREAM_LOST"]
+        assert await wait_for(lost, 15), "the lost desk view is reported"
+        publishing["front"] = False
+        await room.local_participant.unpublish_track(front_pub.sid)
+        await asyncio.sleep(3)
+        await pumping
+        await room.disconnect()
+        await asyncio.sleep(2)
+        stop.set()
+        await asyncio.wait_for(worker_task, 15)
+        return worker
+
+    try:
+        worker = asyncio.run(scenario())
+    finally:
+        print("--- livekit-server log tail ---")
+        print("\n".join(log_path.read_text(errors="replace").splitlines()[-10:]))
+    print("worker counters:", {k: v for k, v in worker.counters.items() if "baseline" in k or "placement" in k or "tracks" in k})
+    timeline = events()
+    found = [e for e in timeline if e["event_type"] == "AI_FLAG"]
+    print("AI flags:", json.dumps([{k: e["details"].get(k) for k in ("type", "phase", "confidence")} for e in found]))
+    have = {(e["details"]["type"], e["details"]["phase"]) for e in found}
+    assert ("SECOND_PERSON", "start") in have
+    assert not {"SCREEN_CODE_MISSING", "SCREEN_CODE_MISMATCH", "PHONE_VIEW_CHANGED"} & {t for t, _ in have}, have
+    assert worker.counters["tracks.phone"] == 2
+    streams = [e["details"]["stream"] for e in timeline if e["event_type"] == "STREAM_LOST"]
+    assert streams == ["phone:camera"], streams
+    queue = requests.get(f"{api}/api/v1/exams/{info['exam_id']}/queue", headers=staff, timeout=5).json()
+    item = next(i for i in queue["items"] if "SECOND_PERSON" in i["types"])
+    assert any(ev["stream"] == "phone:front" for ev in item["evidence"]), item["evidence"]
+    assert not any(ev["stream"] == "phone:camera" for ev in item["evidence"]), "the desk view raised nothing"
