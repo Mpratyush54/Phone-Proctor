@@ -58,12 +58,12 @@ test("PostgreSQL: marks and released results survive a restart and keep an appen
         questions: [{ type: "written", prompt: "Explain.", points: 4, rubric: "Two ideas" }] });
       for (const id of padding) store.exams.delete(id);
       enrollmentId = c.enrollment.id;
-      await durable.run(() => undefined);
+      await durable.checkpointAll();
       await flushPersist();
       await c.answer(0, "My explanation");
       assert.equal((await c.candidate("submit", "POST", { version: store.examAttempts.get(c.enrollment.id)!.version })).status, 200);
 
-      store.markStepUp(c.staff.raw);
+      await durable.run(() => store.markStepUp(c.staff.raw));
       const markUrl = `${server.base}/exams/${c.exam.id}/results/${c.enrollment.id}/marks/0`;
       const put = (points: number, version: number) => fetch(markUrl, { method: "PUT", headers: c.staffHeaders, body: JSON.stringify({ points, comment: "ok", version }) });
       assert.equal((await put(2, 0)).status, 200);

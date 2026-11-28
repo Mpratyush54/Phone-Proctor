@@ -8,10 +8,12 @@
  * DurableStore: `writes` autosave-like answer edits run one after another (latency of a lone
  * write) and then all at once (throughput when many candidates save together).
  *
+ * Each durable phase also reports the longest event-loop stall it saw (`loop_max_ms`).
+ *
  * The state approximates an exam at `sessions` seats: every candidate has a started attempt on a
  * 40-question paper with half of it answered, plus the ingested agent events and a full audit window.
  */
-import { performance } from "node:perf_hooks";
+import { performance, monitorEventLoopDelay } from "node:perf_hooks";
 import { Store } from "../src/store.js";
 import { captureStore, sealState, DurableStore } from "../src/db/checkpoint.js";
 import { randomUUID } from "node:crypto";
@@ -83,7 +85,13 @@ const percentile = (values: number[], p: number) => {
 async function durableWrites() {
   if (!databaseUrl) return undefined;
   const durable = new DurableStore(store, databaseUrl, "bench-secret");
+  // Longest event-loop stall during a phase (10 ms resolution histogram).
+  const loop = () => { const h = monitorEventLoopDelay({ resolution: 10 }); h.enable(); return () => { h.disable(); return Math.round(h.max / 1e6); }; };
+  // Startup: load the checkpoint (an empty database: write the whole state once).
+  const initLoop = loop();
+  const initStart = performance.now();
   await durable.initialize();
+  const initialize = { ms: Math.round(performance.now() - initStart), loop_max_ms: initLoop() };
   const enrollments = [...store.examAttempts.keys()];
   let edit = 0;
   const autosave = () => durable.run(() => {
@@ -93,6 +101,7 @@ async function durableWrites() {
   });
   try {
     await autosave(); // warm up
+    const sequentialLoop = loop();
     const sequential: number[] = [];
     const sequentialStart = performance.now();
     for (let i = 0; i < writes; i++) {
@@ -101,6 +110,8 @@ async function durableWrites() {
       sequential.push(performance.now() - at);
     }
     const sequentialMs = performance.now() - sequentialStart;
+    const sequentialStall = sequentialLoop();
+    const burstLoop = loop();
     const concurrent: number[] = [];
     const burstStart = performance.now();
     const outcomes = await Promise.allSettled(Array.from({ length: writes }, () => {
@@ -108,11 +119,12 @@ async function durableWrites() {
       return autosave().then(() => { concurrent.push(performance.now() - at); });
     }));
     const burstMs = performance.now() - burstStart;
+    const burstStall = burstLoop();
     return {
-      writes,
-      sequential: { p50_ms: percentile(sequential, 0.5), p95_ms: percentile(sequential, 0.95), writes_per_s: Number((writes / (sequentialMs / 1000)).toFixed(2)) },
+      initialize, writes,
+      sequential: { p50_ms: percentile(sequential, 0.5), p95_ms: percentile(sequential, 0.95), writes_per_s: Number((writes / (sequentialMs / 1000)).toFixed(2)), loop_max_ms: sequentialStall },
       burst: { ok: concurrent.length, failed: outcomes.filter((o) => o.status === "rejected").length,
-        p50_ms: percentile(concurrent, 0.5), p95_ms: percentile(concurrent, 0.95), writes_per_s: Number((concurrent.length / (burstMs / 1000)).toFixed(2)) },
+        p50_ms: percentile(concurrent, 0.5), p95_ms: percentile(concurrent, 0.95), writes_per_s: Number((concurrent.length / (burstMs / 1000)).toFixed(2)), loop_max_ms: burstStall },
     };
   } finally { await durable.close(); }
 }

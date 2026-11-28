@@ -68,7 +68,7 @@ test("PostgreSQL: answer revisions and the audit log are hash-chained, tamper-ev
     try {
       const c = await startedCandidate(store, server.base);
       // Persist the directly seeded state before candidate writes.
-      await durable.run(() => undefined);
+      await durable.checkpointAll();
       await flushPersist();
       await c.answer(0, "first");
       await c.answer(1, "second");
@@ -131,7 +131,7 @@ test("PostgreSQL: answer revisions and the audit log are hash-chained, tamper-ev
     // Group commit (#117): the failed write is undone on its own savepoint; the read audit rows
     // that joined its batch are not lost with it but committed by that same batch.
     assert.equal(store.auditInbox.length, 0, "read audit rows are not returned to the inbox by an isolated failure");
-    await durable.run(() => undefined);
+    await durable.checkpointAll();
     assert.equal(store.auditInbox.length, 0);
     assert.equal((await admin.query("SELECT count(*)::int AS n FROM audit_action WHERE payload->>'asset_id' = 'inbox'")).rows[0].n, 1);
 
@@ -148,7 +148,7 @@ test("PostgreSQL: answer revisions and the audit log are hash-chained, tamper-ev
       await durable.run(() => { store.audit.push({ orgId, action: "first.row", payload: {} }); });
     } finally { (client as unknown as { query: unknown }).query = query; }
     assert.equal(durable.auditPending, true, "the late row is still pending");
-    await durable.run(() => undefined);
+    await durable.checkpointAll();
     assert.equal((await admin.query("SELECT count(*)::int AS n FROM audit_action WHERE action IN ('first.row', 'late.row')")).rows[0].n, 2);
 
     // Liveness heartbeat survives a restart and bounds outage credit.

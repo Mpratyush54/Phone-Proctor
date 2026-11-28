@@ -341,7 +341,7 @@ test("data rights: the export lists the baselines with their content; erasure de
 
 test("PostgreSQL: baselines survive a control-plane restart (sealed inside the checkpoint) and a sweep is durable", async (t) => {
   if (!process.env.TEST_DATABASE_URL) return t.skip("Set TEST_DATABASE_URL to a disposable database");
-  const { DurableStore, openState } = await import("../src/db/checkpoint.js");
+  const { DurableStore } = await import("../src/db/checkpoint.js");
   const { runMigrations } = await import("../src/db/migrate.js");
   const { readBaselines } = await import("../src/worker-baselines.js");
   const { default: pg } = await import("pg");
@@ -387,8 +387,12 @@ test("PostgreSQL: baselines survive a control-plane restart (sealed inside the c
     const client = new pg.Client({ connectionString: url });
     await client.connect();
     try {
-      const body = (await client.query("SELECT body FROM control_checkpoint WHERE id = 1")).rows[0].body as string;
-      const opened = JSON.stringify(openState(body, "test-encryption-key"));
+      // The checkpoint is one sealed row per entity (#91): open the baseline rows.
+      const { readRows } = await import("../src/db/incremental.js");
+      const { Keyring } = await import("../src/keyring.js");
+      const { rows } = await readRows(client, Keyring.fromSecret("test-encryption-key"));
+      const opened = rows.filter((row) => row.collection === "workerBaselines").map((row) => row.json).join(" ");
+      assert.ok(opened.length > 0, "the baselines are in the checkpoint");
       assert.ok(opened.includes("wb1.") && !opened.includes(data.slice(0, 32)), "a checkpoint key alone does not reveal the template");
     } finally { await client.end(); }
 

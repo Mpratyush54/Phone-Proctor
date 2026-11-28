@@ -9,8 +9,10 @@ import { mutationContext, drainMutationWrites } from "./context.js";
 import { runMigrations } from "./migrate.js";
 import { auditEntryHash, auditGenesis } from "../integrity.js";
 import { accrueClock } from "../assessment.js";
+import { Dirty, StoreTracker, trackerOf, type Recorder } from "./tracking.js";
+import { assemble, IncrementalModel, isManifest, readRows, writePlan, type Manifest } from "./incremental.js";
 
-const EXCLUDED = new Set(["pepper", "healthSnap", "redisDown", "presence", "liveViewers", "liveSignals"]);
+export const CHECKPOINT_EXCLUDED: ReadonlySet<string> = new Set(["pepper", "healthSnap", "redisDown", "presence", "liveViewers", "liveSignals"]);
 // State added after checkpoints already existed: older checkpoints keep the defaults.
 const ADDITIVE_MAPS = new Set(["agentCapabilities", "assessments", "candidateAccess", "examAttempts",
   "eventsIngested", "cameraFlags", "auditFlushed", "triageItems", "triageSampledAt",
@@ -37,8 +39,11 @@ type State = Record<string, unknown>;
 /** Checkpointed top-level state: everything enumerable except process-local fields; Maps and Sets as arrays. */
 function checkpointed(store: Store): State {
   const state: State = {};
-  for (const [key, value] of Object.entries(store)) {
-    if (EXCLUDED.has(key)) continue;
+  // With write tracking installed, read the plain collections (no proxies, nothing recorded).
+  const tracker = trackerOf(store);
+  const entries = tracker ? tracker.fields().map((key) => [key, tracker.current(key)] as const) : Object.entries(store);
+  for (const [key, value] of entries) {
+    if (CHECKPOINT_EXCLUDED.has(key)) continue;
     state[key] = value instanceof Map ? { map: [...value] }
       : value instanceof Set ? { set: [...value] } : value;
   }
@@ -72,7 +77,7 @@ export function restoreStore(store: Store, state: State, options: { owned?: bool
   const target = store as unknown as State;
   // List the checkpointed keys without copying any state.
   for (const key of Object.keys(store)) {
-    if (EXCLUDED.has(key)) continue;
+    if (CHECKPOINT_EXCLUDED.has(key)) continue;
     if (!(key in state)) {
       // Additive migration from checkpoints written before agent prechecks existed.
       if (ADDITIVE_MAPS.has(key)) continue;
@@ -173,6 +178,8 @@ export interface DurableOptions {
   onFatal?: (error: Error) => void;
   /** Connection factory (tests substitute a fake client). */
   client?: () => pg.Client;
+  /** Test hook called at named points of a commit (crash injection). */
+  fault?: (point: string) => void;
 }
 
 /** Shed queued HTTP writes that waited longer than this before they start (overload, not a hang). */
@@ -202,9 +209,15 @@ const lostError = () => Object.assign(new Error("Database ownership lost; restar
  * a second instance either refuses to start or, in STANDBY, waits for the lock and takes over.
  *
  * Writes are group committed: queued jobs run one after another inside one PostgreSQL
- * transaction and one checkpoint write. Each job runs under its own SAVEPOINT with its own
- * in-memory rollback point, so a job that fails is undone (database rows, memory and files)
- * without touching the other jobs of its batch; each caller gets its own result or error.
+ * transaction and one checkpoint write. Each job runs under its own SAVEPOINT and its own undo
+ * record (tracking.ts: the prior values of what it touched, not a copy of the store), so a job
+ * that fails is undone (database rows, memory and files) without touching the other jobs of its
+ * batch; each caller gets its own result or error. The checkpoint is incremental (incremental.ts):
+ * a batch rewrites only the rows of the entities its jobs touched.
+ *
+ * CHECKPOINT_VERIFY=1 (tests) compares the whole store after every rollback with the state before
+ * the job, and the committed rows with the whole store after every commit, and reports any
+ * difference as CHECKPOINT-VERIFY-MISMATCH.
  */
 export class DurableStore {
   private client: pg.Client;
@@ -220,18 +233,25 @@ export class DurableStore {
   private timer?: NodeJS.Timeout;
   private batch?: Promise<void>;
   private watchdog?: NodeJS.Timeout;
-  /** Serialized state as last committed: the rollback point of the next batch and the checkpoint body. */
-  private committed = "";
+  /** Write tracking over the store's checkpointed fields (installed by initialize). */
+  private tracker?: StoreTracker;
+  /** What control_state holds, to plan each batch's rows. */
+  private model?: IncrementalModel;
+  private verify = process.env.CHECKPOINT_VERIFY === "1";
+  /** Test hook: called at named points of a commit (crash injection). */
+  private fault?: (point: string) => void;
   /** `updated_at` of the last checkpoint this instance committed (detects a foreign writer after a reconnect). */
   private committedStamp: string | undefined;
   /** Contexts of write transactions that are still open (normally at most one). */
   private active = new WeakSet<object>();
   private readers: Array<() => void> = [];
   private secret: Keyring;
-  private options: Required<Omit<DurableOptions, "client">>;
+  private options: Required<Omit<DurableOptions, "client" | "fault">>;
   private makeClient?: () => pg.Client;
   /** Counters for tests and the benchmark. */
-  readonly stats = { batches: 0, jobs: 0, captures: 0, shed: 0, cancelled: 0, reconnects: 0 };
+  readonly stats = { batches: 0, jobs: 0, shed: 0, cancelled: 0, reconnects: 0,
+    /** Checkpoint rows written, their JSON bytes, and full rewrites. */
+    rows: 0, bytes: 0, fullWrites: 0, verifyFailures: 0 };
   constructor(private store: Store, private databaseUrl: string, secret: Keyring | string, options: DurableOptions = {}) {
     this.secret = asKeyring(secret);
     this.options = {
@@ -246,6 +266,7 @@ export class DurableStore {
       }),
     };
     this.makeClient = options.client;
+    this.fault = options.fault;
     this.client = this.connection();
     // Read-path audit rows (thumbnail views) wait for the next transaction instead of
     // racing whichever transaction happens to be open.
@@ -281,18 +302,25 @@ export class DurableStore {
         updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
       const saved = await this.client.query(`SELECT body, (extract(epoch from alive_at) * 1000)::float8 AS alive, updated_at::text AS stamp
         FROM control_checkpoint WHERE id = 1`);
-      if (saved.rows.length) restoreStore(this.store, openState(saved.rows[0].body, this.secret), { owned: true });
+      const restored = saved.rows.length ? await this.load(saved.rows[0].body) : undefined;
       this.committedStamp = saved.rows[0]?.stamp;
       const alive = saved.rows[0]?.alive;
       this.store.serverAliveAt = typeof alive === "number" && Number.isFinite(alive) ? Math.round(alive) : undefined;
+      this.tracker = new StoreTracker(this.store, CHECKPOINT_EXCLUDED).install();
+      this.model = new IncrementalModel(this.tracker, this.secret);
+      // No manifest (empty database, a deleted checkpoint or a legacy whole-store checkpoint) or rows
+      // sealed with an older key: the first write rewrites every row with the current key.
+      if (restored) {
+        this.model.adopt(restored.manifest, restored.seqs);
+        if (restored.stale) this.model.full = true;
+      }
       // A restarted process has no connected devices or viewers.
       this.store.presence.clear();
       this.store.liveViewers.clear();
-      for (const session of this.store.sessions.values()) session.connectivity = "offline";
-      this.committed = this.capture();
       // Credit the outage now, measured from the last durable heartbeat; this also
       // re-seals a legacy checkpoint with the current key.
       await this.run(() => {
+        for (const session of this.store.sessions.values()) session.connectivity = "offline";
         const now = Date.now();
         for (const attempt of this.store.examAttempts.values()) if (!attempt.receipt) accrueClock(this.store, attempt, now);
       });
@@ -303,6 +331,24 @@ export class DurableStore {
       await this.client.end().catch(() => undefined);
       throw error;
     }
+  }
+
+  /**
+   * Restore from the sealed control_checkpoint body: a manifest plus control_state rows, or a legacy
+   * whole-store checkpoint (returns undefined: everything is rewritten on the first write).
+   */
+  private async load(body: string): Promise<{ manifest: Manifest; seqs: Map<string, Map<unknown, number>>; stale: boolean } | undefined> {
+    const opened = openState(body, this.secret);
+    if (!isManifest(opened)) {
+      restoreStore(this.store, opened, { owned: true });
+      return undefined;
+    }
+    const current = this.secret.current("checkpoint").id;
+    const { rows, keyIds } = await readRows(this.client, this.secret);
+    const { state, seqs } = assemble(opened, rows);
+    restoreStore(this.store, state, { owned: true });
+    const stale = body.split(".")[1] !== current || [...keyIds].some((id) => id !== current);
+    return { manifest: opened, seqs, stale };
   }
 
   /** STANDBY: hold a connection and retry the advisory lock until it is ours. */
@@ -341,10 +387,18 @@ export class DurableStore {
     await this.client.query("UPDATE control_checkpoint SET alive_at = to_timestamp($1::double precision / 1000) WHERE id = 1", [at]);
   }
 
-  /** Serialize the checkpointed state once; the string is both rollback point and checkpoint body. */
+  /** Serialize the whole checkpointed state (CHECKPOINT_VERIFY only: the write path never does). */
   private capture(): string {
-    this.stats.captures += 1;
     return serializeStore(this.store);
+  }
+
+  /**
+   * Rewrite every checkpoint row in the next transaction. For state changed outside a write (a test
+   * seeding the store directly, an operator repair): such changes are invisible to write tracking.
+   */
+  checkpointAll(): Promise<void> {
+    if (this.model) this.model.full = true;
+    return this.run(() => undefined);
   }
 
   run<T>(operation: () => T | Promise<T>, lane: Lane = "normal", options: RunOptions = {}): Promise<T> {
@@ -398,6 +452,9 @@ export class DurableStore {
 
   private async runBatch(jobs: Job[]): Promise<void> {
     const store = this.store;
+    // Normally installed by initialize (tests may drive an instance they marked as owned).
+    const tracker = this.tracker ??= new StoreTracker(store, CHECKPOINT_EXCLUDED).install();
+    const model = this.model ??= new IncrementalModel(tracker, this.secret);
     const done: Array<{ job: Job; result: unknown; undo: Array<() => Promise<void>> }> = [];
     const settled = new Set<Job>();
     const fail = (job: Job, error: unknown) => { if (settled.has(job)) return; settled.add(job); this.settle(job); job.reject(error); };
@@ -411,12 +468,13 @@ export class DurableStore {
     if (!runnable.length) return;
     this.writing = true;
     this.stats.batches += 1;
-    this.committed ||= this.capture();
-    const start = this.committed;
     const startEphemeral = ephemeralOf(store);
     // Read-path audit rows join this transaction; they go back to the inbox on rollback.
     const inbox = store.auditInbox.splice(0);
-    let rollbackPoint = start;
+    // Undo records of everything this batch changed in memory, oldest first.
+    const applied: Recorder[] = [];
+    const dirty = new Dirty();
+    let outside: Dirty | undefined;
     let committing = false;
     try {
       await this.client.query("BEGIN");
@@ -428,7 +486,9 @@ export class DurableStore {
         const ephemeral = ephemeralOf(store);
         const undo: Array<() => Promise<void>> = [];
         let entered: object | undefined;
+        const before = this.verify ? this.capture() : undefined;
         await this.client.query("SAVEPOINT pp_job");
+        const recorder = tracker.begin();
         try {
           const result = await job.context(() => mutationContext.run({ client: this.client, pending: [], rollback: undo }, async () => {
             entered = mutationContext.getStore();
@@ -437,17 +497,19 @@ export class DurableStore {
             await drainMutationWrites();
             return value;
           }));
+          tracker.end();
           await this.client.query("RELEASE SAVEPOINT pp_job");
           done.push({ job, result, undo });
+          applied.push(recorder);
+          tracker.absorb(recorder, dirty);
           this.stats.jobs += 1;
-          // The state after this job is the rollback point of the next one (the last job's
-          // state is captured once more after the audit flush, as the checkpoint body).
-          if (index < runnable.length - 1) rollbackPoint = this.capture();
         } catch (error) {
-          // Undo only this job: its savepoint, its files and its in-memory changes.
+          tracker.end();
+          // Undo only this job: its savepoint, its files and what it changed in memory.
           const undone = await this.client.query("ROLLBACK TO SAVEPOINT pp_job").then(() => true, () => false);
-          restoreSerialized(store, rollbackPoint);
+          this.undo([recorder]);
           Object.assign(store, ephemeral);
+          if (before !== undefined) this.check(before, "failed job rollback");
           if (!undone) throw error;
           await Promise.allSettled(undo.map((step) => step()));
           fail(job, error);
@@ -459,25 +521,44 @@ export class DurableStore {
         await this.client.query("ROLLBACK");
         return;
       }
-      store.audit.push(...inbox);
-      await this.flushAudit();
-      const body = this.capture();
+      const flush = tracker.begin();
+      applied.push(flush);
+      try {
+        store.audit.push(...inbox);
+        await this.flushAudit();
+      } finally { tracker.end(); }
+      tracker.absorb(flush, dirty);
+      // Changes made through the collections outside any job are written with this batch.
+      outside = tracker.pending;
+      tracker.pending = new Dirty();
+      dirty.absorb(outside);
+      const full = model.full;
+      const plan = full ? await model.planFull(() => new Promise<void>((resolve) => setImmediate(resolve))) : model.plan(dirty);
+      await writePlan(this.client, plan);
+      this.fault?.("after-rows");
       const saved = await this.client.query(`INSERT INTO control_checkpoint (id, body, alive_at) VALUES (1, $1, to_timestamp($2::double precision / 1000))
         ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body, updated_at = now(), alive_at = EXCLUDED.alive_at
-        RETURNING updated_at::text AS stamp`, [sealSerialized(body, this.secret), Date.now()]);
+        RETURNING updated_at::text AS stamp`, [sealState(plan.manifest as unknown as State, this.secret), Date.now()]);
       committing = true;
+      this.fault?.("before-commit");
       await this.client.query("COMMIT");
-      this.committed = body;
+      plan.apply();
       this.committedStamp = saved.rows[0]?.stamp;
+      this.stats.rows += plan.upserts.length;
+      this.stats.bytes += plan.bytes;
+      if (full) this.stats.fullWrites += 1;
+      if (this.verify) await this.verifyCommitted();
       for (const { job, result } of done) { settled.add(job); this.settle(job); job.resolve(result); }
     } catch (error) {
+      tracker.end();
       const rolledBack = await this.client.query("ROLLBACK").then(() => true, () => false);
       // A lost COMMIT response can mean PostgreSQL committed. Keep the files
       // for reconciliation instead of deleting potentially referenced evidence.
       if (rolledBack && !committing) await Promise.allSettled(done.flatMap(({ undo }) => undo.map((step) => step())));
-      restoreSerialized(store, start);
+      this.undo(applied.reverse());
       Object.assign(store, startEphemeral);
       store.auditInbox.unshift(...inbox);
+      if (outside) tracker.pending.absorb(outside);
       // Every job of the batch not yet answered fails with it: nothing of this batch was committed.
       for (const job of runnable) fail(job, error);
       if (!rolledBack || committing) this.lost();
@@ -486,6 +567,44 @@ export class DurableStore {
       // Readers waiting for a consistent view run before the next write starts.
       for (const reader of this.readers.splice(0)) reader();
     }
+  }
+
+  /** Undo recorded changes, newest first; derived indexes are rebuilt when anything was touched. */
+  private undo(recorders: Recorder[]) {
+    let touched = false;
+    for (const recorder of recorders) {
+      if (recorder.empty) continue;
+      this.tracker!.undo(recorder);
+      touched = true;
+    }
+    if (touched) this.store.afterRestore();
+  }
+
+  private mismatch(what: string, detail: string) {
+    this.stats.verifyFailures += 1;
+    console.error(`CHECKPOINT-VERIFY-MISMATCH (${what}): ${detail}`);
+  }
+
+  /** Verification: the store equals its state before a rolled-back job. */
+  private check(before: string, what: string) {
+    const after = this.capture();
+    if (after === before) return;
+    const a = JSON.parse(before) as State, b = JSON.parse(after) as State;
+    const fields = Object.keys({ ...a, ...b }).filter((key) => JSON.stringify(a[key]) !== JSON.stringify(b[key]));
+    this.mismatch(what, fields.join(", "));
+  }
+
+  /** Verification: the committed rows reassemble into exactly the store as it is now. */
+  private async verifyCommitted() {
+    const expected = JSON.parse(this.capture()) as State;
+    const header = await this.client.query("SELECT body FROM control_checkpoint WHERE id = 1");
+    if (!header.rows?.length) return; // a fake client (unit tests) keeps no rows
+    const manifest = openState(header.rows[0].body, this.secret);
+    if (!isManifest(manifest)) return this.mismatch("commit", "no manifest");
+    const { rows } = await readRows(this.client, this.secret);
+    const { state } = assemble(manifest, rows);
+    const fields = Object.keys({ ...expected, ...state }).filter((key) => JSON.stringify(expected[key]) !== JSON.stringify(state[key]));
+    if (fields.length) this.mismatch("commit", fields.join(", "));
   }
 
   /** The connection or the advisory lock was lost: refuse writes, then reconnect or stop. */
@@ -579,8 +698,10 @@ export class DurableStore {
    */
   private async flushAudit(): Promise<void> {
     const store = this.store;
-    const from = Math.min(store.auditFlushed, store.audit.length);
-    const fresh = store.audit.slice(from);
+    // The plain list: reading it records nothing (the flush only appends and trims it).
+    const audit = this.tracker?.plain(store.audit) ?? store.audit;
+    const from = Math.min(store.auditFlushed, audit.length);
+    const fresh = audit.slice(from);
     const end = from + fresh.length;
     if (fresh.length) {
       const rows = fresh.map((row) => {
@@ -613,8 +734,8 @@ export class DurableStore {
         ORDER BY chain_seq`, [JSON.stringify(rows)]);
     }
     // Trim only rows that are already flushed; anything appended after the slice stays pending.
-    const drop = Math.min(Math.max(0, store.audit.length - AUDIT_RETAIN), end);
-    if (drop) store.audit = store.audit.slice(drop);
+    const drop = Math.min(Math.max(0, audit.length - AUDIT_RETAIN), end);
+    if (drop) store.audit = audit.slice(drop);
     store.auditFlushed = end - drop;
   }
 
@@ -653,6 +774,8 @@ export class DurableStore {
     if (this.watchdog) clearInterval(this.watchdog);
     await this.recovering?.catch(() => undefined);
     await this.client.end().catch(() => undefined);
+    // The store keeps working (untracked) for whoever still holds it.
+    this.tracker?.uninstall();
   }
 }
 

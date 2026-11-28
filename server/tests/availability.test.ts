@@ -115,7 +115,7 @@ test("worker readiness does not depend on its tick waiting in the write queue", 
   } finally { release(); worker.close(); }
 });
 
-test("PostgreSQL: group commit isolates a failing request and captures once per transaction", async (t) => {
+test("PostgreSQL: group commit isolates a failing request and rewrites only the rows it changed", async (t) => {
   if (!url) return t.skip("Set TEST_DATABASE_URL to a disposable database");
   await runMigrations(url);
   const store = new Store("test-pepper");
@@ -123,7 +123,7 @@ test("PostgreSQL: group commit isolates a failing request and captures once per 
   await durable.initialize();
   try {
     const stamp = Date.now();
-    const before = { batches: durable.stats.batches, captures: durable.stats.captures };
+    const before = { batches: durable.stats.batches, rows: durable.stats.rows };
     // Three writes queued together: the middle one fails after changing memory and queueing SQL.
     const results = await Promise.allSettled([
       durable.run(() => store.createOrg("Group A", `group-a-${stamp}`).id),
@@ -139,9 +139,10 @@ test("PostgreSQL: group commit isolates a failing request and captures once per 
     assert.match(String((results[1] as PromiseRejectedResult).reason), /simulated failure in B/);
     assert.equal(results[2].status, "fulfilled");
     assert.equal(durable.stats.batches - before.batches, 1, "the three writes shared one transaction");
-    // One capture per job: the rollback point after A and after B's undo needs none; the
-    // checkpoint body after the last job. A (rollback point for B) + C's checkpoint = 2.
-    assert.equal(durable.stats.captures - before.captures, 2);
+    // No whole-store capture (#91): each job keeps an undo record of what it touched, and the
+    // checkpoint rewrites only the rows of what the committed jobs changed (two orgs, the audit tail).
+    const rows = durable.stats.rows - before.rows;
+    assert.ok(rows >= 2 && rows <= 4, `rows rewritten: ${rows}`);
     const slugs = [...store.orgs.values()].map((org) => org.slug);
     assert.ok(slugs.includes(`group-a-${stamp}`) && slugs.includes(`group-c-${stamp}`));
     assert.ok(!slugs.includes(`group-b-${stamp}`), "the failed write is undone in memory");
