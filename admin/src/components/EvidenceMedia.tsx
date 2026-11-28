@@ -1,7 +1,7 @@
 import React from "react";
 import { api } from "../api/client";
-import { CLIP_STARTS_AT_FLAG, checkVideos, clipStatusText, clipTitle, flagName, orderClips, playable, stillLabel, type EvidenceClip, type EvidenceStill, type SessionEvidence } from "../evidence";
-import { EmptyState, ErrorNotice, Loading, useResource } from "./ui";
+import { CLIP_STARTS_AT_FLAG, checkVideos, clipStatusText, clipTitle, flagName, orderClips, playable, stillCaption, stillLabel, type EvidenceClip, type EvidenceStill, type SessionEvidence } from "../evidence";
+import { EmptyState, ErrorNotice, Icon, Loading, useResource } from "./ui";
 import "./evidence.css";
 
 /**
@@ -10,15 +10,42 @@ import "./evidence.css";
  * loads until it is on screen (stills) or played (clips: preload="none").
  */
 
+/** One flag still: thumbnail with a visible caption, an error state, and an in-page viewer. */
+function Still({ still, flag, onOpen }: { still: EvidenceStill; flag: string; onOpen: () => void }) {
+  const [failed, setFailed] = React.useState(false);
+  const label = stillLabel(still, flag);
+  return <li><figure className="evidence-still">
+    {failed ? <div className="evidence-still-error" role="img" aria-label={`${label}: could not be loaded`}><Icon name="alert" size={16}/><span>Frame couldn't be loaded</span></div>
+      : <button type="button" className="evidence-still-open" onClick={onOpen} aria-label={`View ${label}`}>
+        <img src={still.url} alt="" loading="lazy" onError={() => setFailed(true)}/></button>}
+    <figcaption title={`${flag} · ${stillCaption(still)}`}><strong>{flag}</strong><span>{stillCaption(still)}</span></figcaption>
+  </figure></li>;
+}
+
+/** Full-size still in a dialog, so the frame opens in the console (the view is still logged by the server). */
+function StillViewer({ still, flag, onClose }: { still: EvidenceStill; flag: string; onClose: () => void }) {
+  const ref = React.useRef<HTMLDialogElement>(null);
+  const [failed, setFailed] = React.useState(false);
+  React.useEffect(() => { const dialog = ref.current; if (dialog && !dialog.open) dialog.showModal(); return () => dialog?.close(); }, []);
+  return <dialog ref={ref} className="confirm-dialog evidence-viewer" aria-label={stillLabel(still, flag)} onCancel={(e) => { e.preventDefault(); onClose(); }}
+    onClick={(e) => { if (e.target === ref.current) onClose(); }}>
+    <h2>{flag}</h2><p>{stillCaption(still)}</p>
+    {failed ? <div className="evidence-still-error is-large" role="status"><Icon name="alert" size={18}/><span>This frame couldn't be loaded. Try again later.</span></div>
+      : <img src={still.url} alt={stillLabel(still, flag)} onError={() => setFailed(true)}/>}
+    <div className="dialog-actions"><button onClick={onClose} autoFocus>Close</button></div>
+  </dialog>;
+}
+
 export function StillStrip({ stills, fallbackFlag }: { stills: EvidenceStill[]; fallbackFlag?: string }) {
+  const [open, setOpen] = React.useState<EvidenceStill | null>(null);
   if (!stills.length) return null;
-  return <ul className="evidence-stills" aria-label="Frames that raised the flag">
-    {stills.map((still) => {
-      const label = stillLabel(still, flagName(still.type ?? fallbackFlag));
-      return <li key={still.asset_id}><a href={still.url} target="_blank" rel="noreferrer" aria-label={`Open ${label}`}>
-        <img src={still.url} alt={label} loading="lazy"/></a></li>;
-    })}
-  </ul>;
+  const flagOf = (still: EvidenceStill) => flagName(still.type ?? fallbackFlag);
+  return <>
+    <ul className="evidence-stills" aria-label="Frames that raised the flag">
+      {stills.map((still) => <Still key={still.asset_id} still={still} flag={flagOf(still)} onOpen={() => setOpen(still)}/>)}
+    </ul>
+    {open && <StillViewer still={open} flag={flagOf(open)} onClose={() => setOpen(null)}/>}
+  </>;
 }
 
 export function ClipPlayer({ clip }: { clip: EvidenceClip }) {

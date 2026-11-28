@@ -53,4 +53,7 @@ test("save wording never claims a pending change is saved", () => {
   assert.equal(saveLabel({ saving: false, hasDraft: false, retrying: false, conflict: false, answered: false }), "Not answered");
   assert.match(savedNote(false), /answers are saved/);
   assert.doesNotMatch(savedNote(true), /answers are saved/);
+  // #125: nothing saved yet is never "your answers are saved".
+  assert.equal(savedNote(false, 0), "You haven't saved any answers yet.");
+  assert.match(savedNote(false, 2), /answers are saved/);
 });

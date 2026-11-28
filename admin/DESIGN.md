@@ -52,6 +52,14 @@ One term per concept in UI text:
 | What students take | exam ("Question paper" for the paper editor) |
 | Browser join code | candidate code |
 | Desktop enrollment token | laptop token ("Issue laptop token") |
+| Result of an automatic check (AI worker, laptop, exam page) | flag ("Automatic flag" in the timeline, "Flag stills") |
+| What staff record about a candidate, reviewed by two reviewers | finding ("Record a finding") |
+
+**Durations** are formatted on the client with `formatDuration()` in `src/labels.ts` ("45 s", "12 min", "1 h 42 min"), never as raw seconds. The server sends numbers and timestamps; text the server stores (queue reasons) carries no durations, and the console words them from data at view time (`itemSummary()` in `src/queue.ts`).
+
+**Needs attention** has one definition (`src/attention.ts`): an exam's open queue items, exam-wide (system) items included. Home's "Needs attention", the live desk's "Needs attention" tile and the Queue button's count all use it. A candidate with an open item gets a severity badge on their wall tile.
+
+**Timelines** list server and laptop events together, newest first, each as a plain sentence (`src/timeline.ts`); raw key/value pairs and JSON never reach the screen.
 
 Raw server statuses never reach the screen: `statusLabel()` in `src/labels.ts` maps them (IN_EXAM → In progress, DEGRADED → Interrupted, acked → Confirmed by device, provisional → Awaiting review, …). Counts use `plural(n, one, many)`, never "(s)". Busy labels name the action ("Starting…", "Saving…"). Server error codes are mapped to friendly sentences in `api/client.ts`, falling back to the server's own text; candidate-facing errors are mapped in `candidate-errors.ts`.
 
@@ -67,8 +75,8 @@ Raw server statuses never reach the screen: `statusLabel()` in `src/labels.ts` m
 | Draft forms | Unsaved, saving, saved, conflict, validation failure. Leaving requires an explicit discard (`ConfirmDialog`, never `window.confirm`). |
 | Commands | Confirmation precedes session changes. Request status (Sent, Delivered to device, Confirmed by device, Rejected, Expired) is separate from what the laptop reports. |
 | Phone pairing | Single-use code with a five-minute countdown, a locally rendered QR code and copyable fallback fields. QR contract: `phoneproctor://pair?v=1&o=<urlencoded https origin>&s=<session uuid lowercase>&c=<pairing code>`. The origin is `VITE_PUBLIC_API_ORIGIN` or the page origin. |
-| Candidate page | Join, waiting, paused, reconnecting, active question, closing, submitted. Network loss shows "Connection lost — your answers are saved; reconnecting…" and recovers on its own; a pending draft is flushed during the closing grace window even when the response omits the question. |
+| Candidate page | Join, waiting, paused, reconnecting, active question, closing, submitted. Network loss shows "Connection lost — your answers are saved; reconnecting…" ("Connection lost — reconnecting…" before any answer is saved) and recovers on its own; the reference shown to the candidate can be looked up by staff from the search (⌘K / Ctrl+K); a pending draft is flushed during the closing grace window even when the response omits the question. |
 
 ## Accessibility
 
-Visible focus rings from `--focus-ring`; inputs add a `--focus-halo`. Session detail tabs are a proper tablist (role, aria-selected, arrow/Home/End keys). Long finding labels used as link text are truncated with the full text in `title`. `prefers-reduced-motion` disables transitions and animation.
+Visible focus rings from `--focus-ring`; inputs add a `--focus-halo`. Session detail tabs are a proper tablist (role, aria-selected, arrow/Home/End keys). Long finding labels used as link text are truncated with the full text in `title`. Alarms that refresh (the automatic-checks alarm) announce a fixed sentence once through a hidden `role="alert"`; the visible text with its live duration is not a live region. `prefers-reduced-motion` disables transitions and animation.

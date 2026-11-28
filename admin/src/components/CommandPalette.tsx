@@ -1,6 +1,7 @@
 import React from "react";
 import { useNavigate } from "react-router-dom";
 import { Icon, SquareIcon } from "./ui";
+import { parseReference } from "../labels";
 
 export type PaletteItem = { id: string; label: string; to: string; group: string; icon?: string; hint?: string; seed?: string };
 
@@ -13,7 +14,10 @@ export function CommandPalette({ items, onClose }: { items: PaletteItem[]; onClo
   const listId = React.useId();
   React.useEffect(() => { const dialog = ref.current; if (dialog && !dialog.open) dialog.showModal(); return () => dialog?.close(); }, []);
   const q = query.trim().toLowerCase();
-  const results = items.filter((item) => !q || (item.label + " " + (item.hint || "")).toLowerCase().includes(q)).slice(0, 30);
+  // A candidate reference read out from the exam page ("C2599F2D") opens that candidate.
+  const reference = parseReference(query);
+  const lookup: PaletteItem[] = reference ? [{ id: "ref-" + reference, label: `Candidate with reference ${reference}`, to: `/find/${reference}`, group: "Candidate reference", icon: "search" }] : [];
+  const results = [...lookup, ...items.filter((item) => !q || (item.label + " " + (item.hint || "")).toLowerCase().includes(q))].slice(0, 30);
   React.useEffect(() => { setIndex(0); }, [query]);
   function open(item: PaletteItem | undefined) { if (!item) return; onClose(); navigate(item.to); }
   function onKey(event: React.KeyboardEvent) {
@@ -26,7 +30,7 @@ export function CommandPalette({ items, onClose }: { items: PaletteItem[]; onClo
   return <dialog ref={ref} className="palette" aria-label="Search and go to" onCancel={(e) => { e.preventDefault(); onClose(); }} onClick={(e) => { if (e.target === ref.current) onClose(); }}>
     <div className="palette-input"><Icon name="search" size={17}/>
       <input autoFocus role="combobox" aria-expanded="true" aria-controls={listId} aria-activedescendant={results[index] ? `${listId}-${index}` : undefined}
-        aria-autocomplete="list" placeholder="Search pages and exams…" value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={onKey}/>
+        aria-autocomplete="list" placeholder="Search pages, exams or a candidate reference…" value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={onKey}/>
     </div>
     {results.length ? <ul id={listId} role="listbox" aria-label="Results">{results.map((item, i) => {
       const header = item.group !== lastGroup ? <li role="presentation" className="palette-group" key={"g-" + item.group}>{item.group}</li> : null;

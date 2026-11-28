@@ -2,7 +2,7 @@ import React from "react";
 import { ConfirmDialog, Icon } from "../components/ui";
 import { ScreenCodeBadge } from "../components/ScreenCode";
 import { CandidateStatusReads, shouldFlushDraft, watchReleasedResult, type DraftTarget } from "../candidate-status";
-import { candidateMessage, CONNECTION_LOST } from "../candidate-errors";
+import { candidateMessage, CONNECTION_LOST, CONNECTION_LOST_NOTHING_SAVED } from "../candidate-errors";
 import { pausedMessage, receiptMessage, type ReceiptReason } from "../candidate-copy";
 import { plural, shortDigest, shortReference } from "../labels";
 import { classifySaveFailure, clearDraft, loadDraft, saveLabel, saveRetryDelay, savedNote, storeDraft } from "../autosave";
@@ -323,7 +323,7 @@ export function Candidate() {
           {writable && <span className="candidate-observation"><Icon name="shield" size={14}/> Your laptop is being observed</span>}
           {!!view.creditedMinutes && <span>{plural(view.creditedMinutes, "minute")} added back for interruptions</span>}
           {!!view.pendingCreditMinutes && <span>{plural(view.pendingCreditMinutes, "minute")} offline, added back only if your invigilator approves</span>}</div>}
-        {connectionLost && !view.receipt && <div className="notice notice-warning" role="status"><span>{draft !== undefined ? "Connection lost — your last change isn't saved yet; retrying…" : CONNECTION_LOST}</span><button onClick={() => void load()}>Reconnect now</button></div>}
+        {connectionLost && !view.receipt && <div className="notice notice-warning" role="status"><span>{draft !== undefined ? "Connection lost — your last change isn't saved yet; retrying…" : view.completed.length ? CONNECTION_LOST : CONNECTION_LOST_NOTHING_SAVED}</span><button onClick={() => void load()}>Reconnect now</button></div>}
         {view.receipt && done ? <section className="candidate-card candidate-done"><span className="candidate-done-icon"><Icon name="check" size={22}/></span><h2>{done[0]}</h2>
           <p>{done[1]}</p>
           <p className="candidate-reference">Reference <code title={view.receipt.id}>{shortReference(view.receipt.id)}</code> · {new Date(view.receipt.at).toLocaleString()}</p>
@@ -332,7 +332,7 @@ export function Candidate() {
             : resultAccess === "closed" ? <p className="field-help" role="status">This page has stopped checking for your result. Your exam organiser will tell you how to see it.</p>
             : <p className="field-help" role="status">If you keep this page open, your result appears here once it is released.</p>}
           <p className="field-help">You can close this page.</p></section>
-          : message ? <section className="candidate-card"><h2>{message[0]}</h2><p>{SAVED_NOTE_STATES.has(view.state) ? `${savedNote(draft !== undefined)} ${message[1]}` : message[1]}</p>
+          : message ? <section className="candidate-card"><h2>{message[0]}</h2><p>{SAVED_NOTE_STATES.has(view.state) ? `${savedNote(draft !== undefined, view.completed.length)} ${message[1]}` : message[1]}</p>
             <p>Time allowed: {plural(view.durationMinutes, "minute")}. During the exam, this page lets your invigilator know if it is hidden or leaves full screen.</p>
             {view.sessionId && <p className="candidate-reference">Reference for your invigilator: <code title={view.sessionId}>{shortReference(view.sessionId)}</code></p>}
             <button onClick={() => void load()}>Check again</button></section>

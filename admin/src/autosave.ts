@@ -66,9 +66,12 @@ export function saveLabel(input: { saving: boolean; hasDraft: boolean; retrying:
   return input.answered ? "Saved" : "Not answered";
 }
 
-/** Wording about saved answers for status screens and banners: true whether or not a change is pending. */
-export function savedNote(hasDraft: boolean): string {
-  return hasDraft
-    ? "Your last change isn't saved yet — it's kept on this laptop and saved as soon as you can continue."
-    : "Your answers are saved.";
+/**
+ * Wording about saved answers for status screens and banners: true whether or not a change is
+ * pending, and never "saved" when nothing has been saved (`saved`: answers saved so far).
+ */
+export function savedNote(hasDraft: boolean, saved?: number): string {
+  if (hasDraft) return "Your last change isn't saved yet — it's kept on this laptop and saved as soon as you can continue.";
+  if (saved === 0) return "You haven't saved any answers yet.";
+  return "Your answers are saved.";
 }

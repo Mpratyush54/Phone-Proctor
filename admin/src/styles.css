@@ -960,7 +960,7 @@ td.nowrap, th.nowrap, .nowrap { white-space: nowrap; }
 .service-row .field-help { margin-top: 2px; }
 
 /* Session timeline */
-.timeline { padding: var(--space-5); }
+.timeline { margin: 0; padding: var(--space-5); list-style: none; }
 .timeline-event { position: relative; display: flex; gap: var(--space-4); padding-bottom: var(--space-5); }
 .timeline-event:last-child { padding-bottom: 0; }
 .timeline-event::before { content: ""; position: absolute; top: 14px; bottom: 0; left: 4px; border-left: 1px solid var(--border); }
@@ -969,9 +969,6 @@ td.nowrap, th.nowrap, .nowrap { white-space: nowrap; }
 .timeline-event > div { flex: 1; min-width: 0; }
 .timeline-event strong { font-weight: var(--weight-medium); }
 .timeline-event .muted { margin-left: var(--space-3); font-size: var(--text-xs); }
-.event-fields { display: grid; grid-template-columns: minmax(100px, 0.35fr) 1fr; gap: 4px var(--space-5); margin: var(--space-2) 0 0; font-size: var(--text-xs); }
-.event-fields dt { color: var(--text-muted); }
-.event-fields dd { margin: 0; overflow-wrap: anywhere; }
 
 /* Observation media and pairing */
 .snapshot-view { padding: var(--space-5); background: var(--surface-subtle); }

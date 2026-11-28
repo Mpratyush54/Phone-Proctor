@@ -1,5 +1,7 @@
 /** Candidate-facing wording for exam service failures. Calm, specific, and never blaming. */
 export const CONNECTION_LOST = "Connection lost — your answers are saved; reconnecting…";
+/** The same banner before anything is saved: it must not claim answers are saved. */
+export const CONNECTION_LOST_NOTHING_SAVED = "Connection lost — reconnecting…";
 
 export type CandidateFailure = { status: number; code?: string; message?: string; network?: boolean };
 
