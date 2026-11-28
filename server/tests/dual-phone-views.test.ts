@@ -5,6 +5,7 @@ import sharp from "sharp";
 import { Store } from "../src/store.js";
 import { applyWebhook, type WebhookEvent } from "../src/media.js";
 import { findingSchema } from "../src/triage.js";
+import { grantConsent } from "./helpers/consent.js";
 import { baselineKinds, openBaseline, putBaseline, putSchema, readBaselines, exportBaselines } from "../src/worker-baselines.js";
 
 /**
@@ -25,6 +26,7 @@ function fixture() {
   const enrollment = [...store.enrollments.values()].find((e) => e.examId === exam.id)!;
   const laptop = store.redeemEnrollment(store.issueToken(ctx, enrollment.id).token, "fp");
   const phone = store.redeemPhonePairing(laptop.session_id, store.issuePairingToken(ctx, laptop.session_id).token);
+  grantConsent(store, laptop.session_id, phone.device_credential_id); // #129: placement references need the phone video notice
   const session = store.sessions.get(laptop.session_id)!;
   session.connectivity = "online";
   session.desired = session.observed = "IN_EXAM";

@@ -213,19 +213,19 @@ test("media tokens: each source needs its notice; a withdrawal queues the grant 
     response = await phoneToken();
     assert.equal(response.status, 200);
     assert.deepEqual((await response.json()).sources, ["camera"]);
-    assert.equal(f.store.mediaGrants.size, 2);
+    assert.equal(f.store.mediaGrants.size, 3, "one grant per token (#129)");
     // Withdraw the microphone: the laptop participant is removed (it reconnects with a token without it).
     const mic = findNotice("laptop.microphone.v2")!.notice;
     recordConsent(f.store, f.session.id, f.laptop.device_credential_id, { consents: [{ notice_id: mic.id, notice_sha256: noticeHash(mic.text.en), granted: false }] });
     const revoked = [...f.store.mediaRevocations.values()];
     assert.equal(revoked.length, 1);
     assert.equal(revoked[0].reason, "consent_withdrawn");
-    assert.match(revoked[0].identity, /:laptop$/);
+    assert.match(revoked[0].identity, /:laptop:[0-9a-f]{12}$/);
     response = await laptopToken();
     assert.deepEqual((await response.json()).sources, ["camera", "screen_share"]);
     // Withdraw the phone's live video.
     grantConsent(f.store, f.session.id, phone.device_credential_id, false, ["live_video"]);
-    assert.ok([...f.store.mediaRevocations.values()].some((r) => /:phone$/.test(r.identity) && r.reason === "consent_withdrawn"));
+    assert.ok([...f.store.mediaRevocations.values()].some((r) => /:phone:[0-9a-f]{12}$/.test(r.identity) && r.reason === "consent_withdrawn"));
     assert.equal((await phoneToken()).status, 403);
   } finally { await server.close(); }
 });

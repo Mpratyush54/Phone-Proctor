@@ -89,7 +89,8 @@ export function integrityAllowed(store: Store, sessionId: string): boolean {
 
 /** The capability a live media source publishes under (LiveKit track source names). */
 export function sourceCapability(kind: ConsentDevice, source: string): ConsentCapability | undefined {
-  if (kind === "phone") return source === "camera" ? "live_video" : undefined;
+  // The phone's room view (`phone:front`, #115) is the same live video notice as its desk view.
+  if (kind === "phone") return source === "camera" || source === "front" ? "live_video" : undefined;
   if (source === "camera") return "camera";
   if (source === "screen_share" || source === "screen") return "screen";
   if (source === "microphone") return "microphone";
@@ -102,4 +103,22 @@ export function streamConsented(store: Store, sessionId: string, stream: string)
   if (kind !== "laptop" && kind !== "phone") return false;
   const capability = sourceCapability(kind, source);
   return !!capability && consentGranted(store, sessionId, kind, capability);
+}
+
+/**
+ * True when the stream is consented now and was not withdrawn at `at` (#129): the latest answer
+ * recorded at or before `at` was not a no. Something captured after a withdrawal stays refused even
+ * once the candidate agrees again. (Nothing is published before the first yes, so a capture time a
+ * little before it, by the worker's clock, is not a reason to refuse.)
+ */
+export function streamConsentedAt(store: Store, sessionId: string, stream: string, at: number): boolean {
+  if (!streamConsented(store, sessionId, stream)) return false;
+  const [kind, source] = stream.split(":");
+  const capability = sourceCapability(kind as ConsentDevice, source);
+  let granted: boolean | undefined;
+  for (const row of sessionRows(store, sessionId)) {
+    if (row.recordedAt > at) break;
+    if (row.deviceKind === kind && store.consents.has(row.id) && row.capabilities?.includes(capability!)) granted = row.granted === true;
+  }
+  return granted !== false;
 }

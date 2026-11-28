@@ -55,7 +55,8 @@ from ai_worker.vad import SpeechMonitor, VoiceSampler
 
 log = logging.getLogger("ai_worker.service")
 
-IDENTITY = re.compile(r"^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):([0-9a-f-]{36}):(laptop|phone)$", re.I)
+#: `session:device:kind`, and since #129 a per-token suffix `:<hex>` (one LiveKit identity per token).
+IDENTITY = re.compile(r"^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):([0-9a-f-]{36}):(laptop|phone)(?::[0-9a-f]{8,32})?$", re.I)
 AUDIO_RATE = 16_000
 CODE_CACHE_MS = 6_000
 MAX_INTERVAL_S = 5.0
@@ -68,7 +69,7 @@ PHONE_BACK_TRACK, PHONE_FRONT_TRACK = "phone-back", "phone-front"
 
 
 def parse_identity(identity: str) -> tuple[str, str] | None:
-    """`<session>:<device>:<kind>` -> (session id, kind); staff and workers -> None."""
+    """`<session>:<device>:<kind>[:<token suffix>]` -> (session id, kind); staff and workers -> None."""
     match = IDENTITY.match(identity or "")
     return (match.group(1).lower(), match.group(3).lower()) if match else None
 

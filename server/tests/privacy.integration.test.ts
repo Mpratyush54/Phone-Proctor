@@ -10,7 +10,8 @@ import pg from "pg";
 import { createApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { noticeHash, notices } from "../src/consent.js";
-import { DurableStore, verifyAuditChain } from "../src/db/checkpoint.js";
+import { DurableStore, openState, verifyAuditChain } from "../src/db/checkpoint.js";
+import { openRow } from "../src/db/incremental.js";
 import { runMigrations } from "../src/db/migrate.js";
 import { closePool } from "../src/db/pool.js";
 import { insertAiFinding, upsertOrganization, upsertTriageItem } from "../src/db/persist.js";
@@ -98,6 +99,20 @@ test("PostgreSQL: retention job, consent records, erasure and the access log", a
 
   // Evidence, AI findings and queue items for both candidates.
   const assets: string[] = [];
+  // Laptop events, the first candidate's at the front of the log (#129: an erased front must not stay in a chunk row).
+  const marker = "ERASE-ME-" + randomUUID();
+  await durable.run(() => {
+    for (const [i, c] of candidates.entries()) {
+      for (let seq = 1; seq <= 3; seq++) {
+        store.events.push({ sessionId: c.session.id, seq, batchId: "b-" + c.session.id, hash: "h" + seq, orgId: org.id,
+          payload: { event_type: "FOCUS_LOST", note: i === 0 ? marker : "kept" } });
+      }
+    }
+  });
+  /** Every control_state row, opened (what a dump of the table reveals to someone holding the checkpoint key). */
+  const stateRows = async () => (await admin.query("SELECT collection, key, body FROM control_state")).rows
+    .map((r: { collection: string; key: string; body: string }) => openRow(keyring, r.collection, r.key, r.body).json);
+  assert.ok((await stateRows()).some((json) => json.includes(marker)), "precondition: the events are checkpointed");
   await durable.run(async () => {
     for (const c of candidates) {
       const bytes = Buffer.from("evidence-" + c.session.id);
@@ -159,6 +174,7 @@ test("PostgreSQL: retention job, consent records, erasure and the access log", a
   assert.deepEqual(entries[0].payload.asset_ids, [assets[0]]);
   assert.doesNotMatch(JSON.stringify(entries), /Ravi|Meera|db-1/);
   assert.deepEqual(await readdir(dir), [assets[1] + ".bin"]);
+  assert.ok(!(await stateRows()).some((json) => json.includes(marker)), "#129: a purged session's events are in no control_state row");
   assert.equal((await verifyAuditChain(admin, org.id)).ok, true);
   // The run survives a restart of the checkpoint (idempotent after recovery).
   const rerun = await runRetention(store, { mutate: (w) => durable.run(w), inspect: (w) => durable.read(w), storage });
@@ -183,6 +199,13 @@ test("PostgreSQL: retention job, consent records, erasure and the access log", a
   assert.match(row.student_external_id, /^erased-/);
   assert.equal((await admin.query("SELECT count(*)::int AS n FROM consent_record WHERE enrollment_id = $1", [first.enrollment.id])).rows[0].n, 0);
   assert.equal((await admin.query("SELECT count(*)::int AS n FROM audit_action WHERE org_id = $1 AND action = 'candidate.erased'", [org.id])).rows[0].n, 1);
+  // #129: once the erasure commits, no checkpoint row (nor the manifest) holds the candidate's data.
+  const afterErasure = await stateRows();
+  assert.ok(!afterErasure.some((json) => json.includes(marker) || json.includes("Ravi Example") || json.includes('"db-1"')),
+    "erased personal data is still in a control_state row");
+  const manifest = openState((await admin.query("SELECT body FROM control_checkpoint WHERE id = 1")).rows[0].body as string, keyring);
+  assert.doesNotMatch(JSON.stringify(manifest), /Ravi|db-1|ERASE-ME/);
+  assert.equal((manifest as { $format?: string }).$format, "pp-incremental-1", "the legacy whole-store body was replaced by the manifest");
 
   // Access-log retention: entries older than the policy are pruned; the chain still verifies from its anchor.
   await admin.query("BEGIN");

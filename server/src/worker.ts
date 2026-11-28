@@ -9,7 +9,8 @@ import { evidenceStorage, retentionDue, runRetention } from "./retention.js";
 import { checksDue, checksTick } from "./prechecks.js";
 import { baselinesDue, sweepBaselines } from "./worker-baselines.js";
 import { grantsDue, liveKitRoomService, processRevocations, reconcileGrants, revocationsDue, type RoomService } from "./media-revoke.js";
-import { clipProcessDue, clipSettings, clipsDue, liveKitEgress, planClips, processClips, type ClipSettings, type EgressService } from "./clips.js";
+import { clipProcessDue, clipSettings, clipsDue, EGRESS_SWEEP_MS, liveKitEgress, planClips, processClips, sweepEgressOutput, type ClipSettings,
+  type EgressService } from "./clips.js";
 import { evidenceServices } from "./evidence.js";
 
 export interface WorkerOptions {
@@ -172,6 +173,19 @@ export function startWorker(store = globalStore, opts?: WorkerOptions) {
       .finally(() => { clipping = false; });
   }, 1000);
   if (clipper) clipper.unref?.();
+  // Egress output that no clip job owns (an egress that outlived its job): deleted once it is old enough (#129).
+  let sweeping = false;
+  const egressSweep = egress && setInterval(() => {
+    if (sweeping) return;
+    const inspect = opts?.inspect || (async <T>(work: () => T) => work());
+    sweeping = true;
+    Promise.resolve().then(() => inspect(() => new Set(Object.keys(store.clips.jobs))))
+      .then((ids) => sweepEgressOutput(ids, cfg.EGRESS_OUTPUT_DIR!.trim()))
+      .then((deleted) => { if (deleted) log.warn({ deleted }, "orphaned egress output deleted"); })
+      .catch((error) => log.warn({ error }, "egress output sweep failed"))
+      .finally(() => { sweeping = false; });
+  }, EGRESS_SWEEP_MS);
+  if (egressSweep) egressSweep.unref?.();
 
   // Evidence retention (#104): at most hourly, beside the tick. Each batch is its own durable
   // transaction with one audit entry; files are deleted only after their rows are committed.
@@ -204,6 +218,7 @@ export function startWorker(store = globalStore, opts?: WorkerOptions) {
     clearInterval(timer);
     if (revoker) clearInterval(revoker);
     if (clipper) clearInterval(clipper);
+    if (egressSweep) clearInterval(egressSweep);
     if (retention) clearInterval(retention);
     return close(callback);
   }) as typeof server.close;

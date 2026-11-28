@@ -45,6 +45,8 @@ function fixture() {
   const sessions = [...store.enrollments.values()].filter((e) => e.examId === exam.id).map((enrollment) => {
     const laptop = store.redeemEnrollment(store.issueToken(ctx, enrollment.id).token, "fp-" + enrollment.id);
     grantConsent(store, laptop.session_id, laptop.device_credential_id); // #123
+    // #129: placement references come from the phone's video, which needs its own notice.
+    grantConsent(store, laptop.session_id, store.redeemPhonePairing(laptop.session_id, store.issuePairingToken(ctx, laptop.session_id).token).device_credential_id);
     return store.sessions.get(laptop.session_id)!;
   });
   const staffHeaders = { cookie: `pp_session=${staff.raw}`, "x-csrf-token": staff.csrf, "content-type": "application/json" };
@@ -373,6 +375,8 @@ test("PostgreSQL: baselines survive a control-plane restart (sealed inside the c
       const enrollment = [...store.enrollments.values()].find((e) => e.examId === exam.id)!;
       const laptop = store.redeemEnrollment(store.issueToken(ctx, enrollment.id).token, "fp-wbdb");
       grantConsent(store, laptop.session_id, laptop.device_credential_id); // #123
+      // #129: placement references come from the phone's video, which needs its own notice.
+      grantConsent(store, laptop.session_id, store.redeemPhonePairing(laptop.session_id, store.issuePairingToken(ctx, laptop.session_id).token).device_credential_id);
       const session = store.sessions.get(laptop.session_id)!;
       submit(store, session, "id_face");
       submit(store, session, "gaze_calibration");

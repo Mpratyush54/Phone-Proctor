@@ -12,6 +12,9 @@ const D = "22222222-2222-4222-8222-222222222222";
 test("device identities map to wall tiles; staff and unknown identities are ignored", () => {
   assert.deepEqual(parseIdentity(`${S}:${D}:laptop`), { sessionId: S, kind: "laptop" });
   assert.deepEqual(parseIdentity(`${S.toUpperCase()}:${D}:PHONE`), { sessionId: S, kind: "phone" });
+  // #129: one LiveKit identity per token.
+  assert.deepEqual(parseIdentity(`${S}:${D}:phone:0a1b2c3d4e5f`), { sessionId: S, kind: "phone" });
+  assert.equal(parseIdentity(`${S}:${D}:laptop:not-hex`), undefined);
   assert.equal(parseIdentity("staff:abc:1234"), undefined);
   assert.equal(parseIdentity(`${S}:${D}:tablet`), undefined);
   assert.equal(slotFor("laptop", "camera"), "webcam");

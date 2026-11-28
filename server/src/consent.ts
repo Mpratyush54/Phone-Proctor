@@ -8,6 +8,7 @@ import { enqueuePersist } from "./db/persist.js";
 import { stopWithdrawnClips } from "./clips.js";
 import { consentChanged } from "./consent-gate.js";
 import { reconcileGrants } from "./media-revoke.js";
+import { dropWithdrawnBaselines } from "./worker-baselines.js";
 import { ApiError, type Store } from "./store.js";
 
 /**
@@ -149,10 +150,12 @@ export function recordConsent(store: Store, sessionId: string, deviceId: string,
   }
   store.audit.push({ orgId: session.orgId, action: "consent.recorded", payload: { session_id: sessionId, exam_id: session.examId,
     device_kind: device.kind, notices: records.map((r) => ({ id: r.noticeId, granted: r.granted })), record_ids: records.map((r) => r.id) } });
-  // A withdrawal takes effect now: evict live media that included it and stop its recordings.
+  // A withdrawal takes effect now: evict live media that included it, stop its recordings and drop
+  // the worker baselines derived from that camera (#129).
   if (records.some((r) => !r.granted)) {
     reconcileGrants(store, now);
     stopWithdrawnClips(store, sessionId, now);
+    dropWithdrawnBaselines(store, sessionId, now);
   }
   return records.map(consentBody);
 }

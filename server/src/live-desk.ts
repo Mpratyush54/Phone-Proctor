@@ -85,6 +85,14 @@ export class LiveDesk {
     this.emit({ examId, sessionIds: [], reason: "coverage" });
   }
 
+  /** Is a participant of this staff sign-in in the room? Each token has its own identity, `<sign-in>:<suffix>` (#129). */
+  private signedInJoined(examId: string, signIn: string) {
+    const base = `${examId}|${signIn.toLowerCase()}`;
+    if (this.joined.has(base)) return true;
+    for (const key of this.joined) if (key.startsWith(base + ":")) return true;
+    return false;
+  }
+
   /**
    * Does this lease actually show the candidate? LiveKit: the console's fresh report that it is
    * connected and receiving the candidate, and the server-observed join of this staff sign-in.
@@ -96,7 +104,7 @@ export class LiveDesk {
     if (!lease.frames) {
       const media = lease.media;
       return !!media && media.connected && now - media.at <= MEDIA_REPORT_MS && media.receiving.has(sessionId) &&
-        this.joined.has(`${lease.examId}|${staffIdentity(lease.userId, lease.staffSessionId).toLowerCase()}`);
+        this.signedInJoined(lease.examId, staffIdentity(lease.userId, lease.staffSessionId));
     }
     const session = this.store.sessions.get(sessionId);
     if (session?.desired !== "IN_EXAM" || session.observed !== "IN_EXAM") return true;
