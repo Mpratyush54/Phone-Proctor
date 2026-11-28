@@ -163,10 +163,10 @@ test("F4: out-of-order events share a global budget and compaction is rate limit
 // ---------------------------------------------------------------- Finding 5
 /** DurableStore queue semantics with the PostgreSQL transaction replaced by an in-memory one. */
 function fakeDurable(store: Store) {
-  const durable = new DurableStore(store, "postgres://unused@127.0.0.1:1/none", "secret");
-  const internals = durable as unknown as { owned: boolean; transaction: (op: () => unknown) => Promise<unknown> };
-  internals.owned = true;
-  internals.transaction = (op) => mutationContext.run({ client: {} as never, pending: [], rollback: [] }, async () => op());
+  const client = { connect: async () => undefined, end: async () => undefined, on: () => client,
+    query: async () => ({ rows: [] }) };
+  const durable = new DurableStore(store, "postgres://unused@127.0.0.1:1/none", "secret", { client: () => client as never, groupCommitMs: 0 });
+  (durable as unknown as { owned: boolean }).owned = true;
   return durable;
 }
 
