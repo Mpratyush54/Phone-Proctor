@@ -66,7 +66,12 @@ function nowPlus(ms: number) {
 export const RETENTION = {
   /** Acknowledged events kept in memory per session (dedup window and drawer history). */
   eventsPerSession: 50,
-  /** Compaction starts above this many retained events and aims for eventsLow. */
+  /**
+   * Compaction starts above 2 x eventsPerSession per session that sent events (#127), at least
+   * eventsMin and at most eventsHigh, and aims for eventsLow. A fixed 24 000 kept ~8.5 MB of
+   * events at 50 seats although only the last eventsPerSession per session are ever read.
+   */
+  eventsMin: 4_000,
   eventsHigh: 24_000,
   eventsLow: 16_000,
   /** Out-of-order lookahead accepted beyond the contiguous cursor. */
@@ -82,6 +87,10 @@ export const RETENTION = {
   compactEvery: 1024,
   /** Serialized event payload limit. Live frames use their own message type. */
   eventPayloadBytes: 16 * 1024,
+  /** Exam delta stream rows kept (all exams): streamPerSession per session, at least streamMin, at most streamHigh. */
+  streamMin: 4_000,
+  streamPerSession: 40,
+  streamHigh: 20_000,
   rawOutbox: 1000,
   shadows: 2000,
   rejections: 1000,
@@ -1174,7 +1183,8 @@ export class Store {
     this.countCamera(sessionId, payload);
     // Rate limited: if compaction cannot get below eventsHigh (many sessions at the
     // per-session floor), it must not run again for every new event.
-    if (this.events.length > Math.max(RETENTION.eventsHigh, (this.ix.compactedLen ?? 0) + RETENTION.compactEvery)) this.compactEvents();
+    const high = Math.min(RETENTION.eventsHigh, Math.max(RETENTION.eventsMin, 2 * RETENTION.eventsPerSession * index.bySession.size));
+    if (this.events.length > Math.max(high, (this.ix.compactedLen ?? 0) + RETENTION.compactEvery)) this.compactEvents();
     this.appendStream(session.examId, { op: "event", session_id: sessionId, seq });
     const kind = (payload as { event_type?: string }).event_type;
     if (kind === "BEACON_PLAYED") noteBeaconPlayed(this, sessionId);
@@ -1380,7 +1390,10 @@ export class Store {
     if (!rows) index.byExam.set(examId, rows = []);
     rows.push(row);
     index.len = this.examStream.length;
-    if (this.examStream.length > 20_000) this.examStream = this.examStream.slice(-16_000);
+    // Console delta history (#127): scaled to the seats like the events, 20 000 rows at most. A
+    // console further behind gets SNAPSHOT_REQUIRED and reloads (deltas()).
+    const streamHigh = Math.min(RETENTION.streamHigh, Math.max(RETENTION.streamMin, RETENTION.streamPerSession * this.sessions.size));
+    if (this.examStream.length > streamHigh) this.examStream = this.examStream.slice(-Math.floor(streamHigh * 0.8));
     for (const listener of streamListeners.get(this) || []) {
       try { listener(examId, seq, payload); } catch { /* hints must never fail a write */ }
     }
