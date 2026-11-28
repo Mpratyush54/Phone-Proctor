@@ -187,12 +187,13 @@ test("time paused by staff or lost to an outage is not charged and is recorded",
   settleAssessments(store, t0 + 230_000);
   session.observed = "IN_EXAM";
   settleAssessments(store, t0 + 260_000);
-  // One laptop offline is not a server-confirmed outage (#118): its 30 s wait for staff approval.
-  assert.equal(attempt.deadline, original + 150_000);
-  assert.equal(attempt.pendingCredits?.[0]?.ms, 30_000);
+  // One laptop offline (#118) or reporting itself interrupted (#121) is not server-confirmed: its
+  // 30 s each wait for staff approval.
+  assert.equal(attempt.deadline, original + 120_000);
+  assert.deepEqual(attempt.pendingCredits?.map((row) => [row.reason, row.ms]), [["device_offline", 30_000], ["device_interrupted", 30_000]]);
   const adjustments = (session as { timeline?: { event_type: string; details?: Record<string, unknown> }[] }).timeline!
     .filter((e) => e.event_type === "EXAM_CLOCK_ADJUSTED").map((e) => [e.details!.reason, e.details!.credited_ms]);
-  assert.deepEqual(adjustments, [["paused_by_staff", 120_000], ["device_offline", 0], ["device_interrupted", 30_000]]);
+  assert.deepEqual(adjustments, [["paused_by_staff", 120_000], ["device_offline", 0], ["device_interrupted", 0]]);
   settleAssessments(store, attempt.deadline + ANSWER_GRACE_MS - 1);
   assert.equal(attempt.receipt, undefined);
   settleAssessments(store, attempt.deadline + ANSWER_GRACE_MS);
