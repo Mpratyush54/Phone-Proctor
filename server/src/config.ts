@@ -114,6 +114,11 @@ const schema = z.object({
   GATEWAY_PENDING_PER_ADDRESS: z.coerce.number().int().min(1).max(10000).default(8),
   GATEWAY_PENDING_TOTAL: z.coerce.number().int().min(1).max(100000).default(128),
   COMMAND_POLL_MS: z.coerce.number().int().min(10).max(60000).default(500),
+  /**
+   * How often the worker lists each open live-media exam's LiveKit room and repairs track state
+   * that missed webhooks left wrong (#127, media-reconcile.ts). 0 switches it off.
+   */
+  MEDIA_RECONCILE_SECONDS: z.coerce.number().int().min(0).max(3600).default(30),
 });
 
 export type AppConfig = z.infer<typeof schema> & {
