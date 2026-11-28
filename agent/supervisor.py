@@ -82,6 +82,9 @@ class AgentSupervisor:
         self._command_results: dict[str, dict[str, Any]] = {}
         self._now = now or time.time
         self.ai_started = False
+        # The camera failed to open at the last START/RESUME: the exam is IN_EXAM but DEGRADED and
+        # a further START or RESUME retries it.
+        self.camera_retry = False
         self.on_start: Callable[[], None] | None = None
         self.on_stop: Callable[[], None] | None = None
         self.display_ready: Callable[[], bool] | None = None
@@ -221,12 +224,12 @@ class AgentSupervisor:
             raise CommandDenied("stale or invalid control generation")
         if ctype in {"EXAM_START", "START"}:
             self._require_consent()
-            if self.desired_lifecycle_state not in {LifecycleState.READY, LifecycleState.DEGRADED}:
+            retry = self.camera_retry and self.desired_lifecycle_state is LifecycleState.IN_EXAM
+            if self.desired_lifecycle_state not in {LifecycleState.READY, LifecycleState.DEGRADED} and not retry:
                 raise CommandDenied("session has not passed precheck")
             self._transition_desired(LifecycleState.IN_EXAM)
-            if self.on_start is not None:
-                self.on_start()
-                self.ai_started = True
+            if (failed := self._open_camera()) is not None:
+                return failed
             self.scoring_enabled = True
             self.control_generation += 1
             self._set_observed(LifecycleState.IN_EXAM)
@@ -245,9 +248,8 @@ class AgentSupervisor:
             if self.desired_lifecycle_state not in {LifecycleState.PAUSED, LifecycleState.IN_EXAM}:
                 raise CommandDenied("session is not paused or awaiting recovery")
             self._transition_desired(LifecycleState.IN_EXAM)
-            if self.on_start is not None:
-                self.on_start()
-                self.ai_started = True
+            if (failed := self._open_camera()) is not None:
+                return failed
             self.scoring_enabled = True
             self.control_generation += 1
             self._set_observed(LifecycleState.IN_EXAM)
@@ -271,6 +273,32 @@ class AgentSupervisor:
         if ctype in {"REQUEST_CLIP", "UPDATE_POLICY", "STOP_LIVE"}:
             raise CommandDenied(f"{ctype} integration is unavailable")
         raise CommandDenied(f"unknown command {ctype}")
+
+    def _open_camera(self) -> dict[str, Any] | None:
+        """Start observation for START/RESUME. A camera that fails to open (busy for a moment,
+        unplugged) leaves the exam IN_EXAM but DEGRADED, journals OBSERVATION_UNAVAILABLE and
+        answers a retryable failure: a further START or RESUME tries again. Never BLOCKED for good."""
+        if self.on_start is None:
+            self.camera_retry = False
+            return None
+        try:
+            self.on_start()
+        except Exception as exc:  # noqa: BLE001
+            self.scoring_enabled = False
+            self.ai_started = False
+            self.camera_retry = True
+            self._set_observed(LifecycleState.DEGRADED)
+            try:
+                self.wal.append("OBSERVATION_UNAVAILABLE", {"event_type": "OBSERVATION_UNAVAILABLE", "capability": "camera",
+                                                           "reason": "camera_start_failed", "observed_at": self._now()}, priority="high")
+            except Exception:
+                log.warning("Could not journal the camera start failure")
+            log.warning("Camera could not start (%s); exam degraded until a retry", type(exc).__name__)
+            return {"ok": False, "error": f"camera unavailable: {str(exc)[:200]}", "state": "DEGRADED", "retryable": True,
+                    "observed": "DEGRADED"}
+        self.ai_started = True
+        self.camera_retry = False
+        return None
 
     def _show_warning(self, command: dict[str, Any]) -> dict[str, Any]:
         """Acknowledge a warning only after the candidate has been shown it."""
