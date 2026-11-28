@@ -30,6 +30,8 @@ export type RetentionRun = {
   orphans_deleted: number;
   /** AI worker baselines of ended sessions or closed exams deleted by this run. */
   worker_baselines?: number;
+  /** Purge records older than the retention horizon forgotten by this run (#131). */
+  purged_pruned?: number;
   /** Sessions that were due but kept: legal hold or an open appeal. */
   blocked: { legal_hold: number; open_appeal: number };
   more_due: boolean;

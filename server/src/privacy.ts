@@ -7,7 +7,7 @@ import { listAnswerRevisions, listSessionEvents } from "./db/persist.js";
 import { captureStore, restoreStore } from "./db/checkpoint.js";
 import { eraseCandidateRows, listAiFindings, listAuditRows, listConsentRows, listMarkRows, listPrecheckRows, listReleaseRows,
   listWithdrawalRows } from "./db/privacy.js";
-import { assertPolicyChange, dropSessionRecords, evidenceStorage, policyView, retentionPlan, retentionPolicySchema, setOrgPolicy } from "./retention.js";
+import { assertPolicyChange, dropSessionRecords, evidencePurgedAt, evidenceStorage, policyView, retentionPlan, retentionPolicySchema, setOrgPolicy } from "./retention.js";
 import { consentChanged } from "./consent-gate.js";
 import type { ErasureToken } from "./privacy-state.js";
 import type { SessionChecks } from "./prechecks.js";
@@ -71,7 +71,7 @@ export function erasureBlock(store: Store, enrollment: Enrollment, reason: Erasu
     if (exam?.status !== "CLOSED") return { code: "RETENTION_NOT_EXPIRED", message: "The exam is still open, so its retention period has not started." };
     const plan = retentionPlan(store, now, { examId: exam.id });
     const due = new Set([...plan.due, ...plan.blocked].map((row) => row.session_id));
-    if (sessions.some((s) => !due.has(s.id) && !store.privacy.purged[s.id])) {
+    if (sessions.some((s) => !due.has(s.id) && evidencePurgedAt(store, s.id) === undefined)) {
       return { code: "RETENTION_NOT_EXPIRED", message: "The retention period for this candidate has not ended. Use a verified request instead." };
     }
   }
@@ -118,6 +118,7 @@ export async function eraseCandidate(store: Store, ctx: StaffContext, enrollment
     baselines += dropBaselines(store, session.id);
     store.agentCapabilities.delete(session.id);
     store.privacy.purged[session.id] = { at: now, batchId: "erasure" };
+    session.evidencePurgedAt = now;
   }
   const attempt = store.examAttempts.get(enrollment.id);
   if (attempt?.id) store.answerRevisions.delete(attempt.id);
@@ -163,7 +164,7 @@ export async function buildCandidateExport(store: Store, enrollment: Enrollment,
   });
   json("sessions.json", sessions.map((s) => ({ session_id: s.id, lifecycle: s.observed, desired: s.desired,
     timeline: (s.timeline ?? []).map((e) => ({ ...e, at: new Date(e.at).toISOString() })),
-    legal_hold: store.legalHold.has(s.id), evidence_deleted_at: store.privacy.purged[s.id] ? new Date(store.privacy.purged[s.id].at).toISOString() : null })));
+    legal_hold: store.legalHold.has(s.id), evidence_deleted_at: (() => { const at = evidencePurgedAt(store, s.id); return at === undefined ? null : new Date(at).toISOString(); })() })));
   const memoryConsents = consentsFor(store, enrollment.id).map(consentBody);
   const durableConsents = (await listConsentRows(enrollment.orgId, enrollment.id)) ?? [];
   const seen = new Set(memoryConsents.map((row) => row.id));

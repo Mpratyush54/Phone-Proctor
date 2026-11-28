@@ -155,7 +155,7 @@ export function retentionPlan(store: Store, now = Date.now(), opts: { orgId?: st
   for (const session of store.sessions.values()) {
     if (opts.orgId && session.orgId !== opts.orgId) continue;
     if (opts.examId && session.examId !== opts.examId) continue;
-    if (store.privacy.purged[session.id]) continue;
+    if (evidencePurgedAt(store, session.id) !== undefined) continue;
     const exam = store.exams.get(session.examId);
     if (!exam) continue;
     if (exam.status !== "CLOSED") { openExams.add(exam.id); continue; }
@@ -250,6 +250,7 @@ export async function purgeSessions(store: Store, orgId: string, sessionIds: str
     episodes += session.ai?.episodes.length ?? 0;
     dropBaselines(store, id);
     store.privacy.purged[id] = { at: now, batchId };
+    session.evidencePurgedAt = now;
   }
   // Hints and signals, events, the raw outbox, check records, the timeline, findings and decided appeals (#123).
   const dropped = dropSessionRecords(store, set);
@@ -363,10 +364,37 @@ export async function runRetention(store: Store, opts: RetentionOptions = {}): P
   }
   run.finished_at = clock();
   await mutate(() => {
+    run.purged_pruned = prunePurged(store, run.finished_at!);
     store.privacy.runs.push(run);
     if (store.privacy.runs.length > RUNS_KEPT) store.privacy.runs.splice(0, store.privacy.runs.length - RUNS_KEPT);
   }).catch(() => undefined);
   return run;
+}
+
+/** When this session's evidence was deleted (retention or erasure), if it was. */
+export function evidencePurgedAt(store: Store, sessionId: string): number | undefined {
+  return store.privacy.purged[sessionId]?.at ?? store.sessions.get(sessionId)?.evidencePurgedAt;
+}
+
+/**
+ * Forget purge records older than the retention horizon (#131): the organisation's access-log
+ * period, the longest any record of the purge is kept (the purge's own audit entry included).
+ * privacy.purged is one checkpoint row rewritten whenever privacy state changes, so it must not
+ * grow forever. The session keeps `evidencePurgedAt`, so it is never selected again; a record whose
+ * session no longer exists has nothing left to protect and goes at once.
+ */
+export function prunePurged(store: Store, now = Date.now()) {
+  let pruned = 0;
+  for (const [id, record] of Object.entries(store.privacy.purged)) {
+    const session = store.sessions.get(id);
+    if (session) {
+      if (now - record.at < orgPolicy(store, session.orgId).audit_log_days * DAY) continue;
+      session.evidencePurgedAt ??= record.at;
+    }
+    delete store.privacy.purged[id];
+    pruned += 1;
+  }
+  return pruned;
 }
 
 /** Sessions of an organisation under legal hold, and their enrollments: access-log entries naming them are kept. */

@@ -269,6 +269,11 @@ export class Store {
     signals?: SignalState;
     /** Staff accepted the phone's current view; the AI worker re-baselines its placement reference. */
     placementAcceptedAt?: number;
+    /**
+     * When retention or an erasure deleted this session's evidence (#131). privacy.purged keeps the
+     * batch for the retention horizon only; this keeps the session from being selected again after.
+     */
+    evidencePurgedAt?: number;
   }>();
   /** LiveKit grants issued, keyed by `${room}|${identity}` (media.ts, media-revoke.ts). */
   mediaGrants = new Map<string, MediaGrantRow>();
