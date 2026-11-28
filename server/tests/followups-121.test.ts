@@ -13,6 +13,7 @@ import { tickDue } from "../src/worker.js";
 import { mintWorkerCredential, triageTick } from "../src/triage.js";
 import { SIGNAL_TIMING, signalsDue, signalsTick } from "../src/signals.js";
 import express from "express";
+import pg from "pg";
 import { DurableStore, isCheckpointedRequest } from "../src/db/checkpoint.js";
 import { runMigrations } from "../src/db/migrate.js";
 
@@ -417,9 +418,13 @@ test("J3 a question opened through the checkpoint survives an unrelated failed w
   const url = process.env.TEST_DATABASE_URL;
   if (!url) return t.skip("Set TEST_DATABASE_URL to a disposable database");
   await runMigrations(url);
+  // Start from an empty checkpoint: initialize() would otherwise restore another test's state over this one.
+  const client = new pg.Client({ connectionString: url });
+  await client.connect();
+  try { await client.query("DELETE FROM control_checkpoint"); } finally { await client.end(); }
   const f = exam({ camera: true, prechecks: false });
   const attempt = f.start(f.candidates[0].session);
-  const durable = new DurableStore(f.store, url, "k", { watchdogMs: 0 });
+  const durable = new DurableStore(f.store, url, "test-encryption-key", { watchdogMs: 0 });
   await durable.initialize();
   const live = new LiveDesk(f.store);
   const app = express();
@@ -437,11 +442,16 @@ test("J3 a question opened through the checkpoint survives an unrelated failed w
   };
   try {
     const headers = await join(f, call);
-    assert.equal((await call("POST", "/candidate/open", headers, { number: 1 })).status, 200);
+    // The durable store starts every laptop offline until its gateway connection is back: connect it.
+    await durable.run(() => { f.store.sessions.get(f.candidates[0].session.id)!.connectivity = "online"; });
+    const first = await call("POST", "/candidate/open", headers, { number: 1 });
+    assert.equal(first.status, 200);
+    assert.equal(first.body.question?.number, 1, JSON.stringify(first.body.state));
     assert.equal((await call("POST", "/candidate/open", headers, { number: 2 })).status, 200);
     await assert.rejects(durable.run(() => { throw new Error("unrelated failure"); }));
-    assert.equal(f.store.examAttempts.get(attempt.enrollmentId)!.reached, 2, "the furthest question reached is committed");
-    const saved = await call("PATCH", "/candidate/answer", headers, { number: 2, value: "kept", version: attempt.version });
+    const current = f.store.examAttempts.get(attempt.enrollmentId)!;
+    assert.equal(current.reached, 2, "the furthest question reached is committed");
+    const saved = await call("PATCH", "/candidate/answer", headers, { number: 2, value: "kept", version: current.version });
     assert.equal(saved.status, 200, JSON.stringify(saved.body));
   } finally {
     live.close(); server.closeAllConnections();
