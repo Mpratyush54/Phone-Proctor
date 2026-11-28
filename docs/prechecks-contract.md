@@ -32,7 +32,12 @@ Staff side (exam scope + `session.command` or a new `checks.review` for lead_inv
 Worker side (exam-scoped worker credential):
 - `POST /api/v1/exams/:id/worker/check-results` `{ session_id, step, verdict: "pass"|"review"|"fail", reasons: string[], detector_version }` → moves `submitted` → passed / needs_review / failed (fail allows a retry while attempts < 3).
 - `GET /api/v1/exams/:id/worker/check-still?session_id=&step=id_face` → the ID still (JPEG, `Cache-Control: no-store`) while the step is `submitted`; 404 otherwise. Audited (`checks.worker_still_read`). Identity reasons: `id_match_ok|id_match_marginal|id_match_low`, `id_match:<cosine>`, `id_emb:<12-hex hash>`, `selfie_frames:<n>`, `identity_unchecked`.
-- `GET /api/v1/exams/:id/worker/state` lists `gaze_calibration` (`in_progress` / `passed`) among a session's `checks` until the exam starts, and each session's `risk`.
+- `GET /api/v1/exams/:id/worker/state` lists `gaze_calibration` (`in_progress` / `passed`) among a session's `checks` until the exam starts, each session's `risk`, and `baselines`: the kinds the control plane holds for it (below).
+- Worker baselines (#113), so a restarted worker recovers what the checks produced. `PUT /api/v1/exams/:id/worker/baselines` `{ session_id, kind, data, detector_version, accepted_at? }` with
+  - `identity_template`: `data` = base64 of 128 little-endian float32 (L2-normalised SFace template); accepted once `id_face` is `submitted` / `passed` / `needs_review`;
+  - `head_pose`: `data` = `{ yaw, pitch, yaw_std, pitch_std, samples }`; accepted once `gaze_calibration` is `submitted` / `passed`;
+  - `placement_reference`: `data` = `{ png_base64 (grayscale, ≤ 64 KB), frame_width, ignore_box: [x0,y0,x1,y1] | null }` and `accepted_at` = the session's current `placement_accepted_at` (0 before any acceptance); one per acceptance (`409` otherwise).
+  Template and pose are fixed once the exam started for the session (`409`). `GET /api/v1/exams/:id/worker/baselines?session_id=` → `{ session_id, baselines: [{ kind, data, detector_version, stored_at, attempt?, accepted_at? }], unreadable: [kind] }` (`Cache-Control: no-store`, audited `worker.baselines_read`). Both answer `409 SESSION_CLOSED` for an ended or blocked session. Stored encrypted (keyring purpose `worker-baseline`), never in console views; deleted when the session ends or the exam closes, on a redo of the source step and on erasure; listed in the candidate export.
 
 Server events on the session timeline: `CHECK_STARTED`, `CHECK_SUBMITTED`, `CHECK_PASSED`, `CHECK_NEEDS_REVIEW`, `CHECK_FAILED`, `CHECK_APPROVED`, `CHECK_REDO`.
 Retention: evidence windows of checks are kept like flag clips (see privacy work).
