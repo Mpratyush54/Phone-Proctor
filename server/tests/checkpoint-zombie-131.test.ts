@@ -45,7 +45,12 @@ async function fixture(t: TestContext, options: { onFatal?: (error: Error) => vo
     const server = http.createServer(app); server.listen(0, "127.0.0.1"); await once(server, "listening");
     return { server, base: `http://127.0.0.1:${(server.address() as { port: number }).port}` };
   };
-  const done = async () => { await admin.query("DROP TABLE IF EXISTS zz_zombie_131"); await admin.end(); };
+  // Leave no checkpoint sealed with this test's secret behind for the next test file.
+  const done = async () => {
+    await admin.query("DROP TABLE IF EXISTS zz_zombie_131");
+    await admin.query("DELETE FROM control_checkpoint"); await admin.query("DELETE FROM control_state");
+    await admin.end();
+  };
   return { url, store, durable, orgId, originalName, zombieRows, restoredName, serve, done };
 }
 

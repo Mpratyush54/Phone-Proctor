@@ -121,6 +121,9 @@ async function main() {
     events: store.events.length, stream: store.examStream.length, audit: store.audit.length };
   console.log(JSON.stringify(summary));
   await durable.close();
+  // Leave no checkpoint sealed with this test's secret behind for the next test file.
+  const cleanup = new pg.Client({ connectionString: url }); await cleanup.connect();
+  await cleanup.query("DELETE FROM control_checkpoint"); await cleanup.query("DELETE FROM control_state"); await cleanup.end();
   return summary;
 }
 
