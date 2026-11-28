@@ -3,6 +3,7 @@ import { ConfirmDialog, Icon } from "../components/ui";
 import { ScreenCodeBadge } from "../components/ScreenCode";
 import { CandidateStatusReads, shouldFlushDraft, watchReleasedResult, type DraftTarget } from "../candidate-status";
 import { candidateMessage, CONNECTION_LOST } from "../candidate-errors";
+import { pausedMessage, receiptMessage, type ReceiptReason } from "../candidate-copy";
 import { plural, shortDigest, shortReference } from "../labels";
 import "./candidate.css";
 
@@ -11,10 +12,13 @@ type View = {
   serverTime: number; deadline?: number; version?: number; csrf?: string; restrictClipboard: boolean;
   total: number; completed: number[];
   question?: { number: number; type: "written" | "choice"; prompt: string; answer: string; options?: { id: string; text: string }[] };
-  receipt?: { id: string; at: number; reason: "submitted" | "time_limit" | "session_ended"; digest?: string; chainHead?: string };
+  receipt?: { id: string; at: number; reason: ReceiptReason; digest?: string; chainHead?: string };
   /** Present only after staff release results, and only for this candidate (#88). */
   result?: { points: number; total: number };
   clockStopped?: boolean; creditedMinutes?: number;
+  /** The limit on time added back, whether a hold has reached it, and offline time awaiting approval (#118). */
+  clockCapMinutes?: number; clockCapReached?: boolean; pendingCreditMinutes?: number;
+  pauseReason?: "staff" | "phone_lost" | "rescan_required";
   warnings?: { id: string; at: number; message: string }[];
 };
 const guidance: Record<string, [string, string]> = {
@@ -22,9 +26,11 @@ const guidance: Record<string, [string, string]> = {
   waiting: ["Waiting for your invigilator", "Keep this page and the Phone-Proctor app open. Your exam appears here as soon as your invigilator starts it."],
   paused: ["Your exam is paused", "Your answers are saved and the clock is stopped. Your invigilator will resume your exam."],
   awaiting_supervision: ["Waiting for your invigilator", "Your answers are saved, but the clock keeps running. Let your invigilator know you are waiting."],
-  reconnecting: ["Reconnecting your laptop", "Keep the Phone-Proctor app open. Your answers are saved, and any time lost while disconnected is added back. Your invigilator will let you continue."],
+  reconnecting: ["Reconnecting your laptop", "Keep the Phone-Proctor app open. Your answers are saved. Time while disconnected is added back only if your invigilator approves it, or if the outage affected the whole exam."],
   blocked: ["Your exam can't start yet", "The laptop camera isn't available or camera consent is missing. Ask your invigilator for help."],
-  ended: ["Your exam has ended", "There were no answers to submit. Ask your invigilator if you think this is wrong."],
+  ended: ["Your exam has ended", "You had not started answering, so there was nothing to submit. Ask your invigilator if you think this is wrong."],
+  finalizing: ["Your exam has ended", "Your saved answers are being submitted. Keep this page open — your receipt appears in a moment."],
+  removed: ["You were removed from the exam", "Your invigilator removed you from this exam. Any answers you saved are being recorded; keep this page open for your receipt."],
   closing: ["Submitting your answers", "Time is up. Keep this page open — your receipt appears in a moment."],
 };
 
@@ -231,7 +237,8 @@ export function Candidate() {
   const time = remaining === undefined ? "" : `${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, "0")}`;
   const q = view?.question;
   const writable = view?.state === "active" && !connectionLost && remaining !== 0;
-  const message = view && guidance[view.state];
+  const message = view && (view.state === "paused" ? pausedMessage(view) : guidance[view.state]);
+  const done = view?.receipt && receiptMessage(view.receipt.reason, view.completed.length, view.total);
   function editAnswer(value: string) {
     if (draft === undefined) draftTarget.current = { number: current.current.number, version: view?.version };
     setDraft(value);
@@ -253,10 +260,11 @@ export function Candidate() {
         {(time && !view.receipt) && <div className="candidate-meter"><span>{view.completed.length} of {plural(view.total, "question")} answered</span>
           <span role="timer" aria-label="Time remaining"><strong>{view.clockStopped ? `Clock paused at ${time}` : `${time} left`}</strong></span>
           {writable && <span className="candidate-observation"><Icon name="shield" size={14}/> Your laptop is being observed</span>}
-          {!!view.creditedMinutes && <span>{plural(view.creditedMinutes, "minute")} added back for interruptions</span>}</div>}
+          {!!view.creditedMinutes && <span>{plural(view.creditedMinutes, "minute")} added back for interruptions</span>}
+          {!!view.pendingCreditMinutes && <span>{plural(view.pendingCreditMinutes, "minute")} offline, added back only if your invigilator approves</span>}</div>}
         {connectionLost && !view.receipt && <div className="notice notice-warning" role="status"><span>{CONNECTION_LOST}</span><button onClick={() => void load()}>Reconnect now</button></div>}
-        {view.receipt ? <section className="candidate-card candidate-done"><span className="candidate-done-icon"><Icon name="check" size={22}/></span><h2>Your exam has been submitted</h2>
-          <p>{view.completed.length} of {plural(view.total, "answer")} saved. {view.receipt.reason === "time_limit" ? "Time ran out, so your saved answers were submitted for you." : view.receipt.reason === "session_ended" ? "Your invigilator ended the exam, so your saved answers were submitted." : "Your answers are now locked."}</p>
+        {view.receipt && done ? <section className="candidate-card candidate-done"><span className="candidate-done-icon"><Icon name="check" size={22}/></span><h2>{done[0]}</h2>
+          <p>{done[1]}</p>
           <p className="candidate-reference">Reference <code title={view.receipt.id}>{shortReference(view.receipt.id)}</code> · {new Date(view.receipt.at).toLocaleString()}</p>
           {view.receipt.digest && <ReceiptDigest digest={view.receipt.digest}/>}
           {view.result ? <p role="status"><strong>Your result: {Math.round(view.result.points * 100) / 100} / {Math.round(view.result.total * 100) / 100}</strong></p>

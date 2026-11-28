@@ -4,6 +4,7 @@ import { api } from "../api/client";
 import { useAuth } from "../auth";
 import { useUnsavedChanges } from "../unsaved";
 import { ExamsContext, loadAllExams, type Exam } from "../exams";
+import { SECURE_DEFAULT_POLICY } from "../exam-defaults";
 import { plural } from "../labels";
 import { ConfirmDialog, EmptyState, ErrorNotice, Icon, Loading, PageHeader, SquareIcon, Status, useResource } from "../components/ui";
 
@@ -24,7 +25,7 @@ export function Exams() {
   function closeForm() { setCreating(false); setCode(""); setTitle(""); setDiscard(false); setError(null); }
   async function create(event: React.FormEvent) {
     event.preventDefault(); if (busy) return; setBusy(true); setError(null);
-    try { await api("/api/v1/exams", { method: "POST", body: JSON.stringify({ code: code.trim(), title: title.trim(), policy: { camera: true, screen: true, phone_evidence: false, prechecks: true } }) }); closeForm(); exams.retry(); shared.reload(); }
+    try { await api("/api/v1/exams", { method: "POST", body: JSON.stringify({ code: code.trim(), title: title.trim(), policy: { ...SECURE_DEFAULT_POLICY } }) }); closeForm(); exams.retry(); shared.reload(); }
     catch (e) { setError(e); } finally { setBusy(false); }
   }
   const count = (status: string) => all.filter((e) => e.status.toLowerCase() === status).length;
@@ -44,7 +45,7 @@ export function Exams() {
         <label>Exam title<input required maxLength={200} value={title} placeholder="e.g. Introduction to computer science" onChange={(e) => setTitle(e.target.value)}/></label>
         <button className="button-primary" disabled={busy || !code.trim() || !title.trim()}>{busy ? "Creating…" : "Create exam"}</button>
       </form>
-      <p className="field-help">Starts as a draft with camera observation on. Phone evidence is off until you turn it on. Review the roster and policy before opening enrollment.</p>
+      <p className="field-help">Starts as a draft with camera, screen and phone evidence on, the audio beacon, and the full checks before the exam. Review the roster and policy before opening enrollment.</p>
     </section>}
     <section className="panel">
       <div className="list-toolbar">

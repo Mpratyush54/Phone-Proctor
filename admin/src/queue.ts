@@ -25,6 +25,8 @@ export const ACTION_LABELS: Record<QueueAction, string> = {
 export type ActionSpec = {
   action: QueueAction; button: string; title: string; description: string; confirm: string; busy: string;
   danger?: boolean; needsReason?: boolean; note?: boolean; message?: boolean; permission?: string;
+  /** Exam-clock decision sent first (POST /sessions/:id/exam-clock, #118); the item is then resolved with `action`. */
+  clock?: "approve_credit" | "deny_credit";
 };
 
 /** What an invigilator can do with an item they are handling. Every action is confirmed first. */
@@ -40,6 +42,15 @@ export function actionsFor(item: Pick<QueueItem, "types" | "escalated">, can: (p
     { action: "warned", button: "Warn candidate", title: "Warn the candidate?", description: "Your message appears on the candidate's laptop. The laptop confirms when it is on screen.",
       confirm: "Send warning", busy: "Sending…", message: true, permission: "session.warn" },
   ];
+  if (item.types.includes("CLOCK_HOLD_REVIEW")) {
+    // Offline time the server could not confirm (#118): added back only if an invigilator approves it.
+    out.unshift(
+      { action: "dismiss", clock: "approve_credit", button: "Add the time back", title: "Add the offline time back?",
+        description: "The time this laptop was offline is added to the candidate's deadline, within the exam's time-back limit. Say why it was a genuine outage.",
+        confirm: "Add time back", busy: "Saving…", needsReason: true, permission: "session.command" },
+      { action: "dismiss", clock: "deny_credit", button: "Don't add time", title: "Keep the time as used?",
+        description: "The offline time stays counted against the candidate. Say why.", confirm: "Don't add time", busy: "Saving…", needsReason: true, permission: "session.command" });
+  }
   if (item.types.some((t) => t === "PHONE_VIEW_CHANGED" || t === "SCREEN_CODE_MISSING")) {
     out.push({ action: "redo_placement", button: "Ask to fix phone placement", title: "Ask the candidate to fix their phone?",
       description: "The candidate is asked to put the phone back so it shows their desk, hands and screen.", confirm: "Send request", busy: "Sending…", permission: "session.warn" });
