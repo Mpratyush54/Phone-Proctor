@@ -47,6 +47,8 @@ const schema = z.object({
   BEACON_KEY_PREVIOUS: z.string().optional(),
   WORKER_CREDENTIAL_KEY: z.string().optional(),
   WORKER_CREDENTIAL_KEY_PREVIOUS: z.string().optional(),
+  WORKER_BASELINE_KEY: z.string().optional(),
+  WORKER_BASELINE_KEY_PREVIOUS: z.string().optional(),
   ORIGIN_ALLOWLIST: z.string().default("http://127.0.0.1:8080,http://localhost:5173"),
   LIVEKIT_URL: z.string().optional(),
   LIVEKIT_API_KEY: z.string().optional(),

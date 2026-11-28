@@ -17,6 +17,7 @@ import { installMedia } from "./media.js";
 import { installTriage } from "./triage.js";
 import { installPrivacy } from "./privacy.js";
 import { installPrechecks } from "./prechecks.js";
+import { installWorkerBaselines } from "./worker-baselines.js";
 import { ping as pingPostgres, listSessionEvents } from "./db/persist.js";
 import { examCreateSchema, parseBody, policySchema } from "./validation.js";
 import { routeKey } from "./db/checkpoint.js";
@@ -76,6 +77,8 @@ const OPENAPI = {
     "/api/v1/sessions/{id}/checks/{step}/approve": { post: { summary: "Staff approve a pre-exam check step" } },
     "/api/v1/sessions/{id}/checks/{step}/redo": { post: { summary: "Staff ask for a pre-exam check step to be redone" } },
     "/api/v1/exams/{id}/worker/check-results": { post: { summary: "AI worker verdict on a pre-exam check" } },
+    "/api/v1/exams/{id}/worker/baselines": { get: { summary: "AI worker reads a session's baselines after a restart (audited)" },
+      put: { summary: "AI worker stores a baseline derived from pre-exam checks (encrypted at rest)" } },
     "/api/v1/models/{alias}": { put: { summary: "Model registry alias rollback" } },
     "/api/v1/media/inventory": { get: { summary: "Reconcile media inventory" } },
     "/api/v1/health/aggregate": { get: { summary: "Health aggregator" } },
@@ -374,6 +377,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   installTriage(app, store, cfg, staffFrom);
   installPrivacy(app, store, cfg, staffFrom);
   installPrechecks(app, store, cfg, staffFrom);
+  installWorkerBaselines(app, store);
 
   // All remaining API routes default to staff authentication.
   app.use("/api", (req, _res, next) => {

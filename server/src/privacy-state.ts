@@ -28,6 +28,8 @@ export type RetentionRun = {
   files_deleted: number;
   file_errors: number;
   orphans_deleted: number;
+  /** AI worker baselines of ended sessions or closed exams deleted by this run. */
+  worker_baselines?: number;
   /** Sessions that were due but kept: legal hold or an open appeal. */
   blocked: { legal_hold: number; open_appeal: number };
   more_due: boolean;

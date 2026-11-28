@@ -11,8 +11,10 @@ import { createHash, createHmac, hkdfSync } from "node:crypto";
  * moving from the master to a dedicated key is a rotation: set the dedicated
  * key and put the old SESSION_SECRET in `<PURPOSE>_KEY_PREVIOUS`.
  */
-export type KeyPurpose = "checkpoint" | "evidence" | "desktop-proof" | "receipt" | "screen-code" | "beacon" | "worker";
-export const KEY_PURPOSES: readonly KeyPurpose[] = ["checkpoint", "evidence", "desktop-proof", "receipt", "screen-code", "beacon", "worker"];
+export type KeyPurpose = "checkpoint" | "evidence" | "desktop-proof" | "receipt" | "screen-code" | "beacon" | "worker"
+  | "worker-baseline";
+export const KEY_PURPOSES: readonly KeyPurpose[] = ["checkpoint", "evidence", "desktop-proof", "receipt", "screen-code", "beacon", "worker",
+  "worker-baseline"];
 
 /** Environment variable holding the dedicated secret for each purpose. */
 export const KEY_ENV: Record<KeyPurpose, string> = {
@@ -24,6 +26,8 @@ export const KEY_ENV: Record<KeyPurpose, string> = {
   beacon: "BEACON_KEY",
   /** Exam-scoped AI worker credentials (triage.ts). */
   worker: "WORKER_CREDENTIAL_KEY",
+  /** AI worker baselines: face templates, head-pose and phone placement references (worker-baselines.ts). */
+  "worker-baseline": "WORKER_BASELINE_KEY",
 };
 
 const SALT = Buffer.from("phone-proctor/keyring/v1");

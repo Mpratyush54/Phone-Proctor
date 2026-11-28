@@ -5,6 +5,7 @@ import { enqueuePersist } from "./db/persist.js";
 import { EvidenceStorage } from "./evidence.js";
 import type { RetentionPolicy, RetentionRun } from "./privacy-state.js";
 import { ApiError, type StaffContext, type Store } from "./store.js";
+import { dropBaselines, sweepBaselines } from "./worker-baselines.js";
 
 /**
  * Evidence retention (#104). The institution (data fiduciary) chooses retention periods within
@@ -16,7 +17,8 @@ import { ApiError, type StaffContext, type Store } from "./store.js";
  * | findings, triage queue items)                            |                                      |
  * | Evidence of a cleared (never flagged) session             | 90 days after the exam closes        |
  * | Live views (LiveKit, preview frames)                      | never stored                         |
- * | Face / voice templates (not collected today)              | deleted when the exam closes         |
+ * | AI worker baselines (face template, head-pose and phone    | deleted when the session ends or the |
+ * | placement references; encrypted, worker-baselines.ts)     | exam closes; voice: not collected    |
  * | Access log (audit_action)                                 | 7 years, never shorter than evidence |
  *
  * A session is flagged when it has a human finding not cleared, or a triage alert that was
@@ -195,6 +197,7 @@ export async function purgeSessions(store: Store, orgId: string, sessionIds: str
   for (const id of ids) {
     const session = store.sessions.get(id)!;
     episodes += session.ai?.episodes.length ?? 0;
+    dropBaselines(store, id);
     delete session.ai;
     delete session.risk;
     store.privacy.purged[id] = { at: now, batchId };
@@ -257,6 +260,8 @@ export async function runRetention(store: Store, opts: RetentionOptions = {}): P
     store.privacy.lastRunAt = run.started_at;
     // Exams closed before close times were recorded: their retention starts now (never earlier).
     for (const exam of store.exams.values()) if (exam.status === "CLOSED" && exam.closedAt === undefined) exam.closedAt = run.started_at;
+    // Safety net for the server tick: baselines of ended sessions and closed exams never outlive this run.
+    run.worker_baselines = sweepBaselines(store, run.started_at);
   });
   const deleteFiles = opts.deleteFiles ?? (async (ids: string[]) => {
     if (!opts.storage) return;
@@ -339,7 +344,7 @@ export function policyView(store: Store, orgId: string) {
     updated_at: policy.updated_at ? new Date(policy.updated_at).toISOString() : null,
     fixed: {
       live_views_stored: false,
-      biometric_templates: "face embedding for the identity check: AI worker memory only, never stored; deleted when the candidate's exam ends or the exam closes. Voice templates are not collected",
+      biometric_templates: "face embedding for the identity check, with the head-pose and phone placement references: kept by the control plane encrypted with a dedicated key so a restarted AI worker can recover them, never shown in the console; deleted when the candidate's session ends or the exam closes, and on erasure. Voice templates are not collected",
       retention_starts: "when the exam closes",
     },
   };
