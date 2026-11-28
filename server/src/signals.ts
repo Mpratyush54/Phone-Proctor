@@ -11,7 +11,7 @@ import { persistItem, recordEpisode, type FindingDetails, type FindingSource, ty
  * - Exam page signals (candidate page → POST /candidate/signal): the page hidden or out of full
  *   screen beyond a short grace period, and blocked copy/paste attempts.
  * - Stream and device loss the server observes itself: the phone lost or unpaired, the laptop
- *   offline beyond a grace period, the webcam or screen stream gone.
+ *   offline beyond a grace period, the webcam, screen or phone desk-view stream gone.
  * - AI worker liveness: no worker poll for 30 s while candidates are taking a live-media exam.
  *
  * Hints and page signals come from the candidate's own device. They are review signals, never
@@ -157,11 +157,38 @@ const HINT_FIELDS = ["monitor_count", "remote_session", "remote_tools", "hypervi
 type HintField = typeof HINT_FIELDS[number];
 const UNKNOWN = Symbol("unknown");
 const INVALID = Symbol("invalid");
-/** The exam app's own windows are capture-protected on purpose (agent/desktop_client.py). */
-const EXAM_APP = /^phone-proctor(-preview)?(\.exe)?$/i;
+/**
+ * The exam app's own process names. Its windows are capture-protected on purpose
+ * (agent/desktop_client.py), but the agent leaves them out itself, by process tree and image path
+ * (agent/integrity.py, #124): a process name is the candidate's to choose, so it never whitelists a
+ * window here. A reported window under one of these names is another process using the exam app's
+ * name, which is itself suspicious (`impersonation`).
+ */
+const EXAM_APP = /^(phone-proctor(-preview)?|qtwebengineprocess)(\.exe)?$/i;
 const MAX_NAMES = 10;
 const text = (value: unknown, max = 80) => String(value).replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, max);
 const names = (value: unknown) => Array.isArray(value) && value.every((v) => typeof v === "string") ? value.slice(0, MAX_NAMES).map((v) => text(v)) : INVALID;
+/** Capture-excluded windows marked as impersonating the exam app (see EXAM_APP), from the last parse. */
+const impersonated = new WeakSet<string[]>();
+
+/**
+ * Capture-excluded windows: objects (`process`, `title`; an `app` or `name` field instead of
+ * `process` is accepted, and `title` may be absent, #123) or plain app names. Every window is
+ * reported; none is whitelisted by name.
+ */
+function excludedWindows(value: unknown) {
+  if (!Array.isArray(value) || !value.every((w) => typeof w === "string" || (w && typeof w === "object" && !Array.isArray(w)))) return INVALID;
+  let impersonation = false;
+  const list = (value as (string | Record<string, unknown>)[]).slice(0, MAX_NAMES).map((w) => {
+    const row = typeof w === "string" ? { process: w } : w;
+    const process = text(row.process ?? row.app ?? row.name ?? "unknown process", 60);
+    if (row.impersonation === true || EXAM_APP.test(process)) impersonation = true;
+    const title = row.title === undefined || row.title === null ? "" : text(row.title);
+    return title ? `${process}: ${title}` : process;
+  });
+  if (impersonation) impersonated.add(list);
+  return list;
+}
 
 function parseField(field: HintField, value: unknown) {
   if (value === "unknown" || value === undefined) return UNKNOWN;
@@ -171,13 +198,7 @@ function parseField(field: HintField, value: unknown) {
     case "hypervisor": return typeof value === "boolean" ? value : INVALID;
     case "remote_tools":
     case "virtual_cameras": return names(value);
-    case "capture_excluded_windows": {
-      if (!Array.isArray(value) || !value.every((w) => w && typeof w === "object" && !Array.isArray(w))) return INVALID;
-      return (value as { title?: unknown; process?: unknown }[])
-        .filter((w) => !EXAM_APP.test(String(w.process ?? "").trim()))
-        .slice(0, MAX_NAMES)
-        .map((w) => { const process = text(w.process ?? "unknown process", 60); const title = text(w.title ?? ""); return title ? `${process}: ${title}` : process; });
-    }
+    case "capture_excluded_windows": return excludedWindows(value);
   }
 }
 
@@ -228,7 +249,8 @@ export function noteIntegrityHint(store: Store, sessionId: string, seq: number, 
   flag("MULTI_MONITOR", "monitor_count", (n: number) => n >= 2, (n: number) => ({ monitors: n }));
   flag("VM", "hypervisor", (v: boolean) => v, () => ({}));
   flag("VIRTUAL_CAMERA", "virtual_cameras", (list: string[]) => list.length > 0, (list: string[]) => ({ cameras: list }));
-  flag("HIDDEN_OVERLAY", "capture_excluded_windows", (list: string[]) => list.length > 0, (list: string[]) => ({ windows: list }));
+  flag("HIDDEN_OVERLAY", "capture_excluded_windows", (list: string[]) => list.length > 0,
+    (list: string[]) => ({ windows: list, ...(impersonated.has(list) ? { impersonation: true } : {}) }));
   // Remote access: either sign is enough to hold it; only both known and clear release it.
   const tools = known("remote_tools") ? values.remote_tools as string[] : undefined;
   const session = known("remote_session") ? values.remote_session as boolean : undefined;
@@ -269,7 +291,21 @@ export function noteExamWindowSignal(store: Store, sessionId: string, kind: Exam
 
 // ---------------------------------------------------------------- server-observed loss
 
-const WATCHED_STREAMS = new Set(["laptop:camera", "laptop:screen_share"]);
+/**
+ * Streams whose loss the server reports (STREAM_LOST, after `streamGraceMs`). `phone:camera` is the
+ * phone's desk view (#124): its loss mid-exam queues a high item at once (triage.ts `urgentEpisode`).
+ * Source of truth: the server reports a desk view that was live and then went away (it sees the
+ * media webhook, with or without an AI worker); the AI worker reports a desk view that is expected
+ * but never reached its room (never published, only the front camera, or not subscribable), and
+ * stays quiet while worker state says `desk_view_lost` (ai_worker/desk_view.py).
+ */
+const WATCHED_STREAMS = new Set(["laptop:camera", "laptop:screen_share", "phone:camera"]);
+
+/** The server has reported this session's desk view lost and it has not come back (worker state, #124). */
+export function deskViewLost(s: SessionRow) {
+  const row = s.media?.streams["phone:camera"];
+  return !!row && !row.live && row.lostAt !== undefined;
+}
 
 /** A server timeline event (store.recordServerEvent): stream, phone and laptop loss and recovery. */
 export function noteServerSignal(store: Store, sessionId: string, eventType: string, details: Record<string, unknown> | undefined, at: number) {

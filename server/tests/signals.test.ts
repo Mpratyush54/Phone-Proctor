@@ -103,12 +103,12 @@ test("the OpenAPI contract enumerates every finding type and documents the queue
 
 // ---------------------------------------------------------------- integrity hints
 
-test("integrity hints open findings with their details; the exam app's own protected window is not an overlay", () => {
+test("integrity hints open findings with their details; a window under the exam app's name is reported (#124)", () => {
   const f = fixture();
   const t = Date.now();
   hint(f, {
     monitor_count: 2, remote_tools: ["anydesk.exe"], hypervisor: true, virtual_cameras: ["OBS Virtual Camera"],
-    capture_excluded_windows: [{ title: "Notes", process: "overlay.exe", affinity: 17 }, { title: "Exam", process: "Phone-Proctor.exe", affinity: 17 }],
+    capture_excluded_windows: [{ title: "Notes", process: "overlay.exe", affinity: 17 }],
   }, t);
   const types = new Set(episodes(f).map((e) => e.type));
   assert.deepEqual([...types].sort(), ["HIDDEN_OVERLAY", "MULTI_MONITOR", "REMOTE_CONTROL", "VIRTUAL_CAMERA", "VM"]);
@@ -126,7 +126,8 @@ test("integrity hints open findings with their details; the exam app's own prote
 
   const g = fixture();
   hint(g, { capture_excluded_windows: [{ title: "Exam", process: "phone-proctor.exe", affinity: 17 }, { title: "Exam", process: "Phone-Proctor-Preview.exe", affinity: 1 }] }, t);
-  assert.equal(episodes(g, "HIDDEN_OVERLAY").length, 0, "the exam app's own capture-protected windows are expected");
+  // The agent leaves out its own windows by process tree (agent/integrity.py); a name is never a whitelist.
+  assert.deepEqual(openOf(g, "HIDDEN_OVERLAY")[0].details, { windows: ["phone-proctor.exe: Exam", "Phone-Proctor-Preview.exe: Exam"], impersonation: true });
   const h = fixture();
   hint(h, { remote_session: true }, t);
   assert.deepEqual(openOf(h, "REMOTE_CONTROL")[0].details, { tools: [], remote_session: true });
@@ -387,17 +388,17 @@ test("a laptop disconnect becomes a finding only beyond the grace period", () =>
   assert.equal(episodes(g, "LAPTOP_DISCONNECTED").length, 0, "a short blip is not a finding");
 });
 
-test("a lost webcam or screen stream becomes STREAM_LOST after a grace period; the phone stream is left to PHONE_LOST", () => {
+test("a lost webcam, screen or phone desk-view stream becomes STREAM_LOST after a grace period; the room view is not watched", () => {
   const f = fixture();
   const t = Date.now();
   f.store.recordServerEvent(f.session.id, "STREAM_LOST", { kind: "laptop", source: "screen_share", stream: "laptop:screen_share" }, t);
   f.store.recordServerEvent(f.session.id, "STREAM_LOST", { kind: "phone", source: "camera", stream: "phone:camera" }, t);
+  f.store.recordServerEvent(f.session.id, "STREAM_LOST", { kind: "phone", source: "front", stream: "phone:front" }, t);
   triageTick(f.store, t + SIGNAL_TIMING.streamGraceMs);
   const lost = openOf(f, "STREAM_LOST");
-  assert.equal(lost.length, 1);
-  assert.deepEqual(lost[0].details, { stream: "laptop:screen_share" });
+  assert.deepEqual(lost.map((e) => e.details?.stream).sort(), ["laptop:screen_share", "phone:camera"], "the desk view is watched (#124)");
   f.store.recordServerEvent(f.session.id, "STREAM_RESTORED", { stream: "laptop:screen_share", lost_ms: 40_000 }, t + 40_000);
-  assert.equal(episodes(f, "STREAM_LOST")[0].endedAt, t + 40_000);
+  assert.equal(episodes(f, "STREAM_LOST").find((e) => e.details?.stream === "laptop:screen_share")!.endedAt, t + 40_000);
 });
 
 // ---------------------------------------------------------------- speech combinations (#118)

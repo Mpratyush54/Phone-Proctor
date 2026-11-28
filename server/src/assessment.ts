@@ -92,11 +92,14 @@ const OUTAGE_GAP_MS = 10_000;
 /** An unconfirmed outage (or unconfirmed outages adding up to) this long puts an item in the staff queue. */
 export const HOLD_REVIEW_AFTER_MS = 60_000;
 /**
- * A device outage is server-confirmed (credited without asking) when at least this many of the
- * exam's active candidates, and this share of them, are offline at the same time: a network or
- * service failure, not one candidate pulling their own cable.
+ * A device outage is server-confirmed (credited without asking) only on server-side evidence (#124):
+ * the server's own outage (a gap in its durable heartbeat, see accrueClock), or an ingress or
+ * gateway-wide drop: at least this many started candidates, and this share of them, offline at
+ * the same time across the whole organisation or the whole server. One exam's candidates are never
+ * the scope: a few colluding candidates in a small exam could otherwise pull their cables together
+ * and have the time credited. Below the floor every outage is reviewed per session.
  */
-export const MASS_OUTAGE = { minSessions: 3, fraction: 0.3 } as const;
+export const MASS_OUTAGE = { minSessions: 20, fraction: 0.5 } as const;
 /** Default for policy `rescan_after_offline_seconds`. */
 export const DEFAULT_RESCAN_AFTER_OFFLINE_S = 120;
 const seenAttempts = new WeakSet<ExamAttempt>();
@@ -231,18 +234,30 @@ function closeHold(store: Store, attempt: ExamAttempt, now: number, opts: { fina
   }
 }
 
-/** Offline holds of one exam are server-confirmed when many of its candidates are offline together. */
-function confirmExamOutage(store: Store, examId: string, now: number) {
-  const active: ExamAttempt[] = [];
+/**
+ * Offline holds are server-confirmed on a gateway-wide drop (MASS_OUTAGE): many of the started
+ * candidates of the whole server, or of the session's organisation, offline together.
+ */
+function confirmGatewayOutage(store: Store, orgId: string, now: number) {
+  const server = { active: 0, offline: [] as ExamAttempt[] };
+  const org = { active: 0, offline: [] as ExamAttempt[] };
   for (const attempt of store.examAttempts.values()) {
-    if (!attempt.receipt && store.sessions.get(attempt.sessionId)?.examId === examId) active.push(attempt);
+    const session = store.sessions.get(attempt.sessionId);
+    if (attempt.receipt || !session || isEnded(session) || isBlocked(session)) continue;
+    const offline = attempt.hold?.reason === "device_offline";
+    for (const scope of session.orgId === orgId ? [server, org] : [server]) {
+      scope.active += 1;
+      if (offline) scope.offline.push(attempt);
+    }
   }
-  const offline = active.filter((attempt) => attempt.hold?.reason === "device_offline");
-  if (offline.length < MASS_OUTAGE.minSessions || offline.length < MASS_OUTAGE.fraction * active.length) return;
-  for (const attempt of offline) {
+  const dropped = (scope: typeof server) => scope.offline.length >= MASS_OUTAGE.minSessions && scope.offline.length >= MASS_OUTAGE.fraction * scope.active;
+  const scope = dropped(server) ? server : dropped(org) ? org : undefined;
+  if (!scope) return;
+  for (const attempt of scope.offline) {
     if (attempt.hold!.confirmed) continue;
     attempt.hold!.confirmed = true;
-    store.recordServerEvent(attempt.sessionId, "EXAM_OUTAGE_CONFIRMED", { offline: offline.length, active: active.length, since: attempt.hold!.since }, now);
+    store.recordServerEvent(attempt.sessionId, "EXAM_OUTAGE_CONFIRMED",
+      { offline: scope.offline.length, active: scope.active, scope: scope === server ? "server" : "org", since: attempt.hold!.since }, now);
   }
 }
 
@@ -319,7 +334,7 @@ export function accrueClock(store: Store, attempt: ExamAttempt, now = Date.now()
     // A device still offline when the server comes back is part of the server's own outage.
     attempt.hold = { since: now, reason, ...(reason === "device_offline" && closed === "server_unavailable" ? { confirmed: true } : {}) };
     store.recordServerEvent(attempt.sessionId, "EXAM_CLOCK_STOPPED", { reason, stopped_at: now }, now);
-    if (reason === "device_offline") confirmExamOutage(store, store.sessions.get(attempt.sessionId)?.examId ?? "", now);
+    if (reason === "device_offline") confirmGatewayOutage(store, store.sessions.get(attempt.sessionId)?.orgId ?? "", now);
   }
   attempt.lastAccruedAt = now;
 }

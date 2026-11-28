@@ -265,15 +265,23 @@ test("#118.5 a lone candidate's outage is not credited automatically: queued aft
   } finally { await close(); }
 });
 
-test("#118.5 many candidates of one exam dropping together is a confirmed outage, credited automatically", () => {
-  const f = exam({ camera: true, prechecks: false, rescan_after_offline_seconds: 0 }, 4);
+test("#118.5 / #124.3 a gateway-wide drop is a confirmed outage, credited automatically; a small exam's drop is not", () => {
+  // 3 of 4 candidates of a small exam: per-session review, never exam-scoped confirmation (#124).
+  const small = exam({ camera: true, prechecks: false, rescan_after_offline_seconds: 0 }, 4);
+  const few = small.candidates.map((c) => small.start(c.session));
+  const s0 = Date.now();
+  for (const a of few) accrueClock(small.store, a, s0);
+  for (const c of small.candidates.slice(0, 3)) { c.session.connectivity = "offline"; small.store.syncExamClock(c.session.id, s0 + 1000); }
+  assert.ok(few.slice(0, 3).every((a) => a.hold?.reason === "device_offline" && a.hold.confirmed === undefined), "3 of 4 offline together is not confirmed");
+
+  const f = exam({ camera: true, prechecks: false, rescan_after_offline_seconds: 0 }, 24);
   const attempts = f.candidates.map((c) => f.start(c.session));
   const t0 = Date.now();
   for (const a of attempts) accrueClock(f.store, a, t0);
-  for (const c of f.candidates.slice(0, 3)) { c.session.connectivity = "offline"; f.store.syncExamClock(c.session.id, t0 + 1000); }
-  assert.ok(attempts.slice(0, 3).every((a) => a.hold?.confirmed === true), "3 of 4 offline together");
+  for (const c of f.candidates.slice(0, 20)) { c.session.connectivity = "offline"; f.store.syncExamClock(c.session.id, t0 + 1000); }
+  assert.ok(attempts.slice(0, 20).every((a) => a.hold?.confirmed === true), "20 of 24 offline together");
   const before = attempts[0].deadline;
-  for (const c of f.candidates.slice(0, 3)) { c.session.connectivity = "online"; f.store.syncExamClock(c.session.id, t0 + 301_000); }
+  for (const c of f.candidates.slice(0, 20)) { c.session.connectivity = "online"; f.store.syncExamClock(c.session.id, t0 + 301_000); }
   assert.equal(attempts[0].deadline, before + 300_000, "a confirmed outage is credited");
   assert.equal(clockItems(f.store, f.candidates[0].session.id).length, 0, "nothing for staff to approve");
 });
