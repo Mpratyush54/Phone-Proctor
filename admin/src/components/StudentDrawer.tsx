@@ -7,6 +7,7 @@ import { plural, statusLabel } from "../labels";
 import { needsRefresh, usePush } from "../push";
 import { ObservationMedia } from "./ObservationMedia";
 import { ChecksPanel } from "./ChecksPanel";
+import { EvidencePanel } from "./EvidenceMedia";
 import { describeReasons, stepName } from "../checks";
 import { useUnsavedChanges } from "../unsaved";
 type ServerEvent = { id: number; at: number; event_type: string; details?: Record<string, unknown> };
@@ -131,6 +132,7 @@ export function StudentDrawer() {
       {auth.can("evidence.hold") && (detail.data?.legal_hold ? <Status value="Legal hold"/> : <button disabled={!!busy} onClick={() => setHoldConfirm(true)}>Place legal hold</button>)}
     </div>{action && action !== "EXAM_PAUSE" && !detail.data?.assessment_ready && <p className="panel-caption">Waiting for the candidate to join in the installed app and allow the required permissions.</p>}{session.claimOwner && <p className="panel-caption">Handled by {session.claimOwner === auth.staff?.user_id ? "you" : "another invigilator"} · {(session.claimUntil || 0) > Date.now() ? "until " + new Date(session.claimUntil!).toLocaleTimeString() : "expired"}</p>}</section>
     <ChecksPanel sessionId={id} examId={session.examId} terminal={terminal}/>
+    <EvidencePanel sessionId={id}/>
     <div className="page-tabs" role="tablist" aria-label="Candidate details" onKeyDown={(event) => {
       const index = tabs.findIndex((t) => t.id === tab);
       const next = event.key === "ArrowRight" ? (index + 1) % tabs.length : event.key === "ArrowLeft" ? (index - 1 + tabs.length) % tabs.length : event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : -1;
