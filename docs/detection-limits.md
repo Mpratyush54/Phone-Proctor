@@ -91,7 +91,7 @@ which is why short leaves also add up (see "Leaving the exam page").
 | A leave becomes a flag | Page hidden, out of full screen or without focus for more than 5 s (time paused by staff never counts) |
 | Leaving often | 5 leaves within 5 minutes, or more than 30 s away over at least 3 leaves within 5 minutes |
 | Whole exam | More than 10 leaves, or more than 60 s away in total, over the whole exam |
-| Dating | A leave is dated from the moment the page lost the focus (the page's own clock, at most 30 s back) |
+| Dating | A leave is dated from the moment the page lost the focus (the page's own clock, at most 30 s back; batched brief switches up to 2 minutes back, which can only add leaves, never shorten one) |
 
 ### Streams and devices
 
