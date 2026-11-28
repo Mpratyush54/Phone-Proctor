@@ -33,8 +33,11 @@ ap-south-1. All data is synthetic (drawn faces, generated names). Raw results ar
   (every frame of every subscribed video track is decoded and converted, now including the
   1280×720 screen share), ≈ 80 MB of RAM per watched candidate.
 * **No acknowledged answer was lost in any run**, including across a control-plane SIGKILL and a
-  PostgreSQL restart: 0 of 7 341 acknowledged answers read back before submitting (6 100 on
-  09ac805) and 0 of 841 written answers checked after submission against the stored results.
+  PostgreSQL restart: 0 of 8 939 acknowledged answers read back before submitting (7 698 on
+  09ac805) and 0 of 1 238 written answers checked after submission against the stored results.
+* **The soak shows the state, and with it the cost of every write, still growing after 45
+  minutes** at 50 candidates (checkpoint 0.2 → 10.3 MB, control plane CPU 3 → 46–70 %, write
+  latency p50 115 → 217 ms, WAL 0.5 → 49 MB/s). A 3-hour exam is the case to size for (§5).
 * Media is cheap: ≈ 1.2 Mbit/s per candidate into the SFU, ≈ 0.42 SFU cores per 100 Mbit/s of
   ingest with equal egress; one c7i.xlarge LiveKit forwarded 258 Mbit/s in and 260 out at 22 % of
   the host.
@@ -105,10 +108,12 @@ pre-encoded simulcast publishers into the same room for SFU load at 250 and 500.
 * Write demand: 0.10 events/s + 0.05 answer saves/s + ~0.01 other writes/s (webhooks, findings,
   proofs, commands) ≈ **0.16 jobs per candidate per second**, plus ~6 writes per candidate when
   it joins. Reads (`GET /candidate/assessment`, 0.19/s per candidate) stay fast (p50 46 ms at 100).
-* CPU per job ≈ 18 ms per MB of state on a c7i.large core (one full serialisation per job), so
-  capacity falls as the state grows: ≈ 18 jobs/s at 9 MB, ≈ 38 jobs/s at 4–13 MB only by running at
-  100 %. The state grows ≈ 90 bytes per candidate per second until the rings cap (events 50 per
-  session, exam stream 20 000 rows). Breakdown at 200 candidates (6.8 MB sealed): events 2.2 MB,
+* CPU per job on a c7i.large core: ≈ 35 ms at 100 candidates (state 2–9 MB) and ≈ 27 ms at 250
+  (4–13 MB), i.e. ≈ 3–6 ms per MB of state per job for the full serialisation plus fixed work
+  (on fe32503 it was ≈ 18 ms per MB per write, with a PostgreSQL round trip each). One core
+  therefore carries ≈ 30–40 jobs/s at 10–13 MB of state, against a demand of 0.16 jobs/s per
+  candidate: ≈ 200–250 candidates, falling as the state grows. The state grows ≈ 80–110 bytes per
+  candidate per second until the rings cap (events 50 per session, exam stream 20 000 rows). Breakdown at 200 candidates (6.8 MB sealed): events 2.2 MB,
   exam stream 1.4 MB, sessions 0.29 MB, shadows 0.22 MB, attempts 0.20 MB, raw outbox 0.18 MB.
 * Memory: RSS 180–360 MB, heap ≤ 160 MB; event-loop p99 30–50 ms even at 100 % CPU (the queue,
   not the loop, is the limit). Console push: ≈ 0.7–0.8 KB/s per console, push latency 0.2–0.6 s.
@@ -251,9 +256,37 @@ on 09ac805 (`cf60`) the read-back ran for every candidate and found nothing miss
 
 ---
 
-## 5. Soak (pending AWS run)
+## 5. Soak
 
-`PENDING_SOAK`
+Run `cs50` on 09ac805: 50 candidates for 45 minutes, control plane + PostgreSQL only (the LiveKit
+and generator spot hosts had been lost, so no media and no AI worker; agents on `gen2`). Every
+candidate joined, worked and submitted; 13 387 of 13 387 events acknowledged; **0 lost** of 1 598
+answers read back and of 397 written answers checked after submission.
+
+| Minute | CPU (1 core) | RSS / heap MB | Event-loop p99 | Batches/s | Batch p50 | Checkpoint | `control_checkpoint` on disk | WAL | Event ack p50 / p95 | Save p50 / p95 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 5 | 17 % | 167 / 33 | 16 ms | 5.0 | 27 ms | 1.9 MB | — | — | 122 / 137 ms | 122 / 137 ms |
+| 10 | 22 % | 179 / 37 | 24 ms | 4.6 | 43 ms | 3.0 MB | 72 MB | 14.8 MB/s | 130 / 173 ms | 109 / 173 ms |
+| 20 | 32 % | 166 / 34 | 37 ms | 5.8 | 60 ms | 5.1 MB | 117 MB | 27.4 MB/s | 154 / 194 ms | 154 / 194 ms |
+| 30 | 48 % | 224 / 62 | 47 ms | 6.2 | 90 ms | 7.1 MB | 171 MB | 40.9 MB/s | 173 / 274 ms | 218 / 274 ms |
+| 40 | 46 % | 317 / 87 | 53 ms | 4.4 | 122 ms | 9.2 MB | 229 MB | 48.9 MB/s | 218 / 365 ms | 230 / 365 ms |
+| 45 | 70 % | 290 / 109 | 57 ms | 4.2 | 147 ms | 10.3 MB | — | — | | |
+
+Reading:
+* **No leak in the process** beyond the state it holds: heap and RSS follow the checkpoint size
+  (≈ 7–10 MB of heap per MB of sealed state).
+* **The state grows linearly, ≈ 3.8 KB/s at 50 candidates (≈ 76 bytes per candidate per second),
+  and had not levelled off at 45 minutes.** The per-session event ring is capped at 50 (≈ 1 MB for
+  50 candidates), so most of the growth is in the other retained structures (exam stream up to
+  20 000 rows, per-session timelines up to 500 entries, attempts with their answers, commands, the
+  audit window). Extrapolated to 3 hours that is ≈ 35–40 MB at 50 candidates unless those rings cap
+  earlier — and every job serialises all of it (F1): the 50-candidate exam's CPU would cross one
+  core in the second hour and WAL would exceed 150 MB/s. This needs either the F1 change or tighter
+  in-memory retention; it was not measured beyond 45 minutes (the hosts' 3-hour limit).
+* `control_checkpoint` with the migration-022 vacuum settings grew ≈ 5.5 MB/min with the body
+  size (live row plus not-yet-vacuumed versions), not without bound as with the defaults; the
+  database's real tables grew ≈ 0.15 MB/min (12 000 events, 6 600 answer revisions).
+* The fe32503 soak was lost (the first fleet terminated itself before it was collected).
 
 ---
 
@@ -265,8 +298,8 @@ on 09ac805 (`cf60`) the read-back ran for every candidate and found nothing miss
 after every job of a batch (the rollback point of the next job) and once more for the checkpoint
 body (`:464`, sealed and written with `INSERT … ON CONFLICT DO UPDATE`). Group commit (09ac805)
 removed the per-write PostgreSQL round trip and fsync, which is why 100 and 250 now work, but
-CPU is still ≈ 18 ms per MB of state **per job**, and the state grows during the exam (≈ 90
-bytes/s per candidate). At 250 candidates the control plane is CPU-bound at 4–13 MB of state
+CPU still scales with the state **per job** (≈ 3–6 ms per MB, 27–35 ms per job at 6–13 MB), and
+the state grows during the exam (≈ 80–110 bytes/s per candidate). At 250 candidates the control plane is CPU-bound at 4–13 MB of state
 and refuses ~14 % of saves (OVERLOADED/UNAVAILABLE, `checkpoint.ts:196`, `:764`). Directions:
 per-job undo records (or copy-on-write maps) instead of full snapshots; checkpoint on a timer or
 size rather than every batch; leave already-persisted rings (events, exam stream, raw outbox,
@@ -335,8 +368,8 @@ reconciliation against `RoomService.ListParticipants` would repair it; F1 remove
 ### What held up
 
 No acknowledged answer lost (read-back before submit: fe32503 local 556 + AWS 685; 09ac805 local
-8 + 161 + 655, AWS c100 902, c250 1 701, c500 2 003, cf60 670; after submit via `verify.ts`:
-09ac805 AWS c100 217, c250 372, c500 252 written answers). Two harness artefacts were found and fixed along the way (an autosave in flight during
+8 + 161 + 655, AWS c100 902, c250 1 701, c500 2 003, cf60 670, cs50 1 598; after submit via
+`verify.ts`: 09ac805 AWS c100 217, c250 372, c500 252, cs50 397 written answers). Two harness artefacts were found and fixed along the way (an autosave in flight during
 the read-back; unreadable answers counted as lost in an early version). Event acknowledgement and
 WAL replay de-duplicated correctly. Reads stayed fast. Console push is cheap. LiveKit and worker
 restarts recover by themselves.
@@ -375,8 +408,8 @@ per-candidate costs with 40 % headroom and need a confirming run.
 
 | Concurrent candidates | Control plane + PostgreSQL | LiveKit | AI workers (8 shard processes per c7i.2xlarge) | As built? |
 |---|---|---|---|---|
-| 100 | c7i.large + PostgreSQL on the same host (migration 022) | c7i.xlarge | 3 × c7i.2xlarge / 2 after F5 | **yes** (c100) |
-| 250 | c7i.xlarge (CPU-bound on one core at 250; the second core serves PostgreSQL) | c7i.xlarge (~25 % CPU) | 7 × c7i.2xlarge / 3 after F5 | **at the limit** (c250: 14 % of saves refused and retried) |
+| 100 | c7i.large + PostgreSQL on the same host (migration 022) | c7i.xlarge | 3 × c7i.2xlarge / 2 after F5 | **yes for the first 10–30 minutes measured** (c100); over 3 hours the growing state (§5) is expected to saturate the core: needs F1 or tighter retention |
+| 250 | c7i.xlarge (CPU-bound on one core at 250; the second core serves PostgreSQL) | c7i.xlarge (~25 % CPU) | 7 × c7i.2xlarge / 3 after F5 | **at the limit from the start** (c250: 14 % of saves refused and retried); not for a 3-hour exam |
 | 500 | after F1: c7i.xlarge + PostgreSQL on a separate c7i.large | c7i.2xlarge (≈ 3.2 cores, 750 Mbit/s in) | 13 × c7i.2xlarge / 6 after F5 | **no** (c500: 67 % of saves refused, 267 of 500 submitted) |
 | 1000 | after F1: c7i.2xlarge; PostgreSQL c7i.xlarge with provisioned gp3 IOPS | c7i.4xlarge (a room stays on one node; ≈ 6.5 cores, 1.5 Gbit/s in) | 25 × c7i.2xlarge / 12 after F5 | no |
 
@@ -478,7 +511,13 @@ i-0266c5bb685216262 (c7i.xlarge spot), wk i-0157701a1530688b5 (c7i.xlarge OD), g
 i-05845b69f17584c51 (c7i.xlarge spot), gen2 i-0dc4b2465e6c49a4f (c7i.large OD); security group
 sg-0443f73258544dff3, key pair `pptest-key`. The AWS CLI session expired at ~06:50 UTC, so the
 campaign continued over SSH only; `lk` and `gen1` (spot) stopped answering SSH at ~07:33
-(reclaim likely, not confirmable without the API). `FLEET2_END`
+(reclaim likely, not confirmable without the API). After the soak was collected, cp, wk and gen2
+were shut down over SSH at 08:21 UTC (`shutdown -h now`; instance-initiated shutdown terminates
+them). lk and gen1 could not be reached; if AWS had not already reclaimed them they terminate at
+their own 3-hour limit (≈ 09:16–09:18 UTC). **Not verified through the API** (session expired):
+the owner should run `loadtest/aws/pp.sh down` (or the `describe-*` commands in `cmd_verify`)
+after logging in; it also deletes security group sg-0443f73258544dff3 and key pair `pptest-key`,
+which cannot be removed without the API and cost nothing while they exist.
 
 Runs: fe32503 — a100 (until the disk filled), a250, a500, af60 (faults + netem), soak lost (the
 hosts self-terminated before collection). 09ac805 — b100 (default autovacuum, disk filled at 6.5
