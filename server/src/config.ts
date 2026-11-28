@@ -70,6 +70,11 @@ const schema = z.object({
   RETENTION_JOB_ENABLED: z.enum(["true", "false"]).default("true"),
   /** Grace period before an evidence file with no database row is treated as orphaned and deleted. */
   RETENTION_ORPHAN_GRACE_MINUTES: z.coerce.number().int().min(10).max(10080).default(60),
+  /**
+   * "true": hot standby. The instance waits for the database advisory lock (held by the active
+   * instance), retrying every second, then loads the checkpoint and serves. See docs/runbooks/high-availability.md.
+   */
+  CONTROL_PLANE_STANDBY: z.enum(["true", "false"]).default("false"),
   GATEWAY_MAX_CONNECTIONS: z.coerce.number().int().min(1).max(10000).default(256),
   COMMAND_POLL_MS: z.coerce.number().int().min(10).max(60000).default(500),
 });
