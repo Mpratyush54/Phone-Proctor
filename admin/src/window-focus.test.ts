@@ -62,5 +62,5 @@ test("#133 a page that starts unfocused reports it; cleanup stops listening", ()
 test("#133 the candidate page wires window focus into its exam-page signals", () => {
   const page = readFileSync(new URL("./pages/Candidate.tsx", import.meta.url), "utf8");
   assert.match(page, /watchWindowFocus\(window, report\)/);
-  assert.match(page, /function report\(kind: ExamPageSignal\)/);
+  assert.match(page, /function report\(kind: ExamPageSignal, extra: SignalExtra = \{\}\)/);
 });
