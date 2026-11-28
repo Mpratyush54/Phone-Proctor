@@ -24,7 +24,7 @@ from ai_worker.identity import (RECHECK_MAX_S, RECHECK_MIN_S, IdentityMonitor, c
 from ai_worker.objects import ObjectMonitor
 from ai_worker.screen_code import ScreenCodeMonitor
 from ai_worker.service import AiWorker
-from ai_worker.stall import STALL_MS, StallMonitor
+from ai_worker.stall import MUTE_GRACE_MS, STALL_MS, StallMonitor
 from ai_worker.tier1 import Tier1Config, Tier1Runtime, Tier1Scheduler, TrackTier1
 from ai_worker.vad import MAX_EPISODE_MS, SpeechMonitor, VoiceActivity
 
@@ -308,7 +308,7 @@ def test_a_laptop_frame_runs_objects_only_within_the_object_budget_and_sets_the_
 
 def test_a_busy_pose_budget_widens_the_gap_limit():
     clock = _Clock()
-    runtime = Tier1Runtime(Tier1Config(audit_rate=0.0, pose_fps_budget=0.25, track_fps=10), clock=clock)
+    runtime = Tier1Runtime(Tier1Config(audit_rate=0.0, pose_fps_budget=0.25, pose_fps_per_track=0.0, track_fps=10), clock=clock)
     runtime.update({S: 9.0}, {S}, {S})
     track = _laptop_track(runtime)
     clock.t += 1
@@ -382,8 +382,9 @@ def test_a_face_reappearing_or_a_new_face_count_triggers_a_check():
     monitor.faces_seen(T0 + 30_000, 1)  # someone sits down
     assert monitor.next_at <= T0 + 35_000 and monitor.due(T0 + 35_000)
     monitor.observe(T0 + 35_000, 0.9)
-    monitor.faces_seen(T0 + 40_000, 2)  # a second face, soon after: rate limited
-    assert monitor.next_at > T0 + 40_000 + 15_000
+    monitor.faces_seen(T0 + 40_000, 2)  # a second face, soon after: rate limited, deferred (#126)
+    assert monitor.next_at == T0 + 30_000 + 15_000 and not monitor.due(T0 + 44_999)
+    monitor.observe(T0 + 45_000, 0.9)
     monitor.faces_seen(T0 + 200_000, 1)
     assert monitor.next_at <= T0 + 205_000
 
@@ -438,7 +439,7 @@ def test_a_smaller_background_face_is_not_the_card_photo_without_a_card():
     assert split_id_faces([small], 480, card_boxes=[]) == ([], [small])
 
 
-def test_the_id_face_window_counts_a_background_person_but_not_a_held_card():
+def test_the_id_face_window_flags_a_smaller_face_without_a_card_but_not_a_held_card():
     clock = _Clock()
     runtime = Tier1Runtime(Tier1Config(audit_rate=0.0, fps_budget=100, pose_fps_budget=100, track_fps=100), clock=clock)
     track = _laptop_track(runtime, faces=[_row(200, 100, 200, 240), _row(450, 300, 50, 60)])
@@ -447,7 +448,8 @@ def test_the_id_face_window_counts_a_background_person_but_not_a_held_card():
     assert live == 1
     clock.t += 1
     _out, live = track.frame(np.full((480, 640, 3), 40, np.uint8), T0 + 500, authorized=False, steps={"id_face"})
-    assert live == 2
+    # No card found: the smaller face is unverified (review), never a second person (fail) (#126).
+    assert live == 1 and track.unverified_faces == 1
 
 
 # ---------------------------------------------------------------- stalled tracks
@@ -465,10 +467,11 @@ def test_a_track_without_frames_or_muted_opens_stream_stalled_and_ends_when_fram
     monitor.frame(T0 + 60_000)
     [end] = monitor.tick(T0 + 60_500, authorized=True, muted=False)
     assert end.phase == "end" and end.ended_at == T0 + 60_000 and not monitor.stalled
-    [muted] = monitor.tick(T0 + 61_000, authorized=True, muted=True)
-    assert muted.details == {"reason": "muted"}
-    assert monitor.tick(T0 + 61_500, authorized=True, muted=False) == [], "unmuted, but no frame since"
-    assert [f.phase for f in monitor.close(T0 + 62_000)] == ["end"]
+    assert monitor.tick(T0 + 61_000, authorized=True, muted=True) == [], "a short mute is a glance (#126)"
+    [muted] = monitor.tick(T0 + 61_000 + MUTE_GRACE_MS, authorized=True, muted=True)
+    assert muted.details == {"reason": "muted"} and muted.started_at == T0 + 61_000
+    assert monitor.tick(T0 + 61_500 + MUTE_GRACE_MS, authorized=True, muted=False) == [], "unmuted, but no frame since"
+    assert [f.phase for f in monitor.close(T0 + 62_000 + MUTE_GRACE_MS)] == ["end"]
 
 
 def test_no_stall_outside_the_exam_and_a_fresh_grace_period_on_entry():
@@ -558,7 +561,7 @@ def test_a_frozen_laptop_camera_raises_stream_stalled_and_face_absent():
     assert (STREAM_STALLED, "start") in found and (FACE_ABSENT, "start") in found
 
 
-def test_a_muted_laptop_camera_alarms_at_once():
+def test_a_muted_laptop_camera_alarms_after_the_mute_grace():
     _found, stalled = _watch("laptop", "CAM", muted=True)
     assert stalled and stalled[0].details == {"reason": "muted"}
 

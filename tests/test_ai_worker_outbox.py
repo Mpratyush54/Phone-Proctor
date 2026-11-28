@@ -36,6 +36,7 @@ def test_undelivered_findings_survive_a_crash_and_are_sent_by_the_next_worker(tm
     # The first worker detects findings and dies before delivering any of them (no shutdown).
     first = Outbox(lambda batch: (_ for _ in ()).throw(ConnectionError("down")), path=path)
     first.put([finding(i) for i in range(3)])
+    assert first.wait_stored(), "committed by the writer thread"
     del first
 
     sent: list[dict] = []

@@ -10,6 +10,11 @@ is persisted in SQLite (like the agent WAL), so reports survive a worker crash o
 the outbox is full the oldest reports are dropped, counted (also across restarts) and logged as
 a warning. The server answers a batch with one result per finding, and only the findings it asks
 to retry are sent again.
+
+SQLite commits (synchronous=FULL: an fsync each) run on a dedicated writer thread, never on the
+event loop (#126). Everything waiting when the writer wakes is committed in one transaction. A
+finding is delivered only after its commit, so a report the server has seen is always also on
+disk until the server settles it.
 """
 
 from __future__ import annotations
@@ -17,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import queue
 import random
 import sqlite3
 import threading
@@ -75,6 +81,11 @@ class WorkerConfig:
     #: COCO object detector: "nanodet" (fast, default) or "yolox" (slower, more accurate).
     object_model: str = "nanodet"
     tier1_fps: float = 4.0
+    #: Pose bucket (tier1.Tier1Config): at least tier1_pose_fps, tier1_pose_fps_per_track per expected
+    #: laptop track, at most tier1_pose_fps_max.
+    tier1_pose_fps: float = 4.0
+    tier1_pose_fps_per_track: float = 0.75
+    tier1_pose_fps_max: float = 48.0
     tier1_risk: float = 4.0
     audit_rate: float = 0.05
     audit_period_s: float = 300.0
@@ -249,23 +260,25 @@ class OutboxStore:
             dropped = int(self._conn.execute("SELECT v FROM outbox_meta WHERE k = 'dropped'").fetchone()[0])
         return [StoredFinding(fid, kind, json.loads(body)) for fid, kind, body in rows], dropped
 
-    def add(self, findings: list[Any], evicted: list[str], dropped: int) -> None:
+    def apply(self, ops: list[tuple]) -> None:
+        """Several outbox operations in one transaction (one fsync): ("add", findings, evicted, dropped),
+        ("remove", ids, dropped or None), ("clear", dropped)."""
         with self._lock, self._conn:
-            self._conn.executemany("INSERT OR IGNORE INTO outbox_finding(finding_id, type, body) VALUES (?, ?, ?)",
-                                   [(f.finding_id, f.type, json.dumps(f.to_json(), separators=(",", ":"))) for f in findings])
-            self._delete(evicted)
-            self._conn.execute("UPDATE outbox_meta SET v = ? WHERE k = 'dropped'", (str(dropped),))
-
-    def remove(self, ids: list[str], dropped: int | None = None) -> None:
-        with self._lock, self._conn:
-            self._delete(ids)
-            if dropped is not None:
-                self._conn.execute("UPDATE outbox_meta SET v = ? WHERE k = 'dropped'", (str(dropped),))
-
-    def clear(self, dropped: int) -> None:
-        with self._lock, self._conn:
-            self._conn.execute("DELETE FROM outbox_finding")
-            self._conn.execute("UPDATE outbox_meta SET v = ? WHERE k = 'dropped'", (str(dropped),))
+            for op in ops:
+                if op[0] == "add":
+                    _, findings, evicted, dropped = op
+                    self._conn.executemany("INSERT OR IGNORE INTO outbox_finding(finding_id, type, body) VALUES (?, ?, ?)",
+                                           [(f.finding_id, f.type, json.dumps(f.to_json(), separators=(",", ":"))) for f in findings])
+                    self._delete(evicted)
+                    self._conn.execute("UPDATE outbox_meta SET v = ? WHERE k = 'dropped'", (str(dropped),))
+                elif op[0] == "remove":
+                    _, ids, dropped = op
+                    self._delete(ids)
+                    if dropped is not None:
+                        self._conn.execute("UPDATE outbox_meta SET v = ? WHERE k = 'dropped'", (str(dropped),))
+                elif op[0] == "clear":
+                    self._conn.execute("DELETE FROM outbox_finding")
+                    self._conn.execute("UPDATE outbox_meta SET v = ? WHERE k = 'dropped'", (str(op[1]),))
 
     def _delete(self, ids: list[str]) -> None:
         for start in range(0, len(ids), 500):
@@ -295,8 +308,17 @@ class Outbox:
         self.sent = 0
         self.rejected = 0
         self.closed = False
+        self.store_failures = 0
         self._wake = asyncio.Event()
         self._on_result = on_result
+        self._loop: asyncio.AbstractEventLoop | None = None
+        #: Put but not committed yet: not deliverable (crash safety). Guarded by _lock, like _queue.
+        self._staged: deque[Any] = deque()
+        self._lock = threading.RLock()
+        self._ops: queue.SimpleQueue = queue.SimpleQueue()
+        self._idle = threading.Condition(self._lock)
+        self._pending_ops = 0
+        self._writer: threading.Thread | None = None
         self._store = OutboxStore(path) if path else None
         if self._store:
             restored, self.dropped = self._store.load()
@@ -306,25 +328,92 @@ class Outbox:
                 self._wake.set()
             if self.dropped:
                 log.warning("finding outbox has dropped reports", extra={"dropped": self.dropped})
+            self._writer = threading.Thread(target=self._write_loop, args=(self._store,), name="outbox-writer", daemon=True)
+            self._writer.start()
 
     def __len__(self) -> int:
-        return len(self._queue)
+        with self._lock:
+            return len(self._queue) + len(self._staged)
+
+    # ------------------------------------------------------------ persistence (writer thread)
+
+    def _submit(self, op: tuple) -> None:
+        """Queue a store operation for the writer (never blocks on disk). Caller holds _lock."""
+        self._pending_ops += 1
+        self._ops.put(op)
+
+    def _write_loop(self, store: OutboxStore) -> None:
+        while True:
+            op = self._ops.get()
+            if op is None:
+                return
+            ops = [op]
+            stop = False
+            while len(ops) < 1000:  # group commit: everything already waiting goes in this transaction
+                try:
+                    more = self._ops.get_nowait()
+                except queue.Empty:
+                    break
+                if more is None:
+                    stop = True
+                    break
+                ops.append(more)
+            try:
+                store.apply(ops)
+            except Exception as error:  # a full or broken disk must not stop delivery: degrade to memory
+                self.store_failures += 1
+                log.warning("finding outbox commit failed", extra={"error": type(error).__name__, "ops": len(ops)})
+            committed = {f.finding_id for op in ops if op[0] == "add" for f in op[1]}
+            with self._lock:
+                if committed and self._staged:
+                    keep: deque[Any] = deque()
+                    for finding in self._staged:
+                        (self._queue if finding.finding_id in committed else keep).append(finding)
+                    self._staged = keep
+                self._pending_ops -= len(ops)
+                self._idle.notify_all()
+            if committed:
+                self._notify()
+            if stop:
+                return
+
+    def _notify(self) -> None:
+        """Wake delivery (from the writer thread)."""
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(self._wake.set)
+                return
+            except RuntimeError:
+                pass
+        self._wake.set()
+
+    def wait_stored(self, timeout: float | None = 10.0) -> bool:
+        """Block until every operation submitted so far is committed (tests, shutdown)."""
+        with self._idle:
+            return self._idle.wait_for(lambda: self._pending_ops == 0, timeout)
 
     def put(self, findings: list[Finding]) -> None:
+        """Queue reports. Without a store they are deliverable at once; with one they are staged and
+        become deliverable once the writer has committed them. Never blocks on disk."""
         if self.closed:
             self._count_dropped(len(findings))
             return
-        evicted: list[str] = []
-        for finding in findings:
-            if len(self._queue) >= self.limit:
-                evicted.append(self._queue.popleft().finding_id)
-            self._queue.append(finding)
-        if evicted:
-            self._count_dropped(len(evicted))
-        if self._store and findings:
-            # Persist before delivery may start, so a crash right after detection loses nothing.
-            self._store.add(list(findings), evicted, self.dropped)
-        if findings:
+        if not findings:
+            return
+        with self._lock:
+            target = self._staged if self._store else self._queue
+            evicted: list[str] = []
+            for finding in findings:
+                if len(self._queue) + len(self._staged) >= self.limit:
+                    oldest = self._queue if self._queue else self._staged
+                    evicted.append(oldest.popleft().finding_id)
+                target.append(finding)
+            if evicted:
+                self._count_dropped(len(evicted))
+            if self._store:
+                self._submit(("add", list(findings), evicted, self.dropped))
+        if not self._store:
             self._wake.set()
 
     def _count_dropped(self, count: int) -> None:
@@ -335,6 +424,7 @@ class Outbox:
         log.warning("finding outbox full: oldest reports dropped", extra={"dropped_now": count, "dropped": self.dropped, "limit": self.limit})
 
     async def run(self, stop: asyncio.Event, max_backoff: float = 30.0) -> None:
+        self._loop = asyncio.get_running_loop()
         delay = 0.5
 
         async def back_off() -> bool:
@@ -354,7 +444,8 @@ class Outbox:
                 waiter.cancel()
                 stopper.cancel()
                 continue
-            batch = list(self._queue)[: self.batch]
+            with self._lock:
+                batch = list(self._queue)[: self.batch]
             try:
                 result = await asyncio.to_thread(self._send, batch)
             except ExamClosed:
@@ -412,22 +503,30 @@ class Outbox:
     def _remove(self, ids: set[str]) -> None:
         # Reports may have been evicted meanwhile: remove exactly the settled ones, keep the order.
         if ids:
-            self._queue = deque(f for f in self._queue if f.finding_id not in ids)
-            if self._store:
-                self._store.remove(sorted(ids))
+            with self._lock:
+                self._queue = deque(f for f in self._queue if f.finding_id not in ids)
+                if self._store:
+                    self._submit(("remove", sorted(ids), None))
 
     def close(self) -> None:
         """The exam closed: nothing left can be delivered."""
         self.closed = True
-        self._count_dropped(len(self._queue))
-        self._queue.clear()
-        if self._store:
-            self._store.clear(self.dropped)
+        with self._lock:
+            self._count_dropped(len(self._queue) + len(self._staged))
+            self._queue.clear()
+            self._staged.clear()
+            if self._store:
+                self._submit(("clear", self.dropped))
         self._wake.set()
 
     def shutdown(self) -> None:
-        """Release the persistent store (undelivered findings stay on disk for the next start)."""
+        """Commit what is queued and release the persistent store (undelivered findings stay on
+        disk for the next start)."""
         if self._store:
+            self.wait_stored()
+            self._ops.put(None)
+            if self._writer is not None:
+                self._writer.join(timeout=10.0)
             self._store.close()
             self._store = None
 

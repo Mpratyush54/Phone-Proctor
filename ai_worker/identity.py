@@ -17,7 +17,12 @@ dropped when the session's exam ends (DPDP: biometric templates are deleted at e
 then at random 10-20 minute intervals, 30-60 s after a miss, and at once when triggered: a face
 reappearing (0 -> some faces) or a change in the number of faces (tier1.TrackTier1.note_faces;
 #118, #119) brings the next check forward to now (at most once per TRIGGER_GAP_MS, and never
-closer than TRIGGER_MIN_GAP_MS to the previous check). The first re-check below the threshold
+closer than TRIGGER_MIN_GAP_MS to the previous check). A trigger inside TRIGGER_GAP_MS of the
+previous one is deferred to the end of that gap, never dropped: in an overlapping seat swap the
+impostor leans in (a trigger, checked while the candidate is still the largest face) and the
+candidate leaves seconds later (#126). A check on several faces embeds each of them (up to
+MAX_CHECK_FACES): the best match decides, and a face that matches nobody brings the next check
+forward to 30-60 s. The first re-check below the threshold
 opens IDENTITY_MISMATCH at moderate confidence (``confirmed: 0``: the server queues it for review
 at once), a repeat miss re-reports the same episode with higher confidence (``confirmed: 1``), and
 a match ends it.
@@ -64,6 +69,8 @@ TRIGGER_MIN_GAP_MS = 5_000
 CARD_AREA_RATIO = (2.0, 30.0)
 CARD_ASPECT = (1.2, 2.0)
 TEMPLATE_FRAMES = 10
+#: A re-check embeds at most this many faces (largest first).
+MAX_CHECK_FACES = 3
 
 
 def cosine(a: np.ndarray, b: np.ndarray) -> float:
@@ -242,7 +249,8 @@ class IdentityMonitor:
     def trigger(self, at: int) -> None:
         """Something changed in front of the webcam: re-check now (rate limited, see TRIGGER_GAP_MS)."""
         if self.last_trigger is not None and at - self.last_trigger < TRIGGER_GAP_MS:
-            return
+            # Rate limited: deferred to the end of the gap (that check sees the change), not dropped.
+            at = self.last_trigger + TRIGGER_GAP_MS
         self.last_trigger = at
         soonest = at if self.last_check is None else max(at, self.last_check + TRIGGER_MIN_GAP_MS)
         if self.next_at is None or soonest < self.next_at:
@@ -261,8 +269,9 @@ class IdentityMonitor:
             return
         self.trigger(at)
 
-    def observe(self, at: int, similarity: float | None) -> list[Finding]:
-        """Result of one re-check. No face: try again soon (one minute), nothing counted."""
+    def observe(self, at: int, similarity: float | None, unknown_face: bool = False) -> list[Finding]:
+        """Result of one re-check. No face: try again soon (one minute), nothing counted.
+        `unknown_face`: the best face matched but another face in view did not: check again soon."""
         if similarity is None:
             self.next_at = at + 60_000
             return []
@@ -286,7 +295,7 @@ class IdentityMonitor:
                 out.append(self.episode.update(confidence, self._evidence(first, at),
                                                details={"rechecks": len(self.misses), "confirmed": 1, "similarity": round(worst, 3)}))
         else:
-            self.schedule(at)
+            self.schedule(at, MISS_RECHECK_S if unknown_face else (RECHECK_MIN_S, RECHECK_MAX_S))
             if self.episode.open:
                 out.append(self.episode.end(at, self._evidence(self.episode.started_at, at),
                                             details={"similarity": round(similarity, 3)}))

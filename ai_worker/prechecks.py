@@ -9,7 +9,10 @@ approve or ask for a redo, and anything doubtful goes to ``review``.
 
 * ``id_face`` (laptop camera): Tier 0 face count is exactly one during the window (with Tier 1,
   the ID card's printed photo is not counted), then Tier 1 compares the ID photo with the selfie
-  (identity.py) and can only turn a pass into ``review``.
+  (identity.py) and can only turn a pass into ``review``. With Tier 1 only its analysed frames
+  count (never the raw Tier 0 count, which includes the card's photo). ``fail`` for multiple
+  faces needs two faces of similar size; a much smaller extra face not on a detected card (the
+  card's photo with a faint outline, or someone far behind) is ``unverified``: ``review`` (#126).
 * ``gaze_calibration`` (laptop camera, #118): ``pass`` needs a face in at least 60 % of the
   window's frames, enough Tier 1 head-pose samples and real head movement (raw yaw or pitch
   standard deviation of at least 2 degrees: a printed photo or a frozen frame stays near 0);
@@ -74,6 +77,8 @@ class Observation(NamedTuple):
     code_valid: bool | None = None
     #: Laptop microphone only: speech in this 30 ms VAD frame (30) or not (0).
     speech_ms: int | None = None
+    #: id_face (Tier 1): extra faces much smaller than the candidate's and not on a detected card.
+    unverified: int = 0
 
 
 class PanEstimator:
@@ -186,6 +191,8 @@ def evaluate(step: str, observations: list[Observation]) -> tuple[str, list[str]
             return "review", ["too_few_frames"]
         if _multiple(observations):
             return "fail", ["multiple_faces"]
+        if sum(1 for o in observations if o.unverified) >= 2:
+            return "review", ["second_face_unverified"]
         one = sum(1 for o in observations if o.faces == 1) / len(observations)
         if one >= 0.6:
             return "pass", ["one_face"]

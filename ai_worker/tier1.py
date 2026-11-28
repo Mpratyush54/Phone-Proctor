@@ -18,7 +18,18 @@ Budget: two token buckets, each shared fairly (with n tracks asking a bucket, on
 most one frame every n / budget seconds, and never more than ``track_fps``):
 
 * ``objects`` (``fps_budget``): the COCO object detector, on phone and laptop frames;
-* ``pose`` (``pose_fps_budget``): YuNet faces, head pose and identity, on laptop frames only.
+* ``pose``: YuNet faces, head pose and identity, on laptop frames only. Its budget scales with
+  the expected number of laptop tracks (sessions in the state): ``pose_fps_per_track`` each, at
+  least ``pose_fps_budget`` and at most ``pose_fps_max`` (AI_WORKER_POSE_FPS,
+  AI_WORKER_POSE_FPS_PER_TRACK, AI_WORKER_POSE_FPS_MAX). A fixed 4 fps left a 10 s gaze
+  calibration window fewer than 5 samples above about 8 tracks (#126).
+
+An open pre-exam window (id_face, gaze_calibration) has priority in the pose bucket: its track
+shares only with other open windows and may borrow up to a second of budget, which routine
+sampling then waits for. A calibration window that still has fewer than MIN_BASELINE_SAMPLES head
+poses when it closes keeps collecting for up to CALIBRATION_EXTEND_MS (``calibration_end``).
+A session that still enters the exam without a head-pose baseline is calibrated from its first
+minutes in the exam (``BASELINE_RETRY_MS``, ``TrackTier1``), and its check says so.
 
 Head pose needs closely spaced samples (an excursion spans a few seconds, headpose.py), so it
 has its own share: phone tracks never consume it, and a laptop frame admitted for pose runs the
@@ -41,8 +52,8 @@ import numpy as np
 
 from ai_worker.findings import Finding
 from ai_worker.headpose import Baseline, LookingAwayMonitor, Pose, head_pose, landmarks_of
-from ai_worker.identity import (MIN_LIVE_FRAMES, FaceAnalyzer, IdentityMonitor, IdVerdict, TemplateStore, card_regions, cosine,
-                                face_area, id_face_verdict, split_id_faces, template)
+from ai_worker.identity import (ID_FACE_AREA_RATIO, MAX_CHECK_FACES, MIN_LIVE_FRAMES, FaceAnalyzer, IdentityMonitor, IdVerdict,
+                                TemplateStore, card_regions, cosine, face_area, id_face_verdict, split_id_faces, template)
 from ai_worker.objects import ObjectDetector, ObjectMonitor, summarize
 
 log = logging.getLogger("ai_worker.tier1")
@@ -51,14 +62,25 @@ log = logging.getLogger("ai_worker.tier1")
 PRECHECK_STEPS = frozenset({"id_face", "gaze_calibration"})
 #: Kept per session while a pre-exam window may still need them.
 KEEP_SAMPLES = 400
+#: A calibration window short of head poses keeps collecting this long after it closes.
+CALIBRATION_EXTEND_MS = 30_000
+#: No baseline at the exam start: calibrate from the session's first minutes in the exam ...
+BASELINE_RETRY_MS = 180_000
+#: ... once this many head poses are in.
+BASELINE_RETRY_SAMPLES = 20
 
 
 @dataclass
 class Tier1Config:
     #: Object-detector frames per second across all sessions (phone and laptop tracks).
     fps_budget: float = 4.0
-    #: Face / head-pose / identity frames per second across all laptop tracks (cheap: YuNet + PnP).
+    #: Face / head-pose / identity frames per second across all laptop tracks (cheap: YuNet + PnP):
+    #: at least this, ...
     pose_fps_budget: float = 4.0
+    #: ... or this much per expected laptop track (sessions in the state), ...
+    pose_fps_per_track: float = 0.75
+    #: ... but never more than this.
+    pose_fps_max: float = 48.0
     #: Per-track ceiling, so one triggered session cannot use the whole budget when alone.
     track_fps: float = 2.0
     risk_threshold: float = 4.0
@@ -86,6 +108,8 @@ class _Bucket:
     refilled: float | None = None
     last: dict[str, float] = field(default_factory=dict)
     asked: dict[str, float] = field(default_factory=dict)
+    #: Tracks asking for an open pre-exam window (priority), a subset of `asked`.
+    priority: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -96,6 +120,8 @@ class Tier1Scheduler:
     audits: dict[str, float] = field(default_factory=dict)
     _round: int | None = None
     _buckets: dict[str, _Bucket] = field(default_factory=dict)
+    #: Laptop tracks the worker expects (sessions listed in the state): scales the pose budget.
+    expected_tracks: int = 0
     admitted: int = 0
     skipped: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -127,33 +153,55 @@ class Tier1Scheduler:
 
     # ------------------------------------------------------------ budget
 
+    def pose_budget(self) -> float:
+        """The pose bucket's budget: scaled with the expected laptop tracks, within its bounds."""
+        c = self.config
+        scaled = max(c.pose_fps_budget, c.pose_fps_per_track * max(0, self.expected_tracks))
+        return max(0.01, min(scaled, max(c.pose_fps_max, c.pose_fps_budget)))
+
     def _bucket(self, pool: str) -> _Bucket:
         bucket = self._buckets.get(pool)
         if bucket is None:
             budget = self.config.pose_fps_budget if pool == POOL_POSE else self.config.fps_budget
             bucket = self._buckets[pool] = _Bucket(max(budget, 0.01))
+        if pool == POOL_POSE:
+            bucket.budget = self.pose_budget()
         return bucket
 
-    def admit(self, key: str, now: float, pool: str | None = None) -> bool:
+    def admit(self, key: str, now: float, pool: str | None = None, priority: bool = False) -> bool:
         """May track `key` run Tier 1 on a frame now (from `pool`, by default the track's own)?
-        Skips (returns False) rather than queueing. Thread-safe: tracks are processed in worker threads."""
+        `priority`: an open pre-exam window, served before routine sampling. Skips (returns False)
+        rather than queueing. Thread-safe: tracks are processed in worker threads."""
         with self._lock:
-            return self._admit(self._bucket(pool or pool_of(key)), key, now)
+            return self._admit(self._bucket(pool or pool_of(key)), key, now, priority)
 
-    def _admit(self, bucket: _Bucket, key: str, now: float) -> bool:
+    def _admit(self, bucket: _Bucket, key: str, now: float, priority: bool = False) -> bool:
         bucket.asked[key] = now
+        if priority:
+            bucket.priority[key] = now
+        else:
+            bucket.priority.pop(key, None)
         for other in [k for k, at in bucket.asked.items() if now - at > self.config.active_window_s]:
             del bucket.asked[other]
             bucket.last.pop(other, None)
+            bucket.priority.pop(other, None)
         budget = bucket.budget
+        ceiling = max(1.0, budget)
         if bucket.refilled is None:
             bucket.tokens = min(1.0, budget)
         else:
-            bucket.tokens = min(max(1.0, budget), bucket.tokens + (now - bucket.refilled) * budget)
+            bucket.tokens = min(ceiling, bucket.tokens + (now - bucket.refilled) * budget)
         bucket.refilled = now
-        share = max(len(bucket.asked) / budget, 1.0 / max(self.config.track_fps, 0.01))
+        floor = 1.0 / max(self.config.track_fps, 0.01)
+        if priority:
+            # Shares only with other open windows, and may borrow up to a second of budget.
+            share = max(len(bucket.priority) / budget, floor)
+            enough = bucket.tokens >= 1.0 - ceiling
+        else:
+            share = max(len(bucket.asked) / budget, floor)
+            enough = bucket.tokens >= 1.0
         last = bucket.last.get(key)
-        if (last is not None and now - last < share) or bucket.tokens < 1.0:
+        if (last is not None and now - last < share) or not enough:
             self.skipped += 1
             return False
         bucket.tokens -= 1.0
@@ -161,11 +209,12 @@ class Tier1Scheduler:
         self.admitted += 1
         return True
 
-    def interval(self, key: str, pool: str | None = None) -> float:
+    def interval(self, key: str, pool: str | None = None, priority: bool = False) -> float:
         """Sampling interval a triggered track should use (its fair share of its pool)."""
         with self._lock:
             bucket = self._bucket(pool or pool_of(key))
-            n = max(1, len(bucket.asked) or 1)
+            askers = bucket.priority if priority else bucket.asked
+            n = max(1, len(askers) or 1)
             return max(n / bucket.budget, 1.0 / max(self.config.track_fps, 0.01))
 
 
@@ -192,6 +241,8 @@ class Tier1Runtime:
         #: Models found missing (or altered): their detectors stay off.
         self.unavailable: set[str] = set()
         self._still_analyzer: FaceAnalyzer | None = None
+        #: Called with (session_id, baseline) for a baseline derived in the exam (to store it).
+        self.on_baseline: Callable[[str, Baseline], None] | None = None
         self._lock = threading.Lock()
 
     # ------------------------------------------------------------ state
@@ -208,6 +259,7 @@ class Tier1Runtime:
     def update(self, risks: dict[str, float], in_exam: set[str], listed: set[str]) -> None:
         """A state poll. Sessions no longer listed (ended) lose their biometric template and baseline."""
         self.scheduler.update(risks, in_exam, self.clock())
+        self.scheduler.expected_tracks = len(listed)
         with self._lock:
             self.templates.keep_only(listed)
             for store in (self.baselines, self.selfies, self.poses, self.open_episodes):
@@ -270,6 +322,41 @@ class Tier1Runtime:
         with self._lock:
             return [p for at, p in self.poses.get(session_id, ()) if started_at <= at <= ended_at]
 
+    def calibration_end(self, session_id: str, started_at: int, ended_at: int, now: int) -> int | None:
+        """Effective end of a gaze_calibration window: its end when it holds MIN_BASELINE_SAMPLES head
+        poses, else the time of the pose that completes them after it, at most CALIBRATION_EXTEND_MS
+        later. None while still collecting."""
+        from ai_worker.headpose import MIN_BASELINE_SAMPLES
+        with self._lock:
+            times = sorted(at for at, _p in self.poses.get(session_id, ()) if started_at <= at <= ended_at + CALIBRATION_EXTEND_MS)
+        if sum(1 for at in times if at <= ended_at) >= MIN_BASELINE_SAMPLES:
+            return ended_at
+        if len(times) >= MIN_BASELINE_SAMPLES:
+            return times[MIN_BASELINE_SAMPLES - 1]
+        if now >= ended_at + CALIBRATION_EXTEND_MS:
+            return ended_at + CALIBRATION_EXTEND_MS
+        return None
+
+    def calibrate_in_exam(self, session_id: str, started_at: int, now: int, final: bool = False) -> Baseline | None:
+        """No baseline at the exam start: one from the head poses of the session's first minutes in
+        the exam, once BASELINE_RETRY_SAMPLES are in (or, `final`, MIN_BASELINE_SAMPLES)."""
+        from ai_worker.headpose import MIN_BASELINE_SAMPLES
+        with self._lock:
+            if session_id in self.baselines:
+                return None
+            poses = [p for at, p in self.poses.get(session_id, ()) if started_at <= at <= now]
+            if len(poses) < (MIN_BASELINE_SAMPLES if final else BASELINE_RETRY_SAMPLES):
+                return None
+            baseline = Baseline.from_poses(poses)
+            if baseline is None:
+                return None
+            self.baselines[session_id] = baseline
+            self.poses.pop(session_id, None)
+        self.counters["tier1.calibrated_in_exam"] += 1
+        if self.on_baseline is not None:
+            self.on_baseline(session_id, baseline)
+        return baseline
+
     def calibrate(self, session_id: str, started_at: int, ended_at: int) -> Baseline | None:
         """Head-pose baseline from the gaze_calibration window (worker clock)."""
         with self._lock:
@@ -327,6 +414,11 @@ class TrackTier1:
         self._detector: ObjectDetector | None = None
         self._analyzer: FaceAnalyzer | None = None
         self._loaded: set[str] = set()
+        #: id_face window: faces in the last analysed frame much smaller than the candidate's and not
+        #: on a detected card. The card's photo with a faint outline, or someone far behind: review.
+        self.unverified_faces = 0
+        #: First frame of this session in the exam (in-exam calibration retry).
+        self.exam_since: int | None = None
 
     def note_faces(self, at: int, count: int) -> None:
         """Tier 0 face count of a sampled frame: a face reappearing after an absence, or the number
@@ -341,6 +433,16 @@ class TrackTier1:
     def _pre(self, steps: set[str]) -> set[str]:
         return set(steps) & PRECHECK_STEPS if self.laptop else set()
 
+    def _calibrating(self, authorized: bool, at: int) -> bool:
+        """In the exam without a head-pose baseline, within its first BASELINE_RETRY_MS: collect poses."""
+        if not (self.laptop and authorized) or "faces" in self.runtime.unavailable:
+            if not authorized:
+                self.exam_since = None
+            return False
+        if self.exam_since is None:
+            self.exam_since = at
+        return self.session_id not in self.runtime.baselines and at - self.exam_since <= BASELINE_RETRY_MS
+
     def _identity_due(self, authorized: bool, at: int) -> bool:
         return (self.identity is not None and authorized and self.session_id in self.runtime.templates
                 and self.identity.due(at))
@@ -349,10 +451,11 @@ class TrackTier1:
         """Should this track sample frames for Tier 1 now (before the budget decides)?"""
         if self._pre(steps):
             return True
-        return authorized and (bool(self.runtime.reasons(self.session_id)) or self._identity_due(authorized, at))
+        return authorized and (bool(self.runtime.reasons(self.session_id)) or self._identity_due(authorized, at)
+                               or self._calibrating(authorized, at))
 
-    def interval(self) -> float:
-        return self.runtime.scheduler.interval(self.key)
+    def interval(self, steps: set[str] | None = None) -> float:
+        return self.runtime.scheduler.interval(self.key, priority=bool(self._pre(steps or set())))
 
     def _models(self) -> tuple[ObjectDetector | None, FaceAnalyzer | None]:
         if "objects" not in self._loaded:
@@ -377,16 +480,21 @@ class TrackTier1:
         reasons = runtime.reasons(self.session_id, precheck=bool(pre)) if authorized or pre else []
         triggered = authorized and any(r != "precheck" for r in reasons)
         identity_due = self._identity_due(authorized, at)
+        calibrating = self._calibrating(authorized, at)
         out: list[Finding] = []
         if not triggered and self.objects.open:
             # The trigger is gone: we stop looking, so the episode ends at the last observation.
             out += self.objects.close()
-        if not (triggered or pre or identity_due):
+        if (self.exam_since is not None and not calibrating and self.session_id not in runtime.baselines
+                and at - self.exam_since > BASELINE_RETRY_MS):
+            # The retry window is over: use what it collected, if at all usable.
+            runtime.calibrate_in_exam(self.session_id, self.exam_since, at, final=True)
+        if not (triggered or pre or identity_due or calibrating):
             return out, None
         now = runtime.clock()
         # Laptop: faces / pose / identity from the pose bucket, objects only if the objects bucket
-        # also admits this frame. Phone: objects only.
-        faces_ok = self.laptop and runtime.scheduler.admit(self.key, now, POOL_POSE)
+        # also admits this frame. Phone: objects only. An open check window has priority.
+        faces_ok = self.laptop and runtime.scheduler.admit(self.key, now, POOL_POSE, priority=bool(pre))
         objects_ok = triggered and runtime.scheduler.admit(self.key, now, POOL_OBJECTS)
         if not (faces_ok or objects_ok):
             counters["tier1.skipped"] += 1
@@ -402,16 +510,28 @@ class TrackTier1:
             height, width = frame.shape[:2]
             faces = analyzer.faces(frame)
             counters["tier1.runs.faces"] += 1
-            # Live frames: a smaller face is the ID card's photo only on a card-shaped region.
-            _photos, live = split_id_faces(faces, height, card_regions(frame) if faces else []) if "id_face" in pre else ([], faces)
+            # Live frames: a smaller face is the ID card's photo only on a card-shaped region. Another
+            # much smaller face (no card found around it) is unverified, not a second person: review.
+            self.unverified_faces = 0
+            if "id_face" in pre:
+                _photos, live = split_id_faces(faces, height, card_regions(frame) if len(faces) > 1 else [])
+                if len(live) > 1:
+                    largest = max(face_area(r) for r in live)
+                    small = [r for r in live if face_area(r) <= ID_FACE_AREA_RATIO * largest]
+                    live = [r for r in live if not any(r is q for q in small)]
+                    self.unverified_faces = len(small)
+            else:
+                live = faces
             live_count = len(live)
             main = max(live, key=face_area) if live else None
             pose = head_pose(landmarks_of(main), width, height) if main is not None else None
             if "id_face" in pre and main is not None and analyzer.can_embed:
                 runtime.record_selfie(self.session_id, at, analyzer.embed(frame, main))
                 counters["tier1.runs.identity"] += 1
-            if "gaze_calibration" in pre and pose is not None:
+            if ("gaze_calibration" in pre or calibrating) and pose is not None:
                 runtime.record_pose(self.session_id, at, pose)
+                if calibrating and self.exam_since is not None:
+                    runtime.calibrate_in_exam(self.session_id, self.exam_since, at)
             if triggered and self.gaze is not None:
                 self.gaze.baseline = runtime.baselines.get(self.session_id)
                 if self.gaze.baseline is not None:
@@ -420,10 +540,16 @@ class TrackTier1:
             if identity_due and self.identity is not None:
                 enrolled = runtime.templates.get(self.session_id)
                 similarity = None
+                unknown = False
                 if enrolled is not None and main is not None and analyzer.can_embed:
-                    similarity = cosine(enrolled, analyzer.embed(frame, main))
+                    # Every face in view (largest first, capped): in an overlapping seat swap the
+                    # candidate may not be the largest face, and an unknown face is worth a soon re-check.
+                    scores = [cosine(enrolled, analyzer.embed(frame, row))
+                              for row in sorted(live, key=face_area, reverse=True)[:MAX_CHECK_FACES]]
+                    similarity = max(scores)
+                    unknown = min(scores) < self.identity.threshold
                 counters["tier1.runs.identity"] += 1
-                out += self.identity.observe(at, similarity)
+                out += self.identity.observe(at, similarity, unknown_face=unknown)
         if objects_ok and detector is not None:
             detections = detector.detect(frame)
             counters["tier1.runs.objects"] += 1

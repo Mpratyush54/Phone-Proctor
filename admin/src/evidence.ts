@@ -13,7 +13,7 @@ export type EvidenceClip = {
 };
 export type SessionEvidence = { session_id: string; clips_enabled: boolean; stills: EvidenceStill[]; clips: EvidenceClip[] };
 
-const STREAMS: Record<string, string> = { "laptop:camera": "Webcam", "laptop:screen_share": "Screen", "laptop:microphone": "Microphone", "phone:camera": "Phone camera" };
+const STREAMS: Record<string, string> = { "laptop:camera": "Webcam", "laptop:screen_share": "Screen", "laptop:microphone": "Microphone", "phone:camera": "Phone camera", "phone:front": "Phone room view" };
 export const streamName = (stream: string | null | undefined) => (stream && STREAMS[stream]) || "Camera";
 
 /** Flag names as invigilators read them (server: FINDING_LABELS in triage.ts). */
