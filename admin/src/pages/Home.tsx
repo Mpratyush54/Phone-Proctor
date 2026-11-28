@@ -65,13 +65,13 @@ export function Home() {
 
   return <main>
     <h1 className="greeting">{hello}</h1>
-    <Section title="Today's exams" count={open.length} link={{ to: "/exams", label: "View all" }}>
+    <Section title="Open exams" count={open.length} link={{ to: "/exams", label: "View all" }}>
       {open.length ? <ul className="row-list">{open.slice(0, 6).map((exam) => <li key={exam.id}>
         <SquareIcon seed={exam.id} label={exam.title} large/>
         <div><strong><Link className="record-title" to={`/exams/${exam.id}`}>{exam.title}</Link></strong><small>{exam.code}</small></div>
         <Status value={exam.status}/><Link className="button button-small" to={`/exams/${exam.id}`}>Open live desk</Link>
       </li>)}</ul>
-        : <EmptyState title="No exams open today" description="Open enrollment on an exam to see it here and on the live desk."
+        : <EmptyState title="No exams are open" description="Open enrollment on an exam to see it here and on the live desk."
           action={auth.can("exam.write") ? <Link className="button" to="/exams?create=1"><Icon name="plus" size={16}/>New exam</Link> : <Link className="button" to="/exams">View exams</Link>}/>}
     </Section>
 
@@ -95,7 +95,7 @@ export function Home() {
         <Status value="pending"/>
       </li>)}</ul>
         : !appeals.error && <EmptyState title="No pending appeals" description="Appeals waiting for an independent decision will appear here."
-          action={<Link className="button" to="/review">Go to review</Link>}/>}
+          action={<Link className="button" to="/appeals">Open appeals</Link>}/>}
     </Section>}
   </main>;
 }

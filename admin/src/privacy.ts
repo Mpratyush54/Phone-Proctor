@@ -26,8 +26,8 @@ export const RETENTION_FIELDS: { key: RetentionKey; label: string; help: string 
   { key: "flagged_evidence_days", label: "Flagged evidence", help: "Stills, clips, AI findings and queue items of a candidate who was flagged, counted from the exam's close." },
   { key: "cleared_evidence_days", label: "Cleared candidates' evidence", help: "Check evidence of candidates who were never flagged. At most the flagged period." },
   { key: "audit_log_days", label: "Access log", help: "Who viewed, exported or deleted what. Never shorter than the longest evidence period." },
-  { key: "exam_override_min_days", label: "Shortest per-exam period", help: "An exam's own retention_days is raised to at least this." },
-  { key: "exam_override_max_days", label: "Longest per-exam period", help: "An exam's own retention_days is lowered to at most this." },
+  { key: "exam_override_min_days", label: "Shortest per-exam period", help: "If an exam sets its own retention period, it is raised to at least this." },
+  { key: "exam_override_max_days", label: "Longest per-exam period", help: "If an exam sets its own retention period, it is lowered to at most this." },
 ];
 
 /** Problems with a draft policy, keyed by field (empty when the server would accept it). */
@@ -54,6 +54,14 @@ export function daysLabel(days: number): string {
   const years = days / 365;
   if (days >= 365 && Number.isInteger(years)) return `${days} days (${years} ${years === 1 ? "year" : "years"})`;
   return `${days} ${days === 1 ? "day" : "days"}`;
+}
+
+/** Where institutions read about roles, what each device collects and the breach runbook (docs/privacy.md). */
+export const PRIVACY_GUIDE_URL = "https://github.com/Mpratyush54/Phone-Proctor/blob/master/docs/privacy.md";
+
+/** The single "last run" line: when it ran and what it did, or that it hasn't run. */
+export function lastRunLine(run: RetentionRun | null, when: (at: number) => string): string {
+  return run ? `Last run ${when(run.started_at)}: ${runSummary(run)}.` : runSummary(run);
 }
 
 /** One line describing a retention run. */
