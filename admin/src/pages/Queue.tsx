@@ -1,11 +1,12 @@
 import React from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useLocation, useParams } from "react-router-dom";
 import { api } from "../api/client";
 import { useAuth } from "../auth";
 import { ConfirmDialog, EmptyState, ErrorNotice, Icon, Loading, PageHeader, useResource } from "../components/ui";
 import { plural } from "../labels";
 import { needsRefresh, usePush } from "../push";
-import { ACTION_LABELS, actionsFor, ago, canClaim, describeEvidence, describeFinding, handledLabel, itemSummary, severityChip, type ActionSpec, type QueueItem, type QueueList } from "../queue";
+import { queueOrder } from "../attention";
+import { ACTION_LABELS, actionsFor, ago, canClaim, collapseFindings, describeEvidence, describeFinding, handledLabel, itemSummary, severityChip, type ActionSpec, type QueueItem, type QueueList } from "../queue";
 import { AiChecksAlarm } from "../components/AiChecksAlarm";
 import { ClipList, StillStrip } from "../components/EvidenceMedia";
 import "./queue.css";
@@ -29,8 +30,17 @@ export function Queue() {
   const [reason, setReason] = React.useState(""); const [message, setMessage] = React.useState("");
   const [busy, setBusy] = React.useState(""); const [error, setError] = React.useState<unknown>(null); const [notice, setNotice] = React.useState("");
   const canHandle = auth.can("queue.handle");
-  const items = list.data?.items ?? [];
+  // Waiting items: exam-wide alarms first, then escalated and by severity (attention.ts, #134).
+  const items = React.useMemo(() => view === "open" ? queueOrder(list.data?.items ?? []) : list.data?.items ?? [], [list.data, view]);
   const now = list.data?.server_time ?? Date.now();
+  // A link to one item (#item-<id>, from a candidate's timeline or the live desk) scrolls to it once it is listed.
+  const target = useLocation().hash.replace(/^#item-/, "");
+  const scrolled = React.useRef("");
+  React.useEffect(() => {
+    if (!target || scrolled.current === target || !items.some((item) => item.id === target)) return;
+    scrolled.current = target;
+    document.getElementById(`item-${target}`)?.scrollIntoView({ block: "center" });
+  }, [target, items]);
 
   async function call(item: QueueItem, path: "claim" | "release") {
     setBusy(item.id + path); setError(null); setNotice("");
@@ -74,14 +84,14 @@ export function Queue() {
           const chip = severityChip(item);
           const evidence = describeEvidence(item.evidence);
           const summary = itemSummary(item, now);
-          return <li key={item.id} className={item.claimed_by_me ? "is-mine" : ""}>
+          return <li key={item.id} id={`item-${item.id}`} className={[item.claimed_by_me ? "is-mine" : "", item.id === target ? "is-target" : ""].filter(Boolean).join(" ")}>
             <div className="queue-row">
               <span className={`status status-${chip.tone}`}><span aria-hidden="true"/>{chip.label}</span>
               <div className="queue-main">
                 <strong>{item.session_id ? <Link className="record-title" to={`/sessions/${item.session_id}`}>{item.display_name}</Link> : item.display_name}</strong>
                 {summary && <p>{summary}</p>}
                 {!!item.findings?.length && <ul className="queue-findings" aria-label="Flags">
-                  {item.findings.map((finding, index) => <li key={`${finding.type}-${finding.started_at}-${index}`}>{describeFinding(finding, now)}</li>)}
+                  {collapseFindings(item.findings, now).map((finding, index) => <li key={`${finding.type}-${finding.started_at}-${index}`}>{describeFinding(finding, now)}</li>)}
                 </ul>}
                 <small>
                   {view === "open" ? `Raised ${ago(item.created_at, now)}` : `${handledLabel(item)} ${ago(item.resolved_at ?? item.updated_at, now)}`}

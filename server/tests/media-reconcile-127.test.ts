@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { Store } from "../src/store.js";
 import { applyWebhook, roomName } from "../src/media.js";
-import { liveKitRoomService, type RoomService } from "../src/media-revoke.js";
-import { processMediaReconcile, reconcileRoom, reconcileTargets } from "../src/media-reconcile.js";
+import { liveKitRoomService, recordGrant, type RoomService } from "../src/media-revoke.js";
+import { processMediaReconcile, reconcileRoom, reconcileTargets, settledBefore } from "../src/media-reconcile.js";
 import { grantConsent } from "./helpers/consent.js";
 import { startWorker } from "../src/worker.js";
 
@@ -51,7 +51,8 @@ test("#127 a dropped track_published is repaired from the room listing (stream r
   assert.equal(f.session.media?.streams["laptop:camera"]?.live, true);
   const restored = timeline(f, "STREAM_RESTORED");
   assert.equal(restored.length, 1, "the timeline gets the restore the webhook would have recorded");
-  assert.equal(restored[0].at, t + 30_000, "dated at the listing, the earliest time the server knows it");
+  // Dated at the listing's settled time (#133): a real webhook from the same second still wins.
+  assert.equal(restored[0].at, settledBefore(t + 30_000), "dated at the listing, less the clock allowance");
   // Listing again changes nothing.
   assert.deepEqual(reconcileRoom(f.store, f.exam.id, [{ identity: f.laptopId, sid: "PA_l1", tracks: [{ sid: "TR_c2", source: "CAMERA" }] }], t + 60_000),
     { published: 0, unpublished: 0, left: 0 });
@@ -156,4 +157,40 @@ test("#127 the worker runs the reconcile pass every MEDIA_RECONCILE_SECONDS", as
     worker.close();
     if (previous === undefined) delete process.env.MEDIA_RECONCILE_SECONDS; else process.env.MEDIA_RECONCILE_SECONDS = previous;
   }
+});
+
+test("#132 per-token (#129) 4-part identities are reconciled like 3-part ones: missed publish, unpublish and leave", async () => {
+  const f = fixture();
+  const laptop4 = `${f.laptopId}:00112233aabbccdd`;
+  const phone4 = `${f.phoneId}:a1b2c3d4`;
+  // Both hold live grants, so only the track state can make a pass due.
+  for (const identity of [laptop4, phone4]) {
+    const [sessionId, deviceId] = identity.split(":");
+    recordGrant(f.store, { room: f.room, identity, examId: f.exam.id, orgId: f.exam.orgId, kind: "device", sessionId, deviceId, sources: ["camera"],
+      expiresAt: Date.now() + 600_000 });
+  }
+  const t = Date.now() - 60_000;
+  for (const [identity, participant, track, source, name] of [[laptop4, "PA_l", "TR_cam", "CAMERA", undefined], [laptop4, "PA_l", "TR_scr", "SCREEN_SHARE", undefined],
+    [phone4, "PA_p", "TR_back", "CAMERA", "phone-back"]] as const) {
+    applyWebhook(f.store, { event: "track_published", id: `${track}-pub`, createdAt: t / 1000, room: { name: f.room },
+      participant: { identity, sid: participant }, track: { source, sid: track, ...(name ? { name } : {}) } }, t);
+  }
+  assert.equal(f.session.media?.streams["laptop:camera"]?.live, true);
+  // The camera was unpublished (delivered) and came back as a new track (dropped); the screen share was
+  // unpublished and the phone left (both dropped).
+  applyWebhook(f.store, { event: "track_unpublished", id: "cam-unpub", createdAt: (t + 1000) / 1000, room: { name: f.room },
+    participant: { identity: laptop4, sid: "PA_l" }, track: { source: "CAMERA", sid: "TR_cam" } }, t + 1000);
+  const listing = [{ identity: laptop4, sid: "PA_l", tracks: [{ sid: "TR_cam2", source: "CAMERA" }] }];
+  const service: RoomService = { removeParticipant: async () => ({ ok: true }), updateParticipant: async () => ({ ok: true }),
+    listParticipants: async () => ({ ok: true, participants: listing }) };
+  const pass = await processMediaReconcile(f.store, service);
+  assert.equal(pass.repaired, 3, "one publish, one unpublish, one leave");
+  assert.equal(f.session.media?.streams["laptop:camera"]?.live, true);
+  assert.equal(f.session.media?.streams["laptop:screen_share"]?.live, false);
+  assert.equal(f.session.media?.streams["phone:camera"]?.live, false);
+  // A missed publish from a 4-part identity alone makes the room due (only 3-part ones did).
+  const withPhone = [...listing, { identity: phone4, sid: "PA_p2", tracks: [{ sid: "TR_back2", source: "CAMERA", name: "phone-back" }] }];
+  const pass2 = await processMediaReconcile(f.store, { ...service, listParticipants: async () => ({ ok: true, participants: withPhone }) });
+  assert.equal(pass2.repaired, 1);
+  assert.equal(f.session.media?.streams["phone:camera"]?.live, true);
 });

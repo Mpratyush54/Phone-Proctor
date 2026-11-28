@@ -5,6 +5,7 @@
 .queue-list > li { border-bottom: 1px solid var(--border); padding: var(--space-3) var(--space-5); }
 .queue-list > li:last-child { border-bottom: 0; }
 .queue-list > li.is-mine { background: var(--surface-subtle); }
+.queue-list > li.is-target { background: var(--accent-soft); }
 .queue-row { display: flex; align-items: flex-start; gap: var(--space-3); }
 .queue-row > .status { flex-shrink: 0; margin-top: 2px; min-width: 88px; justify-content: center; }
 .queue-main { flex: 1; min-width: 0; }

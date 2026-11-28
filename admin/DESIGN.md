@@ -57,7 +57,7 @@ One term per concept in UI text:
 
 **Durations** are formatted on the client with `formatDuration()` in `src/labels.ts` ("45 s", "12 min", "1 h 42 min"), never as raw seconds. The server sends numbers and timestamps; text the server stores (queue reasons) carries no durations, and the console words them from data at view time (`itemSummary()` in `src/queue.ts`).
 
-**Needs attention** has one definition (`src/attention.ts`): an exam's open queue items, exam-wide (system) items included. Home's "Needs attention", the live desk's "Needs attention" tile and the Queue button's count all use it. A candidate with an open item gets a severity badge on their wall tile.
+**Needs attention** has one definition (`src/attention.ts`): an exam's open queue items, exam-wide (system) items included. Home's "Needs attention", the live desk's "Needs attention" tile, the Queue button, the wall's Alerts count and the Live desk exam list all use it (recent live signals are listed under Alerts but not counted). Every list of open items uses `queueOrder()`: exam-wide alarms first, then escalated, then severity. A candidate with an open item gets a severity badge on their wall tile, and the tile footer names the open problems (`tileProblems()`); a later "restored" event never reads as all clear. Repeated flags of one cause (same type and stream) collapse into one queue line with a count (`collapseFindings()`).
 
 **Timelines** list server and laptop events together, newest first, each as a plain sentence (`src/timeline.ts`); raw key/value pairs and JSON never reach the screen.
 

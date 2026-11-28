@@ -1,6 +1,6 @@
 import React from "react";
 import { api } from "../api/client";
-import { CLIP_STARTS_AT_FLAG, checkVideos, clipStatusText, clipTitle, flagName, orderClips, playable, stillCaption, stillLabel, type EvidenceClip, type EvidenceStill, type SessionEvidence } from "../evidence";
+import { CLIP_STARTS_AT_FLAG, checkVideos, clipStatusText, clipTitle, flagName, orderClips, playable, stillCaption, stillLabel, stillsConsentNote, type EvidenceClip, type EvidenceStill, type SessionEvidence } from "../evidence";
 import { EmptyState, ErrorNotice, Icon, Loading, useResource } from "./ui";
 import "./evidence.css";
 
@@ -75,15 +75,18 @@ export function EvidencePanel({ sessionId }: { sessionId: string }) {
   const data = evidence.data;
   const flagClips = data?.clips.filter((clip) => clip.reason === "flag") ?? [];
   const checks = checkVideos(data?.clips ?? []);
+  const consent = stillsConsentNote(data?.stills_without_consent);
   return <section className="panel evidence-panel" aria-labelledby="evidence-heading">
     <div className="panel-heading"><div><h2 id="evidence-heading">Recorded evidence</h2>
       <p>Frames that raised a flag, clips recorded from each flag onward, and video of the recorded checks. Every view is logged.</p></div></div>
     <ErrorNotice error={evidence.error} retry={evidence.retry}/>
     {evidence.loading && !data ? <Loading label="Loading evidence…"/>
-      : data && !data.stills.length && !data.clips.length ? <EmptyState title="Nothing recorded"
+      : data && !data.stills.length && !data.clips.length ? consent ? <EmptyState icon="lock" title="No stills kept" description={consent}/>
+        : <EmptyState title="Nothing recorded"
         description={data.clips_enabled ? "Stills and clips appear here when an automatic check flags this candidate, and check videos once the candidate does the recorded checks."
           : "Stills appear here when an automatic check flags this candidate. Clips and check videos are not set up on this exam service."}/>
       : data && <div className="evidence-sections">
+        {consent && <p className="field-help">{consent}</p>}
         {data.stills.length > 0 && <div><h3>Flag stills</h3><StillStrip stills={data.stills}/></div>}
         {flagClips.length > 0 && <div><h3>Flag clips</h3><ClipList clips={flagClips}/></div>}
         {checks.length > 0 && <div><h3>Recorded checks</h3>{checks.map((group) => <div key={group.step} className="evidence-check">

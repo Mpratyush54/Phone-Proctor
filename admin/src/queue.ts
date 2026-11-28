@@ -8,6 +8,8 @@ export type FindingDetailValue = string | number | boolean | string[];
 export type QueueFinding = {
   type: string; source: "worker" | "laptop" | "exam_page" | "server"; started_at: number; ended_at: number | null; confidence?: number;
   details?: Record<string, FindingDetailValue>;
+  /** The stream the flag's evidence points at ("laptop:camera"), so a worker flag names it (#134). Older servers omit it. */
+  stream?: string;
 };
 export type QueueItem = {
   /** `system`: about the whole exam (for example the automatic checks stopping), with no candidate. */
@@ -38,11 +40,11 @@ export const FINDING_LABELS: Record<string, string> = {
   IDENTITY_MISMATCH: "Face does not match the candidate's check-in photo", SECOND_PERSON: "Another person in view", PHONE_ON_DESK: "A phone in view",
   BOOK_OR_PAPER: "A book in view", LOOKING_AWAY_PATTERN: "Repeatedly looking away the same way",
   PHONE_UNPAIRED: "Phone unpaired during the exam", PHONE_LOST: "Phone stopped responding", STREAM_LOST: "Live webcam, screen or phone desk view stream stopped",
-  LAPTOP_DISCONNECTED: "Laptop disconnected", LAPTOP_DEGRADED: "Laptop reports a problem with its exam app (DEGRADED)", HIDDEN_OVERLAY: "Laptop reports a window hidden from screen capture", REMOTE_CONTROL: "Laptop reports remote access",
+  LAPTOP_DISCONNECTED: "Laptop disconnected", LAPTOP_DEGRADED: "Laptop reported a problem with its exam app", HIDDEN_OVERLAY: "Laptop reports a window hidden from screen capture", REMOTE_CONTROL: "Laptop reports remote access",
   MULTI_MONITOR: "Laptop reports more than one display", VIRTUAL_CAMERA: "Laptop reports a virtual camera", VM: "Laptop reports a virtual machine",
   EXAM_WINDOW_LEFT: "Exam page not in view", CLIPBOARD_ATTEMPT: "Copy or paste attempt (blocked)",
   HINTS_INCONSISTENT: "Laptop checks reported conflicting values", HINTS_UNAVAILABLE: "Laptop checks not reporting",
-  STREAM_STALLED: "A camera or screen share stopped sending video",
+  STREAM_STALLED: "A camera, microphone or screen share stopped working",
   CONSENT_WITHDRAWN: "Candidate withdrew consent the exam requires",
 };
 
@@ -64,15 +66,49 @@ const CAPABILITIES: Record<string, string> = {
   camera: "webcam", screen: "screen sharing", microphone: "microphone", integrity: "laptop integrity checks", snapshot: "phone photos", live_video: "phone video",
 };
 const STREAMS: Record<string, string> ={ "laptop:camera": "Webcam", "laptop:screen_share": "Screen share", "laptop:microphone": "Microphone", "phone:camera": "Phone camera" };
+/** Stream names at the start of a stall sentence (#134). */
+const STALL_STREAMS: Record<string, string> = { "laptop:camera": "Webcam", "laptop:screen_share": "Screen share", "laptop:microphone": "Microphone",
+  "phone:camera": "Phone desk view", "phone:front": "Phone room view" };
+
 /**
- * Why the worker raised STREAM_STALLED (ai_worker/stall.py, desk_view.py): a muted or silent track (#119),
- * a required desk view missing from the room (#124), or frozen or dark camera content (#121).
+ * Why the worker raised STREAM_STALLED (ai_worker/stall.py, desk_view.py), as one plain sentence per
+ * reason (#134): a muted or silent track (#119), a required stream missing from the room (#124), frozen,
+ * looped, dark or very slow camera content (#121, #128). Each names the stream when it is known.
  */
-const STALL_REASONS: Record<string, string> = {
-  muted: "muted", muted_often: "muted again and again (a large share of the last minutes)", no_frames: "nothing arriving",
-  missing: "required stream not in the room", silent: "microphone sends only silence (muted on the computer or by a switch)",
-  looped: "picture repeating in a loop",
-  frozen: "picture frozen (not changing at all)", dark: "picture dark",
+export function stallLabel(details: Record<string, FindingDetailValue> = {}, stream?: string): string {
+  const reason = String(details.reason ?? "");
+  const key = String(details.stream ?? stream ?? "");
+  const named = STALL_STREAMS[key] ?? (details.view === "desk" ? STALL_STREAMS["phone:camera"] : details.view === "room" ? STALL_STREAMS["phone:front"] : undefined);
+  const audio = key === "laptop:microphone" || reason === "silent";
+  const video = named ?? "Camera";
+  switch (reason) {
+    case "no_frames": return audio ? `${named ?? "Microphone"} stopped sending sound` : `${named ?? "A camera or screen share"} stopped sending video`;
+    case "muted": return `${named ?? "A camera or microphone"} turned off or muted`;
+    case "muted_often": return `${named ?? "A camera or microphone"} turned off again and again (much of the last few minutes)`;
+    case "silent": return `${named ?? "Microphone"} sends only silence (muted on the computer or with a switch)`;
+    case "frozen": return `${video} picture frozen: nothing in it changes`;
+    case "looped": return `${video} picture repeats in a loop, like a recording`;
+    case "low_rate": return `${video} sends very few frames, too few to watch`;
+    case "dark": return `${video} picture dark`;
+    case "missing": return `${named ?? "A required camera or screen share"} not shared: the device isn't sending it`;
+    default: return named ? `${named} stopped working` : FINDING_LABELS.STREAM_STALLED;
+  }
+}
+
+/**
+ * A flag's headline: the plain label, worded from the details where the type alone would mislead
+ * (#134): each stall reason, and an identity mismatch at the keyboard while another face matches.
+ */
+export function findingLabel(type: string, details: Record<string, FindingDetailValue> = {}, stream?: string): string {
+  if (type === "STREAM_STALLED") return stallLabel(details, stream);
+  if (type === "IDENTITY_MISMATCH" && (details.main_face === 1 || details.main_face === true)) {
+    return "The person at the keyboard doesn't match the check-in photo; another face in view does";
+  }
+  return FINDING_LABELS[type] || "Flag";
+}
+/** How the exam page was left (server signals.ts `how`). */
+const WINDOW_HOW: Record<string, string> = {
+  hidden: "page hidden or another window in front", fullscreen_left: "left full screen", focus_lost: "another window had the focus",
 };
 const list = (value:FindingDetailValue | undefined) => Array.isArray(value) ? value.map(String) : [];
 const plain = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
@@ -93,7 +129,10 @@ export function describeFindingDetails(type: string, details: Record<string, Fin
       if (details.reason === "frequent") {
         return `left ${plain(Number(details.leaves || 0), "time")} within 5 minutes${typeof details.away_s === "number" ? `, ${formatDuration(details.away_s * 1000)} away in total` : ""}`;
       }
-      return [list(details.how).map((how) => how === "hidden" ? "page hidden or another window in front" : "left full screen").join(" and "),
+      if (details.reason === "cumulative") {
+        return `left ${plain(Number(details.leaves || 0), "time")} during the exam${typeof details.away_s === "number" ? `, ${formatDuration(details.away_s * 1000)} away in total` : ""}`;
+      }
+      return [list(details.how).map((how) => WINDOW_HOW[how] ?? "left the exam page").join(" and "),
         details.reason === "brief" ? "back within 5 s" : ""].filter(Boolean).join(", ");
     case "CLIPBOARD_ATTEMPT": return typeof details.attempts === "number" ? plain(details.attempts, "attempt") : "";
     case "HINTS_UNAVAILABLE": return HINT_GAPS[String(details.reason)] ?? "";
@@ -101,7 +140,8 @@ export function describeFindingDetails(type: string, details: Record<string, Fin
     case "STREAM_LOST": return [STREAMS[String(details.stream)] ?? "", STREAM_LOSS[String(details.reason)] ?? ""].filter(Boolean).join(", ")
       + (details.reason === "intermittent" && typeof details.losses === "number" ? ` (${details.losses} ${details.losses === 1 ? "loss" : "losses"} in 5 minutes)` : "");
     case "CONSENT_WITHDRAWN": return [CAPABILITIES[String(details.capability)] ?? "", details.device === "phone" ? "on the phone" : ""].filter(Boolean).join(" ");
-    case "STREAM_STALLED": return [STREAMS[String(details.stream)] ?? "", STALL_REASONS[String(details.reason)] ?? ""].filter(Boolean).join(": ");
+    // The whole sentence is the label (findingLabel).
+    case "STREAM_STALLED": return "";
     case "PHONE_LOST": return typeof details.silent_s === "number" ? `no contact for ${formatDuration(details.silent_s * 1000)}` : "";
     case "LOOKING_AWAY_PATTERN": return details.direction
       ? `${Number(details.excursions || 0)} times ${LOOK_DIRECTIONS[String(details.direction)] || String(details.direction)} within 2 minutes` : "";
@@ -172,15 +212,65 @@ export function clockFacts(item: Pick<QueueItem, "reason" | "review">) {
 const SOURCES: Record<string, string> ={ laptop: "reported by the candidate's laptop", exam_page: "reported by the exam page" };
 
 /** One line per flag for the queue: label, details, how long, and who reported it. */
-export function describeFinding(finding: QueueFinding, now: number): string {
-  const label = FINDING_LABELS[finding.type] || "Flag";
+export function describeFinding(finding: QueueFinding & { repeats?: number }, now: number): string {
+  const label = findingLabel(finding.type, finding.details, finding.stream);
   const detail = describeFindingDetails(finding.type, finding.details);
   // Open flags have no end (null, or omitted by older servers): they are ongoing.
   const open = finding.ended_at == null;
   const ms = (open ? now : finding.ended_at!) - finding.started_at;
   const length = ms >= 2000 ? formatDuration(ms) : "";
   const span = open ? (length ? `ongoing for ${length}` : "ongoing") : length ? `for ${length}` : "";
-  return [detail ? `${label}: ${detail}` : label, span, SOURCES[finding.source] ?? ""].filter(Boolean).join(" · ");
+  const repeats = finding.repeats && finding.repeats > 1 ? `${finding.repeats} times` : "";
+  return [detail ? `${label}: ${detail}` : label, span, repeats, SOURCES[finding.source] ?? ""].filter(Boolean).join(" · ");
+}
+
+/** What makes two flags the same cause: the type and the stream, and for a stall also its reason (#134). */
+function causeKey(finding: QueueFinding): string {
+  const details = finding.details ?? {};
+  const stream = String(details.stream ?? finding.stream ?? details.view ?? "");
+  const variant = finding.type === "STREAM_STALLED" ? String(details.reason ?? "")
+    : finding.type === "IDENTITY_MISMATCH" ? String(details.main_face ?? "") : finding.type === "CONSENT_WITHDRAWN" ? String(details.capability ?? "") : "";
+  return [finding.type, stream, variant, finding.source].join("|");
+}
+
+/**
+ * One line per cause (#134): repeated flags of the same type on the same stream collapse into one,
+ * spanning the first start to the last end (ongoing if any is still open), worded from the open one
+ * (else the longest), with how many times it was reported. Order follows each cause's first flag.
+ */
+export function collapseFindings(findings: readonly QueueFinding[], now: number): Array<QueueFinding & { repeats: number }> {
+  const groups = new Map<string, QueueFinding[]>();
+  for (const finding of findings) {
+    const key = causeKey(finding);
+    const group = groups.get(key);
+    if (group) group.push(finding); else groups.set(key, [finding]);
+  }
+  return [...groups.values()].map((group) => {
+    const length = (f: QueueFinding) => (f.ended_at ?? now) - f.started_at;
+    const lead = [...group].sort((a, b) => Number(b.ended_at == null) - Number(a.ended_at == null) || length(b) - length(a))[0];
+    const open = group.some((f) => f.ended_at == null);
+    return { ...lead, started_at: Math.min(...group.map((f) => f.started_at)), ended_at: open ? null : Math.max(...group.map((f) => f.ended_at!)), repeats: group.length };
+  });
+}
+
+/**
+ * A short headline for an item (#134), for the wall tile and the alert list: the latest open flag's
+ * label (else the latest flag's), or what the item asks for.
+ */
+export function itemHeadline(item: Pick<QueueItem, "kind" | "types" | "findings" | "alarm" | "review" | "reason">): string {
+  if (item.kind === "system") return item.alarm?.recovered_at != null ? "Automatic checks were stopped" : "Automatic checks stopped";
+  if (item.types.includes("CLOCK_HOLD_REVIEW")) return clockFacts(item).pastCap ? "Paused past the time-back limit" : "Time waiting for your approval";
+  if (item.kind === "spot_check") return "Random spot check";
+  const findings = item.findings ?? [];
+  const latest = [...findings].sort((a, b) => Number(b.ended_at == null) - Number(a.ended_at == null) || b.started_at - a.started_at)[0];
+  if (latest) return findingLabel(latest.type, latest.details, latest.stream);
+  const type = item.types.find((t) => FINDING_LABELS[t]);
+  return type ? FINDING_LABELS[type] : "Waiting in the queue";
+}
+
+/** How many open problems an item stands for: its causes still going on after collapsing, at least one (#134). */
+export function problemCount(item: Pick<QueueItem, "findings">, now: number): number {
+  return Math.max(1, collapseFindings(item.findings ?? [], now).filter((f) => f.ended_at == null).length);
 }
 export type QueueAction = "dismiss" | "warned" | "redo_placement" | "placement_accepted" | "paused" | "escalated";
 

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
-import { FINDING_LABELS, actionsFor, ago, aiAlarmText, canClaim, describeEvidence, describeFinding, describeFindingDetails, flaggedFirst, handledLabel, itemSummary, severityChip } from "./queue";
+import { FINDING_LABELS, findingLabel, actionsFor, ago, aiAlarmText, canClaim, describeEvidence, describeFinding, describeFindingDetails, flaggedFirst, handledLabel, itemSummary, severityChip } from "./queue";
 
 test("#118 a clock-hold review item lets a lead add the offline time back or keep it, with a reason", () => {
   const lead = (p: string) => ["session.warn", "session.command", "queue.handle"].includes(p);
@@ -91,8 +91,14 @@ test("findings read as plain sentences with their details, never raw JSON", () =
   assert.equal(describeFindingDetails("CONSENT_WITHDRAWN", { device: "laptop", capability: "integrity" }), "laptop integrity checks");
   assert.equal(describeFindingDetails("EXAM_WINDOW_LEFT", { reason: "frequent", leaves: 6, away_s: 29 }), "left 6 times within 5 minutes, 29 s away in total");
   assert.equal(describeFindingDetails("EXAM_WINDOW_LEFT", { how: ["hidden"], reason: "brief" }), "page hidden or another window in front, back within 5 s");
-  assert.equal(describeFindingDetails("STREAM_STALLED", { reason: "silent" }), "microphone sends only silence (muted on the computer or by a switch)");
-  assert.equal(describeFindingDetails("STREAM_STALLED", { reason: "missing", stream: "laptop:screen_share" }), "Screen share: required stream not in the room");
+  // #134: a stall's whole sentence is its label (findingLabel), so the details add nothing.
+  assert.equal(describeFindingDetails("STREAM_STALLED", { reason: "silent" }), "");
+  assert.equal(describeFinding({ type: "STREAM_STALLED", source: "worker", started_at: now, ended_at: null, details: { reason: "missing", stream: "laptop:screen_share" } }, now),
+    "Screen share not shared: the device isn't sending it · ongoing");
+  // #133: whole-exam totals and window focus.
+  assert.equal(describeFindingDetails("EXAM_WINDOW_LEFT", { reason: "cumulative", leaves: 11, away_s: 54 }), "left 11 times during the exam, 54 s away in total");
+  assert.equal(describeFindingDetails("EXAM_WINDOW_LEFT", { how: ["focus_lost"] }), "another window had the focus");
+  assert.equal(describeFindingDetails("EXAM_WINDOW_LEFT", { how: ["fullscreen_left", "focus_lost"], reason: "brief" }), "left full screen and another window had the focus, back within 5 s");
   assert.equal(describeFinding({ type: "PHONE_UNPAIRED", source: "server", started_at: now, ended_at: null }, now), "Phone unpaired during the exam · ongoing");
   for (const type of Object.keys(FINDING_LABELS)) {
     const line = describeFinding({ type, source: "laptop", started_at: now, ended_at: now, details: { monitors: 2, tools: ["x"], how: ["hidden"], reason: "stopped", fields: ["hints"] } }, now);
@@ -179,8 +185,8 @@ test("#121 with #125: lost supervision past the cap and interrupted laptops rend
   assert.match(itemSummary({ ...base, review: both }, now)!, /^Laptop offline for at least 1 min and reported itself interrupted for at least 1 min/);
   // Older items without facts are recognised by their wording.
   assert.equal(actionsFor({ ...base, escalated: false, reason: "Laptop reported itself interrupted for about 2 min with no wider outage" }, lead)[0].clock, "approve_credit");
-  assert.equal(describeFindingDetails("STREAM_STALLED", { reason: "frozen" }), "picture frozen (not changing at all)");
-  assert.equal(describeFindingDetails("STREAM_STALLED", { reason: "dark" }), "picture dark");
+  assert.equal(findingLabel("STREAM_STALLED", { reason: "frozen" }, "laptop:camera"), "Webcam picture frozen: nothing in it changes");
+  assert.equal(findingLabel("STREAM_STALLED", { reason: "dark" }), "Camera picture dark");
   assert.ok(FINDING_LABELS.LAPTOP_DEGRADED && FINDING_LABELS.STREAM_STALLED);
   assert.equal(handledLabel({ types: [], action: "dismiss", kind: "system" }), "Acknowledged");
 });

@@ -11,10 +11,29 @@ export type EvidenceClip = {
   started_at: number | null; ended_at: number | null; content_type: string | null; bytes: number | null; url: string | null;
   starts_at_trigger: true; error: string | null;
 };
-export type SessionEvidence = { session_id: string; clips_enabled: boolean; stills: EvidenceStill[]; clips: EvidenceClip[] };
+/** A camera the candidate's flags came from whose recording the candidate hasn't agreed to (or withdrew), so its stills are refused (#134). */
+export type StillsWithheld = { stream: string; withdrawn: boolean };
+export type SessionEvidence = { session_id: string; clips_enabled: boolean; stills: EvidenceStill[]; clips: EvidenceClip[]; stills_without_consent?: StillsWithheld[] };
 
 const STREAMS: Record<string, string> = { "laptop:camera": "Webcam", "laptop:screen_share": "Screen", "laptop:microphone": "Microphone", "phone:camera": "Phone camera", "phone:front": "Phone room view" };
 export const streamName = (stream: string | null | undefined) => (stream && STREAMS[stream]) || "Camera";
+
+const CONSENT_NAMES: Record<string, string> = { "laptop:camera": "the webcam", "laptop:screen_share": "screen sharing", "phone:camera": "phone video", "phone:front": "phone video" };
+
+/**
+ * Why flags have no stills when the candidate hasn't agreed to (or withdrew) recording from a camera
+ * (#134), or null when consent explains nothing. "The candidate withdrew consent for the webcam, so
+ * frames from its flags are not kept."
+ */
+export function stillsConsentNote(withheld: readonly StillsWithheld[] = []): string | null {
+  if (!withheld.length) return null;
+  const names = [...new Set(withheld.map((w) => CONSENT_NAMES[w.stream] ?? "a camera"))];
+  const list = names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}` : names[0];
+  const withdrawn = withheld.every((w) => w.withdrawn), some = withheld.some((w) => w.withdrawn);
+  const why = withdrawn ? `The candidate withdrew consent for recording from ${list}`
+    : some ? `The candidate hasn't agreed to, or withdrew, recording from ${list}` : `The candidate hasn't agreed to recording from ${list}`;
+  return `${why}, so frames from ${names.length > 1 ? "their" : "its"} flags are not kept. The flags themselves stand and are in the queue.`;
+}
 
 /** Flag names as invigilators read them (server: FINDING_LABELS in triage.ts). */
 export const FLAG_NAMES: Record<string, string> = {
@@ -22,6 +41,8 @@ export const FLAG_NAMES: Record<string, string> = {
   SCREEN_CODE_MISMATCH: "Phone camera shows a wrong or old screen code", PHONE_VIEW_CHANGED: "Phone camera view changed", SPEECH_DETECTED: "Speech detected",
   IDENTITY_MISMATCH: "Face does not match the candidate's check-in photo", SECOND_PERSON: "Another person in view", PHONE_ON_DESK: "A phone in view",
   BOOK_OR_PAPER: "A book in view", LOOKING_AWAY_PATTERN: "Repeatedly looking away the same way",
+  // #134: the frame of a frozen or looped camera (the reason is worded on the flag itself).
+  STREAM_STALLED: "Camera picture frozen or repeating",
 };
 export const flagName = (type: string | null | undefined) => (type && FLAG_NAMES[type]) || "Flag";
 
