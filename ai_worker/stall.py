@@ -241,15 +241,15 @@ class StallMonitor:
             return []
         if muted and self.muted_since is not None and at - self.muted_since >= mute_grace(self.stream):
             since = max(self.muted_since, self.watch_since)
-            return [self._start(since, at, {"reason": "muted"})]
+            return [self._start(since, at, details={"reason": "muted"})]
         if often and first is not None:
             since = max(first, self.watch_since)
-            return [self._start(since, at, {"reason": "muted_often", "muted_share": round(share, 2)})]
+            return [self._start(since, at, details={"reason": "muted_often", "muted_share": round(share, 2)})]
         if at - reference >= limit and not muted:  # muted: no frames is expected, the mute grace decides
-            return [self._start(reference, at, {"reason": "no_frames"})]
+            return [self._start(reference, at, details={"reason": "no_frames"})]
         if low:
             since = rate[2]
-            return [self._start(since, at, {"reason": "low_rate", "received": round(rate[0]), "expected_min": round(rate[1])})]
+            return [self._start(since, at, details={"reason": "low_rate", "received": round(rate[0]), "expected_min": round(rate[1])})]
         return []
 
     def gap(self, at: int) -> int:
@@ -673,17 +673,17 @@ class ContentMonitor:
                 return [self.episode.end(at, self._evidence(self.episode.started_at, at))]
             return []
         if dark_long:
-            return [self._start(self.dark_since, at, "dark")]
+            return [self._start(self.dark_since, at, details={"reason": "dark"})]
         if frozen:
-            return [self._start(self.unchanged_since, at, "frozen")]
+            return [self._start(self.unchanged_since, at, details={"reason": "frozen"})]
         if looped:
-            return [self._start(max(self.areas[0][0], self.loop_since - LOOP_WINDOW_MS), at, "looped")]
+            return [self._start(max(self.areas[0][0], self.loop_since - LOOP_WINDOW_MS), at, details={"reason": "looped"})]
         return []
 
-    def _start(self, since: int, at: int, reason: str) -> Finding:
-        details: dict = {"reason": reason}
+    def _start(self, since: int, at: int, details: dict) -> Finding:
         if self.max_gap > SPARSE_MS:
-            details["sample_gap_ms"] = self.max_gap  # judged on sparse samples (#134): a quality signal
+            # Judged on sparse samples (#134): a quality signal.
+            details = {**details, "sample_gap_ms": self.max_gap}
         return self.episode.start(since, 0.8, self._evidence(since, at), details=details)
 
     def close(self, at: int) -> list[Finding]:
