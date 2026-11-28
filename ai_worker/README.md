@@ -8,6 +8,12 @@ environment in `__main__.py`). It reports findings with evidence pointers; a per
   verdicts (`prechecks.py`), and a frame watchdog (`stall.py`): `STREAM_STALLED` when the
   phone's back camera, the laptop camera or the screen share is muted or sends no frame for
   15 s during the exam (the missing time also feeds face absence and the missing screen code).
+  A separate content check on the laptop camera and the phone's back camera (never the screen
+  share) raises `STREAM_STALLED` with reason `frozen` when the picture does not change at all for
+  20 s (a live camera always has sensor noise) and `dark` after 10 s of dark frames (#121).
+  Black frames from a camera privacy toggle also raise `FACE_ABSENT` / `SCREEN_CODE_MISSING`.
+  Sessions whose laptop reports itself DEGRADED stay in the exam for the worker (`in_exam`).
+  Flag stills persist with the SQLite outbox, so findings restored after a restart keep them.
 * **Tier 1** (triggered and budgeted, `tier1.py`, #100): objects and people (`objects.py`),
   identity (`identity.py`), head pose (`headpose.py`).
 
