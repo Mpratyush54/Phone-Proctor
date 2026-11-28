@@ -1865,6 +1865,16 @@ paths:
         - workerCredential: []
       parameters:
         - $ref: "#/components/parameters/Id"
+        - name: shard
+          in: query
+          required: false
+          description: "Sharded AI workers (#127): this worker's shard, 0..shards-1. Give both shard and shards or neither. Only sessions whose id hashes to this shard (rendezvous hashing, server/src/shard.ts) are listed, and liveness is watched per shard."
+          schema: { type: integer, minimum: 0, maximum: 63 }
+        - name: shards
+          in: query
+          required: false
+          description: "Number of AI worker shards for this exam (1..64)."
+          schema: { type: integer, minimum: 1, maximum: 64 }
       responses:
         "200":
           description: OK

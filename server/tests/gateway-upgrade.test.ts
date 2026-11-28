@@ -177,3 +177,38 @@ test("console upgrades require a staff session with the exam in scope; unknown p
     assert.equal(await upgradeStatus(f.url + "/elsewhere"), 404);
   } finally { await f.close(); }
 });
+
+test("#127 a classroom behind one NAT address: authenticated laptops are never limited per address", async () => {
+  const f = await fixture();
+  try {
+    // 40 more candidates (5x the unauthenticated per-address cap), all from 127.0.0.1, connecting at once.
+    const rows = Array.from({ length: 40 }, (_, i) => ({ student_external_id: `nat-${i}`, display_name: `NAT ${i}` }));
+    f.store.importRoster(f.context, f.exam.id, rows);
+    const creds = [...f.store.enrollments.values()].filter((e) => e.examId === f.exam.id && e.studentExternalId?.startsWith("nat-"))
+      .map((e) => f.store.redeemEnrollment(f.store.issueToken(f.context, e.id).token, "fp-" + e.id));
+    assert.equal(creds.length, 40);
+    const sockets = await Promise.all(creds.map((c) => open(f.url + "/agent", deviceHeaders(c))));
+    await Promise.all(sockets.map(async (s, i) => {
+      s.ws.send(JSON.stringify({ v: 1, type: "hello", payload: {} }));
+      s.ws.send(JSON.stringify({ v: 1, type: "resume", payload: creds[i] }));
+      await until(s.messages, "resumed");
+    }));
+    for (const s of sockets) s.ws.terminate();
+  } finally { await f.close(); }
+});
+
+test("#127 the unauthenticated per-address and total pending caps are configurable", async () => {
+  const f = await fixture({ GATEWAY_PENDING_PER_ADDRESS: "2", GATEWAY_PENDING_TOTAL: "300" });
+  try {
+    const held = [await open(f.url + "/agent"), await open(f.url + "/agent")];
+    assert.equal(await upgradeStatus(f.url + "/agent"), 429);
+    for (const socket of held) socket.ws.terminate();
+  } finally { await f.close(); }
+  const wide = await fixture({ GATEWAY_PENDING_PER_ADDRESS: String(PENDING_PER_ADDRESS + 4) });
+  try {
+    const held = [];
+    for (let i = 0; i < PENDING_PER_ADDRESS + 4; i += 1) held.push(await open(wide.url + "/agent"));
+    assert.equal(await upgradeStatus(wide.url + "/agent"), 429);
+    for (const socket of held) socket.ws.terminate();
+  } finally { await wide.close(); }
+});

@@ -15,7 +15,7 @@ const SERVER_TITLES: Record<string, string> = {
   PHONE_RESTORED: "Phone responding again", PHONE_UNPAIRED: "Phone unpaired by the candidate",
   EXAM_CLOCK_STOPPED: "Exam clock stopped", EXAM_CLOCK_ADJUSTED: "Exam time added back",
   STREAM_LOST: "Live stream stopped", STREAM_RESTORED: "Live stream restored",
-  AI_FLAG: "Automatic flag", PLACEMENT_ACCEPTED: "Phone placement accepted",
+  AI_FLAG: "Automatic flag", PLACEMENT_ACCEPTED: "Phone placement accepted", LAPTOP_AUTO_RESUMED: "Exam resumed automatically",
   CHECK_STARTED: "Check started", CHECK_SUBMITTED: "Check sent", CHECK_PASSED: "Check passed", CHECK_NEEDS_REVIEW: "Check needs review",
   CHECK_FAILED: "Check not passed", CHECK_APPROVED: "Check approved", CHECK_REDO: "Asked to redo a check",
 };
@@ -37,6 +37,8 @@ export function describeServerEvent(event: ServerEvent): string {
     case "STREAM_LOST": return `${STREAMS[String(d.stream)] || "A stream"} stopped${d.reason === "participant_left" ? " (the device left the media room)" : ""}.`;
     case "STREAM_RESTORED": return `${STREAMS[String(d.stream)] || "A stream"} back after ${ms(d.lost_ms)}.`;
     case "PHONE_LOST": return `No contact from the phone for ${ms(d.silent_ms)}.`;
+    // #127: a clean reconnect (same laptop, its records all received, nothing else wrong) resumes without an invigilator.
+    case "LAPTOP_AUTO_RESUMED": return `The laptop reconnected cleanly and the exam resumed without an invigilator. It was interrupted for ${ms(d.degraded_ms)} after reconnecting.`;
     case "AI_FLAG": {
       // The phone's front camera (#115) reports its flags with details.view = room.
       const label = (FINDING_LABELS[String(d.type)] || "Flag") + ((d.details as Record<string, unknown> | undefined)?.view === "room" ? " (Phone – room view)" : "");

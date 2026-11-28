@@ -1,0 +1,155 @@
+"""Run the AI worker under measurement, optionally as one shard of several (load tests only).
+
+    WORKER_SERVICE_TOKEN=... python loadtest/worker_shard.py --api URL --exam EXAM_ID \
+        [--shard 0/1] [--sample-fps 1] [--stats out/worker-0.jsonl] [--tier1 1]
+
+Sharding is a product feature since #127 (AI_WORKER_SHARD=i/n, ai_worker/shard.py): the worker
+polls /worker/state?shard=i&shards=n, keeps only the sessions that hash to its shard and subscribes
+only to their tracks. --shard i/n passes the same setting to the product worker; on 09ac805 this
+script did the subscription filtering itself, with a different hash.
+
+Every --stats-every s (default 10) one JSON line: process CPU % (all threads, including WebRTC
+decoding), RSS, tracks by kind, samples, findings, and per detector the calls and milliseconds
+spent (YuNet face count, QR read, placement comparison, VAD, NanoDet, SFace, head pose).
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import functools
+import json
+import logging
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+TIMES: dict[str, list[float]] = {}
+LOCK = threading.Lock()
+
+
+def timed(owner, name: str, label: str) -> None:
+    original = getattr(owner, name)
+
+    @functools.wraps(original)
+    def wrapper(*args, **kwargs):
+        started = time.perf_counter()
+        try:
+            return original(*args, **kwargs)
+        finally:
+            ms = (time.perf_counter() - started) * 1000
+            with LOCK:
+                slot = TIMES.setdefault(label, [0, 0.0])
+                slot[0] += 1
+                slot[1] += ms
+    setattr(owner, name, wrapper)
+
+
+def instrument() -> None:
+    from ai_worker import faces, identity, objects, placement, screen_code, vad, headpose, tier1
+    timed(faces.FaceCounter, "count", "tier0_face_count")
+    timed(screen_code.QrReader, "read", "qr_read")
+    timed(placement.ViewComparator, "changed", "placement_compare")
+    timed(vad.SpeechMonitor, "feed", "vad_feed")
+    timed(objects.ObjectDetector, "detect", "objects_detect")
+    timed(identity.FaceAnalyzer, "faces", "yunet_faces")
+    timed(identity.FaceAnalyzer, "embed", "sface_embed")
+    # head_pose is imported by name into tier1; patch it there.
+    original = tier1.head_pose if hasattr(tier1, "head_pose") else headpose.head_pose
+
+    def head_pose(*a, **k):
+        started = time.perf_counter()
+        try:
+            return original(*a, **k)
+        finally:
+            with LOCK:
+                slot = TIMES.setdefault("head_pose", [0, 0.0])
+                slot[0] += 1
+                slot[1] += (time.perf_counter() - started) * 1000
+    if hasattr(tier1, "head_pose"):
+        tier1.head_pose = head_pose
+
+
+async def stats_loop(worker, path: str, every: float, stop: asyncio.Event) -> None:
+    import psutil
+    me = psutil.Process()
+    me.cpu_percent()
+    last_times: dict[str, list[float]] = {}
+    last_counters = dict(worker.counters)
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as out:
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=every)
+            except asyncio.TimeoutError:
+                pass
+            with LOCK:
+                snapshot = {k: list(v) for k, v in TIMES.items()}
+            detectors = {}
+            for label, (calls, ms) in snapshot.items():
+                pc, pm = last_times.get(label, [0, 0.0])
+                if calls - pc:
+                    detectors[label] = {"calls_per_s": round((calls - pc) / every, 2), "ms_per_call": round((ms - pm) / (calls - pc), 2),
+                                        "busy_pct": round((ms - pm) / every / 10, 1)}
+            last_times = snapshot
+            counters = dict(worker.counters)
+            delta = {k: v - last_counters.get(k, 0) for k, v in counters.items() if v - last_counters.get(k, 0)}
+            last_counters = counters
+            kinds = {}
+            for work in worker.tasks.values():
+                kinds[work.kind] = kinds.get(work.kind, 0) + 1
+            out.write(json.dumps({"t": int(time.time() * 1000), "cpu_pct": me.cpu_percent(), "rss_mb": round(me.memory_info().rss / 1048576),
+                                  "threads": me.num_threads(), "tracks": kinds, "in_exam": len(worker.in_exam), "delta": delta,
+                                  "outbox": {"sent": worker.outbox.sent, "dropped": worker.outbox.dropped}, "detectors": detectors}) + "\n")
+            out.flush()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--api", required=True)
+    parser.add_argument("--exam", required=True)
+    parser.add_argument("--shard", default="0/1")
+    parser.add_argument("--sample-fps", type=float, default=1.0)
+    parser.add_argument("--tier1", default="1")
+    parser.add_argument("--stats", default="out/worker.jsonl")
+    parser.add_argument("--stats-every", type=float, default=10.0)
+    parser.add_argument("--livekit-url", default=None)
+    parser.add_argument("--duration", type=float, default=1e9)
+    args = parser.parse_args()
+    logging.basicConfig(level=os.environ.get("AI_WORKER_LOG_LEVEL", "WARNING"))
+    from ai_worker.control import WorkerConfig
+    from ai_worker.service import AiWorker
+    instrument()
+    from ai_worker.shard import parse_shard
+    index, total = parse_shard(args.shard)
+    # The product worker sets cv2.setNumThreads (AI_WORKER_CV_THREADS, default 1) and shards itself (#127).
+    config = WorkerConfig(api=args.api, token=os.environ["WORKER_SERVICE_TOKEN"], exam_id=args.exam, sample_fps=args.sample_fps,
+                          livekit_url=args.livekit_url, tier1=args.tier1 != "0", stats_interval_s=60.0,
+                          shard_index=index, shard_count=total, cv_threads=int(os.environ.get("AI_WORKER_CV_THREADS", "1")))
+    worker = AiWorker(config)
+
+    async def run() -> None:
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        try:
+            import signal
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                loop.add_signal_handler(sig, stop.set)
+        except (NotImplementedError, RuntimeError):
+            pass
+        loop.call_later(args.duration, stop.set)
+        stats = asyncio.create_task(stats_loop(worker, args.stats, args.stats_every, stop))
+        await worker.run(stop)
+        stop.set()
+        await stats
+
+    asyncio.run(run())
+
+
+if __name__ == "__main__":
+    main()

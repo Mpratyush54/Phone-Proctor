@@ -90,6 +90,11 @@ class WorkerConfig:
     audit_rate: float = 0.05
     audit_period_s: float = 300.0
     audit_duration_s: float = 60.0
+    #: Exam sharding (#127): this worker watches the sessions that hash to shard_index of shard_count.
+    shard_index: int = 0
+    shard_count: int = 1
+    #: OpenCV threads in this process (cv2.setNumThreads); 0 leaves OpenCV's default (one per core).
+    cv_threads: int = 1
 
 
 class ControlPlane:
@@ -175,6 +180,9 @@ class ControlPlane:
         return self._call("POST", "/media/worker-token", {})
 
     def state(self) -> dict[str, Any]:
+        if self.config.shard_count > 1:
+            # Only this shard's sessions (#127); the worker filters locally as well.
+            return self._call("GET", f"/worker/state?shard={self.config.shard_index}&shards={self.config.shard_count}")
         return self._call("GET", "/worker/state")
 
     def check_code(self, session_id: str, code: str, observed_at: int) -> dict[str, Any]:

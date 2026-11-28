@@ -197,10 +197,15 @@ export function revocationsDue(store: Store, now = Date.now()) {
 // ---------------------------------------------------------------- LiveKit RoomService (Twirp over HTTP)
 
 export type RoomServiceResult = { ok: true; gone?: boolean } | { ok: false; error: string };
+/** One participant of a room listing (ListParticipants), reduced to what reconciliation needs (#127). */
+export type ListedParticipant = { identity: string; sid: string; tracks: Array<{ sid: string; source: string | number; name?: string }> };
+export type ListResult = { ok: true; participants: ListedParticipant[] } | { ok: false; error: string };
 
 export interface RoomService {
   removeParticipant(room: string, identity: string): Promise<RoomServiceResult>;
   updateParticipant(room: string, identity: string, permission: { canPublish: boolean; canSubscribe: boolean; canPublishData: boolean }): Promise<RoomServiceResult>;
+  /** The room's participants and their published tracks (media-reconcile.ts). */
+  listParticipants?(room: string): Promise<ListResult>;
 }
 
 /** HTTP base of the LiveKit server API: LIVEKIT_API_URL, or LIVEKIT_URL with ws→http. */
@@ -216,7 +221,7 @@ export function roomServiceUrl(cfg: Pick<AppConfig, "LIVEKIT_URL" | "LIVEKIT_API
 export function liveKitRoomService(cfg: Pick<AppConfig, "LIVEKIT_URL" | "LIVEKIT_API_URL" | "LIVEKIT_API_KEY" | "LIVEKIT_API_SECRET">,
   fetcher: typeof fetch = fetch): RoomService {
   const base = roomServiceUrl(cfg);
-  const call = async (method: string, room: string, body: Record<string, unknown>): Promise<RoomServiceResult> => {
+  const call = async (method: string, room: string, body: Record<string, unknown>, read?: (json: unknown) => void): Promise<RoomServiceResult> => {
     if (!base || !cfg.LIVEKIT_API_KEY || !cfg.LIVEKIT_API_SECRET) return { ok: false, error: "unconfigured" };
     const iat = Math.floor(Date.now() / 1000);
     // A short-lived admin token for this one room (LiveKit server API authentication).
@@ -228,7 +233,12 @@ export function liveKitRoomService(cfg: Pick<AppConfig, "LIVEKIT_URL" | "LIVEKIT
       const response = await fetcher(`${base}/twirp/livekit.RoomService/${method}`, { method: "POST", signal: controller.signal,
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(body) });
       const text = await response.text();
-      if (response.ok) return { ok: true };
+      if (response.ok) {
+        if (read) {
+          try { read(JSON.parse(text)); } catch { return { ok: false, error: "bad response" }; }
+        }
+        return { ok: true };
+      }
       let code = "";
       try { code = String(JSON.parse(text)?.code ?? ""); } catch { /* not JSON */ }
       // Twirp not_found: the participant (or room) is already gone — the goal is met.
@@ -242,6 +252,22 @@ export function liveKitRoomService(cfg: Pick<AppConfig, "LIVEKIT_URL" | "LIVEKIT
     removeParticipant: (room, identity) => call("RemoveParticipant", room, { room, identity }),
     updateParticipant: (room, identity, permission) => call("UpdateParticipant", room, { room, identity,
       permission: { ...permission, hidden: false, canUpdateMetadata: false } }),
+    listParticipants: async (room) => {
+      let participants: ListedParticipant[] = [];
+      const result = await call("ListParticipants", room, { room }, (json) => {
+        const rows = (json as { participants?: unknown })?.participants;
+        participants = (Array.isArray(rows) ? rows : []).flatMap((row: Record<string, unknown>) => {
+          if (typeof row?.identity !== "string" || typeof row?.sid !== "string") return [];
+          const tracks = (Array.isArray(row.tracks) ? row.tracks : []).flatMap((t: Record<string, unknown>) =>
+            typeof t?.sid === "string" && (typeof t.source === "string" || typeof t.source === "number")
+              ? [{ sid: t.sid, source: t.source, ...(typeof t.name === "string" ? { name: t.name } : {}) }] : []);
+          return [{ identity: row.identity, sid: row.sid, tracks }];
+        });
+      });
+      // A room that does not exist (yet, or any more) has nobody in it.
+      if (result.ok) return { ok: true, participants: result.gone ? [] : participants };
+      return result;
+    },
   };
 }
 

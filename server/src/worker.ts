@@ -12,6 +12,7 @@ import { grantsDue, liveKitRoomService, processRevocations, reconcileGrants, rev
 import { clipProcessDue, clipSettings, clipsDue, EGRESS_SWEEP_MS, liveKitEgress, planClips, processClips, sweepEgressOutput, type ClipSettings,
   type EgressService } from "./clips.js";
 import { evidenceServices } from "./evidence.js";
+import { processMediaReconcile } from "./media-reconcile.js";
 
 export interface WorkerOptions {
   listen?: boolean;
@@ -156,6 +157,18 @@ export function startWorker(store = globalStore, opts?: WorkerOptions) {
   }, 1000);
   if (revoker) revoker.unref?.();
 
+  // Missed LiveKit webhooks (#127): list open exams' rooms and repair track state, beside the tick.
+  let reconciling = false;
+  const reconciler = roomService && cfg.MEDIA_RECONCILE_SECONDS > 0 && setInterval(() => {
+    if (reconciling || (opts?.available && !opts.available())) return;
+    reconciling = true;
+    processMediaReconcile(store, roomService, opts?.mutate)
+      .then((pass) => { if (pass.repaired || pass.failed) log.info({ ...pass }, "media reconcile pass"); })
+      .catch((error) => log.warn({ error }, "media reconcile pass failed"))
+      .finally(() => { reconciling = false; });
+  }, cfg.MEDIA_RECONCILE_SECONDS * 1000);
+  if (reconciler) reconciler.unref?.();
+
   // Evidence clips (#107): LiveKit egress calls and file handling run beside the tick, never inside it.
   const egress = clips.enabled ? opts?.egress ?? liveKitEgress(cfg) : undefined;
   let clipping = false;
@@ -217,6 +230,7 @@ export function startWorker(store = globalStore, opts?: WorkerOptions) {
   server.close = ((callback?: (error?: Error) => void) => {
     clearInterval(timer);
     if (revoker) clearInterval(revoker);
+    if (reconciler) clearInterval(reconciler);
     if (clipper) clearInterval(clipper);
     if (egressSweep) clearInterval(egressSweep);
     if (retention) clearInterval(retention);

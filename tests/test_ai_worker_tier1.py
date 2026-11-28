@@ -716,3 +716,50 @@ def test_a_tampered_model_file_is_refused(tmp_path):
     from ai_worker import models
     assert models.find("nanodet", str(tmp_path)) in (None, find("nanodet")), "falls back to the verified copy or nothing"
     assert models.find("nanodet", str(tmp_path)) != tmp_path / MODELS["nanodet"].file
+
+
+
+def test_tier1_models_are_loaded_once_and_shared_by_every_track(monkeypatch):
+    """Load-test finding: each triggered track loaded its own NanoDet, YuNet and SFace nets (about
+    80 MB per track), so a worker process watching ~25 candidates grew past 3-4 GB and was killed by
+    the kernel on an 8 GB host. One instance per worker now serves every track, calls serialized."""
+    import threading
+    import ai_worker.tier1 as tier1
+    loads = {"objects": 0, "faces": 0}
+
+    class CountingDetector(FakeDetector):
+        def __init__(self, *_args, **_kwargs):
+            loads["objects"] += 1
+            super().__init__([])
+
+    class CountingAnalyzer(FakeAnalyzer):
+        def __init__(self, *_args, **_kwargs):
+            loads["faces"] += 1
+            super().__init__([], emb(1))
+
+    monkeypatch.setattr(tier1, "ObjectDetector", CountingDetector)
+    monkeypatch.setattr(tier1, "FaceAnalyzer", CountingAnalyzer)
+    runtime = Tier1Runtime(Tier1Config(audit_rate=0.0), clock=Clock())
+    tracks = [TrackTier1(runtime, f"{SESSION[:-2]}{i:02d}", f"TR_{i}", "laptop:camera") for i in range(20)]
+    models = [t._models() for t in tracks]
+    assert loads == {"objects": 1, "faces": 1}
+    assert len({id(d) for d, _ in models}) == 1 and len({id(a) for _, a in models}) == 1
+    detector, analyzer = models[0]
+    assert analyzer.version == CountingAnalyzer.version and analyzer.can_embed is True
+
+    # Calls through the shared instance never overlap (OpenCV nets are not re-entrant).
+    inside, overlap = [0], [False]
+
+    def slow(_frame):
+        inside[0] += 1
+        overlap[0] |= inside[0] > 1
+        threading.Event().wait(0.002)
+        inside[0] -= 1
+        return []
+    detector._target.detect = slow
+    workers = [threading.Thread(target=lambda: [detector.detect(FRAME) for _ in range(10)]) for _ in range(4)]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join()
+    assert not overlap[0]
