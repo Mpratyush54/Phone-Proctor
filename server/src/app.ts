@@ -24,7 +24,7 @@ import { installPrechecks } from "./prechecks.js";
 import { installWorkerBaselines } from "./worker-baselines.js";
 import { ping as pingPostgres, listSessionEvents } from "./db/persist.js";
 import { examCreateSchema, parseBody, policySchema, SECURE_DEFAULT_POLICY } from "./validation.js";
-import { routeKey } from "./db/checkpoint.js";
+import { QUEUE_MAX_WAIT_MS, routeKey, type Lane, type RunOptions } from "./db/checkpoint.js";
 import { Keyring } from "./keyring.js";
 import { requireConsent } from "./consent-gate.js";
 
@@ -120,8 +120,11 @@ declare global {
 }
 
 export interface AppOptions {
-  /** Durable write path for routes that perform network I/O before changing state. */
-  mutate?: <T>(work: () => T | Promise<T>) => Promise<T>;
+  /**
+   * Durable write path for routes that perform network I/O before changing state. They are not admitted
+   * by the queue middleware, so they name their own lane and queue wait (#137 F3).
+   */
+  mutate?: <T>(work: () => T | Promise<T>, lane?: Lane, options?: RunOptions) => Promise<T>;
   /** Consistent read of the in-memory state (never waits behind queued writes; see DurableStore.read). */
   inspect?: <T>(work: () => T) => Promise<T>;
   /** Set when the caller already mounted this guard before queue admission (see createAttemptGuard). */
@@ -195,7 +198,7 @@ export function mediaConnectSources(cfg: Pick<AppConfig, "LIVEKIT_URL" | "LIVEKI
 
 export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(store), opts: AppOptions = {}): Express {
   const log = createLogger("api", cfg.LOG_LEVEL);
-  const mutate = opts.mutate || (async <T>(work: () => T | Promise<T>) => work());
+  const mutate = opts.mutate || (async <T>(work: () => T | Promise<T>, _lane?: Lane, _options?: RunOptions) => work());
   // Per-purpose keys from SESSION_SECRET and the optional dedicated keys (see keyring.ts).
   store.keyring = Keyring.fromEnv(cfg as unknown as Parameters<typeof Keyring.fromEnv>[0]);
   const app = express();
@@ -342,10 +345,13 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
       // Self-managed (db/checkpoint.ts SELF_MANAGED, #135): revoke server-side first, in a short write
       // of its own; the cookie is only a handle to the revoked row. The provider's logout URL is
       // worked out after it, outside the write queue, so a slow identity provider holds no write.
+      // Not admitted by the queue middleware: the caller is checked first, so an anonymous request takes
+      // no write slot (#137 F3), and again inside the write (the session may have ended meanwhile).
+      staffFrom(req);
       await mutate(() => {
         staffFrom(req);
         store.logout(req.rawSession!);
-      });
+      }, "normal", { maxWaitMs: QUEUE_MAX_WAIT_MS });
       res.clearCookie("pp_session", { path: "/", httpOnly: true, sameSite: "lax", secure: cfg.production });
       // RP-initiated logout: the console may send the browser here to end the provider session too.
       const logoutUrl = await oidc.logoutUrl();

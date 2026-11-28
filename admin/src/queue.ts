@@ -73,7 +73,8 @@ const STALL_STREAMS: Record<string, string> = { "laptop:camera": "Webcam", "lapt
 /**
  * Why the worker raised STREAM_STALLED (ai_worker/stall.py, desk_view.py), as one plain sentence per
  * reason (#134): a muted or silent track (#119), a required stream missing from the room (#124), frozen,
- * looped, dark or very slow camera content (#121, #128). Each names the stream when it is known.
+ * looped, dark or very slow camera content (#121, #128). Each names the stream when it is known. A still
+ * central area (`region: centre`, #136) is frozen where the candidate sits while the edges still change (#138).
  */
 export function stallLabel(details: Record<string, FindingDetailValue> = {}, stream?: string): string {
   const reason = String(details.reason ?? "");
@@ -86,7 +87,8 @@ export function stallLabel(details: Record<string, FindingDetailValue> = {}, str
     case "muted": return `${named ?? "A camera or microphone"} turned off or muted`;
     case "muted_often": return `${named ?? "A camera or microphone"} turned off again and again (much of the last few minutes)`;
     case "silent": return `${named ?? "Microphone"} sends only silence (muted on the computer or with a switch)`;
-    case "frozen": return `${video} picture frozen: nothing in it changes`;
+    case "frozen": return details.region === "centre" ? `${video} picture frozen where the candidate sits (only the edges change)`
+      : `${video} picture frozen: nothing in it changes`;
     case "looped": return `${video} picture repeats in a loop, like a recording`;
     // #136: the microphone's rate is milliseconds of sound, not frames.
     case "low_rate": return audio ? `${named ?? "Microphone"} sends sound only now and then, too little to listen to` : `${video} sends very few frames, too few to watch`;
@@ -108,6 +110,8 @@ export function findingLabel(type: string, details: Record<string, FindingDetail
   }
   return FINDING_LABELS[type] || "Flag";
 }
+/** The whole-exam rule reached by time away in fewer than two leaves (#138). */
+const singleLongLeave = (details: Record<string, FindingDetailValue>) => details.reason === "cumulative" && Number(details.leaves || 0) < 2;
 /** How the exam page was left (server signals.ts `how`). */
 const WINDOW_HOW: Record<string, string> = {
   hidden: "page hidden or another window in front", fullscreen_left: "left full screen", focus_lost: "another window had the focus",
@@ -119,9 +123,11 @@ const WINDOW_LABELS: Record<string, string> = {
 
 /**
  * EXAM_WINDOW_LEFT worded from how the page was left (#136): focus lost to another window is not "not
- * in view" (an always-on-top window leaves the page visible). Repeated or whole-exam leaving has its own words.
+ * in view" (an always-on-top window leaves the page visible). Repeated or whole-exam leaving has its own words;
+ * a whole-exam total reached in fewer than two leaves is time away, not leaving again and again (#138).
  */
 function windowLabel(details: Record<string, FindingDetailValue>): string {
+  if (singleLongLeave(details)) return "Exam page away for a long time in total";
   if (details.reason === "frequent" || details.reason === "cumulative") return "Exam page left again and again";
   const how = list(details.how);
   return (how.length === 1 && WINDOW_LABELS[how[0]]) || FINDING_LABELS.EXAM_WINDOW_LEFT;
@@ -166,6 +172,10 @@ export function describeFindingDetails(type: string, details: Record<string, Fin
     case "EXAM_WINDOW_LEFT":
       if (details.reason === "frequent") {
         return `left ${plain(Number(details.leaves || 0), "time")} within 5 minutes${asOf}${typeof details.away_s === "number" ? `, ${formatDuration(details.away_s * 1000)} away in total` : ""}`;
+      }
+      if (singleLongLeave(details)) {
+        return [typeof details.away_s === "number" ? `${formatDuration(details.away_s * 1000)} away during the exam${asOf}` : `away during the exam${asOf}`,
+          details.leaves === 1 ? "in one leave" : ""].filter(Boolean).join(", ");
       }
       if (details.reason === "cumulative") {
         return `left ${plain(Number(details.leaves || 0), "time")} during the exam${asOf}${typeof details.away_s === "number" ? `, ${formatDuration(details.away_s * 1000)} away in total` : ""}`;

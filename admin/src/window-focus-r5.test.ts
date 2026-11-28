@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { BRIEF_BATCH_MAX, BRIEF_FLUSH_MS, FOCUS_BUDGET_MS, FOCUS_GRACE_MS, watchWindowFocus, type ExamPageSignal, type SignalExtra } from "./window-focus";
+import { BRIEF_BATCH_MAX, BRIEF_FLUSH_MS, FOCUS_BUDGET_MS, FOCUS_GRACE_MS, RETURN_MERGE_MS, watchWindowFocus, type ExamPageSignal, type SignalExtra } from "./window-focus";
 
 /**
  * Round 5 (#135, #136): the exam page's focus watcher.
@@ -59,6 +59,7 @@ test("r5 flicker: 1.4 s away and 0.1 s back is reported once the unfocused budge
     h.fire("blur"); h.advance(FOCUS_GRACE_MS - 100); away += FOCUS_GRACE_MS - 100;
     h.fire("focus"); h.advance(100);
   }
+  h.advance(RETURN_MERGE_MS); // the last return is reported once focus stayed back (#137 F4)
   const first = h.sent.find((s) => s.kind === "focus_lost");
   assert.ok(first, "focus_lost is reported");
   assert.ok(first.at <= FOCUS_BUDGET_MS + 2 * FOCUS_GRACE_MS, `first reported at ${first.at} ms`);
@@ -96,7 +97,7 @@ test("r5 pending brief leaves are sent before a focus_lost, so the server gets t
   h.fire("blur"); h.advance(FOCUS_GRACE_MS);
   assert.deepEqual(h.sent.map((s) => s.kind), ["focus_brief", "focus_lost"]);
   assert.equal(h.sent[1].extra?.occurred_at, 1_400);
-  h.fire("focus");
+  h.fire("focus"); h.advance(RETURN_MERGE_MS);
   assert.deepEqual(h.sent.map((s) => s.kind), ["focus_brief", "focus_lost", "focus_returned"]);
   assert.equal(h.sent[2].extra?.occurred_at, 1_400 + FOCUS_GRACE_MS);
 });
@@ -111,7 +112,7 @@ test("r5 the budget is rolling: unfocused time older than a minute no longer cou
   h.advance(30_000);
   h.fire("blur"); h.advance(1_000);
   assert.deepEqual(h.sent.map((s) => s.kind), ["focus_lost"], "the budget ran out during this blur");
-  h.fire("focus"); h.advance(100);
+  h.fire("focus"); h.advance(RETURN_MERGE_MS);
   h.sent.length = 0;
   // A minute later the budget is back: a 1 s blur is brief again.
   h.advance(61_000);
@@ -121,7 +122,7 @@ test("r5 the budget is rolling: unfocused time older than a minute no longer cou
 
 test("r5 only the part of an unfocused period inside the last minute counts toward the budget", () => {
   const h = harness();
-  h.fire("blur"); h.advance(4_500); h.fire("focus"); // reported: 0 to 4.5 s
+  h.fire("blur"); h.advance(4_500); h.fire("focus"); h.advance(RETURN_MERGE_MS); // reported: 0 to 4.5 s
   assert.deepEqual(h.sent.map((s) => s.kind), ["focus_lost", "focus_returned"]);
   h.sent.length = 0;
   h.advance(62_000 - h.clock); // the window now starts at 2 s: 2.5 s of that loss still counts
@@ -156,6 +157,6 @@ test("r5 the candidate page reports its current state when it becomes active, an
   const page = readFileSync(new URL("./pages/Candidate.tsx", import.meta.url), "utf8");
   assert.match(page, /report\("state", \{ state: \{ visible: !document\.hidden, focused: document\.hasFocus\(\), fullscreen: !!document\.fullscreenElement \} \}\)/);
   assert.match(page, /sent_at: Date\.now\(\)/, "every signal carries the page's send time");
-  assert.match(page, /occurred_at: Date\.now\(\)/, "visibility and full-screen changes are dated when they happen");
+  assert.match(page, /away\.visibility\(document\.hidden, Date\.now\(\)\)/, "visibility and full-screen changes are dated when they happen (#137: reportPageAway)");
   assert.match(page, /another window has the focus/i, "the candidate is told focus is reported");
 });

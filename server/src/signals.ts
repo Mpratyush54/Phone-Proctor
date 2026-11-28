@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { Store } from "./store.js";
+import { LIFECYCLE_TYPES, type Store } from "./store.js";
 import { mediaPolicy } from "./media.js";
 import { consentWithdrawn, integrityAllowed, type ConsentCapability, type ConsentDevice } from "./consent-gate.js";
 import { persistItem, recordEpisode, type FindingDetails, type FindingSource, type FindingType, type TriageItem } from "./triage.js";
@@ -79,6 +79,12 @@ export const SIGNAL_TIMING = {
   maxBackdateMs: 30_000,
   /** A batch of brief blurs may reach this far back (the page sends one at least every few seconds while blurs go on). */
   maxBriefBackdateMs: 2 * 60_000,
+  /**
+   * After a resume, the page reports where it stands only once it is active again (the laptop's
+   * acknowledgement, then its next poll, #137 F2): a leave that went on through the pause opens only
+   * after the page says it is still away, or after its grace plus this long without a report.
+   */
+  resumeReportMs: 10_000,
 } as const;
 
 type SessionRow = Store["sessions"] extends Map<string, infer S> ? S : never;
@@ -111,19 +117,22 @@ const SPECS: Record<string, Spec> = {
 const DETECTOR_VERSION = "1";
 const specOf = (key: string) => SPECS[key.split(":")[0]];
 
-type Condition = { since: number; details: FindingDetails; episodeId?: string; clearedAt?: number };
+/** `waitMs`: opens this much later than its grace period (a leave resumed before the page could report, #137 F2). */
+type Condition = { since: number; details: FindingDetails; episodeId?: string; clearedAt?: number; waitMs?: number };
 /**
  * A period away (a stream lost, the exam page left): from, and to once it is over. `resumed`: the
  * live clock of a leave that lasted through a pause, restarted on resume (#135); not a new leave.
  */
 type Span = { from: number; to?: number; resumed?: boolean };
+/** `unreported`: a leave restarted on resume that the page has not reported on since (#137 F2). */
+type LeaveSpan = Span & { unreported?: boolean };
 export type SignalState = {
   conditions: Record<string, Condition>;
   hints?: { lastAt: number; lastSeq: number; last: Record<string, unknown>; conflict?: { fields: string[]; at: number } };
   /** `leaves`: recent periods away from the exam page (#128), for the frequency and cumulative rule. */
   /** `focus`: the exam window lost focus (another window in front, #133). `total`: whole-exam leaves and time away (closed leaves). */
   /** `paused`: a leave's live clock stopped while the exam was not live (#135). `lastAt`: the latest page signal's time (#136). */
-  window?: { hidden?: number; fullscreen?: number; focus?: number; leaves?: Span[]; total?: { leaves: number; awayMs: number; first: number };
+  window?: { hidden?: number; fullscreen?: number; focus?: number; leaves?: LeaveSpan[]; total?: { leaves: number; awayMs: number; first: number };
     paused?: boolean; lastAt?: number };
   /** Recent losses per watched stream (#128), for the intermittent rule. */
   streams?: Record<string, Span[]>;
@@ -134,6 +143,18 @@ const examOpen = (store: Store, s: SessionRow) => store.exams.get(s.examId)?.sta
 const ended = (s: SessionRow) => s.desired === "ENDED" || s.observed === "ENDED";
 /** The candidate is meant to be taking the exam (the laptop may be offline or degraded). */
 const live = (store: Store, s: SessionRow) => s.desired === "IN_EXAM" && !ended(s) && examOpen(store, s);
+/** When a phone or re-scan gate began on the session's attempt: the candidate page then shows "paused" (assessment.ts viewAttempt). */
+function gatedSince(store: Store, s: SessionRow): number | undefined {
+  const attempt = store.examAttempts.get(s.enrollmentId);
+  if (!attempt || attempt.sessionId !== s.id || attempt.receipt || !attempt.gates) return undefined;
+  const times = [attempt.gates.phone_lost, attempt.gates.rescan_required].filter((t): t is number => t !== undefined);
+  return times.length ? Math.min(...times) : undefined;
+}
+/**
+ * The candidate's exam page is active and listening (#137 F1), by the page's own rule (assessment.ts
+ * viewAttempt): in the exam on both sides, and not held by a gate. The leave clock runs only then.
+ */
+const pageActive = (store: Store, s: SessionRow) => live(store, s) && s.observed === "IN_EXAM" && gatedSince(store, s) === undefined;
 const inExam = (store: Store, s: SessionRow) => s.desired === "IN_EXAM" && s.observed === "IN_EXAM" && examOpen(store, s);
 const state = (s: SessionRow): SignalState => s.signals ??= { conditions: {} };
 
@@ -154,7 +175,7 @@ function settle(store: Store, s: SessionRow, key: string, now: number) {
   const c = st.conditions[key];
   if (!c) return;
   const spec = specOf(key);
-  if (!c.episodeId && c.clearedAt === undefined && now - c.since >= spec.openAfterMs) {
+  if (!c.episodeId && c.clearedAt === undefined && now - c.since >= spec.openAfterMs + (c.waitMs ?? 0)) {
     if (!live(store, s)) { delete st.conditions[key]; return; }
     c.episodeId = `sig-${key.replace(/[^A-Za-z0-9_-]/g, "_")}-${c.since}-${randomUUID().slice(0, 8)}`;
     report(store, s, key, c, "start", now);
@@ -167,7 +188,7 @@ function settle(store: Store, s: SessionRow, key: string, now: number) {
 
 function settleDue(store: Store, s: SessionRow, key: string, c: Condition, now: number) {
   const spec = specOf(key);
-  return (!c.episodeId && c.clearedAt === undefined && now - c.since >= spec.openAfterMs)
+  return (!c.episodeId && c.clearedAt === undefined && now - c.since >= spec.openAfterMs + (c.waitMs ?? 0))
     || (!!c.episodeId && c.clearedAt !== undefined && now - c.clearedAt >= spec.closeAfterMs)
     || ended(s) || (!c.episodeId && !live(store, s));
 }
@@ -508,27 +529,54 @@ function pauseLeave(s: SessionRow, w: WindowRow, now: number) {
   if (c && !c.episodeId) delete s.signals!.conditions.EXAM_WINDOW_LEFT;
 }
 
-/** The exam is live again and the page is still away (#135): the same leave's clock restarts at `now`. */
+/**
+ * The page is active again and was away when it stopped (#135): the same leave's clock restarts at
+ * `now`. The page has not said where it stands yet (#137 F2: it reports only once active, after the
+ * laptop's acknowledgement and its next poll), so the leave opens only after that report says it is
+ * still away, or after its grace plus resumeReportMs without one; a report that it is back ends the
+ * leave with no time away.
+ */
 function resumeLeave(store: Store, s: SessionRow, w: WindowRow, now: number) {
   delete w.paused;
   if (!away(w)) return;
-  (w.leaves ??= []).push({ from: now, resumed: true });
+  (w.leaves ??= []).push({ from: now, resumed: true, unreported: true });
+  const st = state(s);
+  const fresh = !st.conditions.EXAM_WINDOW_LEFT;
   hold(store, s, "EXAM_WINDOW_LEFT", now, { how: howAway(w) }, now);
+  const c = st.conditions.EXAM_WINDOW_LEFT;
+  if (fresh && c && !c.episodeId) c.waitMs = T.resumeReportMs;
 }
 
 /** Whether the paused-leave bookkeeping has work at `now` (a read, for signalsDue). */
 function leaveClockDue(store: Store, s: SessionRow) {
   const w = s.signals?.window;
   if (!w) return false;
-  if (!live(store, s)) return !!openLeave(w);
+  if (!pageActive(store, s)) return !!openLeave(w);
   return !!w.paused;
 }
 
 function followLeaveClock(store: Store, s: SessionRow, now: number) {
   const w = s.signals?.window;
   if (!w) return;
-  if (!live(store, s)) { if (openLeave(w)) pauseLeave(s, w, now); return; }
+  if (!pageActive(store, s)) { if (openLeave(w)) pauseLeave(s, w, now); return; }
   if (w.paused) resumeLeave(store, s, w, now);
+}
+
+/**
+ * Since when the page has not been active (#137): the staff pause (its command) or the gate, when
+ * on record. Undefined when it is not known (or the exam is over): nothing is counted then.
+ */
+function inactiveSince(store: Store, s: SessionRow): number | undefined {
+  if (ended(s) || !examOpen(store, s)) return undefined;
+  const times: number[] = [];
+  if (s.desired === "PAUSED") {
+    const last = store.sessionCommands(s.id).filter((c) => LIFECYCLE_TYPES.has(c.type)).at(-1);
+    if (!last || (last.type !== "PAUSE" && last.type !== "EXAM_PAUSE")) return undefined;
+    times.push(last.createdAt);
+  } else if (s.desired !== "IN_EXAM" || s.observed !== "IN_EXAM") return undefined;
+  const gated = gatedSince(store, s);
+  if (gated !== undefined) times.push(gated);
+  return times.length ? Math.min(...times) : undefined;
 }
 
 /** Recompute the rule-driven leave conditions after a change at `now`. */
@@ -543,9 +591,24 @@ function followLeaveRules(store: Store, s: SessionRow, w: WindowRow, now: number
   if (total) hold(store, s, "EXAM_WINDOW_CUMULATIVE", total.since, total.details, now);
 }
 
-/** Brief blurs under the page's grace (#136): each a counted leave, the batch one timeline instant. */
+/**
+ * Brief blurs under the page's grace (#136): each a counted leave, the batch one timeline instant.
+ * A batch may arrive after the page went away (#137): the page sends it just before (or, two requests
+ * racing, just after) its `hidden`, `fullscreen_left` or `focus_lost`, and staff may have paused the
+ * exam meanwhile. Each blur that ended before the page went away, or before it stopped being active,
+ * counts; only one that runs into that time is dropped.
+ */
 function noteBriefLeaves(store: Store, s: SessionRow, w: WindowRow, extra: ExamWindowExtra, now: number) {
-  if (!live(store, s) || away(w)) return;
+  let limit = now;
+  if (!pageActive(store, s)) {
+    const since = inactiveSince(store, s);
+    if (since === undefined) return;
+    limit = Math.min(limit, since);
+  }
+  // The page is away: since the open leave began (or, its clock stopped, since the earliest way it is away).
+  const open = openLeave(w);
+  if (open) limit = Math.min(limit, open.from);
+  if (away(w)) limit = Math.min(limit, w.hidden ?? Infinity, w.fullscreen ?? Infinity, w.focus ?? Infinity);
   const st = state(s);
   const covering = !!st.conditions.EXAM_WINDOW_FREQUENT || !!st.conditions.EXAM_WINDOW_CUMULATIVE;
   const rows = (extra.leaves ?? []).filter((row) => finite(row.at) && finite(row.ms) && row.ms > 0 && row.ms <= T.windowGraceMs)
@@ -559,18 +622,19 @@ function noteBriefLeaves(store: Store, s: SessionRow, w: WindowRow, extra: ExamW
     : !finite(extra.sent_at) && pageEnd <= now && now - pageEnd <= T.maxBriefBackdateMs ? 0 : now - pageEnd;
   let first: number | undefined, last = 0, awayMs = 0, count = 0;
   for (const row of rows) {
-    const from = Math.max(row.at + shift, now - T.maxBriefBackdateMs, w.lastAt ?? -Infinity);
+    const from = Math.max(row.at + shift, now - T.maxBriefBackdateMs);
     const to = Math.min(now, from + row.ms);
-    if (to <= from) continue;
+    if (to <= from || to > limit) continue;
     (w.leaves ??= []).push({ from, to });
     const total = w.total ??= { leaves: 0, awayMs: 0, first: from };
+    total.first = Math.min(total.first, from);
     total.leaves += 1;
     total.awayMs += to - from;
     awayMs += to - from;
     count += 1;
     first ??= from;
-    last = to;
-    w.lastAt = to;
+    last = Math.max(last, to);
+    w.lastAt = Math.max(w.lastAt ?? -Infinity, to);
   }
   if (!count) return;
   w.leaves!.sort((a, b) => a.from - b.from);
@@ -604,7 +668,7 @@ export function noteExamWindowSignal(store: Store, sessionId: string, kind: Exam
   if (kind === "focus_brief") { noteBriefLeaves(store, s, w, extra, now); return; }
   const at = signalTime(now, extra, w.lastAt);
   w.lastAt = at;
-  const isLive = live(store, s);
+  const isLive = pageActive(store, s);
   const wasAway = away(w);
   if (kind === "state") {
     const report = extra.state ?? {};
@@ -630,6 +694,10 @@ export function noteExamWindowSignal(store: Store, sessionId: string, kind: Exam
       const total = w.total ??= { leaves: 0, awayMs: 0, first: at };
       total.leaves += 1;
     }
+    // The page has reported since the resume (#137 F2): a resumed leave opens on its normal grace.
+    const resumed = openLeave(w);
+    if (resumed?.unreported) delete resumed.unreported;
+    if (st.conditions.EXAM_WINDOW_LEFT) delete st.conditions.EXAM_WINDOW_LEFT.waitMs;
     if (isLive || st.conditions.EXAM_WINDOW_LEFT) {
       const since = st.conditions.EXAM_WINDOW_LEFT?.since ?? Math.min(w.hidden ?? Infinity, w.fullscreen ?? Infinity, w.focus ?? Infinity);
       hold(store, s, "EXAM_WINDOW_LEFT", since, { how }, now);
@@ -637,13 +705,17 @@ export function noteExamWindowSignal(store: Store, sessionId: string, kind: Exam
   } else if (wasAway) {
     delete w.paused;
     const open = openLeave(w);
+    const c = st.conditions.EXAM_WINDOW_LEFT;
+    // The page's first report after a resume says it is back (#137 F2): it may have been back long before
+    // it could say so, so the restarted leave adds no time away (unless it already opened without a report).
+    const backBeforeReport = !!open?.unreported && !c?.episodeId;
     if (open) {
-      open.to = Math.max(open.from, at);
+      open.to = backBeforeReport ? open.from : Math.max(open.from, at);
+      delete open.unreported;
       if (w.total) w.total.awayMs += open.to - open.from;
     }
-    const c = st.conditions.EXAM_WINDOW_LEFT;
     // Not once the frequent episode is open: it covers them, and instants must not crowd older findings out.
-    if (c && !c.episodeId && at - c.since < T.windowGraceMs && !st.conditions.EXAM_WINDOW_FREQUENT && !st.conditions.EXAM_WINDOW_CUMULATIVE) {
+    if (c && !c.episodeId && !backBeforeReport && at - c.since < T.windowGraceMs && !st.conditions.EXAM_WINDOW_FREQUENT && !st.conditions.EXAM_WINDOW_CUMULATIVE) {
       // Back within the grace period: no episode, but an instant in the timeline (#128).
       instant(store, s, "EXAM_WINDOW_LEFT", "exam_page", "exam-page", c.since, { ...c.details, reason: "brief" }, now, T.briefConfidence, at);
     }

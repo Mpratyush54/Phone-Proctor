@@ -20,6 +20,11 @@ export const FOCUS_BUDGET_WINDOW_MS = 60_000;
 /** Brief blurs are sent in batches: at most this long after the first one waits, or once this many wait. */
 export const BRIEF_FLUSH_MS = 10_000;
 export const BRIEF_BATCH_MAX = 20;
+/**
+ * A return is reported once focus has stayed back this long (#137 F4): a window flickering over the page
+ * after the budget is spent is one loss, not two signals per blur.
+ */
+export const RETURN_MERGE_MS = 1_000;
 
 type FocusTarget = {
   addEventListener(type: "blur" | "focus", listener: () => void): void;
@@ -35,6 +40,9 @@ const defaultTimers: Timers = { set: (fn, ms) => setTimeout(fn, ms), clear: (han
  */
 const reported = new WeakMap<object, { lost: boolean }>();
 
+/** The watcher's cleanup, which can also send the brief leaves waiting now (`flush`). */
+export type FocusWatch = (() => void) & { flush: () => void };
+
 /**
  * Report the exam window losing focus to another window (#133): an always-on-top window over the
  * full-screen page neither hides the page nor leaves full screen, so only focus shows it.
@@ -46,22 +54,33 @@ const reported = new WeakMap<object, { lost: boolean }>();
  * - A blur shorter than the grace is a brief leave: sent in batches (`focus_brief`), never on its own.
  * - Every report says when it happened (`occurred_at`): a loss is dated from its blur.
  * - Starting again (after a pause) with focus back ends a loss reported before (#135).
+ * - A return is reported once focus has stayed back RETURN_MERGE_MS (#137 F4), dated from the return:
+ *   a blur within that time continues the loss.
  *
- * Returns the cleanup, which sends brief leaves still waiting.
+ * Returns the cleanup, which sends brief leaves still waiting (and a return still waiting); its `flush`
+ * sends the brief leaves now (before the page reports itself hidden or out of full screen, #137).
  */
 export function watchWindowFocus(target: FocusTarget, report: (kind: ExamPageSignal, extra?: SignalExtra) => void, graceMs = FOCUS_GRACE_MS,
-  timers: Timers = defaultTimers) {
+  timers: Timers = defaultTimers): FocusWatch {
   const now = timers.now ?? (() => Date.now());
   const memo = reported.get(target) ?? { lost: false };
   reported.set(target, memo);
   let pending: unknown;
   let flushTimer: unknown;
   let blurAt: number | undefined;
+  let returnTimer: unknown;
+  let returnAt = 0;
   /** Unfocused periods within the budget window. */
   const history: Array<{ from: number; to: number }> = [];
   let brief: Array<{ at: number; ms: number }> = [];
 
   const cancel = () => { if (pending !== undefined) { timers.clear(pending); pending = undefined; } };
+  const cancelReturn = () => { if (returnTimer !== undefined) { timers.clear(returnTimer); returnTimer = undefined; } };
+  const returned = () => {
+    returnTimer = undefined;
+    memo.lost = false;
+    report("focus_returned", { occurred_at: returnAt });
+  };
   const budgetLeft = (at: number) => {
     const from = at - FOCUS_BUDGET_WINDOW_MS;
     while (history.length && history[0].to <= from) history.shift();
@@ -83,7 +102,10 @@ export function watchWindowFocus(target: FocusTarget, report: (kind: ExamPageSig
   const blur = () => {
     cancel();
     // Focus moved into the page's own frame: the document still has it.
-    if (target.document.hasFocus() || memo.lost) return;
+    if (target.document.hasFocus()) return;
+    // Away again before a return was reported: the same loss goes on.
+    cancelReturn();
+    if (memo.lost) return;
     const at = now();
     blurAt = at;
     pending = timers.set(() => {
@@ -105,8 +127,9 @@ export function watchWindowFocus(target: FocusTarget, report: (kind: ExamPageSig
       blurAt = undefined;
     }
     if (!memo.lost) return;
-    memo.lost = false;
-    report("focus_returned", { occurred_at: at });
+    returnAt = at;
+    cancelReturn();
+    returnTimer = timers.set(returned, RETURN_MERGE_MS);
   };
   target.addEventListener("blur", blur);
   target.addEventListener("focus", focus);
@@ -114,10 +137,29 @@ export function watchWindowFocus(target: FocusTarget, report: (kind: ExamPageSig
     // Back while nobody was watching (a pause): end the loss reported before.
     if (memo.lost) { memo.lost = false; report("focus_returned", { occurred_at: now() }); }
   } else if (!memo.lost) blur(); // Already unfocused when the exam starts (opened behind another window): same rule.
-  return () => {
+  const stop = () => {
     cancel();
+    if (returnTimer !== undefined) { timers.clear(returnTimer); returned(); }
     flush();
     target.removeEventListener("blur", blur);
     target.removeEventListener("focus", focus);
+  };
+  return Object.assign(stop, { flush });
+}
+
+/**
+ * The page's visibility and full-screen reports (Candidate.tsx). Going away sends the brief leaves
+ * waiting in the focus watcher first (#137): the server then has them before it learns the page is away.
+ */
+export function reportPageAway(focus: Pick<FocusWatch, "flush">, report: (kind: ExamPageSignal, extra?: SignalExtra) => void) {
+  return {
+    visibility(hidden: boolean, at: number) {
+      if (hidden) focus.flush();
+      report(hidden ? "hidden" : "visible", { occurred_at: at });
+    },
+    fullscreen(inFullscreen: boolean, at: number) {
+      if (!inFullscreen) focus.flush();
+      report(inFullscreen ? "fullscreen_entered" : "fullscreen_left", { occurred_at: at });
+    },
   };
 }
