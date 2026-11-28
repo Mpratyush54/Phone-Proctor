@@ -172,6 +172,30 @@ class Tier1Scheduler:
 # ---------------------------------------------------------------- runtime
 
 
+class SharedModel:
+    """One model instance for every track of the worker, with its calls serialized.
+
+    OpenCV DNN nets are not re-entrant, which is why each track used to load its own NanoDet,
+    YuNet and SFace nets (about 80 MB per triggered track). Tier 1 runs inside one frame budget
+    for the whole worker (``Tier1Config.fps_budget``), so a lock costs nothing measurable while
+    memory no longer grows with the number of tracks that were ever triggered."""
+
+    def __init__(self, target) -> None:
+        object.__setattr__(self, "_target", target)
+        object.__setattr__(self, "_call_lock", threading.Lock())
+
+    def __getattr__(self, name: str):
+        value = getattr(self._target, name)
+        if not callable(value):
+            return value
+        lock = self._call_lock
+
+        def call(*args, **kwargs):
+            with lock:
+                return value(*args, **kwargs)
+        return call
+
+
 class Tier1Runtime:
     """Everything Tier 1 keeps for the worker: scheduler, per-session baselines, selfie embeddings
     of an open id_face window, enrolled templates (memory only) and the models' availability."""
@@ -193,6 +217,10 @@ class Tier1Runtime:
         self.unavailable: set[str] = set()
         self._still_analyzer: FaceAnalyzer | None = None
         self._lock = threading.Lock()
+        #: Models are loaded once and shared by every track (see SharedModel).
+        self._models_lock = threading.Lock()
+        self._shared_detector: SharedModel | None = None
+        self._shared_analyzer: SharedModel | None = None
 
     # ------------------------------------------------------------ state
 
@@ -229,6 +257,22 @@ class Tier1Runtime:
     # ------------------------------------------------------------ models
 
     def object_detector(self) -> ObjectDetector | None:
+        """The worker's one object detector (shared by every track), loaded on first use."""
+        with self._models_lock:
+            if self._shared_detector is None and "objects" not in self.unavailable:
+                detector = self._load_object_detector()
+                self._shared_detector = SharedModel(detector) if detector is not None else None
+            return self._shared_detector  # type: ignore[return-value]
+
+    def face_analyzer(self) -> FaceAnalyzer | None:
+        """The worker's one face analyzer (YuNet landmarks + SFace), shared by every track."""
+        with self._models_lock:
+            if self._shared_analyzer is None and "faces" not in self.unavailable:
+                analyzer = self._load_face_analyzer()
+                self._shared_analyzer = SharedModel(analyzer) if analyzer is not None else None
+            return self._shared_analyzer  # type: ignore[return-value]
+
+    def _load_object_detector(self) -> ObjectDetector | None:
         if "objects" in self.unavailable:
             return None
         try:
@@ -238,7 +282,7 @@ class Tier1Runtime:
             log.warning("object detector unavailable", extra={"error": str(error)})
             return None
 
-    def face_analyzer(self) -> FaceAnalyzer | None:
+    def _load_face_analyzer(self) -> FaceAnalyzer | None:
         if "faces" in self.unavailable:
             return None
         try:
@@ -248,7 +292,7 @@ class Tier1Runtime:
                 # Head pose only needs YuNet.
                 self.unavailable.add("identity")
                 log.warning("identity model unavailable", extra={"error": str(error)})
-                return self.face_analyzer()
+                return self._load_face_analyzer()
             self.unavailable.add("faces")
             log.warning("face analyzer unavailable", extra={"error": str(error)})
             return None
