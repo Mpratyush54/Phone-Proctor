@@ -114,22 +114,33 @@ class HaarFaceSensor:
         self.frame = None
         # One camera, two readers (face presence and live media): reads are serialized.
         self._lock = threading.Lock()
+        # Opening is slow (about a second on Windows): one opener at a time, and a stop() while
+        # it opens bumps the generation so the late camera is released instead of kept.
+        self._start_lock = threading.Lock()
+        self._generation = 0
 
     def start(self) -> None:
-        if self.camera is not None:
-            return
-        import cv2
-        detector = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
-        if detector.empty():
-            raise RuntimeError("Face presence detector is unavailable")
-        camera = cv2.VideoCapture(0)
-        if not camera.isOpened():
-            camera.release()
-            raise RuntimeError("Consented camera is unavailable; observation was blocked")
-        camera.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-        camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-        self.detector = detector
-        self.camera = camera
+        with self._start_lock:
+            with self._lock:
+                if self.camera is not None:
+                    return
+                generation = self._generation
+            import cv2
+            detector = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+            if detector.empty():
+                raise RuntimeError("Face presence detector is unavailable")
+            camera = cv2.VideoCapture(0)
+            if not camera.isOpened():
+                camera.release()
+                raise RuntimeError("Consented camera is unavailable; observation was blocked")
+            camera.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+            camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+            with self._lock:
+                if generation != self._generation:
+                    camera.release()  # stopped while opening
+                    return
+                self.detector = detector
+                self.camera = camera
 
     def sample(self) -> dict[str, Any]:
         import cv2
@@ -164,6 +175,7 @@ class HaarFaceSensor:
 
     def stop(self) -> None:
         with self._lock:
+            self._generation += 1
             if self.camera is not None:
                 self.camera.release()
                 self.camera = None
@@ -303,6 +315,7 @@ class RemoteAgent:
         self.check_capture = False
         self.check_camera = False
         self.check_microphone = False
+        self._check_lock = threading.Lock()
 
     def microphone_ready(self) -> bool:
         """Live microphone: policy asks for it over LiveKit, the candidate consented and a device exists."""
@@ -410,7 +423,14 @@ class RemoteAgent:
     def set_check_capture(self, active: bool, microphone: bool = False) -> None:
         """Open the consented webcam (or, for the voice sample, the consented microphone) for a laptop
         pre-exam check, published so the server-side worker sees the evidence window, and close it
-        again afterwards unless the exam runs."""
+        again afterwards unless the exam runs.
+
+        Called from a thread per request (opening a device blocks): requests are serialized, so a
+        quick cancel waits for the open it cancels and then closes the device."""
+        with self._check_lock:
+            self._set_check_capture(active, microphone)
+
+    def _set_check_capture(self, active: bool, microphone: bool) -> None:
         if active:
             if microphone:
                 if not self.microphone_ready():
