@@ -3,7 +3,7 @@ import { ConfirmDialog, Icon } from "../components/ui";
 import { ScreenCodeBadge } from "../components/ScreenCode";
 import { CandidateStatusReads, shouldFlushDraft, watchReleasedResult, type DraftTarget } from "../candidate-status";
 import { candidateMessage, CONNECTION_LOST } from "../candidate-errors";
-import { pausedMessage, receiptMessage, type ReceiptReason } from "../candidate-copy";
+import { pausedMessage, receiptMessage, supervisionMessage, type ReceiptReason } from "../candidate-copy";
 import { plural, shortDigest, shortReference } from "../labels";
 import { classifySaveFailure, clearDraft, loadDraft, saveLabel, saveRetryDelay, savedNote, storeDraft } from "../autosave";
 import "./candidate.css";
@@ -28,8 +28,7 @@ const guidance: Record<string, [string, string]> = {
   setup: ["Connect the exam app", "Keep the installed Phone-Proctor app open and allow the camera and screen permissions it asks for."],
   waiting: ["Waiting for your invigilator", "Keep this page and the Phone-Proctor app open. Your exam appears here as soon as your invigilator starts it."],
   paused: ["Your exam is paused", "The clock is stopped. Your invigilator will resume your exam."],
-  awaiting_supervision: ["Waiting for your invigilator", "Live supervision is not available right now. The clock is stopped while you wait and any time lost is added back. Keep this page and the Phone-Proctor app open."],
-  reconnecting: ["Reconnecting your laptop", "Keep the Phone-Proctor app open. Time while disconnected is added back only if your invigilator approves it, or if the outage affected the whole exam."],
+  reconnecting: ["Reconnecting your laptop", "Keep the Phone-Proctor app open. Time while disconnected or interrupted is added back only if your invigilator approves it, or if the outage affected the whole exam."],
   blocked: ["Your exam can't start yet", "The laptop camera isn't available or camera consent is missing. Ask your invigilator for help."],
   ended: ["Your exam has ended", "You had not started answering, so there was nothing to submit. Ask your invigilator if you think this is wrong."],
   finalizing: ["Your exam has ended", "Your saved answers are being submitted. Keep this page open — your receipt appears in a moment."],
@@ -297,7 +296,9 @@ export function Candidate() {
   const q = view?.question;
   // Typing continues while the connection is down: the draft is kept on this laptop and autosave retries.
   const writable = view?.state === "active" && remaining !== 0;
-  const message = view && (view.state === "paused" ? pausedMessage(view) : guidance[view.state]);
+  const message = view && (view.state === "paused" ? pausedMessage(view)
+    : view.state === "awaiting_supervision" ? supervisionMessage({ ...view, started: view.deadline !== undefined })
+    : guidance[view.state]);
   const done = view?.receipt && receiptMessage(view.receipt.reason, view.completed.length, view.total);
   function editAnswer(value: string) {
     if (draft === undefined) draftTarget.current = { number: current.current.number, version: view?.version };
@@ -322,7 +323,7 @@ export function Candidate() {
         {(time && !view.receipt) && <div className="candidate-meter"><span>{view.completed.length} of {plural(view.total, "question")} answered</span>
           {writable && <span className="candidate-observation"><Icon name="shield" size={14}/> Your laptop is being observed</span>}
           {!!view.creditedMinutes && <span>{plural(view.creditedMinutes, "minute")} added back for interruptions</span>}
-          {!!view.pendingCreditMinutes && <span>{plural(view.pendingCreditMinutes, "minute")} offline, added back only if your invigilator approves</span>}</div>}
+          {!!view.pendingCreditMinutes && <span>{plural(view.pendingCreditMinutes, "minute")} offline or interrupted, added back only if your invigilator approves</span>}</div>}
         {connectionLost && !view.receipt && <div className="notice notice-warning" role="status"><span>{draft !== undefined ? "Connection lost — your last change isn't saved yet; retrying…" : CONNECTION_LOST}</span><button onClick={() => void load()}>Reconnect now</button></div>}
         {view.receipt && done ? <section className="candidate-card candidate-done"><span className="candidate-done-icon"><Icon name="check" size={22}/></span><h2>{done[0]}</h2>
           <p>{done[1]}</p>

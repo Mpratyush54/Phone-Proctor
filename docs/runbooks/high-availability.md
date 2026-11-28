@@ -50,7 +50,9 @@ Once an attempt has started, losing coverage no longer locks the candidate out w
 runs. They keep answering for **120 s** (`SUPERVISION_GRACE_MS`, server/src/supervision.ts). If
 coverage is still missing after that, answering pauses and the exam clock stops with the hold
 reason `supervision_lost`; the time is credited back when coverage returns (subject to the
-exam's extension cap). Leases are held in memory, so after a restart or takeover every candidate
+exam's extension cap). Past the cap the candidate is still never auto-submitted while the hold
+lasts: staff get a high **CLOCK_HOLD_REVIEW** item to restore supervision or end the exam (#121).
+Leases are held in memory, so after a restart or takeover every candidate
 gets the full grace period again while consoles reconnect.
 
 We chose a grace period over never gating after the start: a candidate who is unsupervised for
