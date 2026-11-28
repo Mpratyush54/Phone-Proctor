@@ -48,7 +48,7 @@ from ai_worker.placement import PlacementMonitor, ViewComparator
 from ai_worker.prechecks import CHECK_DETECTOR, CheckTracker, Observation, PanEstimator, evaluate, evaluate_gaze
 from ai_worker.screen_code import Check, QrReader, ScreenCodeMonitor, cache_fresh
 from ai_worker.stills import StillSink
-from ai_worker.stall import TICK_S, WATCHED, StallMonitor
+from ai_worker.stall import CONTENT_WATCHED, TICK_S, WATCHED, ContentMonitor, StallMonitor
 from ai_worker.tier1 import Tier1Config, Tier1Runtime, TrackTier1
 from ai_worker.vad import SpeechMonitor, VoiceSampler
 
@@ -166,6 +166,8 @@ class TrackWork:
     stall: StallMonitor | None = None
     publication: Any = None
     on_stall: Callable[[int], list[Finding]] | None = None
+    #: Frozen or dark content on a camera track (stall.ContentMonitor, #121); None for other streams.
+    content: ContentMonitor | None = None
 
 
 class AiWorker:
@@ -770,6 +772,11 @@ class AiWorker:
         work.on_stall = on_stall
         closer = work.closer
         work.closer = lambda at: closer(at) + stall.close(at)
+        if work.kind in CONTENT_WATCHED:
+            # Frozen or dark content (#121): a separate check with its own episode and reason.
+            content = work.content = ContentMonitor(work.session_id, work.key, work.kind)
+            watched = work.closer
+            work.closer = lambda at: watched(at) + content.close(at)
 
     async def _watchdog(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
@@ -882,6 +889,14 @@ class AiWorker:
     def _frame(self, work: TrackWork, process: Callable[..., list[Finding]], *args: Any) -> list[Finding]:
         """Process one frame in a worker thread; keep the frame as a still for each finding it raised (stills.py)."""
         findings = process(*args)
+        content = getattr(work, "content", None)
+        if content is not None and len(args) >= 3 and isinstance(args[0], np.ndarray) and args[2]:
+            # Tier 0 samples only (a steady 1 fps): frozen or dark content on the camera (#121).
+            try:
+                findings = findings + content.observe(args[1], args[0], self.authorized(work.session_id))
+            except Exception as error:  # the content check must never cost the detectors' findings
+                self.counters["content_check_failures"] += 1
+                log.debug("content check failed", extra={"error": type(error).__name__})
         if findings and args and isinstance(args[0], np.ndarray):
             try:
                 self.stills.capture(findings, args[0], work.kind, work.key)
