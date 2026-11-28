@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import http from "node:http";
 import test from "node:test";
 import { createApp } from "../src/app.js";
@@ -309,5 +310,65 @@ test("results: reopening a released result withdraws the release, needs the rele
     assert.equal((await mark(2, 0, 1)).status, 200);
     assert.equal((await call(`${c.url}/release`, admin, "POST", {})).status, 200);
     assert.equal((await c.candidate("assessment")).json.result.points, 7);
+  } finally { await server.close(); }
+});
+
+const OPENAPI_YAML = readFileSync(new URL("../../contracts/v1/openapi.yaml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+
+/** The methods documented for one path in contracts/v1/openapi.yaml. */
+function documentedMethods(path: string): string[] {
+  const start = OPENAPI_YAML.indexOf(`\n  ${path}:\n`);
+  if (start < 0) return [];
+  const body = OPENAPI_YAML.slice(start + path.length + 5);
+  const block = body.slice(0, body.search(/\n {2}\S|\ncomponents:/));
+  return [...block.matchAll(/^ {4}(get|put|post|patch|delete):$/gm)].map((m) => m[1]);
+}
+
+/** The `required` list of a named component schema in the YAML (top-level of the schema only). */
+function requiredOf(schema: string): string[] {
+  const start = OPENAPI_YAML.indexOf(`\n    ${schema}:\n`);
+  assert.ok(start >= 0, `schema ${schema} is documented`);
+  const body = OPENAPI_YAML.slice(start + schema.length + 7);
+  const block = body.slice(0, body.search(/\n {4}\S/));
+  const line = block.match(/^ {6}required: \[([^\]]*)\]$/m);
+  assert.ok(line, `schema ${schema} lists required fields`);
+  return line[1].split(",").map((name) => name.trim());
+}
+
+function assertShape(body: Record<string, unknown>, schema: string) {
+  for (const key of requiredOf(schema)) assert.ok(key in body, `${schema}.${key} is in the response: ${JSON.stringify(body).slice(0, 300)}`);
+}
+
+test("OpenAPI documents every results route and the response shapes they return", async () => {
+  const store = new Store("results-pepper");
+  const app = createApp(loadConfig({ NODE_ENV: "test" } as NodeJS.ProcessEnv), store);
+  const stack = (app as unknown as { _router: { stack: { route?: { path: string; methods: Record<string, boolean> } }[] } })._router.stack;
+  const routes = stack.flatMap((layer) => layer.route && layer.route.path.includes("/results")
+    ? Object.keys(layer.route.methods).map((method) => ({ path: layer.route!.path.replace(/:(\w+)/g, "{$1}"), method })) : []);
+  assert.ok(routes.length >= 6, JSON.stringify(routes));
+  for (const route of routes) {
+    assert.ok(documentedMethods(route.path).includes(route.method), `${route.method.toUpperCase()} ${route.path} is in contracts/v1/openapi.yaml`);
+  }
+
+  const server = await serve(store);
+  try {
+    const json = await (await fetch(`${server.base}/openapi.json`)).json() as { paths: Record<string, Record<string, unknown>> };
+    for (const route of routes) assert.ok(json.paths[route.path]?.[route.method], `${route.method.toUpperCase()} ${route.path} is in /api/v1/openapi.json`);
+
+    const c = await setup(store, server.base);
+    await answerAll(c, true);
+    const marker = staffWith(store, c.orgId, "marker", ["reviewer"], [c.exam.id]);
+    const admin = staffWith(store, c.orgId, "admin", ["exam_admin"], [], true);
+    const list = (await call(c.url, marker)).json;
+    assertShape(list, "ResultsPage");
+    assertShape(list.items[0], "ResultRow");
+    assertShape(list.items[0].auto, "Score");
+    assertShape((await call(`${c.url}/${c.enrollment.id}`, marker)).json, "ResultDetail");
+    const saved = (await call(`${c.url}/${c.enrollment.id}/marks/1`, marker, "PUT", { points: 5, version: 0 })).json;
+    assertShape(saved, "MarkSaved");
+    assertShape(saved.mark, "ResultMark");
+    await call(`${c.url}/${c.enrollment.id}/marks/2`, marker, "PUT", { points: 1, version: 0 });
+    assertShape((await call(`${c.url}/release`, admin, "POST", {})).json, "ReleaseOutcome");
+    assertShape((await call(`${c.url}/${c.enrollment.id}/reopen`, admin, "POST", { reason: "Checking the contract" })).json, "ReopenOutcome");
   } finally { await server.close(); }
 });
