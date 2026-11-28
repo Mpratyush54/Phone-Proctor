@@ -18,14 +18,14 @@ Under India's Digital Personal Data Protection Act, 2023 (DPDP Act):
 
 | Device | Data | Stored? | Who sees it |
 | --- | --- | --- | --- |
-| Laptop (installed app) | Camera analysis and live camera view (with consent) | Live view: never stored. Flag evidence (stills, short clips around a flagged moment): yes | Invigilators assigned to the exam; reviewers |
+| Laptop (installed app) | Camera analysis and live camera view (with consent) | Live view: not recorded, except: the frame that raised a flag (still photo), a clip of usually 30 s (at most 2 min) that starts at the flag (never before it), and video of the ID and face check | Invigilators assigned to the exam; reviewers |
 | Laptop | Whole-screen share (with consent, if the exam policy asks) | Live only; never stored | Invigilators assigned to the exam |
-| Laptop | Microphone (with consent, if the policy asks) | Live only; short clips only around a flagged moment | Invigilators assigned to the exam |
+| Laptop | Microphone (with consent, if the policy asks) | Live only, except a clip that starts at a speech flag (usually 30 s, at most 2 min) | Invigilators assigned to the exam |
 | Laptop | Connection, lifecycle and integrity events (disconnects, window focus, clipboard blocks) | Yes, as the session timeline | Exam staff |
 | Laptop / browser | Answers, every saved revision (as hashes) and the submission receipt | Yes | Exam staff, reviewers |
 | Phone (paired) | Still photos of the desk and screen (with consent) | Yes, encrypted (AES-256-GCM) | Invigilators, reviewers |
-| Phone | Live desk video (with consent) | Never stored | Invigilators assigned to the exam |
-| Server (AI worker) | AI findings: type, confidence, time, pointers to the media moment | Yes | Exam staff (findings are reasons to look, never decisions) |
+| Phone | Live desk video (with consent) | Not recorded, except: video of the room scan, desk check, ear check and phone placement; a clip that starts at a flag (usually 30 s, at most 2 min); the frame that raised a flag | Invigilators assigned to the exam |
+| Server (AI worker) | AI findings: type, confidence, time, pointers to the media moment, and the frame that raised each finding (downscaled JPEG, encrypted) | Yes | Exam staff (findings are reasons to look, never decisions) |
 | Staff | Triage queue items, review findings, appeals and their notes | Yes | Exam staff, reviewers |
 | Everyone | Access log: who viewed, exported or deleted what | Yes (hash-chained) | Exam admins |
 
@@ -50,15 +50,19 @@ IDENTITY_MISMATCH findings. Voice templates are not collected.
 The hosted service runs in an India cloud region: the PostgreSQL database, the encrypted evidence
 store and the backups stay in that region. Evidence files are encrypted at rest with a key the
 operator manages separately from the database. Live video passes through the media server in the
-same region and is not recorded.
+same region. It is recorded only for evidence clips and the recorded checks (see "Recordings" below).
 
 ## Consent
 
 Each device shows a notice before it starts collecting, and the server keeps a consent record:
 notice id and version, the SHA-256 of the exact text shown, the capabilities it covers, the answer,
-the time and the device. The texts live in one versioned file, `server/consent/notices.v1.json`
-(English). Translations can be added there under the same notice id with a new locale; changing a
-text needs a new notice id. The server refuses a notice text it did not publish.
+the time and the device. The texts live in versioned files: `server/consent/notices.v2.json` is
+published (English); `notices.v1.json` stays unchanged so records made under it still verify.
+Translations can be added under the same notice id with a new locale; changing a text needs a new
+notice id in a new file version. The server refuses a notice text it did not publish. A replaced
+notice (for example `laptop.microphone.v1`, which wrongly promised "short clips around a moment the
+system flags") is accepted only from a session that already answered it; new consent must be given
+to the current text (409 `NOTICE_RETIRED`).
 
 - **Laptop:** camera and screen notices on the connect screen, the microphone notice when the exam asks for audio.
 - **Phone:** snapshot and live-video notices (API below).
@@ -78,12 +82,29 @@ Authorization: Bearer <phone refresh token>
 X-Device-Credential-Id: <phone device credential id>
 Content-Type: application/json
 
-{ "consents": [ { "notice_id": "phone.snapshot.v1", "notice_sha256": "<hex sha256 of the text shown>",
+{ "consents": [ { "notice_id": "phone.live_video.v2", "notice_sha256": "<hex sha256 of the text shown>",
                   "granted": true, "locale": "en", "answered_at": 1764300000000 } ] }
 ```
 
 201 returns the stored records. 401: bad credential. 400: unknown notice, or a notice for another
 device kind. 409 `NOTICE_MISMATCH`: the text shown is not the published text (update the app's copy).
+409 `NOTICE_RETIRED`: the notice was replaced (load the current notices and ask again).
+
+## Recordings (#107)
+
+What is recorded, and nothing else:
+
+| Recording | When | Tracks |
+| --- | --- | --- |
+| Flag still | The AI worker raises a finding (start or instant) | The frame of the camera the finding came from, downscaled to 640 px and at most 300 KB |
+| Flag clip | An alert opens in the invigilator queue | Every live camera of the candidate (webcam, phone cameras); the laptop microphone only for a speech flag; never the screen. Usually 30 s (`CLIP_SECONDS`), extended by later flags up to 2 min |
+| Check video | The room scan, desk check, ear check, phone placement or ID and face check is in progress | The camera of the device doing the check, from when its track is seen until the check window closes (plus 2 s), at most 3 min |
+
+Clips start at the flag. LiveKit egress cannot record the past, and keeping a rolling recording of
+every candidate to provide a "before" would record everyone all the time, which the consent notices
+rule out. Stills and clips are encrypted in the evidence store like other evidence, are evidence of
+their session (same retention class, legal hold, erasure and export), and every view is in the access
+log. Clips need the LiveKit egress service (`docs/clips-egress.md`); without it only stills are kept.
 
 ## Retention
 
@@ -91,9 +112,9 @@ Periods count from when the exam closes. Evidence of an exam that is still open 
 
 | Data | Default | Configurable |
 | --- | --- | --- |
-| Evidence of a flagged candidate (stills, clips, AI findings, queue items) | 365 days | 30-1095 days per organisation; per exam with the policy's `retention_days`, clamped to the organisation's per-exam bounds (default 30-730) |
-| Check evidence of a cleared (never flagged) candidate | 90 days | 7-365 days, never longer than the flagged period |
-| Live views | Never stored | No |
+| Evidence of a flagged candidate (flag stills, flag clips, check videos, AI findings, queue items) | 365 days | 30-1095 days per organisation; per exam with the policy's `retention_days`, clamped to the organisation's per-exam bounds (default 30-730) |
+| Evidence of a cleared candidate (no flag, or every flag dismissed), including check videos and the stills and clips of dismissed flags | 90 days | 7-365 days, never longer than the flagged period |
+| Live views (other than the recordings above) | Never stored | No |
 | AI worker baselines: face template, head-pose and phone placement references | Encrypted on the control plane while the session is active; deleted when the candidate's session ends or the exam closes, on redo of the check, and on erasure | No |
 | Voice templates | Not collected | No |
 | Access log | 7 years | 365-3650 days, never shorter than the longest evidence period |
@@ -163,7 +184,7 @@ The institution's notice should name the sub-processors in use for its deploymen
 
 ## Needs legal review
 
-- The consent notice texts in `server/consent/notices.v1.json`, their translations, and whether
+- The consent notice texts in `server/consent/notices.v2.json`, their translations, and whether
   consent or another lawful use applies to each processing purpose.
 - Retention defaults (365 / 90 days, access log 7 years) against the institution's statutory and
   examination-board record-keeping duties.
