@@ -85,9 +85,21 @@ log) survives restarts and every drop is logged as a warning. Alert on `outbox_d
 ## Measurements
 
 `npx tsx tools/bench-ingest.ts 50000 500 30` with `BENCH_DATABASE_URL` set (500 seats, 40-question
-paper half answered, 50 000 agent events, local PostgreSQL 16):
+paper half answered, 50 000 agent events, a full audit window, local PostgreSQL):
 
-See the table in the pull request description for the numbers recorded before and after this
-change; they are repeated here.
+Before (phase0/hardening `checkpoint.ts`) and after, run alternately twice on the same machine
+(a shared, busy development laptop, so absolute times are noisy; compare within a round):
 
-<!-- BENCH-RESULTS -->
+| | before r1 | after r1 | before r2 | after r2 |
+|---|---|---|---|---|
+| checkpoint size (sealed) | 18.4 MB | 18.4 MB | 18.4 MB | 18.4 MB |
+| lone write, p50 | 1641 ms | 1066 ms | 1156 ms | 659 ms |
+| lone write, p95 | 2406 ms | 1998 ms | 2032 ms | 1312 ms |
+| lone writes per second | 0.60 | 0.87 | 0.79 | 1.41 |
+| 30 concurrent writes: writes per second | 0.47 | 10.86 | 0.67 | 12.66 |
+| 30 concurrent writes: p50 / p95 latency | 33.1 s / 62.1 s | 2.8 s / 2.8 s | 20.7 s / 43.0 s | 2.4 s / 2.4 s |
+
+The checkpoint itself is unchanged (still the whole store, 13.8 MB of JSON at 500 seats); a lone
+write is cheaper because it no longer structured-clones the store twice, and concurrent writes
+share one seal, one 18 MB checkpoint write and one commit. The ~11 autosaves per second expected
+at 500 seats now fit, with little headroom; per-entity tables (#91) remain the real fix.
