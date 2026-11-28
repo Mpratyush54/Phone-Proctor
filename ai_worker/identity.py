@@ -13,8 +13,11 @@ decides. Reasons carry only the similarity and a short hash of the ID embedding.
 During the exam: the mean selfie embedding is the session's enrolled template. It lives only in
 this worker's memory, keyed by session, is never logged or sent to the control plane, and is
 dropped when the session's exam ends (DPDP: biometric templates are deleted at exam close). The
-``IdentityMonitor`` re-checks the live webcam face at random 10-20 minute intervals and reports
-IDENTITY_MISMATCH after 3 consecutive re-checks below the threshold; a later match ends it.
+``IdentityMonitor`` re-checks the live webcam face at random 10-20 minute intervals, 30-60 s after
+a miss, and at once when triggered (a face back after an absence or a change in the face count,
+tier1.TrackTier1.note_faces; #118). The first re-check below the threshold opens IDENTITY_MISMATCH
+at moderate confidence (``confirmed: 0``: the server queues it for review at once), a repeat miss
+re-reports the same episode with higher confidence (``confirmed: 1``), and a match ends it.
 """
 
 from __future__ import annotations
@@ -40,7 +43,12 @@ ID_FACE_AREA_RATIO = 0.5
 #: A single face in the still counts as the card's photo only if it is this small (height / frame height).
 ID_FACE_MAX_HEIGHT = 0.3
 RECHECK_MIN_S, RECHECK_MAX_S = 600.0, 1200.0
-MISMATCH_RUN = 3
+#: After a miss the face is checked again this soon.
+RETRY_MIN_S, RETRY_MAX_S = 30.0, 60.0
+#: Misses in a row that confirm an open mismatch.
+CONFIRM_RUN = 2
+#: A trigger never runs re-checks closer together than this.
+TRIGGER_MIN_GAP_MS = 5_000
 TEMPLATE_FRAMES = 10
 
 
@@ -167,9 +175,17 @@ class IdentityMonitor:
         self.next_at: int | None = None
         self.misses: list[Recheck] = []
         self.checks = 0
+        self.confirmed = False
+        self.last_check: int | None = None
 
     def schedule(self, now: int) -> None:
         self.next_at = now + int(self.rng.uniform(RECHECK_MIN_S, RECHECK_MAX_S) * 1000)
+
+    def trigger(self, at: int) -> None:
+        """Something changed in front of the webcam: re-check now (at most every TRIGGER_MIN_GAP_MS)."""
+        soonest = at if self.last_check is None else max(at, self.last_check + TRIGGER_MIN_GAP_MS)
+        if self.next_at is None or soonest < self.next_at:
+            self.next_at = soonest
 
     def due(self, now: int) -> bool:
         if self.next_at is None:
@@ -182,21 +198,31 @@ class IdentityMonitor:
             self.next_at = at + 60_000
             return []
         self.checks += 1
-        self.schedule(at)
+        self.last_check = at
         out: list[Finding] = []
         if similarity < self.threshold:
+            self.next_at = at + int(self.rng.uniform(RETRY_MIN_S, RETRY_MAX_S) * 1000)
             self.misses.append(Recheck(at, similarity))
-            if len(self.misses) >= MISMATCH_RUN and not self.episode.open:
-                first = self.misses[0].at
-                worst = min(r.similarity or 0.0 for r in self.misses)
-                confidence = min(0.95, 0.6 + (self.threshold - worst))
+            first = self.misses[0].at
+            worst = min(r.similarity or 0.0 for r in self.misses)
+            if not self.episode.open:
+                # One miss is a review item, not a verdict: moderate confidence until repeated.
+                self.confirmed = False
+                confidence = min(0.75, 0.5 + (self.threshold - worst))
                 out.append(self.episode.start(first, confidence, self._evidence(first, at),
-                                              details={"rechecks": len(self.misses), "similarity": round(worst, 3)}))
+                                              details={"rechecks": len(self.misses), "confirmed": 0, "similarity": round(worst, 3)}))
+            elif not self.confirmed and len(self.misses) >= CONFIRM_RUN:
+                self.confirmed = True
+                confidence = min(0.95, max(self.episode.confidence + 0.1, 0.7 + (self.threshold - worst)))
+                out.append(self.episode.update(confidence, self._evidence(first, at),
+                                               details={"rechecks": len(self.misses), "confirmed": 1, "similarity": round(worst, 3)}))
         else:
+            self.schedule(at)
             if self.episode.open:
                 out.append(self.episode.end(at, self._evidence(self.episode.started_at, at),
                                             details={"similarity": round(similarity, 3)}))
             self.misses.clear()
+            self.confirmed = False
         return out
 
     def _evidence(self, start: int, end: int) -> list[Evidence]:
@@ -207,6 +233,7 @@ class IdentityMonitor:
         if self.episode.open:
             out.append(self.episode.end(at, self._evidence(self.episode.started_at, at)))
         self.misses.clear()
+        self.confirmed = False
         return out
 
 

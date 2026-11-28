@@ -10,7 +10,9 @@ identity, head pose) runs on a session's tracks only while one of these triggers
                is picked with probability ``audit_rate`` and watched for ``audit_duration_s``,
 * ``precheck`` a pre-exam check window that Tier 1 evaluates is open (id_face, gaze_calibration).
 
-Identity re-checks run on their own random schedule (identity.py) through the same budget.
+Identity re-checks run on their own schedule (identity.py) through the same budget: random
+10-20 minute intervals, 30-60 s after a miss, and at once when the Tier 0 face count changes or a
+face comes back after an absence (``TrackTier1.note_faces``, #118).
 
 Budget: at most ``fps_budget`` Tier 1 frames per second across every session (a token bucket),
 shared fairly: with n tracks asking, one track gets at most one frame every n / fps_budget
@@ -230,6 +232,11 @@ class Tier1Runtime:
             rows = self.poses.setdefault(session_id, deque(maxlen=KEEP_SAMPLES))
             rows.append((at, pose))
 
+    def window_poses(self, session_id: str, started_at: int, ended_at: int) -> list[Pose]:
+        """Head poses recorded in a gaze_calibration window (worker clock), for its verdict."""
+        with self._lock:
+            return [p for at, p in self.poses.get(session_id, ()) if started_at <= at <= ended_at]
+
     def calibrate(self, session_id: str, started_at: int, ended_at: int) -> Baseline | None:
         """Head-pose baseline from the gaze_calibration window (worker clock)."""
         with self._lock:
@@ -287,6 +294,16 @@ class TrackTier1:
         self._detector: ObjectDetector | None = None
         self._analyzer: FaceAnalyzer | None = None
         self._loaded: set[str] = set()
+        #: Last Tier 0 face count on this webcam (identity trigger).
+        self._faces: int | None = None
+
+    def note_faces(self, at: int, count: int) -> None:
+        """Tier 0 face count of a sampled frame: a face reappearing after an absence, or the number
+        of faces changing, makes an identity re-check due at once (a seat swap takes seconds)."""
+        previous, self._faces = self._faces, count
+        if self.identity is None or previous is None or count == previous or count == 0:
+            return
+        self.identity.trigger(at)
 
     def _pre(self, steps: set[str]) -> set[str]:
         return set(steps) & PRECHECK_STEPS if self.laptop else set()

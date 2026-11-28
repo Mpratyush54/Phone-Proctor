@@ -4,7 +4,8 @@ The exam page shows a rotating code with a QR copy (``PPSC1:<code>``). The worke
 it from the phone's view and asks the control plane whether it is the session's current
 code. SCREEN_CODE_MISSING opens when no valid code was seen for 45 s while the phone track
 is live; SCREEN_CODE_MISMATCH opens when decoded codes are wrong (another screen, or a
-recording of this one).
+recording of this one). Codes rotate every 6 s and are valid for their window plus 2 s, so a
+cached "valid" answer is never reused past that (``cache_fresh``).
 
 A code that was read but could not be verified (control plane unreachable) is not "no code
 seen": it is a degraded observation that adds no risk and holds the missing timer.
@@ -23,6 +24,28 @@ MISSING_AFTER_MS = 45_000
 MISMATCH_PAIR_MS = 15_000
 MISMATCH_QUIET_MS = 20_000
 ALPHABET = set("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
+#: The control plane rotates the code every window and accepts it only for its own window plus
+#: this skew after the window ends (server media.ts, #118): a relay lagging more is rejected.
+SCREEN_CODE_WINDOW_MS = 6_000
+SCREEN_CODE_SKEW_MS = 2_000
+
+
+def valid_cache_until(checked_at: int) -> int:
+    """Latest time a code the server called valid at `checked_at` can still be valid.
+
+    Inside the skew after a boundary the code may be last window's (valid only until the skew
+    ends); otherwise it is the current window's (valid until the next boundary plus the skew)."""
+    start = checked_at - checked_at % SCREEN_CODE_WINDOW_MS
+    if checked_at - start < SCREEN_CODE_SKEW_MS:
+        return start + SCREEN_CODE_SKEW_MS
+    return start + SCREEN_CODE_WINDOW_MS + SCREEN_CODE_SKEW_MS
+
+
+def cache_fresh(checked_at: int, check: "Check", at: int, ttl_ms: int) -> bool:
+    """May a cached server verdict for a code be reused at `at`? A valid one never past its window."""
+    if at - checked_at >= ttl_ms:
+        return False
+    return not check.valid or at < valid_cache_until(checked_at)
 
 
 class QrReader:
