@@ -14,9 +14,20 @@ STREAM_STALLED opens when, while the session is in the exam:
 - the track was muted for more than MUTE_SHARE of the last MUTE_SHARE_WINDOW_MS over at least two
   mutes (`reason: muted_often`, #128): repeated mutes each under the grace period. A phone's glances
   (3-5 s every 45-120 s) stay far below it;
-- or no frame arrived for STALL_MS.
+- no frame arrived for the stream's stall limit (`reason: no_frames`, stall_limit(): about 3 s on the
+  laptop camera, 2 s on the microphone, 15 s on the phone's desk camera and the screen share, #133);
+- or, over the LOW_RATE_WINDOW_MS up to the latest frame, far fewer frames arrived than the stream needs
+  (`reason: low_rate`, #133; frames that stop altogether are the arrival limit's case): one frame every
+  2-14 s keeps every arrival limit happy and starves the
+  detectors. LOW_RATE_MIN is the floor per window: 0.8 fps on the laptop camera (below the Tier 0
+  sample rate; a CPU-starved webcam still sends about 5), 0.5 fps on the desk camera, 0.3 fps on the
+  screen share (an idle page may legitimately send about 1 fps), and 25 % of real time on the
+  microphone (counted in milliseconds of audio, so the frame size does not matter). Time the track was
+  muted (plus UNMUTE_SLACK_MS while the camera restarts) and time the worker itself was busy with a
+  frame of this track (its frame queue was not read) are left out, and the window is not judged
+  while less than LOW_RATE_MIN_SPAN_MS of it is left.
 
-It closes at the first frame after that (or when the track is unmuted and frames flow), but not
+It closes once frames flow again (a fresh frame, unmuted, and the rate back above its floor), but not
 while the muted share stays high. Entering the exam starts a fresh grace period: the laptop only
 publishes while the exam runs, so frames from before do not count.
 
@@ -26,8 +37,9 @@ history or end the episode (service.py, REPUBLISH_KEEP_MS).
 
 Watched streams (WATCHED): the phone's back camera, the laptop camera, screen share and
 microphone. The phone-front "glance" track (muted by design) is never watched. While a track is
-stalled the worker also feeds the missing time to the track's own detectors (face absence on the
-laptop camera, also while it is muted at all; the missing screen code on the phone).
+stalled the worker also feeds the missing time to the track's own detectors (the missing screen code
+on the phone). On the laptop camera any gap over FACE_GAP_MS, and any mute, counts as no face (#133):
+a face every few seconds is no proof of presence in between.
 """
 
 from __future__ import annotations
@@ -37,8 +49,26 @@ import numpy as np
 from ai_worker.findings import STREAM_STALLED, Episode, Evidence, Finding
 
 DETECTOR = "stream_watchdog"
-#: No frame for this long on a watched track: stalled.
+#: No frame for this long on a watched track: stalled. The default; stall_limit() gives each stream its own (#133).
 STALL_MS = 15_000
+#: Per-stream arrival limits (#133). The laptop camera sends 5-30 fps (a brief network freeze is 1-2 s);
+#: LiveKit delivers the microphone as a steady stream of 10 ms frames; the phone's desk camera keeps the
+#: long limit (glances, mute grace); a screen share of an idle page may legitimately drop to about 1 fps.
+STALL_LIMITS = {"laptop:camera": 3_000, "laptop:microphone": 2_000, "phone:camera": STALL_MS, "laptop:screen_share": STALL_MS}
+#: Before the first frame of a (re)attached track the limit is at least this: subscribing takes a moment.
+FIRST_FRAME_MS = 5_000
+#: Low frame rate (#133): fewer than LOW_RATE_MIN[stream] units (frames; milliseconds of audio on the
+#: microphone) per LOW_RATE_WINDOW_MS of observable time.
+LOW_RATE_WINDOW_MS = 10_000
+LOW_RATE_MIN = {"laptop:camera": 8, "phone:camera": 5, "laptop:screen_share": 3, "laptop:microphone": 2_500}
+#: The window is judged only when at least this much of it was observable (in the exam, attached, unmuted, worker not busy).
+LOW_RATE_MIN_SPAN_MS = 5_000
+#: After an unmute, frames take a moment to resume (a phone switching back from its front camera).
+UNMUTE_SLACK_MS = 500
+#: Arrival buckets (ms) for the rate count.
+RATE_BUCKET_MS = 100
+#: On the laptop camera, a gap between frames longer than this counts as no face (#133).
+FACE_GAP_MS = 2_000
 #: Muted for this long: stalled, on the phone's desk camera. A phone in switching mode mutes its back
 #: camera for every front-camera glance (3-5 s every 45-120 s); only a mute that lasts is a stall (#126).
 MUTE_GRACE_MS = 12_000
@@ -56,6 +86,11 @@ REPUBLISH_KEEP_MS = 30_000
 #: Watchdog tick (seconds).
 TICK_S = 1.0
 WATCHED = frozenset({"laptop:camera", "phone:camera", "laptop:screen_share", "laptop:microphone"})
+
+
+def stall_limit(stream: str) -> int:
+    """No frame for this long: stalled (#133)."""
+    return STALL_LIMITS.get(stream, STALL_MS)
 
 
 def mute_grace(stream: str) -> int:
@@ -79,13 +114,25 @@ class StallMonitor:
         self.mutes: list[list[int | None]] = []
         #: When the track this monitor watched went away (None: attached to a live track).
         self.detached_at: int | None = None
+        #: When the current track was attached (first watched), and whether a frame arrived since (#133).
+        self.attached_at: int | None = None
+        self.first_frame = False
+        #: Arrivals for the rate check: [[bucket start, units]], RATE_BUCKET_MS buckets (#133).
+        self.arrivals: list[list] = []
+        #: When the worker was busy with a frame of this track: [(start, end)] (#133).
+        self.busy_spans: list[tuple[int, int]] = []
+        #: Why the open episode opened.
+        self.reason: str | None = None
 
     @property
     def stalled(self) -> bool:
         return self.episode.open
 
-    def attach(self, track_sid: str) -> None:
+    def attach(self, track_sid: str, at: int | None = None) -> None:
         """A (new) track of this session and stream: keep the history, watch the new track."""
+        if self.detached_at is not None or track_sid != self.track_sid:
+            self.attached_at = at  # None: the next tick
+            self.first_frame = False
         self.track_sid = track_sid
         self.detached_at = None
 
@@ -95,9 +142,56 @@ class StallMonitor:
             self.detached_at = at
         self._mute(at, False)
 
-    def frame(self, at: int) -> None:
-        """A frame arrived (sampled or not)."""
+    def frame(self, at: int, units: float = 1) -> None:
+        """A frame arrived (sampled or not); `units`: 1 per video frame, its length in ms for audio."""
         self.last_frame = at
+        self.first_frame = True
+        bucket = at - at % RATE_BUCKET_MS
+        if self.arrivals and self.arrivals[-1][0] == bucket:
+            self.arrivals[-1][1] += units
+            return
+        self.arrivals.append([bucket, units])
+        floor = at - 2 * LOW_RATE_WINDOW_MS
+        if self.arrivals[0][0] < floor:
+            self.arrivals = [b for b in self.arrivals if b[0] >= floor]
+
+    def busy(self, start: int, end: int) -> None:
+        """The worker was busy with a frame of this track from `start` to `end` (its frame queue was not read)."""
+        if end > start:
+            self.busy_spans.append((start, end))
+            floor = end - 2 * LOW_RATE_WINDOW_MS
+            if self.busy_spans[0][1] < floor:
+                self.busy_spans = [b for b in self.busy_spans if b[1] >= floor]
+
+    @staticmethod
+    def _overlap(spans, start: int, end: int) -> int:
+        """Total length of the union of `spans` within [start, end]."""
+        total, reach = 0, start
+        for a, b in sorted((max(a, start), min(b, end)) for a, b in spans):
+            if b <= reach or b <= a:
+                continue
+            total += b - max(a, reach)
+            reach = b
+        return total
+
+    def rate(self, at: int) -> tuple[float, float, int] | None:
+        """(units arrived, minimum needed, window start) over the LOW_RATE_WINDOW_MS up to the latest frame,
+        or None while it cannot be judged: no frame yet, or less than LOW_RATE_MIN_SPAN_MS of it observable
+        (in the exam, attached, unmuted, the worker not busy). Up to the latest frame: frames that stop
+        altogether are the arrival limit's case (no_frames), only frames that trickle in are a low rate."""
+        minimum = LOW_RATE_MIN.get(self.stream)
+        if minimum is None or self.watch_since is None or self.detached_at is not None or self.last_frame is None:
+            return None
+        end = self.last_frame
+        start = max(end - LOW_RATE_WINDOW_MS, self.watch_since, self.attached_at if self.attached_at is not None else end)
+        if end - start < LOW_RATE_MIN_SPAN_MS:
+            return None
+        mutes = [(m0, (m1 if m1 is not None else at) + UNMUTE_SLACK_MS) for m0, m1 in self.mutes if m0 is not None]
+        span = end - start - self._overlap(mutes + self.busy_spans, start, end)
+        if span < LOW_RATE_MIN_SPAN_MS:
+            return None
+        arrived = sum(units for bucket, units in self.arrivals if start < bucket <= end)  # (start, end]
+        return arrived, minimum * span / LOW_RATE_WINDOW_MS, start
 
     def _evidence(self, start: int, end: int) -> list[Evidence]:
         return [Evidence(self.track_sid, self.stream, start, end)] if self.track_sid else []
@@ -130,29 +224,50 @@ class StallMonitor:
         self._mute(at, muted)
         if self.watch_since is None:
             self.watch_since = at
+        if self.attached_at is None:
+            self.attached_at = at
         reference = max(self.last_frame or 0, self.watch_since)
+        limit = stall_limit(self.stream)
+        if not self.first_frame:
+            limit = max(limit, FIRST_FRAME_MS)  # subscribing to a (new) track takes a moment
         share, count, first = self.muted_share(at)
         often = count >= MUTE_SHARE_MIN_MUTES and share > MUTE_SHARE
+        rate = None if muted else self.rate(at)
+        low = rate is not None and rate[0] < rate[1]
         if self.episode.open:
-            fresh = self.last_frame is not None and self.last_frame > self.episode.started_at and at - self.last_frame < STALL_MS
-            if fresh and not muted and not often:
-                end = self.last_frame or at
-                return [self.episode.end(end, self._evidence(self.episode.started_at, end))]
+            fresh = self.last_frame is not None and self.last_frame > self.episode.started_at and at - self.last_frame < limit
+            if fresh and not muted and not often and not low:
+                return [self._end(self.last_frame or at)]
             return []
         if muted and self.muted_since is not None and at - self.muted_since >= mute_grace(self.stream):
             since = max(self.muted_since, self.watch_since)
-            return [self.episode.start(since, 0.9, self._evidence(since, at), details={"reason": "muted"})]
+            return [self._start(since, at, details={"reason": "muted"})]
         if often and first is not None:
             since = max(first, self.watch_since)
-            return [self.episode.start(since, 0.9, self._evidence(since, at), details={"reason": "muted_often", "muted_share": round(share, 2)})]
-        if at - reference >= STALL_MS:
-            return [self.episode.start(reference, 0.9, self._evidence(reference, at), details={"reason": "no_frames"})]
+            return [self._start(since, at, details={"reason": "muted_often", "muted_share": round(share, 2)})]
+        if at - reference >= limit and not muted:  # muted: no frames is expected, the mute grace decides
+            return [self._start(reference, at, details={"reason": "no_frames"})]
+        if low:
+            since = rate[2]
+            return [self._start(since, at, details={"reason": "low_rate", "received": round(rate[0]), "expected_min": round(rate[1])})]
         return []
+
+    def gap(self, at: int) -> int:
+        """Milliseconds since the last frame (since watching began, before the first one)."""
+        return at - max(self.last_frame or 0, self.watch_since if self.watch_since is not None else at)
+
+    def _start(self, since: int, at: int, details: dict) -> Finding:
+        self.reason = details["reason"]
+        return self.episode.start(since, 0.9, self._evidence(since, at), details=details)
+
+    def _end(self, at: int) -> Finding:
+        self.reason = None
+        return self.episode.end(at, self._evidence(self.episode.started_at, at))
 
     def close(self, at: int) -> list[Finding]:
         if not self.episode.open:
             return []
-        return [self.episode.end(at, self._evidence(self.episode.started_at, at))]
+        return [self._end(at)]
 
 
 # ---------------------------------------------------------------- microphone silence (#128)
@@ -225,12 +340,22 @@ class SilenceMonitor:
 # blinking and small sways move edges by far more than the noise in a few percent of the picture.
 # Static for FROZEN_MS: STREAM_STALLED, reason "frozen".
 #
-# Looped (#128): a perceptual hash (256 bits: a 16x16 grid of the blurred thumbnail against its median)
-# per sample is kept for LOOP_HISTORY_MS. When, over the last LOOP_WINDOW_MS, the picture moves (most
-# consecutive samples differ, some by LOOP_MOTION bits or more) but LOOP_MATCH_SHARE of the samples match
-# the one a fixed lag earlier (within LOOP_HAMMING bits, lag LOOP_MIN_LAG_MS to LOOP_MAX_LAG_MS) and keep
-# doing so at the same lag for LOOP_CONFIRM_MS, the camera replays a loop: reason "looped". A loop of a
-# nearly motionless clip is not told apart from a nearly motionless person (no finding: honest candidates first).
+# Looped (#128, #133, #134): the central area of each sample's blurred thumbnail (LOOP_REGION, where the
+# candidate sits), reduced to LOOP_SIZE without its brightness, is kept for LOOP_HISTORY_MS and compared
+# block by block (LOOP_BLOCKS). The candidate moves when at least LOOP_MOVING_SHARE of the blocks, and
+# LOOP_CENTRE_MOVING of the centre column, change by LOOP_BLOCK_MOTION or more from sample to sample. A
+# sample matches the one a fixed lag earlier (LOOP_MIN_LAG_MS to LOOP_MAX_LAG_MS) when its moving blocks
+# differ by at most LOOP_RATIO of their usual change between consecutive samples. When LOOP_MATCH_SHARE of
+# the last LOOP_WINDOW_MS (at least LOOP_MIN_SAMPLES samples) match, and keep doing so at the same lag for
+# LOOP_CONFIRM_MS, the camera replays a loop: reason "looped". Relative to the motion, so a replay through
+# fresh noise (0.01-0.04 of the usual change), JPEG q70-q90 or VP8 (0.02-0.04) or a shift of up to 2 px
+# (0.15-0.21) is found, where the old 3-of-256-bit hash match only found bit-identical replays (#133); a
+# person's poses never recur that closely sample after sample (honest people swaying, breathing and moving
+# a lot stay above 0.36; rhythmic rocking with each cycle +-15 % long dips to about 0.2 now and then, which
+# LOOP_MATCH_SHARE and LOOP_CONFIRM_MS absorb). A fan or a screen moving at the side
+# behind a still candidate repeats too, but does not move the centre (#134). A loop of a nearly motionless
+# clip is not told apart from a nearly motionless person, nor a strictly metronomic rocking of the whole
+# body from a loop (no finding for the first: honest candidates first).
 #
 # Frozen and looped run only on the laptop webcam (FROZEN_WATCHED), which faces the candidate. The
 # phone's desk view is a legitimately static scene, and at a low bitrate (VP8 at 120-200 kbps under
@@ -250,8 +375,11 @@ class SilenceMonitor:
 # Loops of a 10 s and a 23 s clip of a moving person are found within 30 s of LOOP_CONFIRM_MS.
 #
 # State starts over when the track's episodes close (the session left the exam, the track went
-# away) and after a gap of more than GAP_RESET_MS between samples, so nothing from before a pause
-# carries over into a backdated episode.
+# away; the watchdog also closes the check on every tick out of the exam) and after a gap of more than
+# GAP_RESET_MS (60 s) between samples, so nothing from before a pause carries over into a backdated
+# episode. A shorter gap is unchanged time (#133, #134): a camera sending a frame every 5-14 s, or a
+# worker whose sampling backed off to 5 s, is judged on the samples it has; the finding then carries the
+# longest gap between them (`sample_gap_ms`) as a quality signal.
 
 CONTENT_DETECTOR = "stream_content"
 #: Streams the dark check runs on.
@@ -282,23 +410,45 @@ CHANGE_LEVEL_K = 4.0
 NOISE_CAP = 6.0
 #: A comparison is static when fewer than this share of pixels changed.
 STATIC_FRACTION = 0.003
-#: More than this between two samples: start over (a pause, a gap in the video).
-GAP_RESET_MS = 5_000
+#: More than this between two samples: start over (#133). Shorter gaps are unchanged time: a camera that
+#: sends one frame every 5-14 s, or a worker whose sampling backed off to MAX_INTERVAL_S (5 s, service.py),
+#: must not reset the check at every sample. Leaving the exam starts over at once (service.watch_tick).
+GAP_RESET_MS = 60_000
+#: Samples further apart than this are a sampling shortfall: reported with the finding (`sample_gap_ms`).
+SPARSE_MS = 2_000
 #: Loop detection (see above).
 LOOP_HISTORY_MS = 90_000
 LOOP_WINDOW_MS = 20_000
+#: At least this many samples are judged (more than LOOP_WINDOW_MS when the samples are sparse).
+LOOP_MIN_SAMPLES = 6
 LOOP_MIN_LAG_MS = 4_000
 LOOP_MAX_LAG_MS = 60_000
 LOOP_LAG_STEP_MS = 500
-LOOP_TOLERANCE_MS = 1_000
-#: Perceptual hash grid (HASH_SIZE x HASH_SIZE bits).
-HASH_SIZE = 16
-#: Two samples match when their hashes differ by at most this many bits (of 256).
-LOOP_HAMMING = 3
-#: The window moves when two of its samples differ by at least LOOP_MOTION bits and at least
-#: LOOP_MOVING_SHARE of consecutive samples differ (by more than LOOP_HAMMING): one change in a still scene is no loop.
-LOOP_MOTION = 16
+#: A sample a lag earlier is looked for within this (half a sample interval: one candidate, not a span of
+#: the motion where some pose always fits).
+LOOP_TOLERANCE_MS = 600
+#: The loop check looks at the central area, where the candidate sits (#134: an oscillating fan in the
+#: background repeats, the person in front of it does not): x and y from and to, as fractions of the frame.
+LOOP_REGION = (0.3, 0.7, 0.1, 0.9)
+#: The area is reduced to LOOP_SIZE (width, height) and split into LOOP_BLOCKS (columns, rows).
+LOOP_SIZE = (24, 36)
+#: Grey levels per unit of change.
+LOOP_GREY = 32.0
+LOOP_BLOCKS = (3, 4)
+#: A block moves when the median change between consecutive samples (mean absolute difference, in units of
+#: LOOP_GREY) is at least this; sensor noise gives about 0.03, a person swaying 1 px about 0.05.
+LOOP_BLOCK_MOTION = 0.1
+#: The window moves (a loop can be told from a still) when at least this share of the blocks moves, and
+#: at least LOOP_CENTRE_MOVING blocks of the centre column (the candidate's face and chest, #134): a fan or
+#: a screen behind a still candidate moves at the side, and repeats.
 LOOP_MOVING_SHARE = 0.5
+LOOP_CENTRE_MOVING = 2
+#: A loop being followed is kept while its blocks still change by at least this share of their change when it was found.
+LOOP_KEEP_MOTION = 0.3
+#: A sample matches the one a lag earlier when the moving blocks differ by at most this share of their
+#: usual change between consecutive samples: noise, JPEG or VP8 and a shift of up to 2 px stay below (0.3 let
+#: rhythmic rocking with +-15 % cycles through now and then; a 3 px shift with a 5 % gain change is missed at 0.25).
+LOOP_RATIO = 0.25
 #: This share of the window's samples must match the sample one lag earlier.
 LOOP_MATCH_SHARE = 0.9
 #: A loop must keep being found this long before it is reported (a near-repeat of a pose is not a loop).
@@ -342,16 +492,25 @@ def static(a, b) -> bool:
     return a.shape == b.shape and changed_fraction(a, b) < STATIC_FRACTION
 
 
-def phash(blurred) -> int:
-    """256-bit perceptual hash of a blurred thumbnail: each cell of a 16x16 grid above the grid's median."""
+def loop_area(blurred) -> np.ndarray:
+    """The central area of a blurred thumbnail, reduced to LOOP_SIZE, without its brightness, in units of LOOP_GREY."""
     import cv2
-    small = cv2.resize(blurred, (HASH_SIZE, HASH_SIZE), interpolation=cv2.INTER_AREA)
-    bits = (small > float(np.median(small))).flatten()
-    return int.from_bytes(np.packbits(bits).tobytes(), "big")
+    height, width = blurred.shape[:2]
+    x0, x1, y0, y1 = LOOP_REGION
+    area = blurred[int(y0 * height):max(int(y1 * height), int(y0 * height) + 1), int(x0 * width):max(int(x1 * width), int(x0 * width) + 1)]
+    small = cv2.resize(area, LOOP_SIZE, interpolation=cv2.INTER_AREA).astype(np.float32)
+    # Brightness removed (the median); a fixed scale, so a change in one part never rescales the others.
+    return (small - float(np.median(small))) / LOOP_GREY
 
 
-def hamming(a: int, b: int) -> int:
-    return bin(a ^ b).count("1")
+def block_distance(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Mean absolute difference per block between loop areas: a (..., h, w) against b (..., h, w), broadcast."""
+    columns, rows = LOOP_BLOCKS
+    d = np.abs(a - b)
+    h, w = d.shape[-2:]
+    d = d[..., : h - h % rows, : w - w % columns]
+    d = d.reshape(d.shape[:-2] + (rows, (h - h % rows) // rows, columns, (w - w % columns) // columns))
+    return d.mean(axis=(-3, -1)).reshape(d.shape[:-4] + (rows * columns,))
 
 
 class ContentMonitor:
@@ -376,8 +535,14 @@ class ContentMonitor:
         self.previous_at = 0
         #: References for the frozen check: [(at, blurred thumbnail as float16)], REF_SPACING_MS apart.
         self.references: list[tuple[int, np.ndarray]] = []
-        #: Hash history for the loop check: [(at, hash)].
-        self.hashes: list[tuple[int, int]] = []
+        #: History for the loop check: [(at, loop area as float16, (times, block distances) to the samples a
+        #: possible lag earlier)]: each distance is computed once, when the sample arrives.
+        self.areas: list[tuple[int, np.ndarray, tuple[np.ndarray, np.ndarray]]] = []
+        #: The moving blocks and their usual change, while a loop is being followed.
+        self.loop_blocks: np.ndarray | None = None
+        self.loop_scale = 0.0
+        #: The longest gap between samples since the check started over (a sampling shortfall, #134).
+        self.max_gap = 0
         #: Since when the content has been static / dark (ms), while it lasts.
         self.unchanged_since: int | None = None
         self.dark_since: int | None = None
@@ -393,35 +558,51 @@ class ContentMonitor:
         return None
 
     def _loop_lags(self, at: int, need_motion: bool = True) -> list[int]:
-        """Lags (ms) at which the last LOOP_WINDOW_MS repeats what came before, while the picture moves."""
-        window = [(t, h) for t, h in self.hashes if t > at - LOOP_WINDOW_MS]
-        if len(window) < LOOP_WINDOW_MS // 2000 or window[0][0] - self.hashes[0][0] < LOOP_MIN_LAG_MS:
+        """Lags (ms) at which the last LOOP_WINDOW_MS repeats what came before, while the person moves.
+
+        Compared on the central area only (#134), block by block: the blocks that move (their median change
+        between consecutive samples at least LOOP_BLOCK_MOTION) must be at least LOOP_MOVING_SHARE of the
+        area, and a sample matches the one a lag earlier when those blocks differ by at most LOOP_RATIO of
+        their usual change. A replay through noise, JPEG, VP8 or a shift of a pixel or two matches far
+        closer than that; a person's poses never recur that closely sample after sample at one lag."""
+        if len(self.areas) < LOOP_MIN_SAMPLES + 1:
             return []
-        moving = sum(hamming(a, b) > LOOP_HAMMING for (_, a), (_, b) in zip(window, window[1:]))
-        if need_motion and (moving < LOOP_MOVING_SHARE * (len(window) - 1)
-                            or max(hamming(a, b) for i, (_, a) in enumerate(window) for _, b in window[i + 1:]) < LOOP_MOTION):
-            return []  # not moving: the frozen check's case
-        lags: list[int] = []
-        buckets: dict[int, list[tuple[int, int]]] = {}
-        for t, h in self.hashes:
-            buckets.setdefault(t // 1000, []).append((t, h))
+        count = max(LOOP_MIN_SAMPLES, sum(1 for t, _, _ in self.areas if t > at - LOOP_WINDOW_MS))
+        window = self.areas[-count:]
+        if window[0][0] - self.areas[0][0] < LOOP_MIN_LAG_MS:
+            return []
+        recent = np.stack([a for _, a, _ in self.areas[-count - 1:]]).astype(np.float32)
+        change = np.median(block_distance(recent[1:], recent[:-1]), axis=0)
+        if need_motion or self.loop_blocks is None:
+            blocks = change >= LOOP_BLOCK_MOTION
+            columns = LOOP_BLOCKS[0]
+            if blocks.sum() < LOOP_MOVING_SHARE * blocks.size or blocks[columns // 2::columns].sum() < LOOP_CENTRE_MOVING:
+                return []  # the candidate does not move: the frozen check's case
+            scale = float(change[blocks].mean())
+        else:
+            # Following a loop: a pause in the clip keeps it, but the candidate gone still ends it (a still
+            # person matches themselves at any lag).
+            blocks, scale = self.loop_blocks, self.loop_scale
+            if float(change[blocks].mean()) < LOOP_KEEP_MOTION * scale:
+                return []
+        self._found = (blocks, scale)
+        # score[i, j]: sample i of the window against the j-th sample a possible lag before it, in units of
+        # the usual change; lag_of[i, j]: how long before (padding: never near a lag).
+        width = max(len(cached[0]) for _, _, cached in window)
+        score = np.full((len(window), max(width, 1)), np.inf, np.float32)
+        lag_of = np.full(score.shape, -(10 ** 9), np.int64)
+        for i, (t, _, (times, distances)) in enumerate(window):
+            if len(times):
+                score[i, :len(times)] = distances[:, blocks].mean(axis=1) / max(scale, 1e-6)
+                lag_of[i, :len(times)] = t - times
         allowed = len(window) - int(np.ceil(LOOP_MATCH_SHARE * len(window)))
+        lags: list[int] = []
         for lag in range(LOOP_MIN_LAG_MS, LOOP_MAX_LAG_MS + 1, LOOP_LAG_STEP_MS):
-            if window[0][0] - lag < self.hashes[0][0] - LOOP_TOLERANCE_MS:
+            if window[0][0] - lag < self.areas[0][0] - LOOP_TOLERANCE_MS:
                 break  # not enough history for this lag
-            misses = 0
-            for t, h in window:
-                target = t - lag
-                best = HASH_SIZE * HASH_SIZE
-                for second in range((target - LOOP_TOLERANCE_MS) // 1000, (target + LOOP_TOLERANCE_MS) // 1000 + 1):
-                    for t2, h2 in buckets.get(second, ()):
-                        if abs(t2 - target) <= LOOP_TOLERANCE_MS:
-                            best = min(best, hamming(h, h2))
-                if best > LOOP_HAMMING:
-                    misses += 1
-                    if misses > allowed:
-                        break
-            if misses <= allowed:
+            near = np.abs(lag_of - lag) <= LOOP_TOLERANCE_MS
+            best = np.where(near, score, np.inf).min(axis=1)
+            if int((best > LOOP_RATIO).sum()) <= allowed:
                 lags.append(lag)
         return lags
 
@@ -433,10 +614,12 @@ class ContentMonitor:
         if thumb is None:
             return []
         if self.previous is not None and at - self.previous_at > GAP_RESET_MS:
-            # A gap (a pause, the track gone a while): nothing from before it counts.
+            # A long gap (the track gone a while): nothing from before it counts.
             ended = self.close(at)
             if ended:
                 return ended
+        if self.previous is not None:
+            self.max_gap = max(self.max_gap, at - self.previous_at)
         dark = float(thumb.mean()) < DARK_MEAN and float(thumb.std()) < DARK_STD
         self.dark_since = (self.dark_since if self.dark_since is not None else at) if dark else None
         looped = False
@@ -455,19 +638,28 @@ class ContentMonitor:
             if not self.references or at - self.references[-1][0] >= REF_SPACING_MS:
                 self.references.append((at, blurred.astype(np.float16)))
             self.references = [(t, r) for t, r in self.references if at - t <= REF_MAX_MS + REF_SPACING_MS]
-            self.hashes.append((at, phash(blurred)))
-            self.hashes = [(t, h) for t, h in self.hashes if at - t <= LOOP_HISTORY_MS]
+            area = loop_area(blurred)
+            earlier = [(t, a) for t, a, _ in self.areas if LOOP_MIN_LAG_MS - LOOP_TOLERANCE_MS <= at - t <= LOOP_MAX_LAG_MS + LOOP_TOLERANCE_MS]
+            if earlier:
+                cached = (np.array([t for t, _ in earlier], np.int64),
+                          block_distance(area[None], np.stack([a for _, a in earlier]).astype(np.float32)).astype(np.float32))
+            else:
+                cached = (np.zeros(0, np.int64), np.zeros((0, LOOP_BLOCKS[0] * LOOP_BLOCKS[1]), np.float32))
+            self.areas.append((at, area.astype(np.float16), cached))
+            self.areas = [entry for entry in self.areas if at - entry[0] <= LOOP_HISTORY_MS]
             # A loop keeps one period: matches at a lag that wanders are poses that happen to recur.
+            self._found = None
             lags = self._loop_lags(at, need_motion=self.loop_since is None)  # motion to find a loop, not to keep it
             same = [lag for lag in lags if self.loop_lag is not None and abs(lag - self.loop_lag) <= LOOP_TOLERANCE_MS]
             if same:
                 self.loop_misses = 0
             elif lags and self.loop_since is None:
                 self.loop_since, self.loop_lag, self.loop_misses = at, lags[0], 0
+                self.loop_blocks, self.loop_scale = self._found
             elif self.loop_since is not None:
                 self.loop_misses += 1
                 if self.loop_misses > LOOP_MISSES:
-                    self.loop_since = self.loop_lag = None
+                    self.loop_since = self.loop_lag = self.loop_blocks = None
             looped = self.loop_since is not None and at - self.loop_since >= LOOP_CONFIRM_MS
             self.previous = blurred
         else:
@@ -481,13 +673,18 @@ class ContentMonitor:
                 return [self.episode.end(at, self._evidence(self.episode.started_at, at))]
             return []
         if dark_long:
-            return [self.episode.start(self.dark_since, 0.8, self._evidence(self.dark_since, at), details={"reason": "dark"})]
+            return [self._start(self.dark_since, at, details={"reason": "dark"})]
         if frozen:
-            return [self.episode.start(self.unchanged_since, 0.8, self._evidence(self.unchanged_since, at), details={"reason": "frozen"})]
+            return [self._start(self.unchanged_since, at, details={"reason": "frozen"})]
         if looped:
-            since = max(self.hashes[0][0], self.loop_since - LOOP_WINDOW_MS)
-            return [self.episode.start(since, 0.8, self._evidence(since, at), details={"reason": "looped"})]
+            return [self._start(max(self.areas[0][0], self.loop_since - LOOP_WINDOW_MS), at, details={"reason": "looped"})]
         return []
+
+    def _start(self, since: int, at: int, details: dict) -> Finding:
+        if self.max_gap > SPARSE_MS:
+            # Judged on sparse samples (#134): a quality signal.
+            details = {**details, "sample_gap_ms": self.max_gap}
+        return self.episode.start(since, 0.8, self._evidence(since, at), details=details)
 
     def close(self, at: int) -> list[Finding]:
         """End an open episode and start over (#128: no dark or frozen time carries over a pause)."""
