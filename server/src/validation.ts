@@ -15,6 +15,8 @@ const capabilityShape = {
   audio_beacon_audible: z.boolean().optional(),
   /** Time added back for pauses and outages (assessment clock). */
   max_clock_extension_minutes: z.number().finite().min(0).max(240).optional(),
+  /** An outage at least this long requires a fresh room scan and placement check before the paper reopens (0 = never, #118). */
+  rescan_after_offline_seconds: z.number().int().min(0).max(86_400).optional(),
 };
 
 /** Pre-exam check steps, in the order a candidate does them (docs/prechecks-contract.md). */
@@ -22,8 +24,8 @@ export const CHECK_STEPS = ["pair_phone", "id_face", "room_scan", "desk_sweep", 
 export type CheckStep = typeof CHECK_STEPS[number];
 
 /**
- * Pre-exam checks (#101). `true` turns them on with the default steps; an object may list the
- * required steps. Absent or `false`: no checks are required (exams created before #101).
+ * Pre-exam checks (#101). Absent or `true`: the default steps (#118: a policy without `prechecks`
+ * gets the secure default, not none); an object may list the required steps; `false` turns them off.
  */
 export const prechecksSchema = z.union([
   z.boolean(),
@@ -45,6 +47,12 @@ export const policySchema = z.object({
   /** Pre-exam checks the candidate must pass before the exam can start (prechecks.ts). */
   prechecks: prechecksSchema.optional(),
 }).strict();
+
+/**
+ * Policy for an exam created without one (#118), and the console's default: camera and screen,
+ * phone evidence, the audio beacon and the default pre-exam checks.
+ */
+export const SECURE_DEFAULT_POLICY = Object.freeze({ camera: true, screen: true, phone_evidence: true, audio_beacon: true, prechecks: true });
 
 export const examCreateSchema = z.object({
   code: z.string().trim().min(1).max(64),

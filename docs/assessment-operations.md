@@ -5,10 +5,20 @@ The installed candidate desktop, Android companion and staff console share the c
 1. Create a draft exam with camera observation enabled. Add a roster and save the question paper. Choose duration, instructions, screen sharing, copy restrictions, and whether phone evidence is allowed.
 2. Open enrollment. This locks the observation policy and any configured question paper. Issue the laptop token and a separate candidate code after verifying the candidate’s identity through the institution’s process.
 3. The candidate installs Phone-Proctor, enters the laptop token, reviews consent, then enters the separate candidate code inside the app. If phone evidence is enabled, the candidate can pair the Android companion and consent separately.
-4. Confirm **Start ready candidates** or start one candidate. The server starts the clock when the authenticated laptop acknowledges the command. The paper is available while the laptop is connected and observation is active. Each candidate receives a stable shuffled question and choice order. Correct answers are held server-side. Only the requested question is sent.
-5. Answers save individually with a server version. A concurrent edit cannot silently overwrite a newer answer. Pause and recovery preserve acknowledged answers. The countdown uses a server deadline and continues while paused or disconnected.
+4. Confirm **Start ready candidates** or start one candidate. The server starts the clock when the authenticated laptop acknowledges the command. The paper is available while the laptop is connected and observation is active. Each candidate receives a stable shuffled question and choice order. Correct answers are held server-side. Only the requested question is sent, and questions open in order: the server refuses a question more than one past the furthest the candidate has reached (served or answered), so the paper cannot be fetched ahead and read offline (#118). **Next question** and **Previous** work as before.
+5. Answers save individually with a server version. A concurrent edit cannot silently overwrite a newer answer. Pause and recovery preserve acknowledged answers. The countdown uses a server deadline. See **Exam clock** below for what is added back after a pause or an outage.
 6. Authorized staff select **Start live viewing** on the exam’s candidate wall. Up to 100 candidates have a display preview, webcam preview, and latest consented phone snapshot in roster order. Enlarge a candidate directly or from a review alert. Open the session record when historical evidence is needed.
-7. Confirmation, the deadline, or staff ending the session finalizes the saved answers. The candidate receives a durable receipt. Submission queues the terminal laptop command and disables live and phone capture. Multiple-choice scoring runs automatically. Staff can fetch written answers and review monitoring evidence separately.
+7. Confirmation, the deadline, staff ending the session, or staff removing the candidate (**KICK**, receipt reason `removed`; the session stays blocked and the candidate page says they were removed) finalizes the saved answers. The candidate receives a durable receipt. Submission queues the terminal laptop command and disables live and phone capture. Multiple-choice scoring runs automatically. Staff can fetch written answers and review monitoring evidence separately.
+
+## Exam clock: pauses, outages and the phone (#118)
+
+The clock stops while the paper is locked, and the time is added back up to the policy's `max_clock_extension_minutes` (default 30) in total. The candidate page shows that limit.
+
+- **Staff pause.** Credited automatically. A paused attempt is never submitted on time while staff hold it: when the pause passes the time-back limit, the queue gets a high **CLOCK_HOLD_REVIEW** item, the paper stays locked and no more time is added back. Resume (the candidate gets only the time left) or end the exam (receipt reason `session_ended`). Ending or closing the exam closes the open hold first, so the credit given is on record.
+- **Server outage** (a gap in the durable heartbeat) and a device still offline when the server comes back: credited automatically.
+- **Laptop offline.** Credited automatically only when the outage is server-confirmed: at least 3 of the exam's active candidates, and at least 30 % of them, offline at the same time. Otherwise the clock is held (nobody is submitted while offline) but the time is added back only if staff approve it. An unconfirmed outage over 60 s (or short ones adding up to 60 s) puts a **CLOCK_HOLD_REVIEW** item in the queue. Approve or deny with `POST /api/v1/sessions/:id/exam-clock` `{ "action": "approve_credit" | "deny_credit", "reason"? }` (`session.command`, audited). Approval adds the pending time back (within the limit); an outage still in progress is then credited when it ends. A candidate who reconnects after their deadline without approved time is submitted as before: a pending approval cannot reopen a submitted attempt.
+- **Re-scan after a long outage.** An outage of at least `rescan_after_offline_seconds` (policy, default 120, 0 = never) sends the room scan and phone placement checks (when the exam requires them) back to pending. The paper stays locked, with the clock stopped and credited, until both pass again (the phone may redo them during the exam) or staff override with `{ "action": "release_rescan" }`, which approves the steps not yet redone.
+- **Phone lost or unpaired** during the exam, when the policy has phone evidence on: the paper locks with a `phone_lost` hold (clock stopped, credited) until a phone is paired and polling again **and** staff accept its placement again (**Accept placement** in the queue). Staff can override with `{ "action": "release_phone" }`; the override lasts until the phone is back, so losing it again locks the paper again.
 
 ## Marking, release and reopening
 
@@ -18,19 +28,19 @@ A released result is the only frozen state, so reopening it withdraws the releas
 
 ## Checks before the exam
 
-Turn on **Checks before the exam** in exam setup before you open enrollment. New exams have it on. The exam policy key is `prechecks` (`true`, or `{ "required": [...] }` to choose the steps). The default steps depend on the policy:
+Turn on **Checks before the exam** in exam setup before you open enrollment. New exams have it on, with phone evidence and the audio beacon (#118). The exam policy key is `prechecks` (`true`, or `{ "required": [...] }` to choose the steps). A policy without `prechecks` gets the default steps; only `prechecks: false` turns them off. The default steps depend on the policy:
 
 - Phone steps (pair the phone, room scan, desk check, ear check, phone placement) apply when phone evidence is on.
 - Laptop steps (ID card and face, looking at the dots) always apply.
 - The voice sample applies only when the microphone is on.
-- The sound check applies only when the audio beacon is on.
+- The sound check is not a default step: until the phone microphone listens for the beacon, only the laptop itself reports that it played it, which proves nothing. When an exam lists `beacon_sync`, the laptop's report sends the step to staff review.
 
 The full contract is in [prechecks-contract.md](prechecks-contract.md).
 
 1. **Candidate.** After enrolling and giving consent, the laptop shows **Before your exam**. It lists the laptop steps with plain instructions, and it shows the phone steps with their live state ("Do this on your phone"). For the ID step, the candidate holds the ID card up to the webcam and takes the photo. They then look at the camera for 3 seconds. The webcam is published while a laptop step runs, so the automatic check sees it. The exam page stays closed until the server reports that every required step has passed.
 2. **Automatic checks.** The server records each step's evidence window with its own clock. The automatic checks are advisory: they decide nothing on their own, and a person can always overturn them.
-   - The AI worker verifies ID and face (exactly one face), room scan (the phone turns at least 300° with at most one person) and phone placement (the screen code and a face appear in the same frame).
-   - The server verifies phone pairing.
+   - The AI worker verifies ID and face (exactly one face), room scan (the phone turns at least 300° with at most one person), phone placement (the screen code and a face appear in the same frame), looking at the dots (a face and real head movement in the window) and the voice sample (speech on the laptop microphone in the window). Without that evidence a step goes to review, never passes.
+   - Phone pairing passes on its own once the phone's camera track is live (LiveKit). Without LiveKit the server cannot see the phone camera, so a completed pairing step goes to review.
    - Desk and ear checks always go to a person.
    - A step the worker has not answered within 2 minutes goes to review.
    - The ID card and placement photos are stored encrypted with the other evidence and count towards the organisation's quota.

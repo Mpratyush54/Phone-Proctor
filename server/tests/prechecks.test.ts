@@ -73,16 +73,20 @@ const types = (store: Store, sessionId: string) => (store.sessions.get(sessionId
 
 // ---------------------------------------------------------------- policy
 
-test("policy: absent means no checks; true uses the defaults for the exam's devices; a list is taken as given", () => {
-  assert.deepEqual(requiredSteps(fixture({ camera: true }, 1).store, fixture({ camera: true }, 1).exam.id), []);
+test("policy: absent or true uses the secure defaults for the exam's devices (#118); a list is taken as given; false turns them off", () => {
+  const absent = fixture({ camera: true }, 1);
+  assert.deepEqual(requiredSteps(absent.store, absent.exam.id), ["id_face", "gaze_calibration"], "no prechecks key: the secure default, not none");
   const full = fixture(FULL, 1);
-  assert.deepEqual(requiredSteps(full.store, full.exam.id), ["pair_phone", "id_face", "room_scan", "desk_sweep", "ear_check", "placement", "gaze_calibration", "voice_sample", "beacon_sync"]);
+  // beacon_sync is not a default step until a phone microphone hears the beacon (#118).
+  assert.deepEqual(requiredSteps(full.store, full.exam.id), ["pair_phone", "id_face", "room_scan", "desk_sweep", "ear_check", "placement", "gaze_calibration", "voice_sample"]);
   const laptopOnly = fixture({ camera: true, prechecks: true }, 1);
   assert.deepEqual(requiredSteps(laptopOnly.store, laptopOnly.exam.id), ["id_face", "gaze_calibration"], "no phone, no microphone, no beacon");
   const listed = fixture({ camera: true, phone_evidence: true, prechecks: { required: ["placement", "id_face"] } }, 1);
   assert.deepEqual(requiredSteps(listed.store, listed.exam.id), ["id_face", "placement"]);
   const off = fixture({ camera: true, prechecks: { enabled: false } }, 1);
   assert.deepEqual(requiredSteps(off.store, off.exam.id), []);
+  const disabled = fixture({ camera: true, prechecks: false }, 1);
+  assert.deepEqual(requiredSteps(disabled.store, disabled.exam.id), []);
   assert.equal(policySchema.safeParse({ prechecks: { required: ["selfie"] } }).success, false);
   assert.equal(policySchema.safeParse({ prechecks: { required: ["id_face", "id_face"] } }).success, false);
   assert.equal(policySchema.safeParse({ prechecks: { required: ["id_face"], extra: 1 } }).success, false);
@@ -135,7 +139,7 @@ test("devices: contract shape; phone and laptop only start their own steps; othe
 
 // ---------------------------------------------------------------- transitions
 
-test("transitions: window steps pass, staff steps need review, server times are the evidence window", async () => {
+test("transitions: window steps wait for the worker, staff steps need review, server times are the evidence window", async () => {
   const f = fixture();
   const [a] = f.candidates;
   const { call, close } = await serve(f.store);
@@ -150,19 +154,20 @@ test("transitions: window steps pass, staff steps need review, server times are 
     // The dots take about 9 s: open the window long enough (#114 minimum window).
     checkRecord(a.session, "gaze_calibration").startedAt! -= MIN_WINDOW_MS.gaze_calibration!;
     const done = await call("POST", `/desktop/${a.session.id}/checks/gaze_calibration/complete`, a.laptop, { ended_at: 1 });
-    assert.deepEqual(done.body, { step: "gaze_calibration", state: "passed" });
+    // #118: a long enough window is not evidence by itself; the worker must see a face and head movement in it.
+    assert.deepEqual(done.body, { step: "gaze_calibration", state: "submitted" });
     const record = (a.session as { checks?: Record<string, { endedAt?: number; clientEndedAt?: number }> }).checks!.gaze_calibration;
     assert.ok(record.endedAt! >= started.body.started_at, "the client time is only a hint");
     assert.equal(record.clientEndedAt, 1);
     assert.equal((await call("POST", `/desktop/${a.session.id}/checks/gaze_calibration/complete`, a.laptop)).status, 409);
-    assert.equal((await call("POST", `/desktop/${a.session.id}/checks/gaze_calibration/start`, a.laptop)).status, 409, "a passed step cannot restart");
+    assert.equal((await call("POST", `/desktop/${a.session.id}/checks/gaze_calibration/start`, a.laptop)).status, 409, "a submitted step cannot restart");
 
     assert.equal((await call("POST", `/sessions/${a.session.id}/checks/desk_sweep/complete`, a.phone)).status, 409, "complete needs start");
     await call("POST", `/sessions/${a.session.id}/checks/desk_sweep/start`, a.phone);
     assert.equal((await call("POST", `/sessions/${a.session.id}/checks/desk_sweep/complete`, a.phone, { still_base64: await jpeg() })).status, 400, "no photo for this step");
     assert.equal((await call("POST", `/sessions/${a.session.id}/checks/desk_sweep/complete`, a.phone, { notes: "x".repeat(501) })).status, 400);
     assert.equal((await call("POST", `/sessions/${a.session.id}/checks/desk_sweep/complete`, a.phone, { notes: "lamp on desk" })).body.state, "needs_review");
-    assert.deepEqual(types(f.store, a.session.id), ["CHECK_STARTED", "CHECK_SUBMITTED", "CHECK_PASSED", "CHECK_STARTED", "CHECK_SUBMITTED", "CHECK_NEEDS_REVIEW"]);
+    assert.deepEqual(types(f.store, a.session.id), ["CHECK_STARTED", "CHECK_SUBMITTED", "CHECK_STARTED", "CHECK_SUBMITTED", "CHECK_NEEDS_REVIEW"]);
     const view = (await call("GET", `/sessions/${a.session.id}/checks`, a.phone)).body;
     assert.equal(view.steps.find((s: { step: string }) => s.step === "desk_sweep").message, "An invigilator will look at this.");
     // Notes are kept but never in the timeline or audit.
@@ -305,14 +310,15 @@ test("Tier 1 (#100): the worker reads a submitted id_face still once per verdict
     assert.deepEqual(f.store.sessions.get(a.session.id)!.checks!.id_face!.reasons!.slice(1, 3), ["id_match_low", "id_match:0.214"]);
     assert.equal((await still(a.session.id)).status, 404, "decided: the still is no longer served to the worker");
 
-    // The gaze calibration window (passed by the server) is listed for the worker until the exam starts.
+    // The gaze calibration window (waiting for the worker's verdict, #118) is listed for the worker, once.
     await call("POST", `/desktop/${b.session.id}/checks/gaze_calibration/start`, b.laptop);
     checkRecord(b.session, "gaze_calibration").startedAt! -= MIN_WINDOW_MS.gaze_calibration!;
     await call("POST", `/desktop/${b.session.id}/checks/gaze_calibration/complete`, b.laptop);
     const state = await call("GET", `/exams/${f.exam.id}/worker/state`, workerHeaders(f.store, f.exam));
     const row = state.body.sessions.find((s: { session_id: string }) => s.session_id === b.session.id);
     const calibration = row.checks.find((c: { step: string }) => c.step === "gaze_calibration");
-    assert.equal(calibration.state, "passed");
+    assert.equal(calibration.state, "submitted");
+    assert.equal(row.checks.filter((c: { step: string }) => c.step === "gaze_calibration").length, 1);
     assert.ok(calibration.ended_at >= calibration.started_at);
     assert.equal(typeof row.risk, "number");
   } finally {
@@ -365,7 +371,7 @@ test("staff: exam-scoped permissions; approve and ask to redo are audited and re
     assert.ok(types(f.store, a.session.id).includes("CHECK_REDO"));
     // The live desk sees the counts.
     const tile = f.store.snapshot(f.exam.id).sessions.find((s) => s.session_id === a.session.id)!;
-    assert.deepEqual(tile.checks, { required: 9, passed: 0, review: 0, ready: false });
+    assert.deepEqual(tile.checks, { required: 8, passed: 0, review: 0, ready: false });
   } finally { await close(); }
 });
 
@@ -413,15 +419,16 @@ test("gating: EXAM_START and EXAM_RESUME refused with PRECHECK_INCOMPLETE; bulk 
     await call("POST", `/sessions/${a.session.id}/checks/placement/approve`, f.invigilator.headers, {});
     assert.equal((await call("POST", `/sessions/${a.session.id}/commands`, f.adminHeaders, { type: "EXAM_RESUME", idempotency_key: "r2" })).status, 200);
 
-    // beacon_sync passes from the laptop's first BEACON_PLAYED event.
+    // The laptop's own BEACON_PLAYED never passes beacon_sync (#118): listed, it goes to staff review.
+    delete (a.session as { checks?: Record<string, unknown> }).checks!.beacon_sync; // passAll set every step
     const payload = { event_type: "BEACON_PLAYED", beacon_id: 1 };
     f.store.ingestEvent(a.session.id, 1, "beacon-1", createHash("sha256").update(JSON.stringify(payload)).digest("hex"), payload);
-    assert.equal((a.session as { checks?: Record<string, { state: string }> }).checks!.beacon_sync.state, "passed");
+    assert.equal((a.session as { checks?: Record<string, { state: string }> }).checks!.beacon_sync.state, "needs_review");
   } finally { await close(); }
 });
 
-test("an exam without prechecks starts as before", async () => {
-  const f = fixture({ camera: true }, 1);
+test("an exam with prechecks turned off starts as before", async () => {
+  const f = fixture({ camera: true, prechecks: false }, 1);
   const [a] = f.candidates;
   const { call, close } = await serve(f.store);
   try {

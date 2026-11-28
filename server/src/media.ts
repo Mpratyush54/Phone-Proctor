@@ -5,6 +5,7 @@ import { ApiError, type BeaconChirp, type SessionMedia, type StaffContext, type 
 import { managedFingerprint, requireDesktop } from "./desktop.js";
 import { candidateAdmission } from "./admission.js";
 import { recordGrant, staffIdentity } from "./media-revoke.js";
+import { notePhoneCameraLive } from "./prechecks.js";
 
 /**
  * Live media over LiveKit (zero-trust plan, #94/#96/#97/#98).
@@ -16,7 +17,15 @@ import { recordGrant, staffIdentity } from "./media-revoke.js";
  */
 
 export const MEDIA_TOKEN_TTL_S = 600;
-export const SCREEN_CODE_WINDOW_MS = 12_000;
+/**
+ * Screen-code window (#118): a code is valid for its own 6 s window plus SCREEN_CODE_SKEW_MS after
+ * it, which covers the display refresh (the desktop app and the candidate page fetch the next code
+ * at `valid_until`) and the phone-to-worker latency. A relay of the screen to another room must
+ * therefore get the code onto the phone within about 8 s at worst (previously 24 s). The worker
+ * samples the phone camera about once a second, so a 6 s window still gives it several reads.
+ */
+export const SCREEN_CODE_WINDOW_MS = 6_000;
+export const SCREEN_CODE_SKEW_MS = 2_000;
 /** 32 symbols without 0/O and 1/I: base32 that a camera or a person cannot misread. */
 export const SCREEN_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 export const SCREEN_CODE_LENGTH = 6;
@@ -141,15 +150,19 @@ export function screenCode(store: Store, sessionId: string, at = Date.now()) {
   return { code: codeFor(store.keyring.current("screen-code").key, sessionId, window), window, valid_until: (window + 1) * SCREEN_CODE_WINDOW_MS };
 }
 
-/** True when `code` is the session's code for the window containing `at` or the one before it. */
+/**
+ * True when `code` is the session's code for the window containing `at`, or for the window before
+ * it while `at` is within SCREEN_CODE_SKEW_MS of that window's end (never the whole previous window).
+ */
 export function verifyScreenCode(store: Store, sessionId: string, code: unknown, at = Date.now()): boolean {
   if (typeof code !== "string") return false;
   const normalized = Buffer.from(code.trim().toUpperCase());
   if (normalized.length !== SCREEN_CODE_LENGTH) return false;
   const window = Math.floor(at / SCREEN_CODE_WINDOW_MS);
+  const windows = at - window * SCREEN_CODE_WINDOW_MS < SCREEN_CODE_SKEW_MS ? [window, window - 1] : [window];
   let match = false;
   for (const key of store.keyring.keys("screen-code")) {
-    for (const w of [window, window - 1]) {
+    for (const w of windows) {
       const expected = Buffer.from(codeFor(key, sessionId, w));
       if (timingSafeEqual(expected, normalized)) match = true;
     }
@@ -341,12 +354,27 @@ export function applyWebhook(store: Store, event: WebhookEvent, now = Date.now()
         recorded.push("STREAM_RESTORED");
       }
       media.streams[stream] = { live: true, at };
+      // The phone camera is live: that is the media evidence pair_phone needs (#118).
+      if (stream === "phone:camera") notePhoneCameraLive(store, session.id, now);
     }
   }
   return { applied: true, recorded };
 }
 
 // ---------------------------------------------------------------- routes
+
+/** The managed-desktop binding (gateway key + client fingerprint), enforced wherever it is configured. */
+function requireManagedBinding(cfg: AppConfig, req: Request, bound: string | undefined) {
+  if (managedFingerprint(cfg, req)) return; // production: already checked against the device by deviceSession
+  const key = cfg.DESKTOP_GATEWAY_KEY;
+  if (!bound && !(key && key.length >= 32)) return;
+  const presented = req.get("X-Desktop-Gateway-Key") || "";
+  const fingerprint = (req.get("X-Desktop-Client-Fingerprint") || "").toLowerCase();
+  const keyOk = !!key && key.length >= 32 && presented.length === key.length && timingSafeEqual(Buffer.from(presented), Buffer.from(key));
+  if (!keyOk || !/^[a-f0-9]{40,64}$/.test(fingerprint) || (bound !== undefined && fingerprint !== bound) || (bound === undefined && !!key)) {
+    throw new ApiError("DESKTOP_REQUIRED", "The screen code is only available to the institution-managed exam computer.", 403);
+  }
+}
 
 /** Laptop-only routes. They live under /api/v1/desktop/ so the managed-desktop ingress (mTLS) carries them. */
 export const LAPTOP_MEDIA_ROUTES = [
@@ -427,7 +455,11 @@ export function installMedia(app: Express, store: Store, cfg: AppConfig, staffFr
   // Laptop screen code: drawn by the desktop app in a small window that stays visible in the
   // screen stream while the exam window itself is excluded from capture.
   app.get("/api/v1/desktop/:id/screen-code", handle((req, res) => {
-    const { session } = deviceSession(req, "laptop");
+    const { session, credential } = deviceSession(req, "laptop");
+    // The code proves which screen the phone sees, so it is handed only to the bound managed computer
+    // (#118): wherever the desktop gateway is configured, even outside production, and whenever the
+    // device was enrolled through it, the request must carry the gateway key and that device's fingerprint.
+    requireManagedBinding(cfg, req, store.devices.get(credential)?.managedFingerprint);
     if (!mayPublish(session)) throw new ApiError("CONFLICT", "The screen code is only shown during the exam and its pre-exam checks.", 409);
     const now = Date.now();
     const current = screenCode(store, session.id, now);

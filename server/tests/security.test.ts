@@ -10,7 +10,7 @@ function fixture() {
   const local = store.seedDev();
   const session = store.createStaffSession(local.orgId, local.userId);
   const ctx = store.lookupStaff(session.raw)!;
-  const exam = store.createExam(ctx, "SEC", "Security exam", {});
+  const exam = store.createExam(ctx, "SEC", "Security exam", { prechecks: false });
   store.importRoster(ctx, exam.id, [{ student_external_id: "s1", display_name: "Candidate" }]);
   store.openExam(ctx, exam.id); // enrollment can only be redeemed while the exam is OPEN
   const enrollment = [...store.enrollments.values()][0];
