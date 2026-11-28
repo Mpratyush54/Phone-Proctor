@@ -344,7 +344,7 @@ RAM at 100 MB per candidate.
 Seen on fe32503 (§4). 09ac805 reconnects, reports liveness from the durable store and exits for a
 supervised restart.
 
-### F5. The worker decodes every frame of the top layer of three video tracks
+### F5 (partly fixed, #127). The worker decodes every frame of the top layer of three video tracks
 
 `ai_worker/service.py:903` (`VideoStream(..., RGB24)`) receives and converts every frame
 (15 fps) of the webcam and phone at 640×480; the room is joined with auto-subscribe
@@ -353,20 +353,20 @@ screen share for the stall watchdog. Tier 0 runs YuNet at 320 anyway. Subscribin
 phone at the middle layer (320×240) and the screen at the lowest, or dropping frames before
 conversion, roughly halves CPU per candidate and cuts SFU egress to the worker by ~4×.
 
-### F6. No worker sharding; OpenCV thread pool unbounded
+### F6 (fixed, #127). No worker sharding; OpenCV thread pool unbounded
 
 One worker process watches a whole exam (`ai_worker/service.py:555` subscribes every candidate
 track), so a large exam is capped by one Python process. `loadtest/worker_shard.py` shows the
 shape of the fix. OpenCV's default pool (one thread per host core per process) oversubscribed a
 host running one worker per core (per-call times 3–6× higher): set `cv2.setNumThreads(1)`.
 
-### F7. Webhook loss when the control plane is saturated
+### F7 (fixed, #127). Webhook loss when the control plane is saturated
 
 LiveKit drops webhooks once its queue is full (fe32503 a500: 1 470 dropped in 6 minutes), so
 STREAM_LOST / STREAM_RESTORED and participant events never reach the timeline. A periodic
 reconciliation against `RoomService.ListParticipants` would repair it; F1 removes the cause.
 
-### F8. Defaults that stop a large exam
+### F8 (fixed, #127). Defaults that stop a large exam
 
 * `GATEWAY_MAX_CONNECTIONS` defaults to 256 (`server/src/config.ts:101`): candidates beyond it
   get close code 4429 and reconnect in a loop. All runs set 2000.
@@ -393,8 +393,9 @@ restarts recover by themselves.
 | Worker CPU budget per sample | `AI_WORKER_CPU_BUDGET_MS` (250) | 250 | A backed-off track (up to 5 s) misses absences shorter than ~25 s. |
 | Tier 1 budget | `AI_WORKER_TIER1_FPS` (4) | 4 per process | Fixed ≈ 0.3–0.5 core per process. |
 | Tier 1 object model | `AI_WORKER_OBJECT_MODEL` | nanodet | YOLOX is 13× slower. |
-| OpenCV threads | (add) `cv2.setNumThreads(1)` | 1 | F6. |
-| Worker subscription layer | (add) `set_video_quality` | webcam/phone MEDIUM, screen LOW | F5. |
+| OpenCV threads | `AI_WORKER_CV_THREADS` (1, #127) | 1 | F6. |
+| Worker shards | `AI_WORKER_SHARD=i/n` (#127) | one process per core, ~12 candidates each (§12) | F6. Start every shard; one silent shard raises the exam's worker alarm. |
+| Worker subscription layer | screen share LOW (#127); webcam/phone top layer | screen LOW; webcam/phone MEDIUM only after checking QR reads at 320×240 | F5. |
 | Simulcast / bitrates | `agent/live_publisher.py:36` `VIDEO_ENCODING` | camera 700 kbit/s @ 15 fps top with simulcast (≈ 175 / 45 kbit/s lower layers); screen cap 900 kbit/s @ 5 fps (real 100–250); phone 500 kbit/s @ 15 fps with simulcast | Grid tiles take the lowest layer, the focused candidate the top, the worker the middle. Camera at 10 fps would cut ingest ~30 % without hurting detection. |
 | Group commit | `CHECKPOINT_GROUP_COMMIT_MS` (100), `MAX_BATCH` 32 | 100 ms; raise the batch to 64 above 200 candidates | Fewer checkpoint bodies per job; latency cost ≤ 100 ms. The per-job capture (F1) is the real limit. |
 | Checkpoint vacuum | migration 023; `autovacuum_naptime` | as in 023; naptime 5–10 s | F2. |
@@ -402,7 +403,8 @@ restarts recover by themselves.
 | Gateway event byte budget | `gateway.ts:25-26` (64 KiB/s, burst 512 KiB) | keep | Agents send < 1 KB/s. |
 | Gateway message rate | 40 messages/s and 40 in flight per socket (`gateway.ts:344`) | keep | WAL replay sends ≤ 20 per second. |
 | Attempt limits | `app.ts:140` (100 failures / address, 10 / target per minute) | keep | Only 4xx count; overload 503s lock nobody out. |
-| Max agent connections | `GATEWAY_MAX_CONNECTIONS` (256) | ≥ 1.2 × peak concurrency | F8. |
+| Max agent connections | `GATEWAY_MAX_CONNECTIONS` (1500 since #127) | ≥ 1.2 × peak concurrency | F8. |
+| Room reconciliation | `MEDIA_RECONCILE_SECONDS` (30, #127) | 30 | F7. |
 | Console push tick | `push.ts:42` `tickMs` 250 | 250 (500 above 50 consoles) | < 1 KB/s per console; the tick is most of the push latency. |
 | Command poll | `COMMAND_POLL_MS` 500 | 500 | Event-driven wake-ups already. |
 | Postgres pool | `PG_POOL_MAX` 40 | 20 | Per-row persists only. |
@@ -553,3 +555,69 @@ loadtest/aws/pp.sh services c100 && MEDIA_N=100 loadtest/aws/pp.sh run c100 100 
 loadtest/aws/pp.sh collect c100 && python loadtest/analyze_aws.py loadtest/out/aws-c100
 loadtest/aws/pp.sh down                                       # terminate, delete SG and key, verify
 ```
+
+## 12. Follow-up on the current branch (#127, local)
+
+Measured on `fix/capacity-127` (phase0/hardening at 07cd06e with #91, plus this campaign's
+branch and the #127 fixes), on the 8-core Windows development machine. Not repeated on AWS: the
+100/250/500 runs and the media soak still need an owner `aws login`.
+
+### What changed
+
+| Finding | Fix |
+|---|---|
+| F8, reconnect needs an invigilator | A clean reconnect resumes by itself: the same laptop credential the exam is bound to, the agent process kept running and reports `resume_ready` (camera, exam window and required capabilities fine), and its journal is acknowledged through `wal_through`. The server then queues the same recovery EXAM_RESUME an invigilator would (audited `auto_resume`, timeline **Exam resumed automatically** with the DEGRADED time). LAPTOP_DEGRADED still opens after 30 s; time-back for unconfirmed outages still needs staff approval. Anything else stays with the invigilator (docs/assessment-operations.md). |
+| F8, `GATEWAY_MAX_CONNECTIONS` 256 | Default 1500 (1000 seats + 50 % reconnect overlap). The agent now authenticates in the WebSocket upgrade, so a classroom behind one NAT address is not held by the 8-per-address cap on sockets still authenticating (`GATEWAY_PENDING_PER_ADDRESS`, configurable); 40 laptops from one address connect at once in a test. |
+| F5 / F6, worker throughput | Streams deliver I420 and only sampled frames are converted (one I420 → BGR call); the screen share is subscribed at the lowest layer; one OpenCV thread per process (`AI_WORKER_CV_THREADS`); exam sharding (`AI_WORKER_SHARD=i/n`, rendezvous hashing of the session id, `/worker/state?shard=i&shards=n`, a shard subscribes only to its sessions' tracks, per-shard outbox, per-shard liveness). |
+| F7, dropped webhooks | Not covered before: the only reconcile (`reconcileGrants`) handles revocations. The worker now lists each open live-media room every `MEDIA_RECONCILE_SECONDS` (30) and replays what differs through the webhook rules, dated at the listing. |
+| State growth | Events and the console delta stream are retained in proportion to the seats (below). |
+| F2 after #91 | Migration 023 (the campaign's 022) also tunes `control_state`: vacuum at 200 dead rows (TOAST 1000), no scale factor, no cost delay, fillfactor 70 for HOT updates. |
+
+### AI worker: candidates per core (`loadtest/worker_bench.py`)
+
+Real Tier 0 detectors (YuNet face count on the webcam, QR read and placement on the phone desk
+view with the code on screen), 640×480 webcam and phone at 15 fps each, 1 sample/s per track, Tier 1
+off, one process. The SDK's per-frame work for the requested format is reproduced (RGB24: colour
+conversion + copy; I420: plane copy + copy); WebRTC's VP8 decoding is the same before and after and
+is added from an ffmpeg/libvpx measurement (1.30–1.35 ms per 640×480 frame, one thread). "Before"
+is the `ai_worker` of the merge commit (b76c642: per-worker Tier 1 models, RGB24 streams, OpenCV's
+default 8 threads); "after" is this branch. Samples per second matched the target in every run
+(11.6 of 12, 23.2 of 24), so no run was saturated.
+
+| Candidates | Code | OpenCV threads | CPU ms per candidate-second | Candidates per core (worker) | Incl. VP8 decode |
+|---|---|---|---|---|---|
+| 6 | before | 8 | 77.3 | 12.9 | **8.6** |
+| 6 | after | 1 | 36.7 | 27.3 | **12.9** |
+| 6 | after | 8 (`AI_WORKER_CV_THREADS=0`) | 49.2 | 20.3 | — |
+| 12 | before | 8 | 90.0 | 11.1 | ≈ 7.7 |
+| 12 | after | 1 | 41.1 | 24.3 | ≈ 12.3 |
+
+So about 8 → 12–13 candidates per worker core including decoding (the report's AWS figure was 6–8
+with Tier 1 and the 720p screen share also decoded; the screen share now arrives at its lowest
+layer). Decoding is now ~half of the per-candidate cost; the next step is subscribing the webcam at
+the middle simulcast layer once QR reading at 320×240 is validated on the phone desk view. With
+sharding a 1000-seat exam needs ~80 worker cores at 1 sample/s (one process per core, `i/n` each).
+
+### State growth with the incremental checkpoint (harness, 50 seats, 15 minutes)
+
+`loadtest/provision.ts` + `agents.ts` against the control plane and PostgreSQL 16 only (no media, no
+worker), sampled every minute with `loadtest/checkpoint_breakdown.ts` (decrypted `control_state`).
+Both runs: 50 started, ~2 200 answer saves, 0 of ~530 read-back answers lost, 50 submitted;
+control plane ~6 % of a core and 140 MB RSS throughout.
+
+| Run | State at 1 min | At 15 min | Events | Delta stream | `control_state` table | Dead tuples |
+|---|---|---|---|---|---|---|
+| Before the bounds (fixed caps) | 0.61 MB | 3.27 MB (+200 kB/min) | 1.56 MB, growing | 0.75 MB, growing | 25 MB | ≤ 310 |
+| After (scaled to the seats) | 0.61 MB | 3.07 MB | 1.58 MB, capped at ~5 000 events (~1.8 MB, reached ~17 min) | 0.52 MB, capped (trimmed at 12 min) | 27 MB | ≤ 272 |
+
+Before, growth only stopped at the fixed caps: 24 000 events (~8.4 MB at ~350 B each, reached after
+~80 minutes at 50 seats) and 20 000 stream rows (~2.9 MB), about **12 MB** of state at 50 seats, the
+same at 10 seats. After, a 50-seat exam levels off at about **3.5 MB** (events 2 × 50 per session,
+stream 40 rows per session, the existing fixed windows for outbox, shadows and audit), and the caps
+are unchanged for large exams. The 09ac805 figure (10 MB in 45 minutes at 50 seats, §5) was the same
+growth. With #91 a write rewrites only the rows it changed, so the size no longer drives per-write
+CPU (F1); it still sets restore time and memory. The migration-023 settings kept dead tuples in the
+low hundreds and the table at 25–27 MB (mostly free space reused by HOT updates).
+
+Other per-session state is bounded per session (timeline 500 entries, AI episodes 100, media
+tombstones 200, webhook ids, signals), so it grows with the seats, not with time.
