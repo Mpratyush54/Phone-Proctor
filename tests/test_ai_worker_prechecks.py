@@ -101,6 +101,22 @@ def test_room_scan_verdicts():
     assert evaluate("room_scan", one_false_positive)[0] == "pass"
 
 
+def test_room_scan_with_sparse_frames_is_reviewed_not_failed():
+    """#131: low coverage from frames too sparse for a reliable pan estimate is 'review' (sparse_frames)."""
+    dense = [Observation(T0 + i * 250, 0, None if i == 0 else 6.0) for i in range(31)]  # 7.5 s, 180 degrees
+    assert evaluate("room_scan", dense)[0] == "fail"
+    # The same window with the stream stalling: frames 2 s apart, so the pan between them is unmeasured.
+    gaps = [Observation(T0 + i * 2000, 0, None) for i in range(5)] + [Observation(T0 + 8000 + i * 250, 0, 6.0) for i in range(1, 8)]
+    verdict, reasons = evaluate("room_scan", gaps)
+    assert verdict == "review" and "sparse_frames" in reasons and "coverage_low" not in reasons, reasons
+    # Too few measured pans at all.
+    few = [Observation(T0 + i * 250, 0, None if i % 3 else 6.0) for i in range(12)]
+    assert evaluate("room_scan", few) == ("review", ["coverage_deg:24", "sparse_frames"])
+    # A full turn passes however sparse: missed frames only ever hide panning.
+    turn = [Observation(T0 + i * 1400, 0, None if i == 0 else 60.0) for i in range(7)] + [Observation(T0 + 30_000, 0, None)]
+    assert evaluate("room_scan", turn)[0] == "pass"
+
+
 def test_placement_needs_the_code_and_a_face_in_the_same_frame():
     assert evaluate("placement", [Observation(T0, 1, None, True)])[0] == "pass"
     assert evaluate("placement", [Observation(T0, 0, None, True), Observation(T0 + 1, 1, None, None)]) == ("review", ["not_in_same_frame"])

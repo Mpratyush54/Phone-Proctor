@@ -22,7 +22,8 @@ approve or ask for a redo, and anything doubtful goes to ``review``.
   window is open; ``pass`` needs at least 1 s of speech inside it, else ``review`` (never ``fail``).
 * ``room_scan`` (phone camera): the horizontal panning accumulated from frame-to-frame optical
   flow covers at least 300 degrees, and no frame shows more than one face (YuNet faces stand in
-  for a person detector for now).
+  for a person detector for now). Low coverage is ``fail`` only when the pan was measured over most
+  of the window; frames too sparse for a reliable estimate give ``review`` (``sparse_frames``, #131).
 * ``placement`` (phone camera): in one and the same frame the screen-code QR decodes to the
   session's current code and at least one face is visible.
 
@@ -61,6 +62,9 @@ KEEP_MS = 180_000
 SETTLE_MS = 1_000
 MIN_ID_FACE_SAMPLES = 3
 MIN_ROOM_SCAN_SAMPLES = 5
+#: room_scan: share of the window's time (first to last frame) the pan must have been measured over
+#: before low coverage counts as a failure; below it frames were too sparse (#131).
+ROOM_SCAN_MIN_MEASURED_SHARE = 0.75
 #: gaze_calibration: share of frames with a face, and the head movement a live person shows.
 GAZE_MIN_FACE_SHARE = 0.6
 GAZE_MIN_POSE_STD_DEG = 2.0
@@ -147,6 +151,18 @@ def coverage_deg(observations: list[Observation]) -> float:
     return min(360.0, high - low)
 
 
+def sparse_pan(observations: list[Observation]) -> bool:
+    """Too few measured pans for a reliable estimate (#131): frames arrived too far apart (a gap of more
+    than MAX_FLOW_GAP_MS, or a turn too large between two frames to match), so pan went unmeasured over
+    much of the window and a low coverage may only mean the turn was not seen."""
+    measured = [o for o in observations if o.pan_deg is not None]
+    if len(measured) < MIN_ROOM_SCAN_SAMPLES:
+        return True
+    span = observations[-1].at - observations[0].at
+    covered = sum(cur.at - prev.at for prev, cur in zip(observations, observations[1:]) if cur.pan_deg is not None)
+    return span > 0 and covered < ROOM_SCAN_MIN_MEASURED_SHARE * span
+
+
 def _multiple(observations: list[Observation]) -> bool:
     """Two or more faces in at least two samples (a single frame may be a misdetection)."""
     return sum(1 for o in observations if o.faces >= 2) >= 2
@@ -208,6 +224,9 @@ def evaluate(step: str, observations: list[Observation]) -> tuple[str, list[str]
             return "fail", reasons + ["multiple_people"]
         if covered >= ROOM_SCAN_MIN_DEG:
             return "pass", reasons
+        # Missed frames can only hide panning: with too few measured pans a person looks again.
+        if sparse_pan(observations):
+            return "review", reasons + ["sparse_frames"]
         return "fail", reasons + ["coverage_low"]
     if step == "placement":
         if any(o.code_valid and o.faces >= 1 for o in observations):
