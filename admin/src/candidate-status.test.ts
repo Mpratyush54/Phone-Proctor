@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { CandidateStatusReads, RESULT_POLL, resultPollDelay, resultPollStep, shouldFlushDraft, watchReleasedResult } from "./candidate-status.ts";
 
@@ -90,9 +91,9 @@ test("released-result checks back off from 15 seconds to every 5 minutes", () =>
   assert.equal(resultPollDelay(-3, mid), RESULT_POLL.firstMs);
 });
 
-test("result checks stop on a result or ended access, and ride out network errors", () => {
+test("result checks slow down on a result, stop on ended access, and ride out network errors", () => {
   assert.equal(resultPollStep({ receipt: true, result: false }), "continue");
-  assert.equal(resultPollStep({ receipt: true, result: true }), "stop");
+  assert.equal(resultPollStep({ receipt: true, result: true }), "released", "#121: a shown result is still checked, slowly, so a reopen is noticed");
   assert.equal(resultPollStep({ receipt: false, result: false }), "stop");
   assert.equal(resultPollStep({ receipt: true, result: false, failure: { status: 401 } }), "closed");
   assert.equal(resultPollStep({ receipt: true, result: false, failure: { status: 403 } }), "closed");
@@ -113,7 +114,7 @@ function fakeTimers() {
   };
 }
 
-test("watching for a result: keeps checking with backoff, shows the result without a reload, then stops", async () => {
+test("watching for a result: keeps checking with backoff, shows the result without a reload, then checks every 5 minutes", async () => {
   const timers = fakeTimers();
   const replies: Array<{ receipt?: string; result?: { points: number } } | Error> = [{ receipt: "r" }, new Error("offline"), { receipt: "r" }, { receipt: "r", result: { points: 7 } }];
   const seen: unknown[] = [];
@@ -124,10 +125,35 @@ test("watching for a result: keeps checking with backoff, shows the result witho
     schedule: (fn, ms) => timers.schedule(fn, ms), cancel: (id) => timers.cancel(id), random: () => 0.5,
   });
   for (let i = 0; i < 4; i++) await timers.tick();
-  assert.deepEqual(timers.delays, [15_000, 30_000, 60_000, 120_000]);
+  assert.deepEqual(timers.delays, [15_000, 30_000, 60_000, 120_000, RESULT_POLL.releasedMs]);
   assert.deepEqual(seen.at(-1), { receipt: "r", result: { points: 7 } });
-  assert.equal(timers.pending(), 0, "no more checks once the result is shown");
+  assert.equal(timers.pending(), 1, "#121: one slow check stays scheduled while the result is shown");
+  assert.equal(RESULT_POLL.releasedMs, 300_000);
   assert.equal(closed, false);
+});
+
+test("#121 a released result that staff reopen is withdrawn from the page, then watched for again", async () => {
+  const timers = fakeTimers();
+  const shown = { receipt: "r", result: { points: 7 } };
+  const replies: Array<{ receipt?: string; result?: { points: number } }> = [shown, shown, { receipt: "r" }, { receipt: "r" }, { receipt: "r", result: { points: 8 } }];
+  const seen: Array<{ result?: unknown }> = [];
+  watchReleasedResult({
+    read: async () => replies.shift()!, failureOf: () => ({ status: 0, network: true }), onView: (view) => seen.push(view),
+    onClosed: () => undefined, schedule: (fn, ms) => timers.schedule(fn, ms), cancel: (id) => timers.cancel(id), random: () => 0.5,
+  });
+  for (let i = 0; i < 5; i++) await timers.tick();
+  assert.deepEqual(seen.map((view) => !!view.result), [true, true, false, false, true], "the withdrawn result reaches the page");
+  // Slow while shown, back to the short backoff once withdrawn, slow again on the new release.
+  assert.deepEqual(timers.delays, [15_000, RESULT_POLL.releasedMs, RESULT_POLL.releasedMs, 15_000, 30_000, RESULT_POLL.releasedMs]);
+});
+
+test("#121 the candidate page keeps watching while a result is shown and says when it was withdrawn", () => {
+  const page = readFileSync(new URL("./pages/Candidate.tsx", import.meta.url), "utf8");
+  const effect = /return watchReleasedResult<View>\([\s\S]*?\}, \[([^\]]*)\]\);/.exec(page);
+  assert.ok(effect, "the watcher effect is found");
+  assert.doesNotMatch(effect[1], /hasResult/, "showing a result does not stop the watcher");
+  assert.doesNotMatch(page, /if \(!receiptId \|\| hasResult/);
+  assert.match(page, /Your result has been withdrawn for review/);
 });
 
 test("watching for a result: stops when the exam closes access, and when the page stops it", async () => {

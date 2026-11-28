@@ -70,6 +70,8 @@ export function Candidate() {
   const [dismissed, setDismissed] = React.useState<string[]>([]);
   /** After submission: `closed` once the candidate's access has ended, so the page stops checking for a result. */
   const [resultAccess, setResultAccess] = React.useState<"open" | "closed">("open");
+  /** A result shown on this page was later withdrawn: staff reopened it for review (#121). */
+  const [resultWithdrawn, setResultWithdrawn] = React.useState(false);
   const current = React.useRef({ number: 0, csrf: "", offset: 0 });
   const pending = React.useRef(false);
   const loaded = React.useRef(false);
@@ -133,17 +135,23 @@ export function Candidate() {
   React.useEffect(() => { if (view?.receipt) clearDraft(storage, view.sessionId); }, [view?.receipt, view?.sessionId]);
 
   // After submission the regular status poll stops; check for a released result with backoff instead (#113).
+  // A shown result is still checked every 5 minutes, so one that staff reopen is withdrawn here (#121).
   const receiptId = view?.receipt?.id;
   const hasResult = !!view?.result;
+  const resultShown = React.useRef(false);
   React.useEffect(() => {
-    if (!receiptId || hasResult || resultAccess === "closed") return;
+    if (hasResult) { resultShown.current = true; setResultWithdrawn(false); }
+    else if (resultShown.current) { resultShown.current = false; setResultWithdrawn(true); }
+  }, [hasResult]);
+  React.useEffect(() => {
+    if (!receiptId || resultAccess === "closed") return;
     return watchReleasedResult<View>({
       read: () => request<View>("assessment?number=" + current.current.number),
       failureOf: (err) => err instanceof CandidateError ? { status: err.status, network: err.network } : { status: 0, network: true },
       onView: (next) => { if (!pending.current) receive(next); },
       onClosed: () => setResultAccess("closed"),
     });
-  }, [receiptId, hasResult, resultAccess]);
+  }, [receiptId, resultAccess]);
 
   function report(kind:"hidden" | "visible" | "fullscreen_left" | "fullscreen_entered" | "clipboard_blocked") {
     if (!current.current.csrf || view?.state !== "active") return;
@@ -330,6 +338,7 @@ export function Candidate() {
           <p className="candidate-reference">Reference <code title={view.receipt.id}>{shortReference(view.receipt.id)}</code> · {new Date(view.receipt.at).toLocaleString()}</p>
           {view.receipt.digest && <ReceiptDigest digest={view.receipt.digest}/>}
           {view.result ? <p role="status"><strong>Your result: {Math.round(view.result.points * 100) / 100} / {Math.round(view.result.total * 100) / 100}</strong></p>
+            : resultWithdrawn && resultAccess !== "closed" ? <p className="field-help" role="status">Your result has been withdrawn for review. If you keep this page open, the result appears here again once it is released.</p>
             : resultAccess === "closed" ? <p className="field-help" role="status">This page has stopped checking for your result. Your exam organiser will tell you how to see it.</p>
             : <p className="field-help" role="status">If you keep this page open, your result appears here once it is released.</p>}
           <p className="field-help">You can close this page.</p></section>
