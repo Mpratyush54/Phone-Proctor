@@ -1,7 +1,7 @@
 import React from "react";
 import { ConfirmDialog, Icon } from "../components/ui";
 import { ScreenCodeBadge } from "../components/ScreenCode";
-import { CandidateStatusReads, shouldFlushDraft, type DraftTarget } from "../candidate-status";
+import { CandidateStatusReads, shouldFlushDraft, watchReleasedResult, type DraftTarget } from "../candidate-status";
 import { candidateMessage, CONNECTION_LOST } from "../candidate-errors";
 import { plural, shortDigest, shortReference } from "../labels";
 import "./candidate.css";
@@ -60,6 +60,8 @@ export function Candidate() {
   const [now, setNow] = React.useState(Date.now());
   const [clipboard, setClipboard] = React.useState(false);
   const [dismissed, setDismissed] = React.useState<string[]>([]);
+  /** After submission: `closed` once the candidate's access has ended, so the page stops checking for a result. */
+  const [resultAccess, setResultAccess] = React.useState<"open" | "closed">("open");
   const current = React.useRef({ number: 0, csrf: "", offset: 0 });
   const pending = React.useRef(false);
   const loaded = React.useRef(false);
@@ -99,7 +101,20 @@ export function Candidate() {
     return () => { statusReads.current.invalidate(); clearInterval(interval); clearInterval(clock); };
   }, []);
 
-  function report(kind: "hidden" | "fullscreen_left" | "clipboard_blocked") {
+  // After submission the regular status poll stops; check for a released result with backoff instead (#113).
+  const receiptId = view?.receipt?.id;
+  const hasResult = !!view?.result;
+  React.useEffect(() => {
+    if (!receiptId || hasResult || resultAccess === "closed") return;
+    return watchReleasedResult<View>({
+      read: () => request<View>("assessment?number=" + current.current.number),
+      failureOf: (err) => err instanceof CandidateError ? { status: err.status, network: err.network } : { status: 0, network: true },
+      onView: (next) => { if (!pending.current) receive(next); },
+      onClosed: () => setResultAccess("closed"),
+    });
+  }, [receiptId, hasResult, resultAccess]);
+
+  function report(kind:"hidden" | "fullscreen_left" | "clipboard_blocked") {
     if (!current.current.csrf || view?.state !== "active") return;
     void request("signal", "POST", { kind }, current.current.csrf).catch(() => undefined);
   }
@@ -244,7 +259,9 @@ export function Candidate() {
           <p>{view.completed.length} of {plural(view.total, "answer")} saved. {view.receipt.reason === "time_limit" ? "Time ran out, so your saved answers were submitted for you." : view.receipt.reason === "session_ended" ? "Your invigilator ended the exam, so your saved answers were submitted." : "Your answers are now locked."}</p>
           <p className="candidate-reference">Reference <code title={view.receipt.id}>{shortReference(view.receipt.id)}</code> · {new Date(view.receipt.at).toLocaleString()}</p>
           {view.receipt.digest && <ReceiptDigest digest={view.receipt.digest}/>}
-          {view.result && <p><strong>Your result: {Math.round(view.result.points * 100) / 100} / {Math.round(view.result.total * 100) / 100}</strong></p>}
+          {view.result ? <p role="status"><strong>Your result: {Math.round(view.result.points * 100) / 100} / {Math.round(view.result.total * 100) / 100}</strong></p>
+            : resultAccess === "closed" ? <p className="field-help" role="status">This page has stopped checking for your result. Your exam organiser will tell you how to see it.</p>
+            : <p className="field-help" role="status">If you keep this page open, your result appears here once it is released.</p>}
           <p className="field-help">You can close this page.</p></section>
           : message ? <section className="candidate-card"><h2>{message[0]}</h2><p>{message[1]}</p>
             <p>Time allowed: {plural(view.durationMinutes, "minute")}. During the exam, this page lets your invigilator know if it is hidden or leaves full screen.</p>

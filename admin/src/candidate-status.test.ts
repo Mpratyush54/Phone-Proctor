@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { CandidateStatusReads, shouldFlushDraft } from "./candidate-status.ts";
+import { CandidateStatusReads, RESULT_POLL, resultPollDelay, resultPollStep, shouldFlushDraft, watchReleasedResult } from "./candidate-status.ts";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -80,4 +80,73 @@ test("a draft is flushed when a closing response arrives without a question", ()
   assert.equal(shouldFlushDraft({ ...base, hasDraft: false, state: "closing" }), false);
   assert.equal(shouldFlushDraft({ ...base, receipt: true, state: "closing" }), false);
   assert.equal(shouldFlushDraft({ ...base, busy: true, state: "closing" }), false);
+});
+
+test("released-result checks back off from 15 seconds to every 5 minutes", () => {
+  const mid = () => 0.5;
+  assert.deepEqual([0, 1, 2, 3, 4, 5, 6, 50].map((n) => resultPollDelay(n, mid)), [15_000, 30_000, 60_000, 120_000, 240_000, 300_000, 300_000, 300_000]);
+  assert.equal(resultPollDelay(0, () => 0), 13_500);
+  assert.equal(resultPollDelay(0, () => 1), 16_500);
+  assert.equal(resultPollDelay(-3, mid), RESULT_POLL.firstMs);
+});
+
+test("result checks stop on a result or ended access, and ride out network errors", () => {
+  assert.equal(resultPollStep({ receipt: true, result: false }), "continue");
+  assert.equal(resultPollStep({ receipt: true, result: true }), "stop");
+  assert.equal(resultPollStep({ receipt: false, result: false }), "stop");
+  assert.equal(resultPollStep({ receipt: true, result: false, failure: { status: 401 } }), "closed");
+  assert.equal(resultPollStep({ receipt: true, result: false, failure: { status: 403 } }), "closed");
+  assert.equal(resultPollStep({ receipt: true, result: false, failure: { status: 0, network: true } }), "continue");
+  assert.equal(resultPollStep({ receipt: true, result: false, failure: { status: 503 } }), "continue");
+});
+
+/** A fake clock for watchReleasedResult: run the next scheduled check and wait for it. */
+function fakeTimers() {
+  const queue: { fn: () => void; ms: number; id: number }[] = [];
+  let next = 0;
+  return {
+    delays: [] as number[],
+    schedule(fn: () => void, ms: number) { this.delays.push(ms); const id = ++next; queue.push({ fn, ms, id }); return id; },
+    cancel(id: unknown) { const at = queue.findIndex((t) => t.id === id); if (at >= 0) queue.splice(at, 1); },
+    pending: () => queue.length,
+    async tick() { const timer = queue.shift(); assert.ok(timer, "a check is scheduled"); timer.fn(); for (let i = 0; i < 5; i++) await Promise.resolve(); },
+  };
+}
+
+test("watching for a result: keeps checking with backoff, shows the result without a reload, then stops", async () => {
+  const timers = fakeTimers();
+  const replies: Array<{ receipt?: string; result?: { points: number } } | Error> = [{ receipt: "r" }, new Error("offline"), { receipt: "r" }, { receipt: "r", result: { points: 7 } }];
+  const seen: unknown[] = [];
+  let closed = false;
+  watchReleasedResult({
+    read: async () => { const reply = replies.shift()!; if (reply instanceof Error) throw reply; return reply; },
+    failureOf: () => ({ status: 0, network: true }), onView: (view) => seen.push(view), onClosed: () => { closed = true; },
+    schedule: (fn, ms) => timers.schedule(fn, ms), cancel: (id) => timers.cancel(id), random: () => 0.5,
+  });
+  for (let i = 0; i < 4; i++) await timers.tick();
+  assert.deepEqual(timers.delays, [15_000, 30_000, 60_000, 120_000]);
+  assert.deepEqual(seen.at(-1), { receipt: "r", result: { points: 7 } });
+  assert.equal(timers.pending(), 0, "no more checks once the result is shown");
+  assert.equal(closed, false);
+});
+
+test("watching for a result: stops when the exam closes access, and when the page stops it", async () => {
+  const timers = fakeTimers();
+  let closed = false;
+  watchReleasedResult({
+    read: async () => { throw Object.assign(new Error("closed"), { status: 403 }); },
+    failureOf: (error) => ({ status: (error as { status: number }).status }), onView: () => undefined, onClosed: () => { closed = true; },
+    schedule: (fn, ms) => timers.schedule(fn, ms), cancel: (id) => timers.cancel(id),
+  });
+  await timers.tick();
+  assert.equal(closed, true);
+  assert.equal(timers.pending(), 0);
+
+  const other = fakeTimers();
+  let reads = 0;
+  const stop = watchReleasedResult({ read: async () => { reads++; return { receipt: "r" }; }, failureOf: () => ({ status: 0 }), onView: () => undefined,
+    onClosed: () => undefined, schedule: (fn, ms) => other.schedule(fn, ms), cancel: (id) => other.cancel(id) });
+  stop();
+  assert.equal(other.pending(), 0);
+  assert.equal(reads, 0);
 });
