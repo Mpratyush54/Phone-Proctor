@@ -14,7 +14,9 @@ ap-south-1. All data is synthetic (drawn faces, generated names). Raw results ar
   At 100: every candidate joined, started and submitted; event ack p50 194 ms / p95 579 ms, answer
   save p50 194 ms / p95 579 ms, control plane 63 % of one core. At 250: all 250 started and 243 of
   250 submitted, but the control plane sat at 100 % of its core, saves were p50 1.15 s / p95 4.6 s
-  and 14 % of saves were refused with 503 (retried by the page). 500: `PENDING_C500_HEADLINE`.
+  and 14 % of saves were refused with 503 (retried by the page). At 500 every candidate started, but the control plane was CPU-bound from
+  the start: saves p50 3.3 s / p95 6.9 s, 67 % of saves and 59 % of events refused with 503 and
+  retried, 267 of 500 submissions accepted in the run window — 500 does not hold.
   Before group commit (fe32503) the same platform did not hold 100: saves took 8 s after three
   minutes, and at 250 and 500 most candidates never got into the exam.
 * **The remaining control-plane limit is that a batch still serialises the whole state once per
@@ -30,8 +32,9 @@ ap-south-1. All data is synthetic (drawn faces, generated names). Raw results ar
 * **The AI worker is the most expensive tier**: ≈ 6–8 candidates per core today, decode-bound
   (every frame of every subscribed video track is decoded and converted, now including the
   1280×720 screen share), ≈ 80 MB of RAM per watched candidate.
-* **No acknowledged answer was lost in any run**: 0 of 5 019 read back before submitting and 0 of
-  589 written answers checked after submission against the stored results (`PENDING_LOSS_TOTALS`).
+* **No acknowledged answer was lost in any run**, including across a control-plane SIGKILL and a
+  PostgreSQL restart: 0 of 7 341 acknowledged answers read back before submitting (6 100 on
+  09ac805) and 0 of 841 written answers checked after submission against the stored results.
 * Media is cheap: ≈ 1.2 Mbit/s per candidate into the SFU, ≈ 0.42 SFU cores per 100 Mbit/s of
   ingest with equal egress; one c7i.xlarge LiveKit forwarded 258 Mbit/s in and 260 out at 22 % of
   the host.
@@ -39,7 +42,8 @@ ap-south-1. All data is synthetic (drawn faces, generated names). Raw results ar
   $0.0086 (₹0.80) per candidate-hour**, ≈ $326 (₹30 430) a month for 20 such exams. Bandwidth to
   proctors is the largest variable item.
 
-**Status of the AWS work.** All AWS runs on 09ac805 (100, 250, `PENDING_AWS_RUNS`) used the fleet
+**Status of the AWS work.** All AWS runs on 09ac805 (100, 250, 500, fault injection with
+network impairment, a control-plane-only soak at 50) used the fleet
 launched at 06:16–06:18 UTC. The owner's AWS CLI session expired during the campaign; the
 runs continued over SSH (no AWS API needed) and the hosts terminate themselves at launch + 180
 minutes. Sections marked **pending AWS run** were not measured on 09ac805.
@@ -91,7 +95,7 @@ pre-encoded simulcast publishers into the same room for SFU load at 250 and 500.
 |---|---|---|---|---|---|---|---|---|
 | 09ac805 AWS c100 | 100 / 100 | 63 % | 6.8 (≈ 18) | 110 / 971 ms | 2.2 → 9.0 MB in 610 s | 194 / 579 ms | 194 / 579 ms | 0 |
 | 09ac805 AWS c250 | 250 / 250 | **103 %** | 2.5 (≈ 38) | 759 / 1 328 ms | 4.1 → 13.0 MB in 458 s | 516 ms / 3.4 s | 1.15 / 4.6 s | 936 (14 %) |
-| 09ac805 AWS c500 | `PENDING_C500_ROW` | | | | | | | |
+| 09ac805 AWS c500 | 500 / 500 | **110 %** | 0.9 (≈ 50) | 1 139 / 1 584 ms | 6.4 → 13.0 MB in 395 s | 460 ms / 2.3 s (for the 41 % acknowledged) | 3.3 / 6.9 s | 8 277 (67 %) |
 | 09ac805 local n25 (shared host) | 25 | 16 % | 3.2 | 148 / 1 015 ms | 0.6 → 2.3 MB | 259 / 866 ms | 274 / 917 ms | 0 |
 | 09ac805 local cp200 (Windows disk) | 200 / 200 | 63 % | 0.5 | 2.1 / 3.5 s | 3.2 → 6.3 MB | 1.8 / 5.5 s | 3.4 / 8.2 s | 2 011 |
 | fe32503 AWS a100 | 100 | 63 % | 10.4 (1 job each) | 76 / 663 ms | 2.0 → 4.3 MB | 7.7 s | — | most |
@@ -192,7 +196,7 @@ console's view after its push hint. FACE_ABSENT needs ≥ 5 of the last 8 sample
 | fe32503 local n25, control plane loaded: p50 / p95 | 3.2 / 4.5 s | 22.8 / 64.4 s | 11.2 / 92.9 s | 0.56 / 1.0 s |
 | fe32503 AWS a250 (control plane saturated) | 5.5 s | 45.7 s | 30.9 / 45.8 s | 0.33 / 33.6 s |
 | 09ac805 AWS c100 / c250 | no injection detected: the 4 worker processes were saturated (16 and 12 of 200 / 420 expected samples/s) | | | |
-| 09ac805 AWS soak (half the candidates analysed) | `PENDING_SOAK_LATENCY` | | | |
+| 09ac805 AWS with the worker below saturation | **pending AWS run** (planned for the soak with half the candidates analysed; the LiveKit and generator spot hosts were lost first) | | | |
 
 Reading: the worker sees a change within one frame interval plus transport (0.3–0.9 s) when it is
 not saturated; the detection rule adds ≈ 4–5 s for FACE_ABSENT; every second the write queue is
@@ -202,6 +206,24 @@ failure: with sampling backed off, injections of 25 s were missed altogether.
 ---
 
 ## 4. Fault injection and network impairment
+
+### On 09ac805 (run `cf60`: 60 candidates, 10 impaired, same schedule: control plane SIGKILL +240 s, LiveKit restart +420 s, worker shard SIGKILL +540 s, PostgreSQL restart +660 s, netem from the start to +840 s)
+
+| Fault | Recovery | Candidates | Staff |
+|---|---|---|---|
+| Control plane SIGKILL, systemd `Restart=always` | Ready after **4.2 s**. All 60 agents reconnected: p50 3.4 s, max 6.0 s; sessions came back DEGRADED and were resumed (automated invigilator EXAM_RESUME): back in the exam p50 **0.45 s**, max 3.2 s after reconnecting. | A few saves failed during the gap (4 connection errors, 6 polls 503); answer editing paused for ~4–9 s. | Consoles reconnected; candidates offline → DEGRADED → back. |
+| LiveKit restart | The 20 media participants still measured (the `gen1` publishers' logs were lost with the host, below) resumed through the SDK's reconnect: p50 3.1 s, max 6.4 s, no new tokens. | Video froze 3–6 s. | Tiles froze and recovered. |
+| AI worker shard SIGKILL | Restarted by systemd; its 25 candidates' tracks were back by the next 10 s stats sample (≤ 13 s), baselines restored from the control plane. | Nothing. | No flags for those candidates for ≤ 13 s. |
+| PostgreSQL restart | **Recovered on its own in 5.0 s** (reconnect, readiness back), no agent disconnected. | At most a few seconds of 503 on writes. | — |
+
+Answers: **0 lost** — 670 acknowledged answers read back before submitting (563 + 107 impaired),
+all 60 candidates submitted. Network impairment (300 ms ± 30 ms, 5 % loss, 1 Mbit/s per candidate
+for 10 candidates): all joined and started (join p50 0.77 s vs 0.23 s, start 0.37 s vs 0.10 s),
+heartbeat RTT p50 0.37 s, saves p50 0.49 s / p95 1.09 s, events 940 of 940 acknowledged (WAL
+replay after the reconnects), reconnect after the control-plane kill p50 4.6 s (vs 2.9 s), back in
+the exam p50 1.1 s. The spot hosts `lk` and `gen1` became unreachable right after this run (most
+likely reclaimed; the AWS API could no longer be queried to confirm), so `gen1`'s media logs of
+this run were only partly collected.
 
 ### On fe32503 (run `af60`: 60 candidates, 10 of them impaired, faults by `loadtest/aws/faults.sh`)
 
@@ -214,7 +236,7 @@ failure: with sampling backed off, injections of 25 s were missed altogether.
 
 The PostgreSQL case is fixed on 09ac805 (reconnect with a bound, liveness on the durable store,
 exit for a supervised restart; commit 6004e81 and #117); this branch's own fix for it was dropped
-in favour of that one. **Pending AWS run:** `PENDING_CF60`.
+in favour of that one; `cf60` above confirms the 09ac805 behaviour (5.0 s).
 
 Network impairment on fe32503 (`tc netem` on the impaired host's uplink: 300 ms ± 30 ms, 5 % loss,
 1 Mbit/s per candidate): all 10 impaired candidates joined and started (join p50 0.73 s vs 0.06 s),
@@ -225,7 +247,7 @@ p50 12.2 s (vs 4.6 s). Their 12 Mbit/s of pre-encoded media into 10 Mbit/s lost 
 **Answers across faults.** Every save that got 200 is committed before the response (both
 builds), and restarts restore from the last committed checkpoint. In `af60` the read-back could
 not run (candidates left DEGRADED cannot read answers) and 52 of 60 submissions were accepted;
-`verify.ts` was written afterwards so that `cf60` can check stored answers after submission.
+on 09ac805 (`cf60`) the read-back ran for every candidate and found nothing missing.
 
 ---
 
@@ -313,8 +335,8 @@ reconciliation against `RoomService.ListParticipants` would repair it; F1 remove
 ### What held up
 
 No acknowledged answer lost (read-back before submit: fe32503 local 556 + AWS 685; 09ac805 local
-161 + 655 + AWS 902 + 1 701; after submit via `verify.ts`: 09ac805 AWS c100 217, c250 372 written
-answers). Two harness artefacts were found and fixed along the way (an autosave in flight during
+8 + 161 + 655, AWS c100 902, c250 1 701, c500 2 003, cf60 670; after submit via `verify.ts`:
+09ac805 AWS c100 217, c250 372, c500 252 written answers). Two harness artefacts were found and fixed along the way (an autosave in flight during
 the read-back; unreadable answers counted as lost in an early version). Event acknowledgement and
 WAL replay de-duplicated correctly. Reads stayed fast. Console push is cheap. LiveKit and worker
 restarts recover by themselves.
@@ -355,7 +377,7 @@ per-candidate costs with 40 % headroom and need a confirming run.
 |---|---|---|---|---|
 | 100 | c7i.large + PostgreSQL on the same host (migration 022) | c7i.xlarge | 3 × c7i.2xlarge / 2 after F5 | **yes** (c100) |
 | 250 | c7i.xlarge (CPU-bound on one core at 250; the second core serves PostgreSQL) | c7i.xlarge (~25 % CPU) | 7 × c7i.2xlarge / 3 after F5 | **at the limit** (c250: 14 % of saves refused and retried) |
-| 500 | after F1: c7i.xlarge + PostgreSQL on a separate c7i.large | c7i.2xlarge (≈ 3.2 cores, 750 Mbit/s in) | 13 × c7i.2xlarge / 6 after F5 | `PENDING_C500_VERDICT` |
+| 500 | after F1: c7i.xlarge + PostgreSQL on a separate c7i.large | c7i.2xlarge (≈ 3.2 cores, 750 Mbit/s in) | 13 × c7i.2xlarge / 6 after F5 | **no** (c500: 67 % of saves refused, 267 of 500 submitted) |
 | 1000 | after F1: c7i.2xlarge; PostgreSQL c7i.xlarge with provisioned gp3 IOPS | c7i.4xlarge (a room stays on one node; ≈ 6.5 cores, 1.5 Gbit/s in) | 25 × c7i.2xlarge / 12 after F5 | no |
 
 AI workers need ≈ 100 MB of RAM per watched candidate (compute-optimised c7i.2xlarge: 16 GiB for
@@ -437,7 +459,35 @@ the number of focused views are the levers. Storage is negligible at the retenti
 
 ## 10. AWS campaign log, resources and spend
 
-`PENDING_AWS_LOG`
+Every instance: tag `Project=phone-proctor-test` (and `Name=pptest-<role>`), user data
+`shutdown -h +180` at boot, `--instance-initiated-shutdown-behavior terminate`, root gp3 volume
+with `DeleteOnTermination=true`, auto-assigned public IPv4 (no Elastic IPs, no snapshots), one
+security group `pptest-sg` admitting only the operator's public IP and the group itself, key pair
+`pptest-key`. No real data was ever on them.
+
+**Fleet 1** (fe32503 runs), launched 03:05 UTC: cp i-013bd9353fef6e399 (c7i.large OD), lk
+i-0580d091e4ea9572e (c7i.xlarge spot, reclaimed by AWS at ~03:33) and its replacement
+i-093c5deaecaa32512 (spot, 03:38), wk i-07ec1b5702131541a (c7i.xlarge OD), gen1
+i-068e81aa58355dc2d (c7i.xlarge spot), gen2 i-0008930b4375f881d (c7i.large OD). All terminated
+(self-termination and `pp.sh down`); security group and key pair deleted; verified at 06:11 UTC
+with `describe-instances`/`-volumes`/`-addresses`/`-snapshots`/`-security-groups`/`-key-pairs`/
+`-network-interfaces` filtered by the tag: only terminated instances, nothing else.
+
+**Fleet 2** (09ac805 runs), launched 06:16–06:18 UTC: cp i-011047910921aa20a (c7i.large OD), lk
+i-0266c5bb685216262 (c7i.xlarge spot), wk i-0157701a1530688b5 (c7i.xlarge OD), gen1
+i-05845b69f17584c51 (c7i.xlarge spot), gen2 i-0dc4b2465e6c49a4f (c7i.large OD); security group
+sg-0443f73258544dff3, key pair `pptest-key`. The AWS CLI session expired at ~06:50 UTC, so the
+campaign continued over SSH only; `lk` and `gen1` (spot) stopped answering SSH at ~07:33
+(reclaim likely, not confirmable without the API). `FLEET2_END`
+
+Runs: fe32503 — a100 (until the disk filled), a250, a500, af60 (faults + netem), soak lost (the
+hosts self-terminated before collection). 09ac805 — b100 (default autovacuum, disk filled at 6.5
+min), c100, c250, c500, cf60 (faults + netem), cs50 (control-plane-only soak).
+
+Spend (estimated from the price list, instance-hours and IPv4/EBS hours; data transfer to the
+operator < 1 GB): fleet 1 ≈ $1.6, fleet 2 ≈ $1.4, total **≈ $3** of the $40 cap. The account's
+EC2 quota (8 spot + 8 on-demand vCPUs) limited the fleet size; increase requests were filed
+(case opened, not yet granted).
 
 ---
 
