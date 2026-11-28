@@ -307,7 +307,8 @@ def test_vad_ignores_silence_and_broadband_noise():
     noise = rng.uniform(-0.3, 0.3, rate * 3).astype(np.float32)
     assert feed(monitor, noise, T0 + 3000) == []
     vad = VoiceActivity()
-    assert vad.is_speech(speechlike(0.03)) is True
+    vad.is_speech(speechlike(0.03))
+    assert vad.candidate is True, "a voiced frame (speech also needs its level to vary over time, #119)"
 
 
 # ---------------------------------------------------------------- plumbing
