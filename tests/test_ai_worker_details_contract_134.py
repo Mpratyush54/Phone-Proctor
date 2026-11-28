@@ -80,6 +80,14 @@ def _emitted() -> list[tuple[str, dict]]:
         content = ContentMonitor(S, "TR", "laptop:camera")
         for i in range(30):
             out += content.observe(T0 + i * step, still, True)
+    # #136: a still central area with an animated corner (also on sparse samples).
+    rng = np.random.default_rng(2)
+    for step in (1_000, 5_100):
+        content = ContentMonitor(S, "TR", "laptop:camera")
+        for i in range(30):
+            frame = still.copy()
+            frame[10:70, 10:70] = rng.integers(0, 255, (60, 60, 3), dtype=np.uint8)
+            out += content.observe(T0 + i * step, frame, True)
     # Missing streams.
     for stream in ("laptop:camera", "laptop:screen_share", "laptop:microphone"):
         watch = TrackPresenceWatch(S, stream)
@@ -94,6 +102,8 @@ def test_the_details_the_stream_detectors_send_are_in_the_fixture():
     reasons = {details.get("reason") for _, details in emitted}
     assert {"muted", "muted_often", "no_frames", "low_rate", "silent", "dark", "frozen", "missing"} <= reasons, reasons
     assert any("sample_gap_ms" in details for _, details in emitted)
+    assert {"reason": "frozen", "region": "centre"} in [details for _, details in emitted]
+    assert {"reason": "frozen", "region": "centre", "sample_gap_ms": 5_100} in [details for _, details in emitted]
     for type_, details in emitted:
         assert _matches(type_, details), f"{type_} {details} is not in contracts/v1/fixtures/worker-finding-details.json"
 

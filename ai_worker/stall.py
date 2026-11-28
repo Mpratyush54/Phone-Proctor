@@ -338,7 +338,10 @@ class SilenceMonitor:
 # where the noise level is estimated from the median absolute difference itself. Sensor or synthetic
 # noise of any strength is therefore static; a person, even one sitting still, is not: breathing,
 # blinking and small sways move edges by far more than the noise in a few percent of the picture.
-# Static for FROZEN_MS: STREAM_STALLED, reason "frozen".
+# Static for FROZEN_MS: STREAM_STALLED, reason "frozen". The central area (LOOP_REGION, where the candidate
+# sits) is also judged on its own (#136): a still photo of a face with a small animated patch in a corner (a
+# ticking clock, a GIF) changes too much of the whole thumbnail to be static, but its centre is; a still centre
+# for FROZEN_MS is "frozen" with `region: centre`. An honest person's centre is never static for more than 2 s.
 #
 # Looped (#128, #133, #134): the central area of each sample's blurred thumbnail (LOOP_REGION, where the
 # candidate sits), reduced to LOOP_SIZE without its brightness, is kept for LOOP_HISTORY_MS and compared
@@ -354,8 +357,14 @@ class SilenceMonitor:
 # a lot stay above 0.36; rhythmic rocking with each cycle +-15 % long dips to about 0.2 now and then, which
 # LOOP_MATCH_SHARE and LOOP_CONFIRM_MS absorb). A fan or a screen moving at the side
 # behind a still candidate repeats too, but does not move the centre (#134). A loop of a nearly motionless
-# clip is not told apart from a nearly motionless person, nor a strictly metronomic rocking of the whole
-# body from a loop (no finding for the first: honest candidates first).
+# clip is not told apart from a nearly motionless person (no finding: honest candidates first).
+#
+# Rocking (#136): a person rocking steadily from side to side (each cycle within a few percent of the last, e.g.
+# stimming) is one periodic motion, and their poses recur at its period about as closely as a replay through a
+# 1-2 px shift (0.09-0.16 of the usual change). The candidate's position is followed by phase correlation of the
+# central area (axis_ratio()); when it moves along one axis only (LOOP_AXIS_RATIO), a loop needs a near-exact
+# match (LOOP_RATIO_ONE_AXIS): a replay of a one-axis clip through noise, JPEG or VP8 is still found, a replay of
+# one through random shifts is not, nor is a person rocking (their sway, breathing and blinks do not repeat).
 #
 # Frozen and looped run only on the laptop webcam (FROZEN_WATCHED), which faces the candidate. The
 # phone's desk view is a legitimately static scene, and at a low bitrate (VP8 at 120-200 kbps under
@@ -455,6 +464,15 @@ LOOP_MATCH_SHARE = 0.9
 LOOP_CONFIRM_MS = 30_000
 #: Samples in a row without the loop before it counts as gone.
 LOOP_MISSES = 2
+#: One-axis motion (#136): the candidate's position (phase correlation of the central area against an anchor,
+#: re-anchored every LOOP_ANCHOR_MS) over the loop history spreads along its minor axis by less than this share
+#: of its major axis. Steady rocking from side to side (0.03-0.13, breathing across it) is one periodic motion
+#: whose poses recur closely at the period; a replayed clip of a person moves along both axes (0.18-0.6).
+LOOP_AXIS_RATIO = 0.15
+LOOP_ANCHOR_MS = 30_000
+#: A loop of one-axis motion is found only on a near-exact match (#136): a replay through noise, JPEG or VP8
+#: (0.01-0.04), never a person rocking steadily, whose sway, breathing and blinks do not repeat (0.09 and up).
+LOOP_RATIO_ONE_AXIS = 0.06
 
 
 def thumbnail(frame):
@@ -492,13 +510,17 @@ def static(a, b) -> bool:
     return a.shape == b.shape and changed_fraction(a, b) < STATIC_FRACTION
 
 
+def centre(blurred) -> np.ndarray:
+    """The central area of a blurred thumbnail (LOOP_REGION), where the candidate sits."""
+    height, width = blurred.shape[:2]
+    x0, x1, y0, y1 = LOOP_REGION
+    return blurred[int(y0 * height):max(int(y1 * height), int(y0 * height) + 1), int(x0 * width):max(int(x1 * width), int(x0 * width) + 1)]
+
+
 def loop_area(blurred) -> np.ndarray:
     """The central area of a blurred thumbnail, reduced to LOOP_SIZE, without its brightness, in units of LOOP_GREY."""
     import cv2
-    height, width = blurred.shape[:2]
-    x0, x1, y0, y1 = LOOP_REGION
-    area = blurred[int(y0 * height):max(int(y1 * height), int(y0 * height) + 1), int(x0 * width):max(int(x1 * width), int(x0 * width) + 1)]
-    small = cv2.resize(area, LOOP_SIZE, interpolation=cv2.INTER_AREA).astype(np.float32)
+    small = cv2.resize(centre(blurred), LOOP_SIZE, interpolation=cv2.INTER_AREA).astype(np.float32)
     # Brightness removed (the median); a fixed scale, so a change in one part never rescales the others.
     return (small - float(np.median(small))) / LOOP_GREY
 
@@ -511,6 +533,17 @@ def block_distance(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     d = d[..., : h - h % rows, : w - w % columns]
     d = d.reshape(d.shape[:-2] + (rows, (h - h % rows) // rows, columns, (w - w % columns) // columns))
     return d.mean(axis=(-3, -1)).reshape(d.shape[:-4] + (rows * columns,))
+
+
+_HANNING: dict[tuple[int, int], np.ndarray] = {}
+
+
+def _hanning(shape: tuple[int, int]) -> np.ndarray:
+    """The window phase correlation uses (one per area size)."""
+    import cv2
+    if shape not in _HANNING:
+        _HANNING[shape] = cv2.createHanningWindow((shape[1], shape[0]), cv2.CV_32F)
+    return _HANNING[shape]
 
 
 class ContentMonitor:
@@ -545,6 +578,12 @@ class ContentMonitor:
         self.max_gap = 0
         #: Since when the content has been static / dark (ms), while it lasts.
         self.unchanged_since: int | None = None
+        #: Since when the central area alone has been static (#136: a still face with an animated corner).
+        self.centre_since: int | None = None
+        #: The candidate's position over the loop history (#136): [(at, x, y)] in thumbnail pixels, by phase
+        #: correlation of the central area against an anchor sample (anchor: at, central area, its position).
+        self.positions: list[tuple[int, float, float]] = []
+        self.anchor: tuple[int, np.ndarray, tuple[float, float]] | None = None
         self.dark_since: int | None = None
         #: Since when a loop has been found (a sample or two without it are tolerated), and the misses in a row.
         self.loop_since: int | None = None
@@ -556,6 +595,30 @@ class ContentMonitor:
             if REF_MIN_MS <= at - ref_at <= REF_MAX_MS:
                 return ref
         return None
+
+    def _position(self, at: int, area: np.ndarray) -> None:
+        """Where the candidate is (#136): the shift of the central area against the anchor, plus the anchor's own."""
+        import cv2
+        area = np.ascontiguousarray(area, np.float32)
+        if self.anchor is None or self.anchor[1].shape != area.shape:
+            x = y = 0.0
+            self.anchor = (at, area, (x, y))
+        else:
+            (dx, dy), _ = cv2.phaseCorrelate(self.anchor[1], area, _hanning(area.shape))
+            x, y = self.anchor[2][0] + dx, self.anchor[2][1] + dy
+            if at - self.anchor[0] >= LOOP_ANCHOR_MS:
+                self.anchor = (at, area, (x, y))
+        self.positions.append((at, x, y))
+        self.positions = [p for p in self.positions if at - p[0] <= LOOP_HISTORY_MS]
+
+    def axis_ratio(self) -> float:
+        """Spread of the candidate's position along its minor axis, as a share of the major axis, over the loop
+        history (#136): near 0 for motion along one axis (rocking from side to side), 1 while unknown."""
+        if len(self.positions) < LOOP_MIN_SAMPLES:
+            return 1.0
+        xy = np.array([(x, y) for _, x, y in self.positions], np.float64)
+        minor, major = np.linalg.eigvalsh(np.cov(xy.T))
+        return float(np.sqrt(max(minor, 0.0) / major)) if major > 1e-9 else 1.0
 
     def _loop_lags(self, at: int, need_motion: bool = True) -> list[int]:
         """Lags (ms) at which the last LOOP_WINDOW_MS repeats what came before, while the person moves.
@@ -596,13 +659,15 @@ class ContentMonitor:
                 score[i, :len(times)] = distances[:, blocks].mean(axis=1) / max(scale, 1e-6)
                 lag_of[i, :len(times)] = t - times
         allowed = len(window) - int(np.ceil(LOOP_MATCH_SHARE * len(window)))
+        # One periodic motion along one axis (#136, rocking) recurs closely at its period: only a near-exact match.
+        ratio = LOOP_RATIO_ONE_AXIS if self.axis_ratio() < LOOP_AXIS_RATIO else LOOP_RATIO
         lags: list[int] = []
         for lag in range(LOOP_MIN_LAG_MS, LOOP_MAX_LAG_MS + 1, LOOP_LAG_STEP_MS):
             if window[0][0] - lag < self.areas[0][0] - LOOP_TOLERANCE_MS:
                 break  # not enough history for this lag
             near = np.abs(lag_of - lag) <= LOOP_TOLERANCE_MS
             best = np.where(near, score, np.inf).min(axis=1)
-            if int((best > LOOP_RATIO).sum()) <= allowed:
+            if int((best > ratio).sum()) <= allowed:
                 lags.append(lag)
         return lags
 
@@ -625,16 +690,22 @@ class ContentMonitor:
         looped = False
         if self.motion:
             blurred = smooth(thumb)
-            comparisons = []
-            if self.previous is not None:
-                comparisons.append(static(blurred, self.previous))
+            comparisons, central = [], []
+            middle = centre(blurred)
             reference = self._reference(at)
-            if reference is not None:
-                comparisons.append(static(blurred, reference.astype(np.float32)))
+            for earlier in (self.previous, None if reference is None else reference.astype(np.float32)):
+                if earlier is not None:
+                    comparisons.append(static(blurred, earlier))
+                    # The central area alone (#136): an animated patch elsewhere must not hide a still face.
+                    central.append(static(middle, centre(earlier)))
             if comparisons and all(comparisons):
                 self.unchanged_since = self.unchanged_since if self.unchanged_since is not None else self.previous_at
             elif comparisons:
                 self.unchanged_since = None
+            if central and all(central):
+                self.centre_since = self.centre_since if self.centre_since is not None else self.previous_at
+            elif central:
+                self.centre_since = None
             if not self.references or at - self.references[-1][0] >= REF_SPACING_MS:
                 self.references.append((at, blurred.astype(np.float16)))
             self.references = [(t, r) for t, r in self.references if at - t <= REF_MAX_MS + REF_SPACING_MS]
@@ -646,6 +717,7 @@ class ContentMonitor:
             else:
                 cached = (np.zeros(0, np.int64), np.zeros((0, LOOP_BLOCKS[0] * LOOP_BLOCKS[1]), np.float32))
             self.areas.append((at, area.astype(np.float16), cached))
+            self._position(at, middle)
             self.areas = [entry for entry in self.areas if at - entry[0] <= LOOP_HISTORY_MS]
             # A loop keeps one period: matches at a lag that wanders are poses that happen to recur.
             self._found = None
@@ -666,16 +738,19 @@ class ContentMonitor:
             self.previous = thumb
         self.previous_at = at
         frozen = self.unchanged_since is not None and at - self.unchanged_since >= FROZEN_MS
+        frozen_centre = self.centre_since is not None and at - self.centre_since >= FROZEN_MS
         dark_long = self.dark_since is not None and at - self.dark_since >= DARK_MS
         if self.episode.open:
             # Ends at the first sample that is neither dark, static nor part of a loop.
-            if self.dark_since is None and self.unchanged_since is None and not looped:
+            if self.dark_since is None and self.unchanged_since is None and self.centre_since is None and not looped:
                 return [self.episode.end(at, self._evidence(self.episode.started_at, at))]
             return []
         if dark_long:
             return [self._start(self.dark_since, at, details={"reason": "dark"})]
         if frozen:
             return [self._start(self.unchanged_since, at, details={"reason": "frozen"})]
+        if frozen_centre:
+            return [self._start(self.centre_since, at, details={"reason": "frozen", "region": "centre"})]
         if looped:
             return [self._start(max(self.areas[0][0], self.loop_since - LOOP_WINDOW_MS), at, details={"reason": "looped"})]
         return []
