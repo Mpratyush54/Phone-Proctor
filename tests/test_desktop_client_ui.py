@@ -44,6 +44,29 @@ def window(qt, monkeypatch):
     application.processEvents()
 
 
+def test_laptop_token_field_label_toggle_and_kept_after_a_refusal(qt, window, monkeypatch):
+    """#125: a real label, a show/hide toggle, and the typed token survives a failed connection."""
+    desktop, application = qt
+    from agent.remote import TOKEN_REFUSED_TEXT
+    labels = [label for label in window.findChildren(desktop.QLabel) if label.buddy() is window.token]
+    assert labels and labels[0].text() == desktop.TOKEN_LABEL
+    assert window.token.echoMode() == desktop.QLineEdit.EchoMode.Password
+    window.token_toggle.setChecked(True)
+    assert window.token.echoMode() == desktop.QLineEdit.EchoMode.Normal and window.token_toggle.text() == "Hide"
+    window.token_toggle.setChecked(False)
+    assert window.token.echoMode() == desktop.QLineEdit.EchoMode.Password
+    # A refused token: the worker reports the plain sentence, and the field keeps what was typed.
+    monkeypatch.setattr(window, "run_agent", lambda *a: (window.problem.emit(TOKEN_REFUSED_TEXT), window.finished.emit()))
+    window.token.setText("ab12 cd34")
+    window.camera.setChecked(True)
+    window.start()
+    window.live_worker.join(5)
+    application.processEvents()
+    assert window.notice.text() == TOKEN_REFUSED_TEXT
+    assert window.token.text() == "ab12 cd34"
+    assert window.connect_button.isEnabled()
+
+
 def test_warn_dialog_is_visible_before_controller_ack(qt, window, tmp_path, monkeypatch):
     from agent.consent import ConsentRecord
     from agent.supervisor import AgentSupervisor

@@ -69,12 +69,48 @@ def validate_endpoints(api: str, gateway: str) -> None:
         raise ValueError("--api must be an origin without an API path")
 
 
+# What the candidate reads when a laptop token is refused (#125): plain words, no status codes.
+TOKEN_REFUSED_TEXT = "That laptop token isn't valid or was already used. Check it with your invigilator."
+EXAM_NOT_OPEN_TEXT = "This exam isn't open for connections right now. Check with your invigilator."
+EXAM_ENDED_TEXT = "Your exam has already ended, so this laptop can't connect to it. Check with your invigilator."
+TOO_MANY_ATTEMPTS_TEXT = "Too many attempts. Wait a minute, then try again."
+SERVICE_TROUBLE_TEXT = "The exam service is having trouble. Try again in a moment, or tell your invigilator."
+
+
+class EnrollmentRefused(PermissionError):
+    """The server refused a laptop token. ``str()`` is the candidate-facing sentence; ``status`` stays for logs."""
+
+    def __init__(self, message: str, status: int):
+        super().__init__(message)
+        self.status = status
+
+
+def enrollment_refusal_text(status: int, server_message: str = "") -> str:
+    """The candidate-facing sentence for a refused enrollment (server: store.redeemEnrollment)."""
+    text = server_message.lower()
+    if status == 429:
+        return TOO_MANY_ATTEMPTS_TEXT
+    if status >= 500:
+        return SERVICE_TROUBLE_TEXT
+    if status == 409 and ("not open" in text or "closed" in text):
+        return EXAM_NOT_OPEN_TEXT
+    if status == 409 and ("ended" in text or "active attempt" in text):
+        return EXAM_ENDED_TEXT
+    return TOKEN_REFUSED_TEXT
+
+
 def enroll(api: str, token: str, fingerprint: str, *, cert=None) -> dict[str, Any]:
     import requests
     response = requests.post(api.rstrip("/") + "/api/v1/enroll", json={"token": token, "fingerprint": fingerprint, "kind": "laptop"},
                              timeout=(5, 10), allow_redirects=False, cert=cert)
     if response.status_code != 200:
-        raise PermissionError(f"Enrollment was denied (HTTP {response.status_code}); no credentials were stored")
+        try:
+            body = response.json()
+            server_message = str(body.get("error", "")) if isinstance(body, dict) else ""
+        except ValueError:
+            server_message = ""
+        # No credentials are stored on a refusal.
+        raise EnrollmentRefused(enrollment_refusal_text(response.status_code, server_message), response.status_code)
     return response.json()
 
 
@@ -84,7 +120,7 @@ def load_credentials(runtime: AgentRuntime, api: str, store: CredentialStore,
     record = store.load()
     if record is None:
         if not runtime.enroll_token:
-            raise PermissionError("An enrollment token is required on this device's first connection")
+            raise PermissionError("Enter your laptop token to connect this laptop to your exam for the first time.")
         record = enrollment(api, runtime.enroll_token, str(uuid.uuid4()))
         record.update({"api_origin": api.rstrip("/"), "gateway_url": runtime.gateway})
         for key in ("session_id", "device_credential_id", "refresh_token"):
