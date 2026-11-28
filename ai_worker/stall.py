@@ -44,6 +44,8 @@ a face every few seconds is no proof of presence in between.
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import numpy as np
 
 from ai_worker.findings import STREAM_STALLED, Episode, Evidence, Finding
@@ -331,7 +333,7 @@ class SilenceMonitor:
 # noise or a periodic brightness blip on top), repeats in a loop, or is dark (a privacy shutter or a
 # covered lens).
 #
-# Frozen (#128): each sampled frame is reduced to a small grey thumbnail, blurred, and compared with
+# Frozen (#128): each sampled frame is reduced to a small grey (area-averaged) thumbnail, blurred, and compared with
 # the previous sample and with a reference from 5-10 s earlier. A comparison is "static" when, after
 # removing any global brightness change (the median difference), almost no pixel (below
 # STATIC_FRACTION) differs by more than max(CHANGE_LEVEL_MIN, CHANGE_LEVEL_K x the noise level),
@@ -346,8 +348,11 @@ class SilenceMonitor:
 # (FROZEN_DARK_MEAN, #139) with too little contrast for its noise (FROZEN_MIN_CONTRAST, FROZEN_MIN_SNR) is not judged
 # frozen at all (a dim still through that much noise looks the same; the dark check and the quality signals cover it),
 # and below FROZEN_MIN_CONTRAST the change floor shrinks with the contrast. A dim still with little noise is still
-# frozen, and so is a washed-out still in normal light, however noisy. A change of resolution (#139) drops the earlier
-# thumbnails, which cannot be compared with the new ones; the frozen, dark and loop times carry on.
+# frozen, and so is a washed-out still in normal light, however noisy. The frozen check compares area-averaged
+# thumbnails (frozen_thumbnail(), #140): in a dim but not dark room with a noisy webcam, a person's small movements stand
+# out of the averaged noise. Each thumbnail shape (#139, #140) is compared only with its own earlier samples, so a change
+# of resolution starts that shape's comparisons over and a still alternating between two shapes is still compared; the
+# frozen, dark and loop times carry on.
 #
 # Looped (#128, #133, #134): the central area of each sample's blurred thumbnail (LOOP_REGION, where the
 # candidate sits), reduced to LOOP_SIZE without its brightness, is kept for LOOP_HISTORY_MS and compared
@@ -454,6 +459,9 @@ FROZEN_MIN_SNR = 8.0
 #: ... and only when it is dark: its blurred thumbnail's mean below this (#139). An honest dark room (x0.35-0.4) averages
 #: 40-50; a washed-out still in normal light (a faded print, the camera's contrast turned down) 75-120, and is judged.
 FROZEN_DARK_MEAN = 70.0
+#: The frozen check keeps its comparison state (the latest sample and the references) for this many thumbnail shapes
+#: (#140), the most recent ones: a still that alternates between 4:3 and 16:9 is compared with its own earlier samples.
+FROZEN_SHAPES = 3
 #: More than this between two samples: start over (#133). Shorter gaps are unchanged time: a camera that
 #: sends one frame every 5-14 s, or a worker whose sampling backed off to MAX_INTERVAL_S (5 s, service.py),
 #: must not reset the check at every sample. Leaving the exam starts over at once (service.watch_tick).
@@ -525,17 +533,27 @@ LOOP_DIP_GAP_MS = 1_500
 LOOP_DIP_CONFIRM_MS = 90_000
 
 
-def thumbnail(frame):
-    """A small grey float32 copy of a BGR (or grey) frame, or None when it cannot be read."""
+def thumbnail(frame, average: bool = False):
+    """A small grey float32 copy of a BGR (or grey) frame, or None when it cannot be read. Nearest-pixel sampling
+    (cheap; the blur in smooth() does some averaging), or with `average` each thumbnail pixel the mean of the frame
+    pixels it covers (frozen_thumbnail())."""
     import cv2
     if frame is None or getattr(frame, "size", 0) == 0 or frame.ndim not in (2, 3):
         return None
     grey = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     height, width = grey.shape[:2]
     if width > THUMB_WIDTH:
-        # Nearest-pixel sampling: cheap, and the blur below does the averaging.
-        grey = cv2.resize(grey, (THUMB_WIDTH, max(1, round(height * THUMB_WIDTH / width))), interpolation=cv2.INTER_NEAREST)
+        grey = cv2.resize(grey, (THUMB_WIDTH, max(1, round(height * THUMB_WIDTH / width))),
+                          interpolation=cv2.INTER_AREA if average else cv2.INTER_NEAREST)
     return grey.astype(np.float32)
+
+
+def frozen_thumbnail(frame):
+    """The thumbnail the frozen check compares (#140): area-averaged, so the sensor noise of a 640-pixel frame drops about
+    fourfold while an edge moves just as far. In a dim, noisy room an honest person's small movements then stand out of
+    the noise; a still stays a still. The loop, pose, dark and low-contrast checks keep the nearest-pixel thumbnail they
+    are tuned on."""
+    return thumbnail(frame, average=True)
 
 
 def smooth(thumb):
@@ -623,6 +641,17 @@ def pose(middle) -> np.ndarray:
     return (small - float(small.mean())).ravel().astype(np.float32)
 
 
+class _Shape(NamedTuple):
+    """The frozen check's comparison state for one thumbnail shape (#140)."""
+    at: int
+    #: The latest sample of this shape: its blurred nearest-pixel thumbnail (for the low-contrast skip) and its blurred
+    #: frozen_thumbnail() (compared).
+    blurred: np.ndarray
+    averaged: np.ndarray
+    #: References: [(at, blurred frozen_thumbnail() as float16)], REF_SPACING_MS apart.
+    references: list[tuple[int, np.ndarray]]
+
+
 class ContentMonitor:
     """Frozen, looped or dark content on one camera track: its own STREAM_STALLED episode."""
 
@@ -641,10 +670,12 @@ class ContentMonitor:
         return [Evidence(self.track_sid, self.stream, start, end)] if self.track_sid else []
 
     def _reset(self) -> None:
+        #: The latest sample (any shape; blurred on the laptop camera), and when it arrived.
         self.previous = None
         self.previous_at = 0
-        #: References for the frozen check: [(at, blurred thumbnail as float16)], REF_SPACING_MS apart.
-        self.references: list[tuple[int, np.ndarray]] = []
+        #: The frozen check's comparison state per thumbnail shape (#140), the most recent shape last, at most
+        #: FROZEN_SHAPES of them.
+        self.shapes: dict[tuple[int, ...], _Shape] = {}
         #: History for the loop check: [(at, loop area as float16, (times, block distances) to the samples a
         #: possible lag earlier)]: each distance is computed once, when the sample arrives.
         self.areas: list[tuple[int, np.ndarray, tuple[np.ndarray, np.ndarray]]] = []
@@ -670,8 +701,9 @@ class ContentMonitor:
         self.loop_close = False
         self._dips: set[int] = set()
 
-    def _reference(self, at: int):
-        for ref_at, ref in reversed(self.references):
+    @staticmethod
+    def _reference(state: _Shape, at: int):
+        for ref_at, ref in reversed(state.references):
             if REF_MIN_MS <= at - ref_at <= REF_MAX_MS:
                 return ref
         return None
@@ -776,19 +808,23 @@ class ContentMonitor:
         looped = False
         if self.motion:
             blurred = smooth(thumb)
-            if self.previous is not None and self.previous.shape != blurred.shape:
-                # A change of resolution (#139): the earlier thumbnails cannot be compared with this one. The times
-                # (frozen, dark, the loop) carry on: a still across the switch stays a still.
-                self.previous, self.references = None, []
+            averaged = smooth(frozen_thumbnail(frame))
+            # Each shape is compared with its own earlier samples (#139, #140): thumbnails of two resolutions cannot be
+            # compared, and a still alternating between two shapes is still a still. The times (frozen, dark, the loop)
+            # carry on across a switch. A shape not seen for longer than references are kept is forgotten.
+            state = self.shapes.pop(blurred.shape, None)
+            if state is not None and at - state.at > REF_MAX_MS + REF_SPACING_MS:
+                state = None
             comparisons, central = [], []
-            middle = centre(blurred)
-            reference = self._reference(at)
-            for earlier in (self.previous, None if reference is None else reference.astype(np.float32)):
+            middle = centre(averaged)
+            reference = None if state is None else self._reference(state, at)
+            for earlier in (None if state is None else state.averaged, None if reference is None else reference.astype(np.float32)):
                 if earlier is not None:
-                    comparisons.append(static(blurred, earlier))
+                    comparisons.append(static(averaged, earlier))
                     # The central area alone (#136): an animated patch elsewhere must not hide a still face.
                     central.append(static(middle, centre(earlier)))
-            if comparisons and low_contrast(blurred, self.previous if self.previous is not None else reference.astype(np.float32)):
+            # The low-contrast skip (#138, #139) is tuned on the nearest-pixel thumbnail's noise.
+            if comparisons and low_contrast(blurred, state.blurred):
                 # Too little contrast for the noise (#138, a dark room): a person's small movements drown in it, so
                 # "nothing changed" means nothing. Not judged; the dark check and the quality signals cover it.
                 comparisons, central = [False], [False]
@@ -800,9 +836,13 @@ class ContentMonitor:
                 self.centre_since = self.centre_since if self.centre_since is not None else self.previous_at
             elif central:
                 self.centre_since = None
-            if not self.references or at - self.references[-1][0] >= REF_SPACING_MS:
-                self.references.append((at, blurred.astype(np.float16)))
-            self.references = [(t, r) for t, r in self.references if at - t <= REF_MAX_MS + REF_SPACING_MS]
+            references = [] if state is None else state.references
+            if not references or at - references[-1][0] >= REF_SPACING_MS:
+                references.append((at, averaged.astype(np.float16)))
+            references = [(t, r) for t, r in references if at - t <= REF_MAX_MS + REF_SPACING_MS]
+            self.shapes[blurred.shape] = _Shape(at, blurred, averaged, references)
+            while len(self.shapes) > FROZEN_SHAPES:
+                del self.shapes[next(iter(self.shapes))]
             area = loop_area(blurred)
             earlier = [(t, a) for t, a, _ in self.areas if LOOP_MIN_LAG_MS - LOOP_TOLERANCE_MS <= at - t <= LOOP_MAX_LAG_MS + LOOP_TOLERANCE_MS]
             if earlier:
@@ -812,7 +852,7 @@ class ContentMonitor:
                 cached = (np.zeros(0, np.int64), np.zeros((0, LOOP_BLOCKS[0] * LOOP_BLOCKS[1]), np.float32))
             self.areas.append((at, area.astype(np.float16), cached))
             self.flats.append((at, flat_area(blurred).astype(np.float16)))
-            self.poses.append((at, pose(middle)))
+            self.poses.append((at, pose(centre(blurred))))
             self.poses = [p for p in self.poses if at - p[0] <= LOOP_HISTORY_MS]
             self.areas = [entry for entry in self.areas if at - entry[0] <= LOOP_HISTORY_MS]
             self.flats = self.flats[-len(self.areas):]
