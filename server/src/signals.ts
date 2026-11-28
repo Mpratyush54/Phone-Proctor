@@ -217,7 +217,8 @@ function settle(store: Store, s: SessionRow, key: string, now: number, clock = t
     if (!live(store, s)) { delete st.conditions[key]; return; }
     c.episodeId = `sig-${key.replace(/[^A-Za-z0-9_-]/g, "_")}-${c.since}-${randomUUID().slice(0, 8)}`;
     report(store, s, key, c, "start", now);
-    if (key === "EXAM_WINDOW_LEFT") countUnreported(s);
+    // A silent span now counted (#140 R8-2): the frequent and whole-exam flags follow the new count.
+    if (key === "EXAM_WINDOW_LEFT" && countUnreported(s)) followLeaveRules(store, s, st.window!, now);
   }
   if (c.episodeId && c.clearedAt !== undefined && now - c.clearedAt >= spec.closeAfterMs) {
     delete st.conditions[key];
@@ -587,12 +588,13 @@ function pauseLeave(s: SessionRow, w: WindowRow, now: number) {
 function countUnreported(s: SessionRow) {
   const w = s.signals?.window;
   const open = openLeave(w);
-  if (!w || !open?.silent) return;
+  if (!w || !open?.silent) return false;
   delete open.silent;
   delete open.resumed;
   const total = w.total ??= { leaves: 0, awayMs: 0, first: open.from };
   total.first = Math.min(total.first, open.from);
   total.leaves += 1;
+  return true;
 }
 
 /**
@@ -607,9 +609,16 @@ function resumeLeave(store: Store, s: SessionRow, w: WindowRow, now: number) {
   // Not away when it stopped (#139 G4): it did not listen meanwhile, so a leave may have begun. It owes a
   // report; without one a leave opens after the grace plus resumeReportMs, dated from now.
   const silent = !away(w);
+  const st = state(s);
+  const closing = st.conditions.EXAM_WINDOW_LEFT;
+  if (silent && closing?.clearedAt !== undefined) {
+    // A leave that ended just before the pause is still closing (#140 R8-1): it ends at its own end, with
+    // its own wording, and the silent wait starts fresh (it is not the same leave come back).
+    delete st.conditions.EXAM_WINDOW_LEFT;
+    if (closing.episodeId) report(store, s, "EXAM_WINDOW_LEFT", closing, "end", now);
+  }
   if (silent) w.silent = now;
   (w.leaves ??= []).push({ from: now, resumed: true, unreported: true, ...(silent ? { silent: true } : {}) });
-  const st = state(s);
   const fresh = !st.conditions.EXAM_WINDOW_LEFT;
   hold(store, s, "EXAM_WINDOW_LEFT", now, { how: howAway(w) }, now);
   const c = st.conditions.EXAM_WINDOW_LEFT;

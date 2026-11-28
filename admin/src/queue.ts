@@ -318,11 +318,13 @@ const ongoingLeave = (f: QueueFinding) => f.type === "EXAM_WINDOW_LEFT" && f.end
 
 /**
  * One ongoing leave is one line (#139): a whole-exam total reached by that single leave (`leaves` under
- * two) is not listed again beside it; the leave's line says it went over the limit.
+ * two) is not listed again beside it; the leave's line says it went over the limit. Only the leave the
+ * total began with (#140: its `first_at` is that leave's start): a stale total never marks a later leave.
  */
 function mergeSingleLeaveTotal<T extends QueueFinding & { repeats: number }>(lines: T[]): Array<T & { overExamTotal?: boolean }> {
   const total = lines.find((f) => f.type === "EXAM_WINDOW_LEFT" && f.ended_at == null && singleLongLeave(f.details ?? {}));
-  const leave = total && lines.find(ongoingLeave);
+  const first = total?.details?.first_at;
+  const leave = typeof first === "number" ? lines.find((f) => ongoingLeave(f) && f.started_at === first) : undefined;
   if (!total || !leave) return lines;
   return lines.filter((f) => f !== total).map((f) => f === leave ? { ...f, overExamTotal: true } : f);
 }
@@ -356,14 +358,20 @@ function collapseCauses(findings: readonly QueueFinding[], now: number): Array<Q
 
 /**
  * A short headline for an item (#134), for the wall tile and the alert list: the latest open flag's
- * label (else the latest flag's), or what the item asks for.
+ * label (else the latest flag's), or what the item asks for. Chosen from the queue's own lines
+ * (collapseFindings, #140): a whole-exam total merged into its leave's line never leads.
  */
-export function itemHeadline(item: Pick<QueueItem, "kind" | "types" | "findings" | "alarm" | "review" | "reason">): string {
+export function itemHeadline(item: Pick<QueueItem, "kind" | "types" | "findings" | "alarm" | "review" | "reason">, now = Date.now()): string {
   if (item.kind === "system") return item.alarm?.recovered_at != null ? "Automatic checks were stopped" : "Automatic checks stopped";
   if (item.types.includes("CLOCK_HOLD_REVIEW")) return clockFacts(item).pastCap ? "Paused past the time-back limit" : "Time waiting for your approval";
   if (item.kind === "spot_check") return "Random spot check";
   const findings = item.findings ?? [];
-  const latest = [...findings].sort((a, b) => Number(b.ended_at == null) - Number(a.ended_at == null) || b.started_at - a.started_at)[0];
+  // Each line ranks by its newest flag (a line spans its cause's first start).
+  const newest = new Map<string, number>();
+  for (const f of findings) newest.set(causeKey(f), Math.max(newest.get(causeKey(f)) ?? -Infinity, f.started_at));
+  const lines = collapseFindings(findings, now);
+  const latest = [...lines].sort((a, b) => Number(b.ended_at == null) - Number(a.ended_at == null)
+    || (newest.get(causeKey(b)) ?? b.started_at) - (newest.get(causeKey(a)) ?? a.started_at))[0];
   if (latest) return findingLabel(latest.type, latest.details, latest.stream);
   const type = item.types.find((t) => FINDING_LABELS[t]);
   return type ? FINDING_LABELS[type] : "Waiting in the queue";

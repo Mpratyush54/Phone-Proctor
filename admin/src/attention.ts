@@ -64,7 +64,7 @@ export function badgesBySession(items: readonly AttentionItem[], now = Date.now(
     const current = out.get(item.session_id);
     const r = rank(item);
     const chip = severityChip(item);
-    const headline = itemHeadline({ kind: item.kind, types: item.types ?? [], findings: item.findings, alarm: item.alarm, review: item.review, reason: item.reason ?? "" });
+    const headline = itemHeadline({ kind: item.kind, types: item.types ?? [], findings: item.findings, alarm: item.alarm, review: item.review, reason: item.reason ?? "" }, now);
     const problems = problemCount(item, now);
     if (!current) out.set(item.session_id, { ...chip, count: 1, itemId: item.id, rank: r, headline, problems });
     else {

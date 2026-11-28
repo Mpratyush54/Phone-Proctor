@@ -121,7 +121,7 @@ export function CommandCenter() {
   const badges = React.useMemo(() => badgesBySession(queue?.items ?? [], queue?.server_time), [queue]);
   // Exam-wide open items head the Alerts list (#134).
   const systemAlerts = React.useMemo(() => queueOrder(openItems(queue?.items ?? []).filter((item) => item.kind === "system"))
-    .map((item) => ({ id: item.id, headline: itemHeadline(item), text: itemSummary(item, queue!.server_time) ?? "Affects every candidate in this exam." })), [queue]);
+    .map((item) => ({ id: item.id, headline: itemHeadline(item, queue!.server_time), text: itemSummary(item, queue!.server_time) ?? "Affects every candidate in this exam." })), [queue]);
   /** Header indicator: Live while pushed, Reconnecting… while the console falls back to polling. */
   const indicator = !snap && connection === "connecting" ? "connecting" : live && connection === "connected" ? "connected" : "reconnecting";
   async function bulkWarn() {
