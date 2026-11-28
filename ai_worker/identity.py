@@ -28,6 +28,13 @@ opens IDENTITY_MISMATCH at moderate confidence (``confirmed: 0``: the server que
 at once), a repeat miss re-reports the same episode with higher confidence (``confirmed: 1``), and
 a match ends it.
 
+The best match alone would let an impostor at the keyboard pass while the candidate stands behind
+them (#130). So the main face (the largest, at the keyboard) is also judged: when it fails on
+MAIN_FACE_RUN checks in a row, IDENTITY_MISMATCH opens at review confidence (``main_face: 1``,
+``confirmed: 0``) even though another face in view matches; the main face matching ends it. The
+rule is not applied while an id_face step is open (tier1): the ID card held up to the camera may
+be the largest face there.
+
 During the id_face window's live frames, a smaller face counts as the card's printed photo only
 if it lies inside or next to a card-shaped region of the frame (``card_regions``); otherwise it is
 another person (a background face must not be excused as "the ID card").
@@ -62,6 +69,10 @@ FIRST_CHECK_S = (30.0, 90.0)
 MISS_RECHECK_S = (30.0, 60.0)
 #: Misses in a row that confirm an open mismatch.
 CONFIRM_RUN = 2
+#: Checks in a row on which the main (largest) face fails, while another face matches, that open a
+#: review-level mismatch (#130); its confidence is at most MAIN_FACE_CONFIDENCE.
+MAIN_FACE_RUN = 2
+MAIN_FACE_CONFIDENCE = 0.6
 #: Face-count triggers (a face back, a new face count) count at most this often ...
 TRIGGER_GAP_MS = 15_000
 #: ... and never run a re-check closer than this to the previous one.
@@ -238,6 +249,8 @@ class IdentityMonitor:
         self.episode = Episode(session_id, IDENTITY_MISMATCH, DETECTOR, version)
         self.next_at: int | None = None
         self.misses: list[Recheck] = []
+        #: Checks in a row on which the main face failed (#130).
+        self.main_misses: list[Recheck] = []
         self.checks = 0
         self.confirmed = False
         self.last_check: int | None = None
@@ -274,15 +287,34 @@ class IdentityMonitor:
             return
         self.trigger(at)
 
-    def observe(self, at: int, similarity: float | None, unknown_face: bool = False) -> list[Finding]:
+    def observe(self, at: int, similarity: float | None, unknown_face: bool = False,
+                main_similarity: float | None = None) -> list[Finding]:
         """Result of one re-check. No face: try again soon (one minute), nothing counted.
-        `unknown_face`: the best face matched but another face in view did not: check again soon."""
+        `unknown_face`: the best face matched but another face in view did not: check again soon.
+        `main_similarity`: the main (largest) face's score; None when the main-face rule does not apply."""
         if similarity is None:
             self.next_at = at + 60_000
             return []
         self.checks += 1
         self.last_check = at
         out: list[Finding] = []
+        main = similarity if main_similarity is None else main_similarity
+        if main < self.threshold and main_similarity is not None:
+            self.main_misses.append(Recheck(at, main))
+        else:
+            self.main_misses.clear()
+        if similarity >= self.threshold and self.main_misses:
+            # Someone in view matches, but not the face at the keyboard (#130).
+            self.schedule(at, MISS_RECHECK_S)
+            if not self.episode.open and len(self.main_misses) >= MAIN_FACE_RUN:
+                first = self.main_misses[0].at
+                worst = min(r.similarity or 0.0 for r in self.main_misses)
+                self.confirmed = False
+                confidence = min(MAIN_FACE_CONFIDENCE, 0.5 + (self.threshold - worst))
+                out.append(self.episode.start(first, confidence, self._evidence(first, at),
+                                              details={"rechecks": len(self.main_misses), "confirmed": 0,
+                                                       "main_face": 1, "similarity": round(worst, 3)}))
+            return out
         if similarity < self.threshold:
             self.schedule(at, MISS_RECHECK_S)
             self.misses.append(Recheck(at, similarity))
@@ -316,6 +348,7 @@ class IdentityMonitor:
         if self.episode.open:
             out.append(self.episode.end(at, self._evidence(self.episode.started_at, at)))
         self.misses.clear()
+        self.main_misses.clear()
         self.confirmed = False
         return out
 

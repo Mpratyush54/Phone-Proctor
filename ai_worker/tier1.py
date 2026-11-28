@@ -539,7 +539,7 @@ class TrackTier1:
                     out += self.gaze.observe(at, pose)
             if identity_due and self.identity is not None:
                 enrolled = runtime.templates.get(self.session_id)
-                similarity = None
+                similarity = main_similarity = None
                 unknown = False
                 if enrolled is not None and main is not None and analyzer.can_embed:
                     # Every face in view (largest first, capped): in an overlapping seat swap the
@@ -548,8 +548,11 @@ class TrackTier1:
                               for row in sorted(live, key=face_area, reverse=True)[:MAX_CHECK_FACES]]
                     similarity = max(scores)
                     unknown = min(scores) < self.identity.threshold
+                    # The main (largest, keyboard-position) face is judged too (#130), except while an
+                    # id_face step is open: the ID card held up to the camera may be the largest face.
+                    main_similarity = None if "id_face" in pre else scores[0]
                 counters["tier1.runs.identity"] += 1
-                out += self.identity.observe(at, similarity, unknown_face=unknown)
+                out += self.identity.observe(at, similarity, unknown_face=unknown, main_similarity=main_similarity)
         if objects_ok and detector is not None:
             detections = detector.detect(frame)
             counters["tier1.runs.objects"] += 1
