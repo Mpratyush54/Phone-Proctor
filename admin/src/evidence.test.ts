@@ -37,6 +37,7 @@ test("clips order playable first; recorded checks group by step in check order",
 test("still alt text names the flag, the camera and the time", () => {
   assert.equal(stillLabel({ stream: "phone:camera", captured_at: 5 }, "Another person in view", () => "10:00:05"), "Another person in view: phone camera frame at 10:00:05");
   assert.equal(stillLabel({ stream: null, captured_at: null }, "Flag"), "Flag: camera frame");
+  assert.equal(stillLabel({ stream: "phone:front", captured_at: 5 }, "Another person in view", () => "10:00:05"), "Another person in view: phone room view frame at 10:00:05", "#126");
 });
 
 test("#125 a flag still has a visible caption: camera and time", () => {

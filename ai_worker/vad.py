@@ -19,7 +19,9 @@ run (the variation needs a moment to show).
 
 SPEECH_DETECTED opens after 10 of the last 15 frames (about 0.3 s) and closes after 0.9 s
 without speech, with real start and end times. An episode longer than MAX_EPISODE_MS is closed
-and must re-qualify from scratch, so nothing holds one open forever.
+and must re-qualify from scratch, so nothing holds one open forever. Episodes never overlap: a
+new one starts no earlier than the previous one ended (after a cap, at the cap boundary), and an
+episode's close ends its run of candidate frames.
 
 ``VoiceSampler`` runs the same frame classifier for the pre-exam ``voice_sample`` check (#118),
 also before the exam, while that check's window is open.
@@ -155,6 +157,8 @@ class SpeechMonitor:
         #: First frame of the current run of candidate frames (gaps shorter than the hangover allowed).
         self.run_start: int | None = None
         self.run_gap = 0
+        #: End of the previous episode: a new one never starts before it (no overlap, no backdating).
+        self.floor_at: int | None = None
 
     def _evidence(self, start: int, end: int) -> list[Evidence]:
         return [Evidence(self.track_sid, self.stream, start, end)] if self.track_sid else []
@@ -192,17 +196,25 @@ class SpeechMonitor:
             hits = [t for t, s in self.flags if s]
             if len(hits) >= OPEN_MIN:
                 start = min(hits[0], self.run_start) if self.run_start is not None else hits[0]
+                if self.floor_at is not None:
+                    start = max(start, self.floor_at)
                 return [self.episode.start(start, len(hits) / len(self.flags), self._evidence(start, at + FRAME_MS))]
             return []
         if self.silent >= HANGOVER_FRAMES:
             self.flags.clear()
             end = self.last_speech
+            # The run that started this episode is over: the next episode needs a run of its own.
+            self.run_start = None
+            self.floor_at = end
             return [self.episode.end(end, self._evidence(self.episode.started_at, end))]
         if at + FRAME_MS - self.episode.started_at >= MAX_EPISODE_MS:
             # Re-evaluate: close it; a sound that is still speech-like opens a fresh episode.
             self.flags.clear()
             self.silent = 0
             end = min(self.last_speech, self.episode.started_at + MAX_EPISODE_MS)
+            # Speech that goes on continues from the cap boundary, never from this episode's start.
+            self.run_start = end if self.run_start is not None else None
+            self.floor_at = end
             return [self.episode.end(end, self._evidence(self.episode.started_at, end))]
         return []
 
@@ -217,6 +229,9 @@ class SpeechMonitor:
         self.silent = 0
         self.clock = None
         self.run_start = None
+        self.run_gap = 0
+        if out:
+            self.floor_at = out[-1].ended_at
         return out
 
 

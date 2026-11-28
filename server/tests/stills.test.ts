@@ -11,7 +11,7 @@ import { createApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { Store, type Role } from "../src/store.js";
 import { ingestFinding, listQueue, mintWorkerCredential, type FindingInput } from "../src/triage.js";
-import { STILL_LIMITS, StillLimiter } from "../src/stills.js";
+import { STILL_LIMITS, StillLimiter, stillSchema } from "../src/stills.js";
 
 /** Flag stills (#107): the worker's triggering frame, stored encrypted and shown in the queue. */
 
@@ -201,4 +201,11 @@ test("still limiter: minimum gap and sliding window per session", () => {
   limiter.record("s", 1_000); limiter.record("s", 2_000);
   assert.match(limiter.refused("s", 3_500) ?? "", /too many/);
   assert.equal(limiter.refused("s", 10_001), undefined, "the oldest left the window");
+});
+
+test("stills: the phone's room view (phone:front) may send a still; the screen and microphone never (#126)", () => {
+  const body = (stream: string) => ({ session_id: randomUUID(), episode_id: "ep-room-view-01", stream, track_sid: "TR_front", captured_at: Date.now(),
+    content_type: "image/jpeg", data_base64: "AAAA", sha256: "a".repeat(64) });
+  for (const stream of ["laptop:camera", "phone:camera", "phone:front"]) assert.equal(stillSchema.safeParse(body(stream)).success, true, stream);
+  for (const stream of ["laptop:screen_share", "laptop:microphone"]) assert.equal(stillSchema.safeParse(body(stream)).success, false, stream);
 });

@@ -74,7 +74,9 @@ def test_a_finding_restored_after_a_restart_still_delivers_its_still(tmp_path):
     raised = finding()
     first.stills.capture([raised], frame(), "laptop:camera", "TR_cam")
     first.outbox.put([raised])
-    # The worker dies before the finding is delivered (no shutdown, no upload).
+    # Commits run on the outbox's writer thread (#126): wait for them, then the worker dies before the
+    # finding is delivered (no shutdown, no upload).
+    assert first.outbox.wait_stored()
     assert still_rows(path) == [(raised.finding_id, "pending")], "the still is stored with its finding"
 
     control = Up()
@@ -179,3 +181,46 @@ def test_stored_stills_are_deleted_when_refused_dropped_or_the_exam_closes(tmp_p
     sink.close()  # the exam closed
     assert still_rows(path) == []
     outbox.shutdown()
+
+
+def test_the_worker_commits_still_writes_on_the_outbox_writer_thread_in_order_with_findings(tmp_path, monkeypatch):
+    """#121 with #126: no still fsync on the caller's thread; still rows commit after their finding."""
+    import threading
+
+    from ai_worker.control import OutboxStore, StillWrites
+
+    path = tmp_path / "outbox.sqlite"
+    worker = AiWorker(WorkerConfig(api="http://cp", token="t", exam_id="e", tier1=False, outbox_path=str(path)), control=Down())
+    assert isinstance(worker.stills._store, StillWrites), "the worker attaches the writer-backed still store"
+    worker.stills.min_gap_s = 0
+    threads: list[str] = []
+    order: list[str] = []
+    original = OutboxStore.apply
+
+    def recorded(self, ops):
+        threads.append(threading.current_thread().name)
+        order.extend(op[0] if op[0] != "still" else op[1] for op in ops)
+        return original(self, ops)
+
+    def direct(*args, **kwargs):
+        raise AssertionError("a still write committed outside the writer thread")
+
+    monkeypatch.setattr(OutboxStore, "apply", recorded)
+    for name in ("put_still", "still_state", "remove_stills", "clear_stills"):
+        monkeypatch.setattr(OutboxStore, name, direct)
+    raised, evicted = finding(n=1), finding(n=2)
+    worker.outbox.put([raised])
+    worker.stills.capture([raised], frame(), "laptop:camera", "TR_cam")
+    worker.stills.accepted({"finding_id": raised.finding_id, "status": "accepted"})
+    assert worker.outbox.wait_stored()
+    assert set(threads) == {"outbox-writer"}
+    assert order.index("add") < order.index("put_still") < order.index("still_state")
+    assert still_rows(path) == [(raised.finding_id, "queued")]
+    assert worker.stills.counters.get("stills.store_errors", 0) == 0
+    # Evictions beyond the bounds are counted when their commit lands.
+    worker.stills.store_max_bytes = 1
+    worker.stills.capture([evicted], frame(seed=3), "laptop:camera", "TR_cam")
+    assert worker.outbox.wait_stored()
+    assert worker.stills.counters.get("stills.store_evicted", 0) >= 1
+    worker.stills.release()
+    worker.outbox.shutdown()

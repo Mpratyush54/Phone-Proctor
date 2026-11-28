@@ -6,8 +6,9 @@ environment in `__main__.py`). It reports findings with evidence pointers; a per
 * **Tier 0** (every sampled frame, ~1 fps): face count (`faces.py`), rotating screen code
   (`screen_code.py`), phone placement (`placement.py`), speech (`vad.py`), pre-exam check
   verdicts (`prechecks.py`), and a frame watchdog (`stall.py`): `STREAM_STALLED` when the
-  phone's back camera, the laptop camera or the screen share is muted or sends no frame for
-  15 s during the exam (the missing time also feeds face absence and the missing screen code).
+  phone's back camera, the laptop camera or the screen share is muted for 12 s (a phone glance
+  mutes the back camera for a few seconds: not a stall) or sends no frame for 15 s during the
+  exam (the missing time also feeds face absence and the missing screen code).
   A desk view that is required (state `phone_camera`) but not in the room at all for 20 s (never
   published, only `phone-front`, or unsubscribed) is `STREAM_STALLED` with `reason: missing`
   (`desk_view.py`, #124). A desk view that was live and then unpublished is the server's
@@ -51,12 +52,18 @@ A session's camera tracks get Tier 1 only while at least one trigger holds:
 | `precheck` | its `id_face` or `gaze_calibration` window is open (before the exam) |
 
 Identity re-checks run on their own schedule (first 30-90 s into the exam, then every 10-20 min,
-30-60 s after a miss, and 2 s after a face reappears or the face count changes, at most once a
-minute). Tier 1 frames go through two budgets, each shared fairly (with n tracks asking, each gets
+30-60 s after a miss, and at once when a face reappears or the face count changes, at most once
+per 15 s: a trigger inside that gap is deferred to its end, never dropped). A check embeds every
+face in view (up to 3): the best match decides, and an unknown face brings the next check to 30-60 s. Tier 1 frames go through two budgets, each shared fairly (with n tracks asking, each gets
 at most one frame every n / budget seconds, and at most 2 fps alone): `AI_WORKER_TIER1_FPS`
-(default 4 frames/s) for the object detector on every camera, and a separate 4 frames/s for
-faces, head pose and identity on laptop webcams only, so head pose keeps closely spaced samples
-however many phone tracks are triggered. Frames over budget are skipped, never queued.
+(default 4 frames/s) for the object detector on every camera, and a separate budget for faces,
+head pose and identity on laptop webcams only, so head pose keeps closely spaced samples however
+many phone tracks are triggered. That pose budget scales with the sessions in the state:
+`AI_WORKER_POSE_FPS_PER_TRACK` (default 0.75) per session, at least `AI_WORKER_POSE_FPS` (4) and
+at most `AI_WORKER_POSE_FPS_MAX` (48). An open `id_face` or `gaze_calibration` window has priority
+over routine sampling; a calibration window short of 5 head poses keeps collecting for up to 30 s,
+and a session that still has no baseline is calibrated from its first 3 minutes in the exam (its
+check verdict says `no_pose_baseline`). Frames over budget are skipped, never queued.
 
 ## Tier 1 detectors
 

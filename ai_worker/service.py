@@ -182,9 +182,12 @@ class AiWorker:
         #: Findings persist in SQLite (outbox_path, #117) until the control plane settles them.
         self.outbox = Outbox(self.control.post_findings, limit=config.outbox_limit, on_result=self.stills.accepted,
                              path=config.outbox_path)
-        if self.outbox.store is not None:
+        still_writes = self.outbox.still_writes()
+        if still_writes is not None:
             # Stills persist with their findings (#121), so findings restored after a restart keep their still.
-            self.stills.attach(self.outbox.store)
+            # Their writes are committed by the outbox's writer thread with the findings, never on the event loop (#126).
+            still_writes.on_evicted = lambda ids: self.stills._count("stills.store_evicted", len(ids))
+            self.stills.attach(still_writes)
         self.placements: dict[str, int] = {}
         self.tasks: dict[str, TrackWork] = {}
         self.cleanups: set[asyncio.Task] = set()
@@ -213,8 +216,13 @@ class AiWorker:
         if config.tier1:
             self.tier1 = Tier1Runtime(
                 Tier1Config(fps_budget=config.tier1_fps, risk_threshold=config.tier1_risk, audit_rate=config.audit_rate,
-                            audit_period_s=config.audit_period_s, audit_duration_s=config.audit_duration_s),
+                            audit_period_s=config.audit_period_s, audit_duration_s=config.audit_duration_s,
+                            pose_fps_budget=config.tier1_pose_fps, pose_fps_per_track=config.tier1_pose_fps_per_track,
+                            pose_fps_max=config.tier1_pose_fps_max),
                 model_dir=config.model_dir, object_model=config.object_model, counters=self.counters)
+            # A head-pose baseline derived in the exam (no usable calibration) is stored like the others.
+            self.tier1.on_baseline = lambda session_id, baseline: self.baselines.queue(
+                session_id, "head_pose", encode_pose(baseline), f"head_pose@{DETECTOR_VERSION}")
 
     @property
     def rtc(self):
@@ -445,14 +453,27 @@ class AiWorker:
         if self.tier1 is not None:
             for window in self.prechecks.calibrations_due(now_ms()):
                 assert window.ended_at is not None
-                baseline = self.tier1.calibrate(window.session_id, window.started_at, window.ended_at)
+                # Short of head poses: keep collecting a little longer (tier1.calibration_end).
+                end = self._calibration_end(window)
+                if end is None:
+                    continue
+                baseline = self.tier1.calibrate(window.session_id, window.started_at, end)
                 if baseline is not None:
                     self.baselines.queue(window.session_id, "head_pose", encode_pose(baseline), f"head_pose@{DETECTOR_VERSION}")
                 self.prechecks.mark_calibrated(window)
         for window, observations in self.prechecks.due(now_ms()):
             if window.step == "gaze_calibration":
-                poses = self.tier1.window_poses(window.session_id, window.started_at, window.ended_at) if self.tier1 is not None else None
+                poses = None
+                if self.tier1 is not None:
+                    end = self._calibration_end(window)
+                    if end is None:
+                        continue  # still collecting head poses: evaluate later
+                    poses = self.tier1.window_poses(window.session_id, window.started_at, end)
                 verdict, reasons = evaluate_gaze(observations, poses)
+                if self.tier1 is not None and window.session_id not in self.tier1.baselines:
+                    # No head-pose baseline: LOOKING_AWAY needs one. Say so; Tier 1 retries in the exam.
+                    verdict = "review"
+                    reasons = (["no_pose_baseline", "baseline_retry_in_exam"] + [r for r in reasons if r != "head_movement"])[:10]
             else:
                 verdict, reasons = evaluate(window.step, observations)
             if window.step == "id_face" and self.tier1 is not None:
@@ -473,6 +494,13 @@ class AiWorker:
             except Exception as error:
                 self.counters["check_post_failures"] += 1
                 log.debug("check verdict failed", extra={"error": type(error).__name__})
+
+    def _calibration_end(self, window) -> int | None:
+        """A gaze_calibration window's effective end (None: still collecting head poses)."""
+        assert self.tier1 is not None and window.ended_at is not None
+        if window.session_id in self.tier1.baselines:
+            return window.ended_at
+        return self.tier1.calibration_end(window.session_id, window.started_at, window.ended_at, now_ms())
 
     async def _identity_verdict(self, window, verdict: str, reasons: list[str]) -> tuple[str, list[str]]:
         """Fold the ID-photo comparison into the id_face verdict: it can turn a pass into review,
@@ -635,12 +663,17 @@ class AiWorker:
             steps = self.prechecks.open_steps(session_id, "laptop:camera") if watching else set()
             found, live = view.tier1.frame(frame, at, authorized, steps)
             out += found
+        id_face = watching and view.tier1 is not None and "id_face" in steps
+        if id_face and live is not None:
+            # With Tier 1, the ID card's printed photo is not a second person; a much smaller face
+            # not on a detected card is unverified (review, never fail).
+            self.prechecks.record(session_id, "laptop:camera", Observation(at, live, unverified=view.tier1.unverified_faces))
         if tier0:
             count, score = view.counter.count(frame)
             if view.tier1 is not None:
                 view.tier1.note_faces(at, count)  # a face back or a new face: identity re-check at once
-            if watching:
-                # With Tier 1, the ID card's printed photo is not a second person.
+            if watching and not id_face:
+                # An id_face window never takes the raw Tier 0 count: it counts the card's photo as a face.
                 self.prechecks.record(session_id, "laptop:camera", Observation(at, live if live is not None else count))
             if authorized:
                 out = view.monitor.observe(at, count, score) + out
@@ -942,7 +975,7 @@ class AiWorker:
         steps = self.prechecks.open_steps(work.session_id, work.kind)
         if not work.tier1.wanted(self.authorized(work.session_id), steps, now_ms()):
             return False
-        return started - last >= work.tier1.interval()
+        return started - last >= work.tier1.interval(steps)
 
     async def _video(self, work: TrackWork, track, process: Callable[..., list[Finding]]) -> None:
         import cv2

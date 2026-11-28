@@ -41,8 +41,9 @@ STILL_MAX_BYTES = 300_000
 #: Longest side of a still: enough to see a person, a phone or a book; far below a live frame.
 STILL_MAX_SIDE = 640
 _QUALITIES = (80, 70, 60, 50, 40)
-#: Streams a still may come from (the server's still schema): cameras only, never the screen.
-STILL_STREAMS = {"laptop:camera", "phone:camera"}
+#: Streams a still may come from (the server's still schema): cameras only, never the screen. The
+#: phone's front camera is the room view (#115): its people findings get a still too (#126).
+STILL_STREAMS = {"laptop:camera", "phone:camera", "phone:front"}
 #: Stored stills older than this are deleted (a finding that old is past any review of the moment).
 STILL_TTL_S = 3600.0
 #: Bound on the bytes of stills stored on disk.

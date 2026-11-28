@@ -73,6 +73,9 @@ def config_from(argv: list[str] | None = None, env: dict[str, str] | None = None
                         tier1=env.get("AI_WORKER_TIER1", "1").strip() not in ("0", "false", "off"),
                         object_model=env.get("AI_WORKER_OBJECT_MODEL", "nanodet").strip() or "nanodet",
                         tier1_fps=max(0.1, float(env.get("AI_WORKER_TIER1_FPS", "4"))),
+                        tier1_pose_fps=max(0.1, float(env.get("AI_WORKER_POSE_FPS", "4"))),
+                        tier1_pose_fps_per_track=max(0.0, float(env.get("AI_WORKER_POSE_FPS_PER_TRACK", "0.75"))),
+                        tier1_pose_fps_max=max(0.1, float(env.get("AI_WORKER_POSE_FPS_MAX", "48"))),
                         tier1_risk=float(env.get("AI_WORKER_TIER1_RISK", "4")),
                         audit_rate=min(1.0, max(0.0, float(env.get("AI_WORKER_AUDIT_RATE", "0.05")))),
                         outbox_path=outbox_path)
