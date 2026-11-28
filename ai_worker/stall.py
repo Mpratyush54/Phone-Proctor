@@ -342,10 +342,12 @@ class SilenceMonitor:
 # sits) is also judged on its own (#136): a still photo of a face with a small animated patch in a corner (a
 # ticking clock, a GIF) changes too much of the whole thumbnail to be static, but its centre is; a still centre
 # for FROZEN_MS is "frozen" with `region: centre`. An honest person's centre is never static for more than 2 s.
-# In a dark room (#138) a person's small movements can stay below the sensor noise from sample to sample: a picture
-# with too little contrast for its noise (FROZEN_MIN_CONTRAST, FROZEN_MIN_SNR) is not judged frozen at all (a dim
-# still through that much noise looks the same; the dark check and the quality signals cover it), and below
-# FROZEN_MIN_CONTRAST the change floor shrinks with the contrast. A dim still with little noise is still frozen.
+# In a dark room (#138) a person's small movements can stay below the sensor noise from sample to sample: a dark picture
+# (FROZEN_DARK_MEAN, #139) with too little contrast for its noise (FROZEN_MIN_CONTRAST, FROZEN_MIN_SNR) is not judged
+# frozen at all (a dim still through that much noise looks the same; the dark check and the quality signals cover it),
+# and below FROZEN_MIN_CONTRAST the change floor shrinks with the contrast. A dim still with little noise is still
+# frozen, and so is a washed-out still in normal light, however noisy. A change of resolution (#139) drops the earlier
+# thumbnails, which cannot be compared with the new ones; the frozen, dark and loop times carry on.
 #
 # Looped (#128, #133, #134): the central area of each sample's blurred thumbnail (LOOP_REGION, where the
 # candidate sits), reduced to LOOP_SIZE without its brightness, is kept for LOOP_HISTORY_MS and compared
@@ -374,6 +376,19 @@ class SilenceMonitor:
 # component carries it (LOOP_AXIS_RATIO), a loop needs a near-exact match (LOOP_RATIO_ONE_AXIS): a replay of a
 # one-axis clip through noise, JPEG or VP8 is still found, a replay of one through random shifts is not, nor is a
 # person rocking or leaning (their sway, breathing and blinks do not repeat).
+#
+# Re-filmed replays (#139): a one-axis clip played on a tablet in front of the webcam picks up a pixel or so of wobble
+# and compression on every frame, which no near-exact match survives. A replay repeats everything at the clip's length,
+# the small sway, breathing and blinks too; a person rocking repeats only the rocking, and matches no better at one
+# multiple of its period than at another. So a one-axis loop is also found, under the usual LOOP_RATIO, at a lag that
+# matches at most LOOP_DIP of the best shorter lag at which the motion recurs too, held at that one lag for
+# LOOP_DIP_CONFIRM_MS. A person rocking as regularly as a metronome, with little sway, matches like a replay through half
+# a pixel of wobble; a replay of a short clip (a rhythm or two long), or one through a pixel or more of wobble, is
+# not told apart from them (no finding: honest candidates first).
+#
+# Rolling light bands (#139): a light flickering at 100/120 Hz against the camera's frame rate rolls bands across the
+# picture, and their phase repeats every few seconds. A block moves only when it also changes in flat_area(), the
+# central area relative to each row's brightness, so bands over a still candidate are no motion and no loop.
 #
 # Frozen and looped run only on the laptop webcam (FROZEN_WATCHED), which faces the candidate. The
 # phone's desk view is a legitimately static scene, and at a low bitrate (VP8 at 120-200 kbps under
@@ -436,6 +451,9 @@ STATIC_FRACTION = 0.003
 #: still judged, and frozen.
 FROZEN_MIN_CONTRAST = 12.0
 FROZEN_MIN_SNR = 8.0
+#: ... and only when it is dark: its blurred thumbnail's mean below this (#139). An honest dark room (x0.35-0.4) averages
+#: 40-50; a washed-out still in normal light (a faded print, the camera's contrast turned down) 75-120, and is judged.
+FROZEN_DARK_MEAN = 70.0
 #: More than this between two samples: start over (#133). Shorter gaps are unchanged time: a camera that
 #: sends one frame every 5-14 s, or a worker whose sampling backed off to MAX_INTERVAL_S (5 s, service.py),
 #: must not reset the check at every sample. Leaving the exam starts over at once (service.watch_tick).
@@ -496,6 +514,15 @@ POSE_OUTLIER = 3.0
 #: A loop of one-axis motion is found only on a near-exact match (#136): a replay through noise, JPEG or VP8
 #: (0.01-0.04), never a person rocking steadily, whose sway, breathing and blinks do not repeat (0.09 and up).
 LOOP_RATIO_ONE_AXIS = 0.06
+#: flat_area() divides by each row's median brightness, never below this (#139).
+LOOP_ROW_FLOOR = 8.0
+#: A one-axis loop (#139) is also found at a lag whose match is at most LOOP_DIP of the best shorter lag's (at least
+#: LOOP_DIP_GAP_MS shorter) where the motion recurs too, under the usual LOOP_RATIO.
+LOOP_DIP = 0.8
+LOOP_DIP_GAP_MS = 1_500
+#: ... and must hold at that lag this long before it is reported (a person rocking like a metronome now and then matches
+#: better at one multiple of their period than at the others, never for long).
+LOOP_DIP_CONFIRM_MS = 90_000
 
 
 def thumbnail(frame):
@@ -545,7 +572,7 @@ def low_contrast(a, b) -> bool:
     """Whether blurred thumbnail `a` has too little contrast for the frozen check, given the noise of its difference from
     an earlier one `b` (#138): spread below FROZEN_MIN_CONTRAST and below FROZEN_MIN_SNR x the noise."""
     contrast = float(a.std())
-    return contrast < FROZEN_MIN_CONTRAST and contrast < FROZEN_MIN_SNR * noise_level(a, b)
+    return float(a.mean()) < FROZEN_DARK_MEAN and contrast < FROZEN_MIN_CONTRAST and contrast < FROZEN_MIN_SNR * noise_level(a, b)
 
 
 def static(a, b) -> bool:
@@ -565,6 +592,16 @@ def loop_area(blurred) -> np.ndarray:
     small = cv2.resize(centre(blurred), LOOP_SIZE, interpolation=cv2.INTER_AREA).astype(np.float32)
     # Brightness removed (the median); a fixed scale, so a change in one part never rescales the others.
     return (small - float(np.median(small))) / LOOP_GREY
+
+
+def flat_area(blurred) -> np.ndarray:
+    """loop_area() without each row's brightness (#139): relative to each row's median, in grey levels of the area's
+    median. Rolling light bands (a light flickering at 100/120 Hz against the camera's frame rate) scale whole rows,
+    and their phase repeats every few seconds; here they barely change anything."""
+    import cv2
+    small = cv2.resize(centre(blurred), LOOP_SIZE, interpolation=cv2.INTER_AREA).astype(np.float32)
+    rows = np.maximum(np.median(small, axis=1, keepdims=True), LOOP_ROW_FLOOR)
+    return (small / rows - 1.0) * (max(float(np.median(small)), LOOP_ROW_FLOOR) / LOOP_GREY)
 
 
 def block_distance(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -611,6 +648,8 @@ class ContentMonitor:
         #: History for the loop check: [(at, loop area as float16, (times, block distances) to the samples a
         #: possible lag earlier)]: each distance is computed once, when the sample arrives.
         self.areas: list[tuple[int, np.ndarray, tuple[np.ndarray, np.ndarray]]] = []
+        #: The same samples' flat_area() (#139), for the motion test: [(at, area as float16)].
+        self.flats: list[tuple[int, np.ndarray]] = []
         #: The moving blocks and their usual change, while a loop is being followed.
         self.loop_blocks: np.ndarray | None = None
         self.loop_scale = 0.0
@@ -627,6 +666,9 @@ class ContentMonitor:
         self.loop_since: int | None = None
         self.loop_lag: int | None = None
         self.loop_misses = 0
+        #: Whether the loop being followed matched closely (not only better than its shorter lags, #139) at least once.
+        self.loop_close = False
+        self._dips: set[int] = set()
 
     def _reference(self, at: int):
         for ref_at, ref in reversed(self.references):
@@ -666,7 +708,10 @@ class ContentMonitor:
         recent = np.stack([a for _, a, _ in self.areas[-count - 1:]]).astype(np.float32)
         change = np.median(block_distance(recent[1:], recent[:-1]), axis=0)
         if need_motion or self.loop_blocks is None:
-            blocks = change >= LOOP_BLOCK_MOTION
+            # A block moves when it changes with and without each row's brightness (#139): rolling light bands over a
+            # still candidate change whole rows, and repeat.
+            flat = np.stack([a for _, a in self.flats[-count - 1:]]).astype(np.float32)
+            blocks = (change >= LOOP_BLOCK_MOTION) & (np.median(block_distance(flat[1:], flat[:-1]), axis=0) >= LOOP_BLOCK_MOTION)
             columns = LOOP_BLOCKS[0]
             if blocks.sum() < LOOP_MOVING_SHARE * blocks.size or blocks[columns // 2::columns].sum() < LOOP_CENTRE_MOVING:
                 return []  # the candidate does not move: the frozen check's case
@@ -687,17 +732,29 @@ class ContentMonitor:
             if len(times):
                 score[i, :len(times)] = distances[:, blocks].mean(axis=1) / max(scale, 1e-6)
                 lag_of[i, :len(times)] = t - times
-        allowed = len(window) - int(np.ceil(LOOP_MATCH_SHARE * len(window)))
-        # One periodic motion along one axis (#136, rocking) recurs closely at its period: only a near-exact match.
-        ratio = LOOP_RATIO_ONE_AXIS if self.axis_ratio() < LOOP_AXIS_RATIO else LOOP_RATIO
-        lags: list[int] = []
+        # needed[lag]: the ratio LOOP_MATCH_SHARE of the window's samples meet at that lag (the k-th closest match).
+        k = int(np.ceil(LOOP_MATCH_SHARE * len(window))) - 1
+        needed: dict[int, float] = {}
         for lag in range(LOOP_MIN_LAG_MS, LOOP_MAX_LAG_MS + 1, LOOP_LAG_STEP_MS):
             if window[0][0] - lag < self.areas[0][0] - LOOP_TOLERANCE_MS:
                 break  # not enough history for this lag
             near = np.abs(lag_of - lag) <= LOOP_TOLERANCE_MS
-            best = np.where(near, score, np.inf).min(axis=1)
-            if int((best > ratio).sum()) <= allowed:
+            needed[lag] = float(np.partition(np.where(near, score, np.inf).min(axis=1), k)[k])
+        if self.axis_ratio() >= LOOP_AXIS_RATIO:
+            return [lag for lag, value in needed.items() if value <= LOOP_RATIO]
+        # One periodic motion along one axis (#136, rocking) recurs closely at its period: a near-exact match, or (#139)
+        # a lag that matches clearly better than every shorter lag at which the motion also recurs. A replay repeats
+        # everything at the clip's length, its sway, breathing and blinks too; a person rocking repeats only the rocking,
+        # no better at any one multiple of its period than at the first.
+        lags = []
+        for lag, value in needed.items():
+            if value <= LOOP_RATIO_ONE_AXIS:
                 lags.append(lag)
+            elif value <= LOOP_RATIO:
+                shorter = [v for l, v in needed.items() if l <= lag - LOOP_DIP_GAP_MS and v <= LOOP_RATIO]
+                if shorter and value <= LOOP_DIP * min(shorter):
+                    lags.append(lag)
+                    self._dips.add(lag)
         return lags
 
     def observe(self, at: int, frame, authorized: bool) -> list[Finding]:
@@ -719,6 +776,10 @@ class ContentMonitor:
         looped = False
         if self.motion:
             blurred = smooth(thumb)
+            if self.previous is not None and self.previous.shape != blurred.shape:
+                # A change of resolution (#139): the earlier thumbnails cannot be compared with this one. The times
+                # (frozen, dark, the loop) carry on: a still across the switch stays a still.
+                self.previous, self.references = None, []
             comparisons, central = [], []
             middle = centre(blurred)
             reference = self._reference(at)
@@ -750,23 +811,29 @@ class ContentMonitor:
             else:
                 cached = (np.zeros(0, np.int64), np.zeros((0, LOOP_BLOCKS[0] * LOOP_BLOCKS[1]), np.float32))
             self.areas.append((at, area.astype(np.float16), cached))
+            self.flats.append((at, flat_area(blurred).astype(np.float16)))
             self.poses.append((at, pose(middle)))
             self.poses = [p for p in self.poses if at - p[0] <= LOOP_HISTORY_MS]
             self.areas = [entry for entry in self.areas if at - entry[0] <= LOOP_HISTORY_MS]
+            self.flats = self.flats[-len(self.areas):]
             # A loop keeps one period: matches at a lag that wanders are poses that happen to recur.
-            self._found = None
+            self._found, self._dips = None, set()
             lags = self._loop_lags(at, need_motion=self.loop_since is None)  # motion to find a loop, not to keep it
             same = [lag for lag in lags if self.loop_lag is not None and abs(lag - self.loop_lag) <= LOOP_TOLERANCE_MS]
             if same:
                 self.loop_misses = 0
+                self.loop_close = self.loop_close or any(lag not in self._dips for lag in same)
             elif lags and self.loop_since is None:
                 self.loop_since, self.loop_lag, self.loop_misses = at, lags[0], 0
                 self.loop_blocks, self.loop_scale = self._found
+                self.loop_close = lags[0] not in self._dips
             elif self.loop_since is not None:
                 self.loop_misses += 1
                 if self.loop_misses > LOOP_MISSES:
                     self.loop_since = self.loop_lag = self.loop_blocks = None
-            looped = self.loop_since is not None and at - self.loop_since >= LOOP_CONFIRM_MS
+            # A loop found only on a lag that matches better than the shorter ones (#139) must hold for longer.
+            confirm = LOOP_CONFIRM_MS if self.loop_close else LOOP_DIP_CONFIRM_MS
+            looped = self.loop_since is not None and at - self.loop_since >= confirm
             self.previous = blurred
         else:
             self.previous = thumb

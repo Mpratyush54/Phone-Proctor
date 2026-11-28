@@ -71,13 +71,29 @@ loop like a recording ("looped"), and one that stays dark for 10 s. Known misses
   as "changing" and avoid the frozen check;
 - a recording with a long or uneven loop, or one that is edited to avoid exact repeats, can avoid
   the loop check;
-- in a very dark, very noisy picture the frozen check does not judge at all, because an honest
-  person sitting still and a still photo look the same there. A dim still photo with heavy added
-  noise can therefore avoid the frozen check; face detection, the identity re-checks and the
+- a person rocking steadily from side to side, or leaning forward and back, is one repeating
+  movement, and their poses recur almost as closely as a recording's. When one movement carries the
+  picture, the loop check asks for a near-exact repeat, or for one fixed delay at which the picture
+  repeats clearly better than at the movement's own rhythm (a recording repeats the person's small
+  sway, breathing and blinks too; a person does not). A recording of such a clip that is re-filmed
+  (played on a tablet in front of the webcam, so every frame shifts by a pixel or so and is
+  recompressed) can still avoid the loop check, above all when the clip is short (a few rhythms
+  long) or the shift is a pixel or more; face detection, the identity re-checks and the
   sampling-quality details remain;
-- a candidate who sits very still for a long time can be flagged frozen. Steady side-to-side rocking
-  is not flagged looped, but steady rhythmic movement can occasionally be flagged looped; reviewers
-  should check the clip. Neither is misconduct, and both must be reviewed by a person.
+- lights that flicker at mains frequency can roll dark and light bands across the picture, and the
+  bands repeat every few seconds. The loop check ignores a change that only brightens or darkens
+  whole rows, so these bands over a candidate sitting still are not a loop; a recording replayed
+  under strong rolling bands can avoid the loop check;
+- in a dark, noisy picture the frozen check does not judge at all, because an honest person sitting
+  still and a still photo look the same there. This applies only to dark pictures (the room or the
+  camera's exposure well below normal); a washed-out or low-contrast picture in normal light is
+  judged. A dim still photo with heavy added noise can therefore avoid the frozen check; the dark
+  check, face detection, the identity re-checks and the sampling-quality details remain;
+- a camera that changes resolution mid-exam is judged on from the change; frozen, dark and loop
+  times carry on across it;
+- a candidate who sits very still for a long time can be flagged frozen. Steady rocking or leaning
+  is rarely flagged looped, but a movement as regular as a metronome can be; reviewers should check
+  the clip. Neither is misconduct, and both must be reviewed by a person.
 
 When the worker samples the camera sparsely (a slow connection or a busy worker), the flag says how
 far apart the samples it judged were ("judged on samples 5 s apart"): wide gaps make both misses
