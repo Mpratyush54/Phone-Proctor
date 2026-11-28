@@ -171,6 +171,11 @@ def remote_session() -> bool:
 
 
 def windows_processes() -> dict[int, str]:
+    return {pid: name for pid, _parent, name in windows_process_entries()}
+
+
+def windows_process_entries() -> list[tuple[int, int, str]]:
+    """(pid, parent pid, image name) for every process, from a Toolhelp snapshot."""
     class ProcessEntry(ctypes.Structure):
         _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
                     ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
@@ -187,9 +192,9 @@ def windows_processes() -> dict[int, str]:
         entry.dwSize = ctypes.sizeof(entry)
         if not kernel.Process32FirstW(handle, ctypes.byref(entry)):
             raise OSError("Process enumeration failed")
-        processes = {}
+        processes = []
         while True:
-            processes[entry.th32ProcessID] = entry.szExeFile
+            processes.append((entry.th32ProcessID, entry.th32ParentProcessID, entry.szExeFile))
             if not kernel.Process32NextW(handle, ctypes.byref(entry)):
                 if ctypes.get_last_error() not in (0, 18):  # ERROR_NO_MORE_FILES
                     raise OSError("Process enumeration interrupted")
@@ -269,9 +274,88 @@ def virtual_cameras() -> list[str]:
     return match_virtual_cameras(camera_names())
 
 
+#: Image names of the exam app's own processes (the frozen app and its Qt WebEngine helpers). Another
+#: process using one of them is impersonating the app: reported, with ``impersonation`` (#124).
+EXAM_APP_NAMES = ("phone-proctor.exe", "phone-proctor-preview.exe", "qtwebengineprocess.exe")
+MAX_TREE_DEPTH = 32
+
+
+def process_table() -> dict[int, dict]:
+    """pid -> {pid, name, ppid, exe, created}. psutil gives image paths and start times; the native
+    Toolhelp fallback gives only names and parents (``exe`` and ``created`` are None)."""
+    _windows()
+    try:
+        import psutil  # Optional; never a new desktop dependency.
+    except ImportError:
+        return {pid: {"pid": pid, "name": name or UNKNOWN, "ppid": parent, "exe": None, "created": None}
+                for pid, parent, name in windows_process_entries()}
+    table = {}
+    for process in psutil.process_iter(["pid", "name", "ppid", "exe", "create_time"]):
+        info = process.info
+        table[info["pid"]] = {"pid": info["pid"], "name": info.get("name") or UNKNOWN, "ppid": info.get("ppid"),
+                              "exe": info.get("exe") or None, "created": info.get("create_time")}
+    return table
+
+
+def _norm(path: str) -> str:
+    return os.path.normcase(os.path.normpath(path))
+
+
+def _helper_roots() -> list[str]:
+    """Directories the agent's own helper executables live in: its own (the frozen install) and Qt's."""
+    roots = [os.path.dirname(sys.executable)]
+    qt = sys.modules.get("PySide6")
+    if qt is not None and getattr(qt, "__file__", None):
+        roots.append(os.path.dirname(qt.__file__))
+    return [_norm(root) for root in roots if root]
+
+
+def own_process_tree(table: dict[int, dict]) -> set[int]:
+    """The agent's PID and its descendants (Qt WebEngine helpers), verified by parent chain, never by name.
+
+    A descendant counts only when every link of its chain started after its parent (a reused parent
+    PID does not make a stranger a child) and, where its image path is known, the image lives in the
+    agent's own install directory or Qt's (a child running something from elsewhere is reported)."""
+    me = os.getpid()
+    own = {me}
+    roots = _helper_roots()
+    for pid, row in table.items():
+        if pid == me:
+            continue
+        exe = row.get("exe")
+        if exe and not any(_norm(exe).startswith(root + os.sep) for root in roots):
+            continue
+        current, linked = row, False
+        for _ in range(MAX_TREE_DEPTH):
+            parent_pid = current.get("ppid")
+            parent = table.get(parent_pid) if parent_pid not in (None, current.get("pid")) else None
+            if parent is None:
+                break
+            born, parent_born = current.get("created"), parent.get("created")
+            if born is not None and parent_born is not None and born < parent_born:
+                break
+            if parent_pid == me:
+                linked = True
+                break
+            current = parent
+        if linked:
+            own.add(pid)
+    return own
+
+
+def impersonates_exam_app(name: str) -> bool:
+    """Another process under the exam app's image name (or, frozen, the agent's own image name)."""
+    lowered = (name or "").lower()
+    own = os.path.basename(sys.executable).lower() if getattr(sys, "frozen", False) else ""
+    return lowered in EXAM_APP_NAMES or (bool(own) and lowered == own)
+
+
 def capture_excluded_windows() -> list[dict]:
+    """Windows hidden from screen capture, except the agent's own (own_process_tree). Every other
+    process's window is reported, including one named like the exam app (flagged ``impersonation``)."""
     user = _user32()
-    processes = windows_processes()
+    table = process_table()
+    own = own_process_tree(table)
     found, errors = [], []
 
     def visit(hwnd, _):
@@ -281,7 +365,7 @@ def capture_excluded_windows() -> list[dict]:
             pid, affinity = wintypes.DWORD(), wintypes.DWORD()
             if not user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)):
                 return True  # Window closed during enumeration.
-            if pid.value == os.getpid():
+            if pid.value in own:
                 return True
             # Windows may deny affinity queries for foreign windows. Do not
             # silently turn an inaccessible observation into a clean result.
@@ -291,9 +375,11 @@ def capture_excluded_windows() -> list[dict]:
             if affinity.value in (0x11, 0x1) and len(found) < MAX_ENTRIES:
                 title = ctypes.create_unicode_buffer(MAX_STRING + 1)
                 user.GetWindowTextW(hwnd, title, len(title))
-                found.append({"title": bounded_text(title.value),
-                              "process": bounded_text(processes.get(pid.value, UNKNOWN)),
-                              "affinity": affinity.value})
+                name = table.get(pid.value, {}).get("name") or UNKNOWN
+                row = {"title": bounded_text(title.value), "process": bounded_text(name), "affinity": affinity.value}
+                if impersonates_exam_app(name):
+                    row["impersonation"] = True
+                found.append(row)
         except Exception:
             errors.append("window query failed")
         return True

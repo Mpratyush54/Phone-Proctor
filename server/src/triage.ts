@@ -9,7 +9,7 @@ import { ApiError, type StaffContext, type Store } from "./store.js";
 import { parseBody } from "./validation.js";
 import { workerChecks } from "./prechecks.js";
 import { baselineKinds } from "./worker-baselines.js";
-import { aiWorkerStatus, noteWorkerPoll, signalsDue, signalsTick } from "./signals.js";
+import { aiWorkerStatus, deskViewLost, noteWorkerPoll, signalsDue, signalsTick } from "./signals.js";
 import { itemStills } from "./stills.js";
 import { clipsForItem, clipView } from "./clips.js";
 
@@ -70,7 +70,7 @@ export type TriageLevel = "high" | "medium" | "low";
  * | LOOKING_AWAY_PATTERN  | 1.5      | no             | ≥ 4 long glances the same way within 2 min; weak alone |
  * | PHONE_UNPAIRED        | 4        | yes (high)     | the phone was unpaired during the exam (server) |
  * | PHONE_LOST            | 3.5      | yes (high)     | the paired phone stopped responding (server)    |
- * | STREAM_LOST           | 2.5      | no             | webcam or screen stream gone > 15 s (server)    |
+ * | STREAM_LOST           | 2.5      | no; desk view: yes (high) | webcam, screen or phone desk view gone > 15 s (server) |
  * | LAPTOP_DISCONNECTED   | 2        | no             | laptop offline > 30 s (server)                  |
  * | HIDDEN_OVERLAY        | 3        | no             | laptop: another app's window is hidden from capture |
  * | REMOTE_CONTROL        | 3        | no             | laptop: remote session or remote-access tool    |
@@ -176,7 +176,7 @@ export const FINDING_LABELS: Record<FindingType, string> = {
   LOOKING_AWAY_PATTERN: "Repeatedly looking away the same way",
   PHONE_UNPAIRED: "Phone unpaired during the exam",
   PHONE_LOST: "Phone stopped responding",
-  STREAM_LOST: "Live webcam or screen stream stopped",
+  STREAM_LOST: "Live webcam, screen or phone desk view stream stopped",
   LAPTOP_DISCONNECTED: "Laptop disconnected",
   HIDDEN_OVERLAY: "Laptop reports a window hidden from screen capture",
   REMOTE_CONTROL: "Laptop reports remote access",
@@ -192,6 +192,8 @@ export const FINDING_LABELS: Record<FindingType, string> = {
 
 export const CLAIM_TTL_MS = 3 * 60_000;
 export const RISK_REFRESH_MS = 30_000;
+/** An alert dismissed while one of its episodes stays open re-queues after this long (or at once if its severity rises, #124). */
+export const DISMISSED_REQUEUE_MS = 10 * 60_000;
 export const SPOT_CHECK_REPEAT_MS = 30 * 60_000;
 const EPISODES_KEPT = 100;
 const SEEN_KEPT = 500;
@@ -333,7 +335,7 @@ export function evaluateSession(store: Store, session: SessionRow, now = Date.no
 
   const open = [...store.triageItems.values()].find((i) => i.sessionId === session.id && i.kind === "alert" && i.status === "open" && !isReviewItem(i));
   // A new high-severity finding (start or instant report) queues at once, whatever the score.
-  const urgent = trigger && RISK.severity[trigger.type].immediate ? trigger : undefined;
+  const urgent = trigger && urgentEpisode(trigger) ? trigger : undefined;
 
   if (open) {
     // Fold new evidence into the item already waiting for an invigilator.
@@ -356,10 +358,11 @@ export function evaluateSession(store: Store, session: SessionRow, now = Date.no
   }
 
   // Only evidence newer than the last resolved alert can open a new item: a dismissed
-  // flag does not come back on its own.
-  const lastResolved = Math.max(0, ...[...store.triageItems.values()]
-    .filter((i) => i.sessionId === session.id && i.kind === "alert" && i.status === "resolved" && !isReviewItem(i)).map((i) => i.resolvedAt ?? 0));
-  const fresh = episodes.filter((e) => e.receivedAt > lastResolved && (e.endedAt ?? now) > lastResolved);
+  // flag does not come back on its own, unless its episode stays open (lingeringAfterDismissal).
+  const lastItem = lastResolvedAlert(store, session.id);
+  const lastResolved = lastItem?.resolvedAt ?? 0;
+  const fresh = [...episodes.filter((e) => e.receivedAt > lastResolved && (e.endedAt ?? now) > lastResolved),
+    ...lingeringAfterDismissal(episodes, lastItem, now)];
   const freshRisk = riskScore(fresh, now);
   const freshLevel = urgent && urgent.receivedAt > lastResolved ? "high" : maxLevel(riskLevel(freshRisk.score), floorLevel(freshRisk.parts, byId, now));
   if (!freshLevel) return undefined;
@@ -373,6 +376,43 @@ export function evaluateSession(store: Store, session: SessionRow, now = Date.no
   store.triageItems.set(item.id, item);
   persistItem(item);
   return item;
+}
+
+/**
+ * A new report that queues a high item at once, whatever the score: an `immediate` type, or the
+ * phone's desk view lost mid-exam (STREAM_LOST of `phone:camera`, #124), which blinds the phone
+ * evidence the way losing the phone does (PHONE_LOST).
+ */
+function urgentEpisode(e: Episode) {
+  return RISK.severity[e.type].immediate || (e.type === "STREAM_LOST" && e.details?.stream === "phone:camera");
+}
+
+/** The session's most recently resolved finding alert (not a review item). */
+function lastResolvedAlert(store: Store, sessionId: string) {
+  let last: TriageItem | undefined;
+  for (const i of store.triageItems.values()) {
+    if (i.sessionId !== sessionId || i.kind !== "alert" || i.status !== "resolved" || isReviewItem(i)) continue;
+    if (!last || (i.resolvedAt ?? 0) > (last.resolvedAt ?? 0)) last = i;
+  }
+  return last;
+}
+
+/**
+ * Episodes received before the last alert was resolved (dismissed, warned, ...) that are still
+ * open (#124). They count again once DISMISSED_REQUEUE_MS has passed since that resolution, or at
+ * once when they would now queue at a higher severity than the resolved item had. Each new
+ * resolution restarts the cooldown, so one long episode re-queues at most once per cooldown (and
+ * once per severity step), never on every refresh.
+ */
+function lingeringAfterDismissal(episodes: readonly Episode[], last: TriageItem | undefined, now: number) {
+  if (!last?.resolvedAt) return [];
+  const resolvedAt = last.resolvedAt;
+  const lingering = episodes.filter((e) => e.endedAt === undefined && e.receivedAt <= resolvedAt);
+  if (!lingering.length) return [];
+  if (now - resolvedAt >= DISMISSED_REQUEUE_MS) return lingering;
+  const { score, parts } = riskScore(episodes.filter((e) => e.endedAt === undefined || e.endedAt > resolvedAt), now);
+  const level = maxLevel(riskLevel(score), floorLevel(parts, new Map(episodes.map((e) => [e.id, e])), now));
+  return level && LEVEL_RANK[level] > LEVEL_RANK[last.severity] ? lingering : [];
 }
 
 /**
@@ -1000,6 +1040,8 @@ export function installTriage(app: Express, store: Store, cfg: AppConfig, staffF
       checks: workerChecks(s),
       /** Baselines the control plane holds for the session (GET /worker/baselines): a restarted worker fetches them. */
       baselines: baselineKinds(store, s.id),
+      /** The server reports this session's desk view lost (STREAM_LOST): the worker's missing-desk-view check stays quiet (#124). */
+      desk_view_lost: deskViewLost(s),
     }));
     res.json({ exam_id: exam.id, status: exam.status, server_time: Date.now(), screen_code_window_ms: SCREEN_CODE_WINDOW_MS,
       phone_camera: policy.camera && policy.phoneEvidence, microphone: policy.microphone, sessions });

@@ -34,7 +34,7 @@ export const FINDING_LABELS: Record<string, string> = {
   SCREEN_CODE_MISMATCH: "Phone camera shows a wrong or old screen code", PHONE_VIEW_CHANGED: "Phone camera view changed", SPEECH_DETECTED: "Speech detected",
   IDENTITY_MISMATCH: "Face does not match the candidate's check-in photo", SECOND_PERSON: "Another person in view", PHONE_ON_DESK: "A phone in view",
   BOOK_OR_PAPER: "A book in view", LOOKING_AWAY_PATTERN: "Repeatedly looking away the same way",
-  PHONE_UNPAIRED: "Phone unpaired during the exam", PHONE_LOST: "Phone stopped responding", STREAM_LOST: "Live webcam or screen stream stopped",
+  PHONE_UNPAIRED: "Phone unpaired during the exam", PHONE_LOST: "Phone stopped responding", STREAM_LOST: "Live webcam, screen or phone desk view stream stopped",
   LAPTOP_DISCONNECTED: "Laptop disconnected", HIDDEN_OVERLAY: "Laptop reports a window hidden from screen capture", REMOTE_CONTROL: "Laptop reports remote access",
   MULTI_MONITOR: "Laptop reports more than one display", VIRTUAL_CAMERA: "Laptop reports a virtual camera", VM: "Laptop reports a virtual machine",
   EXAM_WINDOW_LEFT: "Exam page not in view", CLIPBOARD_ATTEMPT: "Copy or paste attempt (blocked)",

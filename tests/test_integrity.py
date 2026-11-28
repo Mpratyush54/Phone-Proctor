@@ -141,13 +141,105 @@ def test_capture_affinity_ignores_own_and_hidden_windows(monkeypatch):
         return 14
     monkeypatch.setattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE, raising=False)
     monkeypatch.setattr(integrity.os, "getpid", lambda: 100)
-    monkeypatch.setattr(integrity, "windows_processes", lambda: {200: "other.exe"})
+    monkeypatch.setattr(integrity, "process_table", lambda: {
+        100: _proc(100, "python.exe", 1), 200: _proc(200, "other.exe", 1)})
     monkeypatch.setattr(integrity, "_user32", lambda: SimpleNamespace(
         EnumWindows=enumerate_windows, IsWindowVisible=lambda hwnd: hwnd != 4,
         GetWindowThreadProcessId=pid, GetWindowDisplayAffinity=affinity, GetWindowTextW=title))
     assert integrity.capture_excluded_windows() == [
         {"title": "Private window", "process": "other.exe", "affinity": 1},
         {"title": "Private window", "process": "other.exe", "affinity": 0x11}]
+
+
+def _proc(pid, name, ppid, exe=None, created=None):
+    return {"pid": pid, "name": name, "ppid": ppid, "exe": exe, "created": created}
+
+
+APP_DIR = r"C:\Program Files\Phone-Proctor"
+APP_EXE = APP_DIR + r"\Phone-Proctor.exe"
+
+
+def _windows_by_pid(monkeypatch, owners, table, executable=APP_EXE, frozen=True):
+    """One capture-excluded window per owner pid; `table` is the process table (process_table)."""
+    def enumerate_windows(callback, _):
+        for hwnd in range(1, len(owners) + 1): callback(hwnd, 0)
+        return True
+    def pid(hwnd, pointer):
+        pointer._obj.value = owners[hwnd - 1]
+        return 1
+    def affinity(hwnd, pointer):
+        pointer._obj.value = 0x11
+        return True
+    def title(hwnd, buffer, size):
+        buffer.value = f"window {hwnd}"
+        return 8
+    monkeypatch.setattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE, raising=False)
+    monkeypatch.setattr(integrity.os, "getpid", lambda: 100)
+    monkeypatch.setattr(integrity.sys, "executable", executable)
+    monkeypatch.setattr(integrity.sys, "frozen", frozen, raising=False)
+    monkeypatch.setattr(integrity, "process_table", lambda: table)
+    monkeypatch.setattr(integrity, "_user32", lambda: SimpleNamespace(
+        EnumWindows=enumerate_windows, IsWindowVisible=lambda hwnd: True,
+        GetWindowThreadProcessId=pid, GetWindowDisplayAffinity=affinity, GetWindowTextW=title))
+    return integrity.capture_excluded_windows()
+
+
+def test_capture_exclusion_leaves_out_only_the_agent_and_its_own_children(monkeypatch):
+    """#124: the agent's own process tree (its Qt WebEngine helpers) is left out by PID and parent chain,
+    never by name. An overlay renamed to the exam app is reported and flagged as impersonation."""
+    table = {
+        100: _proc(100, "Phone-Proctor.exe", 4, APP_EXE, 10.0),
+        101: _proc(101, "QtWebEngineProcess.exe", 100, APP_DIR + r"\QtWebEngineProcess.exe", 11.0),
+        102: _proc(102, "QtWebEngineProcess.exe", 101, APP_DIR + r"\QtWebEngineProcess.exe", 12.0),  # grandchild
+        300: _proc(300, "Phone-Proctor.exe", 4, r"C:\Users\c\Downloads\Phone-Proctor.exe", 20.0),  # renamed overlay
+        301: _proc(301, "QtWebEngineProcess.exe", 4, r"C:\Temp\QtWebEngineProcess.exe", 21.0),
+        302: _proc(302, "cheat-overlay.exe", 4, r"C:\Temp\cheat-overlay.exe", 22.0),
+    }
+    found = _windows_by_pid(monkeypatch, [100, 101, 102, 300, 301, 302], table)
+    assert [(row["process"], row.get("impersonation")) for row in found] == [
+        ("Phone-Proctor.exe", True), ("QtWebEngineProcess.exe", True), ("cheat-overlay.exe", None)]
+
+
+def test_capture_exclusion_child_outside_the_install_dir_is_reported(monkeypatch):
+    """A child of the agent running an executable from elsewhere is not one of its helpers."""
+    table = {
+        100: _proc(100, "Phone-Proctor.exe", 4, APP_EXE, 10.0),
+        101: _proc(101, "overlay.exe", 100, r"C:\Temp\overlay.exe", 11.0),
+    }
+    assert [row["process"] for row in _windows_by_pid(monkeypatch, [101], table)] == ["overlay.exe"]
+
+
+def test_capture_exclusion_parent_chain_rejects_a_reused_parent_pid(monkeypatch):
+    """A process whose recorded parent PID is the agent's, but which is older than the agent, is not
+    its child (the PID was reused): reported."""
+    table = {
+        100: _proc(100, "Phone-Proctor.exe", 4, APP_EXE, 50.0),
+        101: _proc(101, "QtWebEngineProcess.exe", 100, APP_DIR + r"\QtWebEngineProcess.exe", 40.0),
+    }
+    found = _windows_by_pid(monkeypatch, [101], table)
+    assert [(row["process"], row.get("impersonation")) for row in found] == [("QtWebEngineProcess.exe", True)]
+
+
+def test_capture_exclusion_native_table_without_paths_trusts_the_parent_chain(monkeypatch):
+    """Without psutil (no image paths), descendants of the agent are still left out; others are not."""
+    table = {100: _proc(100, "python.exe", 4), 101: _proc(101, "QtWebEngineProcess.exe", 100),
+             200: _proc(200, "python.exe", 4), 201: _proc(201, "phone-proctor.exe", 4)}
+    found = _windows_by_pid(monkeypatch, [100, 101, 200, 201], table, executable=r"C:\Python\python.exe", frozen=False)
+    # Unfrozen (development): python.exe is not the exam app's name; another python.exe is just another app.
+    assert [(row["process"], row.get("impersonation")) for row in found] == [("phone-proctor.exe", True), ("python.exe", None)]
+
+
+def test_process_table_from_psutil_and_native_fallback(monkeypatch):
+    rows = [SimpleNamespace(info={"pid": 7, "name": "a.exe", "ppid": 1, "exe": r"C:\a.exe", "create_time": 3.0}),
+            SimpleNamespace(info={"pid": 8, "name": None, "ppid": 7, "exe": None, "create_time": None})]
+    monkeypatch.setitem(sys.modules, "psutil", SimpleNamespace(process_iter=lambda fields: rows))
+    monkeypatch.setattr(integrity, "_windows", lambda: None)
+    table = integrity.process_table()
+    assert table[7] == {"pid": 7, "name": "a.exe", "ppid": 1, "exe": r"C:\a.exe", "created": 3.0}
+    assert table[8]["name"] == "unknown" and table[8]["ppid"] == 7
+    monkeypatch.setitem(sys.modules, "psutil", None)
+    monkeypatch.setattr(integrity, "windows_process_entries", lambda: [(9, 1, "b.exe")])
+    assert integrity.process_table() == {9: {"pid": 9, "name": "b.exe", "ppid": 1, "exe": None, "created": None}}
 
 
 def test_native_process_handles_close_on_failure(monkeypatch):
@@ -167,7 +259,7 @@ def test_window_affinity_query_failure_is_unknown(monkeypatch):
         pointer._obj.value = 200
         return 1
     monkeypatch.setattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE, raising=False)
-    monkeypatch.setattr(integrity, "windows_processes", lambda: {})
+    monkeypatch.setattr(integrity, "process_table", lambda: {})
     monkeypatch.setattr(integrity.os, "getpid", lambda: 100)
     monkeypatch.setattr(integrity, "_user32", lambda: SimpleNamespace(
         EnumWindows=enumerate_windows, IsWindowVisible=lambda _: True,
