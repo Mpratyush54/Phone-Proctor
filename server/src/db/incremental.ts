@@ -17,6 +17,11 @@
  *
  * Every row is sealed with the `checkpoint` keyring purpose; the additional data binds a row to
  * its collection and key, so rows cannot be swapped between entities.
+ *
+ * Erasure (#129): no row keeps an element its array no longer holds (the chunks a trim or filter
+ * left partly stale are rewritten), the manifest holds only kinds and bounds, and a legacy
+ * whole-store body is replaced by the manifest on the first write. Dead row versions are
+ * PostgreSQL's to reclaim (autovacuum); they are sealed with the checkpoint key like live rows.
  */
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import type pg from "pg";
@@ -308,6 +313,13 @@ export class IncrementalModel {
       const chunks = new Set<number>();
       for (let i = 0; i < items.length; i++) {
         if (i >= shadow.length - offset || items[i] !== shadow[offset + i] || changed.has(i)) chunks.add(Math.floor((nextBase + i) / CHUNK));
+      }
+      // A removed element must not stay in a row (#129: erasure and retention filter arrays). A
+      // trimmed or filtered front leaves its elements in the chunk the array now starts in, and a
+      // shortened end leaves them in the chunk it now ends in: rewrite those chunks too.
+      if (items.length) {
+        if (offset > 0) chunks.add(Math.floor(nextBase / CHUNK));
+        if (nextBase + items.length < base + shadow.length) chunks.add(Math.floor((nextBase + items.length - 1) / CHUNK));
       }
       const range = chunkRange(nextBase, items.length);
       for (let k = model.lo; k < model.hi; k++) if (k < range.lo || k >= range.hi) deletes.push([field, String(k)]);
