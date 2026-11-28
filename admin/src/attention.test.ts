@@ -24,7 +24,7 @@ test("#125 each candidate's tile badge shows the most urgent open item and how m
     item({ id: "c", session_id: "s2", kind: "spot_check", severity: "low" }), item({ id: "d", session_id: "s3", escalated: true, severity: "low" }),
     item({ id: "e", session_id: null, kind: "system" }), item({ id: "f", session_id: "s4", status: "resolved" }),
   ]);
-  assert.deepEqual(badges.get("s1"), { label: "High", tone: "bad", count: 2, itemId: "b" });
+  assert.deepEqual(badges.get("s1"), { label: "High", tone: "bad", count: 2, itemId: "b", headline: "Waiting in the queue", problems: 2 });
   assert.equal(badgeText(badges.get("s1")!), "High · 2 items");
   assert.equal(badges.get("s2")?.label, "Spot check");
   assert.equal(badges.get("s3")?.label, "Escalated");

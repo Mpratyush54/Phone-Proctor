@@ -10,7 +10,7 @@ import type { SessionChecks } from "./prechecks.js";
 import { ApiError, type StaffContext, type Store } from "./store.js";
 import type { CheckStep } from "./validation.js";
 import { isReviewItem } from "./triage.js";
-import { streamConsented } from "./consent-gate.js";
+import { consentWithdrawn, sourceCapability, streamConsented, type ConsentDevice } from "./consent-gate.js";
 
 /**
  * Evidence clips (#107) recorded with LiveKit Track Egress.
@@ -784,7 +784,15 @@ export function installClips(app: Express, store: Store, cfg: AppConfig, staffFr
       return { asset_id: m.id, url: `/api/v1/media/${m.id}/thumbnail`, type: meta?.type ?? episodes.get(meta?.episodeId ?? "")?.type ?? null,
         stream: meta?.stream ?? null, captured_at: meta?.capturedAt ?? null, episode_id: meta?.episodeId ?? null };
     }).sort((a, b) => (a.captured_at ?? 0) - (b.captured_at ?? 0));
-    res.json({ session_id: session.id, clips_enabled: clipSettings(cfg).enabled, stills,
+    // #134: cameras the automatic checks flagged whose recording the candidate hasn't agreed to (or
+    // withdrew): their stills are refused (stills.ts), so the console says why there are none.
+    const flagged = new Set((session.ai?.episodes ?? []).filter((e) => (e.source ?? "worker") === "worker")
+      .flatMap((e) => e.evidence.map((v) => v.stream)).filter((stream) => /^(laptop:(camera|screen_share)|phone:(camera|front))$/.test(stream)));
+    const withheld = [...flagged].filter((stream) => !streamConsented(store, session.id, stream)).map((stream) => {
+      const [kind, source] = stream.split(":") as [ConsentDevice, string];
+      return { stream, withdrawn: consentWithdrawn(store, session.id, kind, sourceCapability(kind, source)!) };
+    });
+    res.json({ session_id: session.id, clips_enabled: clipSettings(cfg).enabled, stills, stills_without_consent: withheld,
       clips: clipsForSession(store, session.id).sort((a, b) => a.requestedAt - b.requestedAt).map(clipView) });
   }));
 }

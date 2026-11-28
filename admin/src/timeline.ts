@@ -4,11 +4,27 @@
  */
 import { stepName, describeReasons } from "./checks.ts";
 import { formatDuration, statusLabel } from "./labels.ts";
-import { FINDING_LABELS, describeFindingDetails, type FindingDetailValue } from "./queue.ts";
+import { describeFindingDetails, findingLabel, type FindingDetailValue } from "./queue.ts";
 
 export type ServerEvent = { id: number; at: number; event_type: string; details?: Record<string, unknown> };
 export type LaptopEvent = { seq: number; payload: Record<string, unknown> };
-export type TimelineEntry = { key: string; at: number | null; title: string; text: string; source: "server" | "laptop" };
+export type TimelineEntry = { key: string; at: number | null; title: string; text: string; source: "server" | "laptop"; event_type?: string;
+  /** A link after the sentence, added by the page (the queue item an entry waits on, #134). */
+  link?: { to: string; label: string } };
+
+/** Open queue items a timeline can point at: one candidate's, with their kinds. */
+type OpenItem = { id: string; session_id: string | null; types: string[]; status: string };
+
+/**
+ * #134: an automatic resume's interrupted time waits for an invigilator, so its entry links to the
+ * candidate's open time-review item in the queue when there is one.
+ */
+export function linkTimeline(entries: TimelineEntry[], items: readonly OpenItem[] = [], sessionId: string, examId: string): TimelineEntry[] {
+  const review = items.find((item) => item.status === "open" && item.session_id === sessionId && item.types.includes("CLOCK_HOLD_REVIEW"));
+  if (!review) return entries;
+  return entries.map((entry) => entry.event_type === "LAPTOP_AUTO_RESUMED"
+    ? { ...entry, link: { to: `/exams/${examId}/queue#item-${review.id}`, label: "Review the interrupted time in the queue" } } : entry);
+}
 
 const SERVER_TITLES: Record<string, string> = {
   DISCONNECTED: "Laptop disconnected", RECONNECTED: "Laptop reconnected", PHONE_LOST: "Phone stopped responding",
@@ -38,10 +54,13 @@ export function describeServerEvent(event: ServerEvent): string {
     case "STREAM_RESTORED": return `${STREAMS[String(d.stream)] || "A stream"} back after ${ms(d.lost_ms)}.`;
     case "PHONE_LOST": return `No contact from the phone for ${ms(d.silent_ms)}.`;
     // #127: a clean reconnect (same laptop, its records all received, nothing else wrong) resumes without an invigilator.
-    case "LAPTOP_AUTO_RESUMED": return `The laptop reconnected cleanly and the exam resumed without an invigilator. It was interrupted for ${ms(d.degraded_ms)} after reconnecting.`;
+    // #134: the interrupted time is not added back by the resume; it waits for an invigilator in the queue.
+    case "LAPTOP_AUTO_RESUMED": return `The laptop reconnected cleanly and the exam resumed without an invigilator. The ${ms(d.degraded_ms)} it was interrupted is added back only if an invigilator approves it in the queue.`;
     case "AI_FLAG": {
       // The phone's front camera (#115) reports its flags with details.view = room.
-      const label = (FINDING_LABELS[String(d.type)] || "Flag") + ((d.details as Record<string, unknown> | undefined)?.view === "room" ? " (Phone – room view)" : "");
+      const flagDetails = (d.details || {}) as Record<string, FindingDetailValue>;
+      const stream = typeof d.stream === "string" ? d.stream : undefined;
+      const label = findingLabel(String(d.type), flagDetails, stream) + (d.type !== "STREAM_STALLED" && flagDetails.view === "room" ? " (Phone – room view)" : "");
       const detail = describeFindingDetails(String(d.type), (d.details || {}) as Record<string, FindingDetailValue>);
       const from = SOURCES[String(d.source)] ?? "";
       if (d.type === "LOOKING_AWAY_PATTERN" && detail) return `${label}: ${detail}.`;
@@ -111,7 +130,7 @@ function laptopTime(payload: Record<string, unknown>): number | null {
 export function buildTimeline(server: readonly ServerEvent[] = [], laptop: readonly LaptopEvent[] = []): TimelineEntry[] {
   const entries: TimelineEntry[] = [
     ...server.map((event) => ({ key: `server-${event.id}`, at: event.at, title: SERVER_TITLES[event.event_type] || statusLabel(event.event_type),
-      text: describeServerEvent(event), source: "server" as const })),
+      text: describeServerEvent(event), source: "server" as const, event_type: event.event_type })),
     ...laptop.map((event) => ({ key: `laptop-${event.seq}`, at: laptopTime(event.payload), ...describeLaptopEvent(event.payload), source: "laptop" as const })),
   ];
   return entries.map((entry, index) => ({ entry, index }))

@@ -100,3 +100,33 @@ export function messageUnavailableReason(facts: { connected: boolean; active: nu
   if (!facts.connected) return "Waiting for the live desk to connect.";
   return "No active candidates to message.";
 }
+
+/** What the candidate page says about one session (#134): the requested state, what the laptop reports, its connection. */
+export type SessionFacts = { desired: string; observed: string; connectivity: string; pendingRequest: boolean };
+
+/**
+ * The notice under the candidate's status rail, or null when nothing needs saying (#134). A laptop that
+ * reports itself interrupted (DEGRADED) is a problem on the laptop, not a request waiting to be
+ * confirmed, so it says so and what to do; only a request actually in flight points at Requests.
+ */
+export function sessionNotice(facts: SessionFacts): { tone: "warning" | "info"; text: string } | null {
+  const { desired, observed, connectivity, pendingRequest } = facts;
+  if (desired === observed) return null;
+  if (connectivity !== "online") return { tone: "warning", text: `The laptop is ${statusLabel(connectivity).toLowerCase()}. It applies the latest request once it reconnects.` };
+  if (observed === "DEGRADED" && desired === "IN_EXAM") return pendingRequest
+    ? { tone: "info", text: "The laptop reported a problem with its exam app. Your request to let the candidate continue is on its way; the status updates once the laptop confirms it." }
+    : { tone: "warning", text: "The laptop reported a problem with its exam app, so the exam is interrupted. Check the timeline for what it reported, then let the candidate continue when the laptop is ready." };
+  if (pendingRequest) return { tone: "info", text: "The laptop hasn't confirmed the latest request yet. See Requests below." };
+  return { tone: "warning", text: `The laptop reports ${statusLabel(observed).toLowerCase()}, not ${statusLabel(desired).toLowerCase()}. Check the timeline for what it reported.` };
+}
+
+/**
+ * Why the candidate page's primary exam control is unavailable, matching the status shown above it
+ * (#134): an interrupted or paused exam is not "waiting for the candidate to join".
+ */
+export function controlUnavailableReason(action: string, facts: Pick<SessionFacts, "connectivity">): string {
+  if (facts.connectivity !== "online") return "The laptop is offline. This becomes available once it reconnects.";
+  if (action === "RECOVER") return "The laptop reported a problem. You can let the candidate continue once the laptop is back on the exam page with the webcam and screen shared.";
+  if (action === "EXAM_RESUME") return "You can resume once the candidate's laptop has the exam page open and the webcam and screen shared.";
+  return "Waiting for the candidate to join in the installed app and allow the required permissions.";
+}

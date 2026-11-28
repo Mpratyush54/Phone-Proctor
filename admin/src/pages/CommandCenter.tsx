@@ -8,8 +8,8 @@ import { plural } from "../labels";
 import { applyBatch, applyDelta, type DeltaBatch, type Snapshot } from "../stream";
 import { needsRefresh, usePush, type PushEvent } from "../push";
 import { AiChecksAlarm } from "../components/AiChecksAlarm";
-import type { AiWorkerStatus, QueueList } from "../queue";
-import { attentionCount, badgesBySession } from "../attention";
+import { itemHeadline, itemSummary, type AiWorkerStatus, type QueueList } from "../queue";
+import { attentionCount, badgesBySession, openItems, queueOrder } from "../attention";
 import { describeOutcome, runInBatches } from "../bulk";
 import { joinedLabel, liveIndicatorLabel, messageUnavailableReason, readinessReason, resumeUnavailableReason, startUnavailableReason } from "../desk-status";
 const isNotFound = (error: unknown) => error instanceof ApiError && error.status === 404;
@@ -118,7 +118,10 @@ export function CommandCenter() {
   usePush(id ? { topic: "exam.queue", exam_id: id } : null, (event) => { if (needsRefresh(event)) refreshQueue(); }, { poll: refreshQueue, intervalMs: 10_000 });
   const aiStatus = queue?.ai_worker ?? (snap as (Snapshot & { ai_worker?: AiWorkerStatus }) | null)?.ai_worker;
   const attention = queue ? attentionCount(queue) : undefined;
-  const badges = React.useMemo(() => badgesBySession(queue?.items ?? []), [queue]);
+  const badges = React.useMemo(() => badgesBySession(queue?.items ?? [], queue?.server_time), [queue]);
+  // Exam-wide open items head the Alerts list (#134).
+  const systemAlerts = React.useMemo(() => queueOrder(openItems(queue?.items ?? []).filter((item) => item.kind === "system"))
+    .map((item) => ({ id: item.id, headline: itemHeadline(item), text: itemSummary(item, queue!.server_time) ?? "Affects every candidate in this exam." })), [queue]);
   /** Header indicator: Live while pushed, Reconnecting… while the console falls back to polling. */
   const indicator = !snap && connection === "connecting" ? "connecting" : live && connection === "connected" ? "connected" : "reconnecting";
   async function bulkWarn() {
@@ -178,7 +181,7 @@ export function CommandCenter() {
     {aiStatus?.state === "down" && <AiChecksAlarm silentS={aiStatus.silent_s}/>}
     <ErrorNotice error={error} retry={() => setRevision((n) => n + 1)}/>{progress && <div className="notice" role="status"><span>{progress}</span></div>}{receipt && <div className="notice notice-success" role="status"><Icon name="check"/><span>{receipt}</span></div>}
     {failures && <div className="notice notice-warning" role="alert"><Icon name="alert"/><span>{failures}</span></div>}
-    {snap ? <ProctorDesk key={id} examId={id} sessions={snap.sessions} badges={badges} queueLink={`/exams/${id}/queue`} rosterCount={rosterSize} setupLink={`/exams/${id}/setup`} canWatch={auth.can("session.live_view")} onCoverage={setCovered} mediaTransport={exam?.media_available ? exam?.media_transport : undefined}/> : <Loading label="Connecting to the live desk…"/>}
+    {snap ? <ProctorDesk key={id} examId={id} sessions={snap.sessions} badges={badges} attention={attention} systemAlerts={systemAlerts} queueLink={`/exams/${id}/queue`} rosterCount={rosterSize} setupLink={`/exams/${id}/setup`} canWatch={auth.can("session.live_view")} onCoverage={setCovered} mediaTransport={exam?.media_available ? exam?.media_transport : undefined}/> : <Loading label="Connecting to the live desk…"/>}
     {confirm && <ConfirmDialog title="Message all candidates?" description={`Your message appears on the laptops of ${plural(eligible.length, "active candidate")}. Each laptop confirms when it is on screen.`} confirmLabel="Send message" busyLabel="Sending…" busy={busy} onConfirm={() => void bulkWarn()} onCancel={() => setConfirm(false)}>
       <label className="form-stack">Message to candidates<textarea maxLength={500} rows={3} value={warningText} onChange={(e) => setWarningText(e.target.value)} placeholder="For example: Please keep your eyes on your own screen."/><span className="field-help">Leave empty to send a standard reminder to follow the exam rules.</span></label></ConfirmDialog>}
     {startBatch && <ConfirmDialog title={`Start ${plural(startBatch.ids.length, "candidate")}?`} description="Each candidate's exam opens as soon as their laptop confirms the start."

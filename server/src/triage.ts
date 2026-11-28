@@ -183,7 +183,7 @@ export const FINDING_LABELS: Record<FindingType, string> = {
   PHONE_LOST: "Phone stopped responding",
   STREAM_LOST: "Live webcam, screen or phone desk view stream stopped",
   LAPTOP_DISCONNECTED: "Laptop disconnected",
-  LAPTOP_DEGRADED: "Laptop reports a problem with its exam app (DEGRADED)",
+  LAPTOP_DEGRADED: "Laptop reported a problem with its exam app",
   CONSENT_WITHDRAWN: "Candidate withdrew consent the exam requires",
   HIDDEN_OVERLAY: "Laptop reports a window hidden from screen capture",
   REMOTE_CONTROL: "Laptop reports remote access",
@@ -194,7 +194,7 @@ export const FINDING_LABELS: Record<FindingType, string> = {
   CLIPBOARD_ATTEMPT: "Copy or paste attempt (blocked)",
   HINTS_INCONSISTENT: "Laptop checks reported conflicting values",
   HINTS_UNAVAILABLE: "Laptop checks not reporting",
-  STREAM_STALLED: "A camera or screen share stopped sending video",
+  STREAM_STALLED: "A camera, microphone or screen share stopped working",
 };
 
 export const CLAIM_TTL_MS = 3 * 60_000;
@@ -579,6 +579,7 @@ export function recordEpisode(store: Store, session: SessionRow, report: Episode
     detector: `${report.detector}@${report.detectorVersion}`,
     ...(report.source !== "worker" ? { source: report.source } : {}),
     ...(report.details ? { details: report.details } : {}),
+    ...(episode.evidence[0]?.stream ? { stream: episode.evidence[0].stream } : {}),
   }, at);
   persist(() => insertAiFinding({ id: randomUUID(), orgId: session.orgId, examId: session.examId, sessionId: session.id, findingKey: report.findingKey,
     episodeId: report.episodeId, type: report.type, phase: report.phase, confidence: report.confidence, startedAt: report.startedAt,
@@ -593,8 +594,10 @@ export function claimActive(item: TriageItem, now = Date.now()) {
   return !!item.claimedBy && (item.claimUntil ?? 0) > now;
 }
 
+/** Open items: exam-wide (system) alarms first, they affect every candidate (#134); then escalated, severity, oldest. */
 function orderItems(a: TriageItem, b: TriageItem) {
-  return Number(!!b.escalated) - Number(!!a.escalated)
+  return Number(b.kind === "system") - Number(a.kind === "system")
+    || Number(!!b.escalated) - Number(!!a.escalated)
     || LEVEL_RANK[b.severity] - LEVEL_RANK[a.severity]
     || a.createdAt - b.createdAt;
 }
@@ -611,6 +614,8 @@ export function listQueue(store: Store, ctx: StaffContext, examId: string, statu
     const findings = item.episodeIds.map((id) => byId.get(id)).filter((e): e is Episode => !!e).slice(-20).map((e) => ({
       type: e.type, source: e.source ?? "worker", started_at: e.startedAt, ended_at: e.endedAt ?? null, confidence: Math.round(e.confidence * 100) / 100,
       ...(e.details ? { details: e.details } : {}),
+      // The stream the flag points at, so the console can name it (#134).
+      ...(e.evidence?.[0]?.stream ? { stream: e.evidence[0].stream } : {}),
     }));
     return {
       id: item.id, session_id: item.sessionId || null, display_name: item.kind === "system" ? "All candidates" : enrollment?.displayName ?? "Candidate", kind: item.kind,

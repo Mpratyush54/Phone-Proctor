@@ -1,10 +1,12 @@
 /**
- * "Needs attention", defined once for Home, the live desk and the Queue button: the exam's open
- * queue items, including exam-wide (system) items such as the automatic checks stopping.
+ * "Needs attention", defined once for Home, the live desk (its tile, Queue button and Alerts list) and
+ * the Live desk exam list: the exam's open queue items, including exam-wide (system) items such as the
+ * automatic checks stopping. Every count on those surfaces is `attentionCount` (#134).
  */
-import { severityChip, type QueueItem, type QueueList } from "./queue.ts";
+import { itemHeadline, problemCount, severityChip, type QueueItem, type QueueList } from "./queue.ts";
 
-export type AttentionItem = Pick<QueueItem, "id" | "session_id" | "severity" | "kind" | "escalated" | "status">;
+export type AttentionItem = Pick<QueueItem, "id" | "session_id" | "severity" | "kind" | "escalated" | "status">
+  & Partial<Pick<QueueItem, "types" | "findings" | "alarm" | "review" | "reason" | "created_at">>;
 
 /** The open items of a queue list (the list may already be filtered to open ones). */
 export function openItems<T extends Pick<QueueItem, "status">>(items: readonly T[]): T[] {
@@ -20,26 +22,53 @@ export function attentionCount(list: Pick<QueueList, "items" | "total"> | undefi
   return openList ? Math.max(list.total, openItems(list.items).length) : openItems(list.items).length;
 }
 
-const RANK: Record<string, number> = { escalated: 5, high: 4, medium: 3, low: 2, spot_check: 1 };
-const rank = (item: AttentionItem) => item.escalated ? RANK.escalated : item.kind === "spot_check" ? RANK.spot_check : RANK[item.severity] ?? 0;
+const RANK: Record<string, number> = { system: 6, escalated: 5, high: 4, medium: 3, low: 2, spot_check: 1 };
+const rank = (item: AttentionItem) => item.kind === "system" ? RANK.system : item.escalated ? RANK.escalated
+  : item.kind === "spot_check" ? RANK.spot_check : RANK[item.severity] ?? 0;
 
-export type TileBadge = { label: string; tone: "bad" | "warning" | "info"; count: number; itemId: string };
+/**
+ * The order every list of open items uses (#134): exam-wide alarms first (they affect every candidate),
+ * then escalated, then by severity, oldest first within a level.
+ */
+export function queueOrder<T extends AttentionItem>(items: readonly T[]): T[] {
+  return items.map((item, index) => ({ item, index }))
+    .sort((a, b) => rank(b.item) - rank(a.item) || (a.item.created_at ?? 0) - (b.item.created_at ?? 0) || a.index - b.index)
+    .map(({ item }) => item);
+}
+
+/** An exam's line on the Live desk list (#134): its open items and whether an exam-wide alarm is on. */
+export function examAttention(list: Pick<QueueList, "items" | "total" | "ai_worker"> | undefined): { count: number; alarm: boolean } {
+  if (!list) return { count: 0, alarm: false };
+  const alarm = list.ai_worker?.state === "down" || openItems(list.items).some((item) => item.kind === "system" && item.alarm?.recovered_at == null);
+  return { count: attentionCount(list), alarm };
+}
+
+export type TileBadge = {
+  label: string; tone: "bad" | "warning" | "info"; count: number; itemId: string;
+  /** The most urgent item's headline (its latest open flag), for the tile footer (#134). */
+  headline?: string;
+  /** Separate problems across the candidate's open items, same-cause repeats collapsed (#134). */
+  problems?: number;
+};
 
 /**
  * One badge per candidate with an open item: the most urgent item's severity and how many are open.
  * Exam-wide items have no candidate, so they show in the header, not on a tile.
  */
-export function badgesBySession(items: readonly AttentionItem[]): Map<string, TileBadge> {
+export function badgesBySession(items: readonly AttentionItem[], now = Date.now()): Map<string, TileBadge> {
   const out = new Map<string, TileBadge & { rank: number }>();
   for (const item of openItems(items)) {
     if (!item.session_id) continue;
     const current = out.get(item.session_id);
     const r = rank(item);
     const chip = severityChip(item);
-    if (!current) out.set(item.session_id, { ...chip, count: 1, itemId: item.id, rank: r });
+    const headline = itemHeadline({ kind: item.kind, types: item.types ?? [], findings: item.findings, alarm: item.alarm, review: item.review, reason: item.reason ?? "" });
+    const problems = problemCount(item, now);
+    if (!current) out.set(item.session_id, { ...chip, count: 1, itemId: item.id, rank: r, headline, problems });
     else {
       current.count++;
-      if (r > current.rank) Object.assign(current, chip, { itemId: item.id, rank: r });
+      current.problems = (current.problems ?? 0) + problems;
+      if (r > current.rank) Object.assign(current, chip, { itemId: item.id, rank: r, headline });
     }
   }
   return new Map([...out].map(([id, { rank: _rank, ...badge }]) => [id, badge]));
@@ -49,3 +78,16 @@ export function badgesBySession(items: readonly AttentionItem[]): Map<string, Ti
 export function badgeText(badge: TileBadge): string {
   return badge.count > 1 ? `${badge.label} · ${badge.count} items` : badge.label;
 }
+
+/**
+ * A tile footer while a candidate has open items (#134): the open problems, not the latest live event
+ * ("Webcam stream restored" must not read as all clear). "Webcam picture frozen and 3 more open".
+ */
+export function tileProblems(badge: TileBadge): string {
+  const more = Math.max(0, (badge.problems ?? badge.count) - 1);
+  const headline = badge.headline ?? "Waiting in the queue";
+  return more ? `${headline} · ${more} more open` : headline;
+}
+
+/** Live events that report something coming back: not a problem, so never shown as one (#134). */
+export const RECOVERY_SIGNALS = /\b(restored|reconnected|responding again)\b/i;
