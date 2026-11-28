@@ -360,8 +360,11 @@ test("#118.5 the candidate page cannot fetch questions ahead: at most one past t
     const attempt = f.store.examAttempts.get(f.candidates[0].enrollment.id)!;
     const leak = await call("PATCH", "/candidate/answer", h, { number: 2, version: attempt.version, value: "x" });
     assert.equal(leak.status, 409, "an answer to an unseen question cannot be used to read it");
-    assert.equal((await call("GET", "/candidate/assessment?number=1", h)).status, 200, "Next works");
-    assert.equal((await call("GET", "/candidate/assessment?number=2", h)).status, 200);
+    // Next question is a write (#121 J3): POST /candidate/open records how far the candidate got.
+    assert.equal((await call("POST", "/candidate/open", h, { number: 2 })).status, 409, "opening is one ahead at most too");
+    assert.equal((await call("POST", "/candidate/open", h, { number: 1 })).status, 200, "Next works");
+    assert.equal((await call("POST", "/candidate/open", h, { number: 2 })).status, 200);
+    assert.equal((await call("GET", "/candidate/assessment?number=2", h)).status, 200, "a reached question can be read");
     assert.equal((await call("GET", "/candidate/assessment?number=0", h)).status, 200, "Previous works");
   } finally { await close(); }
 });

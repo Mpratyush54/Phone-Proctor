@@ -58,7 +58,7 @@ async function answerAll(c: Awaited<ReturnType<typeof setup>>, right: boolean) {
     const index = attempt.order[number];
     const q = PAPER.questions[index];
     if (q.type === "choice") {
-      const view = await c.candidate(`assessment?number=${number}`);
+      const view = await c.candidate("open", "POST", { number });
       const want = q.options[right ? q.correct : 0];
       await c.answer(number, view.json.question.options.find((o: { text: string }) => o.text === want).id);
     } else await c.answer(number, index === 1 ? "Plants use light." : "Whale");

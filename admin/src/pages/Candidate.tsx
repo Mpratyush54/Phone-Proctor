@@ -124,7 +124,7 @@ export function Candidate() {
     if (!kept || kept.number >= view.total) return;
     void (async () => {
       if (kept.number !== current.current.number) {
-        const next = await request<View>("assessment?number=" + kept.number);
+        const next = await request<View>("open", "POST", { number: kept.number }, current.current.csrf);
         current.current.number = kept.number;
         receive(next);
       }
@@ -277,7 +277,8 @@ export function Candidate() {
   function changeQuestion(number: number) {
     void act(async () => {
       await save();
-      const next = await request<View>("assessment?number=" + number);
+      // Opening a question is a write, so the furthest question reached is durable (#121 J3).
+      const next = await request<View>("open", "POST", { number }, current.current.csrf);
       current.current.number = number;
       receive(next);
     });

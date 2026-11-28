@@ -12,6 +12,9 @@ import { installSupervision, SUPERVISION_GRACE_MS } from "../src/supervision.js"
 import { tickDue } from "../src/worker.js";
 import { mintWorkerCredential, triageTick } from "../src/triage.js";
 import { SIGNAL_TIMING, signalsDue, signalsTick } from "../src/signals.js";
+import express from "express";
+import { DurableStore, isCheckpointedRequest } from "../src/db/checkpoint.js";
+import { runMigrations } from "../src/db/migrate.js";
 
 /**
  * Follow-ups of #121: the exam clock past the time-back limit when live supervision is lost
@@ -291,4 +294,137 @@ test("#121 a laptop DEGRADED for more than 30 s raises a queue item; a short bli
   s.observed = "IN_EXAM";
   signalsTick(f.store, t + 60_000);
   assert.equal(degraded(s)[0].endedAt, t + 60_000, "the episode ends when the laptop recovers");
+});
+
+// ---------------------------------------------------------------- round-2 judge J1: laptop offline under another hold
+
+function passChecks(s: Session) {
+  for (const step of ["room_scan", "placement"] as const) {
+    ((s as { checks?: Record<string, unknown> }).checks ??= {})[step] = { state: "passed", attempt: 1, decidedAt: Date.now() - 60_000, updatedAt: Date.now() - 60_000 };
+  }
+}
+
+test("J1 a lone laptop outage pre-empted by a phone_lost gate is not auto-credited and still requires the re-scan", () => {
+  const f = exam({ camera: true, phone_evidence: true, prechecks: { required: ["room_scan", "placement"] }, rescan_after_offline_seconds: 120 });
+  const s = f.candidates[0].session;
+  const phone = f.store.redeemPhonePairing(s.id, f.store.issuePairingToken(f.ctx, s.id).token);
+  const attempt = f.start(s);
+  passChecks(s);
+  const t0 = Date.now();
+  const deadline0 = attempt.deadline;
+  f.store.notePhoneSeen(s.id, phone.device_credential_id, t0);
+  accrueClock(f.store, attempt, t0);
+  // One candidate pulls the laptop's network (unconfirmed) and silences the phone.
+  s.connectivity = "offline"; settleAssessments(f.store, t0 + 1_000);
+  assert.equal(attempt.hold?.reason, "device_offline");
+  settleAssessments(f.store, t0 + 25_000); // the phone silent > 20 s: the phone_lost gate pre-empts the offline hold
+  assert.equal(attempt.hold?.reason, "phone_lost");
+  // 15 minutes later the phone is back and staff accept its placement; the laptop a moment later.
+  const t1 = t0 + 15 * 60_000;
+  f.store.notePhoneSeen(s.id, phone.device_credential_id, t1);
+  s.placementAcceptedAt = t1 + 1;
+  settleAssessments(f.store, t1 + 2);
+  s.connectivity = "online"; settleAssessments(f.store, t1 + 5_000);
+  const credited = attempt.deadline - deadline0;
+  assert.ok(credited < 60_000, `unconfirmed offline time auto-credited: ${Math.round(credited / 1000)} s`);
+  const pending = (attempt.pendingCredits ?? []).reduce((sum, row) => sum + row.ms, 0);
+  assert.ok(pending >= 15 * 60_000, `the offline time waits for staff approval (${Math.round(pending / 1000)} s pending)`);
+  assert.ok(attempt.gates?.rescan_required !== undefined, "15 min offline requires a room re-scan, measured from the loss of connectivity");
+});
+
+test("J1 a staff pause over a lone laptop outage credits only the online part; approving the outage credits the rest", async () => {
+  const f = exam({ camera: true, prechecks: false, rescan_after_offline_seconds: 0 });
+  const s = f.candidates[0].session;
+  const attempt = f.start(s);
+  const t0 = Date.now();
+  const deadline0 = attempt.deadline;
+  accrueClock(f.store, attempt, t0);
+  s.connectivity = "offline"; settleAssessments(f.store, t0 + 1_000);
+  s.desired = "PAUSED"; settleAssessments(f.store, t0 + 2_000);
+  assert.equal(attempt.hold?.reason, "paused_by_staff");
+  s.connectivity = "online"; settleAssessments(f.store, t0 + 5 * 60_000 + 2_000); // 5 min offline while paused
+  s.desired = "IN_EXAM"; settleAssessments(f.store, t0 + 6 * 60_000 + 2_000); // then 1 min paused online
+  assert.equal(attempt.hold, undefined);
+  assert.equal(attempt.deadline - deadline0, 60_000, "only the minute paused while online is credited");
+  const decided = decideClock(f.store, attempt, "approve_credit", "staff", t0 + 7 * 60_000);
+  assert.ok(decided.pending_ms >= 5 * 60_000);
+  assert.equal(attempt.deadline - deadline0, 60_000 + decided.pending_ms, "approval credits the offline part");
+});
+
+test("J1 a confirmed (exam-wide) outage under a staff pause is credited in full", () => {
+  const f = exam({ camera: true, prechecks: false, rescan_after_offline_seconds: 0 }, 3);
+  const attempts = f.candidates.map((c) => f.start(c.session));
+  const t0 = Date.now();
+  for (const a of attempts) accrueClock(f.store, a, t0);
+  for (const c of f.candidates) { c.session.connectivity = "offline"; settleAssessments(f.store, t0 + 1_000); }
+  const s = f.candidates[0].session;
+  s.desired = "PAUSED"; settleAssessments(f.store, t0 + 2_000);
+  for (const c of f.candidates) c.session.connectivity = "online";
+  settleAssessments(f.store, t0 + 5 * 60_000 + 2_000);
+  s.desired = "IN_EXAM"; settleAssessments(f.store, t0 + 6 * 60_000 + 2_000);
+  assert.equal(attempts[0].creditedMs, 6 * 60_000 + 1_000, "offline, then paused while offline, then paused online: all credited");
+  assert.equal((attempts[0].pendingCredits ?? []).length, 0);
+});
+
+// ---------------------------------------------------------------- round-2 judge J3: the furthest question reached is durable
+
+test("J3 reading the paper never writes; opening a question is a checkpointed write that records it", async () => {
+  assert.equal(isCheckpointedRequest("GET", "/api/v1/candidate/assessment"), false, "status polls stay on the read path");
+  assert.equal(isCheckpointedRequest("POST", "/api/v1/candidate/open"), true);
+  const f = exam({ camera: true, prechecks: false });
+  const attempt = f.start(f.candidates[0].session);
+  const { call, close } = await serve(f.store);
+  try {
+    const headers = await join(f, call);
+    const read = await call("GET", "/candidate/assessment?number=1", headers);
+    assert.equal(read.status, 409, "a read cannot open the next question");
+    assert.equal(attempt.reached ?? 0, 0, "a read writes nothing");
+    const opened = await call("POST", "/candidate/open", headers, { number: 1 });
+    assert.equal(opened.status, 200, JSON.stringify(opened.body));
+    assert.equal(opened.body.question.number, 1);
+    assert.equal(attempt.reached, 1);
+    assert.equal((await call("POST", "/candidate/open", headers, { number: 3 })).status, 409, "still one ahead at most");
+    assert.equal((await call("POST", "/candidate/open", { ...headers, "x-candidate-csrf": "nope" }, { number: 2 })).status, 403, "a write needs the CSRF token");
+    const again = await call("GET", "/candidate/assessment?number=1", headers);
+    assert.equal(again.status, 200, "a reached question can be read again");
+    const saved = await call("PATCH", "/candidate/answer", headers, { number: 1, value: "x", version: attempt.version });
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+  } finally { await close(); }
+});
+
+test("J3 a question opened through the checkpoint survives an unrelated failed write", async (t) => {
+  const url = process.env.TEST_DATABASE_URL;
+  if (!url) return t.skip("Set TEST_DATABASE_URL to a disposable database");
+  await runMigrations(url);
+  const f = exam({ camera: true, prechecks: false });
+  const attempt = f.start(f.candidates[0].session);
+  const durable = new DurableStore(f.store, url, "k", { watchdogMs: 0 });
+  await durable.initialize();
+  const live = new LiveDesk(f.store);
+  const app = express();
+  app.use(express.json());
+  app.use(durable.middleware());
+  app.use(createApp(loadConfig({ NODE_ENV: "test" }), f.store, live, { mutate: (work) => durable.run(work), inspect: (work) => durable.read(work) }));
+  const server = http.createServer(app);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const base = `http://127.0.0.1:${(server.address() as import("node:net").AddressInfo).port}/api/v1`;
+  const call = async (method: string, url: string, headers: Record<string, string>, body?: unknown) => {
+    const response = await fetch(base + url, { method, headers: { "content-type": "application/json", ...headers }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+    const text = await response.text();
+    return { status: response.status, body: text ? JSON.parse(text) : undefined, headers: response.headers };
+  };
+  try {
+    const headers = await join(f, call);
+    assert.equal((await call("POST", "/candidate/open", headers, { number: 1 })).status, 200);
+    assert.equal((await call("POST", "/candidate/open", headers, { number: 2 })).status, 200);
+    await assert.rejects(durable.run(() => { throw new Error("unrelated failure"); }));
+    assert.equal(f.store.examAttempts.get(attempt.enrollmentId)!.reached, 2, "the furthest question reached is committed");
+    const saved = await call("PATCH", "/candidate/answer", headers, { number: 2, value: "kept", version: attempt.version });
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+  } finally {
+    live.close(); server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await durable.close();
+  }
 });
