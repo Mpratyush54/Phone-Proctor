@@ -136,9 +136,12 @@ def test_capture_affinity_ignores_own_and_hidden_windows(monkeypatch):
     def affinity(hwnd, pointer):
         pointer._obj.value = 0x11 if hwnd == 2 else 1
         return True
+    titles_read = []
+
     def title(hwnd, buffer, size):
-        buffer.value = "Private window"
-        return 14
+        titles_read.append(hwnd)
+        buffer.value = "Chat with Dr. Priya Sharma"
+        return 26
     monkeypatch.setattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE, raising=False)
     monkeypatch.setattr(integrity.os, "getpid", lambda: 100)
     monkeypatch.setattr(integrity, "process_table", lambda: {
@@ -146,9 +149,11 @@ def test_capture_affinity_ignores_own_and_hidden_windows(monkeypatch):
     monkeypatch.setattr(integrity, "_user32", lambda: SimpleNamespace(
         EnumWindows=enumerate_windows, IsWindowVisible=lambda hwnd: hwnd != 4,
         GetWindowThreadProcessId=pid, GetWindowDisplayAffinity=affinity, GetWindowTextW=title))
+    # App names only (#123): window titles are never read, so they can never be sent.
     assert integrity.capture_excluded_windows() == [
-        {"title": "Private window", "process": "other.exe", "affinity": 1},
-        {"title": "Private window", "process": "other.exe", "affinity": 0x11}]
+        {"process": "other.exe", "affinity": 1},
+        {"process": "other.exe", "affinity": 0x11}]
+    assert titles_read == []
 
 
 def _proc(pid, name, ppid, exe=None, created=None):
@@ -293,7 +298,7 @@ def test_snapshot_payload_fits_gateway_cap_with_unicode(monkeypatch):
     monkeypatch.setattr(integrity, "remote_tools", lambda: names.copy())
     monkeypatch.setattr(integrity, "virtual_cameras", lambda: names.copy())
     monkeypatch.setattr(integrity, "capture_excluded_windows", lambda: [
-        {"title": name, "process": name, "affinity": 17} for name in names])
+        {"process": name, "affinity": 17} for name in names])
     hints = integrity.IntegrityProbe().snapshot()
     payload = {"event_type": "INTEGRITY_HINT", "capability": "workspace", "hints": hints, "changed": list(hints)}
     event = wire_event({"payload_json": json.dumps(payload), "event_type": "INTEGRITY_HINT",
@@ -304,12 +309,39 @@ def test_snapshot_payload_fits_gateway_cap_with_unicode(monkeypatch):
     assert integrity.bounded_text("broken\ud800title") == "broken?title"
 
 
-def make_agent(tmp_path, probe):
+def make_agent(tmp_path, probe, consent=True):
     runtime = SimpleNamespace(
         wal=EventWal(tmp_path / "wal.sqlite"), shell=SimpleNamespace(), gateway="ws://localhost/agent",
         supervisor=SimpleNamespace(desired_lifecycle_state=LifecycleState.READY))
-    agent = RemoteAgent(runtime, {}, sensor_factory=lambda: SimpleNamespace(start=lambda: None, stop=lambda: None), integrity_probe=probe)
+    agent = RemoteAgent(runtime, {}, sensor_factory=lambda: SimpleNamespace(start=lambda: None, stop=lambda: None), integrity_probe=probe,
+                        integrity_consent=consent)
     return agent
+
+
+def test_no_integrity_probe_without_the_integrity_notice(tmp_path, monkeypatch):
+    """#123: the laptop never looks at displays, apps or windows unless the candidate agreed to laptop.integrity.v1."""
+    calls = []
+    def sample():
+        calls.append(1)
+        return {"monitor_count": 2, "errors": []}
+    monkeypatch.delenv("PHONE_PROCTOR_CONSENT_INTEGRITY", raising=False)
+    for consent in (False, None):  # None: the environment decides, and it is not set
+        agent = make_agent(tmp_path / str(consent), SimpleNamespace(snapshot=sample), consent=consent)
+        agent.runtime.supervisor.desired_lifecycle_state = LifecycleState.IN_EXAM
+        try:
+            asyncio.run(finish_probe(agent, 0))
+            assert agent.runtime.wal.pending() == []
+        finally:
+            agent.runtime.wal.close()
+    assert calls == []
+    monkeypatch.setenv("PHONE_PROCTOR_CONSENT_INTEGRITY", "1")
+    agent = make_agent(tmp_path / "env", SimpleNamespace(snapshot=sample), consent=None)
+    agent.runtime.supervisor.desired_lifecycle_state = LifecycleState.IN_EXAM
+    try:
+        asyncio.run(finish_probe(agent, 0))
+        assert len(agent.runtime.wal.pending()) == 1
+    finally:
+        agent.runtime.wal.close()
 
 
 async def finish_probe(agent, now):

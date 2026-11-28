@@ -23,7 +23,7 @@ import { accrueClock } from "./assessment.js";
 import { assertPrechecksPassed, checksSummary, noteBeaconPlayed } from "./prechecks.js";
 import type { Assessment, CandidateAccess, ExamAttempt } from "./assessment.js";
 import type { SessionAi, SessionRisk, TriageItem, WorkerCredentialRecord } from "./triage.js";
-import { aiWorkerStatus, noteIntegrityHint, notePhoneBack, noteServerSignal, type SignalState } from "./signals.js";
+import { aiWorkerStatus, noteIntegrityHint, notePhoneBack, noteServerSignal, prepareIntegrityHint, type SignalState } from "./signals.js";
 import { emptyPrivacyState, type PrivacyState } from "./privacy-state.js";
 import type { SessionBaselines } from "./worker-baselines.js";
 import type { ClipState } from "./clips.js";
@@ -200,6 +200,8 @@ export type MediaGrantRow = {
   staffSessionId?: string; userId?: string; sessionId?: string; deviceId?: string;
   /** Worker grants (#122): the credential that requested the token and its refresh chain. */
   credentialId?: string; chain?: string;
+  /** Device grants: the track sources the token allows (each needs the candidate's consent, consent-gate.ts). */
+  sources?: string[];
 };
 /** A participant that must be removed from LiveKit, retried until the media server confirms. */
 export type MediaRevocation = {
@@ -296,7 +298,8 @@ export class Store {
     /** Server-derived people who authored or decided the finding; never the appeal reviewer. */
     excluded?: string[]; findingRevision?: number; findingStatus?: string }>();
   modelRegistry = new Map<string, { version: string; body: unknown }>();
-  rawOutbox: { eventId: number; offset: number; payload: unknown }[] = [];
+  /** Raw event export buffer; `sessionId` lets erasure and retention remove a candidate's rows (#123). */
+  rawOutbox: { eventId: number; offset: number; sessionId?: string; payload: unknown }[] = [];
   redisDown = false;
   leases = new Map<string, { owner: string; until: number }>();
   presence = new Map<string, { online: boolean; ts: number }>();
@@ -853,6 +856,18 @@ export class Store {
     };
   }
 
+  /**
+   * A candidate under 18 needs the parent or guardian consent reference before anything about them
+   * is captured (#123): consent recording, pairing, media, snapshots, the pre-exam checks and the
+   * exam start all call this. Throws GUARDIAN_CONSENT_REQUIRED (409).
+   */
+  requireGuardianConsent(enrollmentId: string) {
+    const enrollment = this.enrollments.get(enrollmentId);
+    if (enrollment?.minor && !enrollment.guardianConsentRef) {
+      throw new ApiError("GUARDIAN_CONSENT_REQUIRED", "This candidate is under 18. Staff must record the parent or guardian consent reference before the checks, the phone or the exam can start.", 409);
+    }
+  }
+
   assessmentReady(sessionId: string) {
     const session = this.sessions.get(sessionId);
     if (!session) return false;
@@ -932,6 +947,7 @@ export class Store {
     this.requireOnExam(ctx, "session.command", session.examId);
     if (session.desired === "ENDED" || session.observed === "ENDED") throw new ApiError("CONFLICT", "ended sessions cannot pair devices", 409);
     if (this.exams.get(session.examId)?.status === "CLOSED") throw new ApiError("CONFLICT", "This exam is closed.", 409);
+    this.requireGuardianConsent(session.enrollmentId);
     for (const earlier of this.pairingTokens.values()) {
       if (earlier.sessionId === sessionId) earlier.redeemed = true;
     }
@@ -977,6 +993,7 @@ export class Store {
     if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
     if (session.desired === "ENDED" || session.observed === "ENDED") throw new ApiError("CONFLICT", "ended sessions cannot pair devices", 409);
     if (this.exams.get(session.examId)?.status === "CLOSED") throw new ApiError("CONFLICT", "This exam is closed.", 409);
+    this.requireGuardianConsent(session.enrollmentId);
     tok.redeemed = true;
     // One active phone per session: pairing a new phone revokes the previous phone credential.
     for (const d of this.devices.values()) {
@@ -1020,6 +1037,14 @@ export class Store {
     if (!session) throw new ApiError("NOT_FOUND", "session", 404);
     if (!Number.isSafeInteger(seq) || seq < 1 || typeof batchId !== "string" || !batchId || batchId.length > 200 || typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash)) throw new ApiError("SCHEMA_REJECT", "invalid event envelope", 400);
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new ApiError("SCHEMA_REJECT", "event payload must be an object", 400);
+    // Integrity hints: consent and data minimisation before anything is stored (#123). Replays
+    // compare the client's hash, never the payload, so the reduced payload stays consistent.
+    let applyHint = false;
+    if ((payload as { event_type?: unknown }).event_type === "INTEGRITY_HINT") {
+      const prepared = prepareIntegrityHint(this, sessionId, payload as Record<string, unknown>);
+      payload = prepared.payload;
+      applyHint = prepared.apply;
+    }
     const index = this.eventIndex();
     const seen = index.bySession.get(sessionId);
     const dup = seen?.get(seq);
@@ -1056,7 +1081,7 @@ export class Store {
     seqs.set(seq, event);
     index.byBatch.set(batchId, event);
     this.eventsIngested += 1;
-    this.rawOutbox.push({ eventId: this.eventsIngested, offset: this.eventsIngested, payload });
+    this.rawOutbox.push({ eventId: this.eventsIngested, offset: this.eventsIngested, sessionId, payload });
     trimFront(this.rawOutbox, RETENTION.rawOutbox);
     this.shadowScore(sessionId, seq, payload);
     let cursor = acked;
@@ -1082,7 +1107,7 @@ export class Store {
     this.appendStream(session.examId, { op: "event", session_id: sessionId, seq });
     const kind = (payload as { event_type?: string }).event_type;
     if (kind === "BEACON_PLAYED") noteBeaconPlayed(this, sessionId);
-    if (kind === "INTEGRITY_HINT") noteIntegrityHint(this, sessionId, seq, payload);
+    if (kind === "INTEGRITY_HINT" && applyHint) noteIntegrityHint(this, sessionId, seq, payload);
     if (kind && ["FACE_ABSENT", "MULTIPLE_FACES", "OBSERVATION_UNAVAILABLE"].includes(kind)) {
       session.observationSignal = { kind, at: Date.now() };
       this.appendStream(session.examId, { op: "upsert", session_id: sessionId, patch: { observation_signal: session.observationSignal } });
@@ -1167,12 +1192,7 @@ export class Store {
     if (["EXAM_START", "START", "EXAM_RESUME", "RESUME"].includes(type) && this.exams.get(session.examId)?.status === "CLOSED") {
       throw new ApiError("CONFLICT", "This exam is closed.", 409);
     }
-    if (["EXAM_START", "START"].includes(type)) {
-      const enrollment = this.enrollments.get(session.enrollmentId);
-      if (enrollment?.minor && !enrollment.guardianConsentRef) {
-        throw new ApiError("GUARDIAN_CONSENT_REQUIRED", "This candidate is under 18. Record the parent or guardian consent reference before starting the exam.", 409);
-      }
-    }
+    if (["EXAM_START", "START"].includes(type)) this.requireGuardianConsent(session.enrollmentId);
     if (["EXAM_START", "START", "EXAM_RESUME", "RESUME"].includes(type) && !this.assessmentReady(sessionId)) {
       throw new ApiError("CONFLICT", "Verify that enrollment is open and the candidate has joined in the installed app with the required observation permissions.", 409);
     }

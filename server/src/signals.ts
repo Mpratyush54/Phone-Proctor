@@ -1,13 +1,15 @@
 import { randomUUID } from "node:crypto";
 import type { Store } from "./store.js";
 import { mediaPolicy } from "./media.js";
+import { integrityAllowed } from "./consent-gate.js";
 import { persistItem, recordEpisode, type FindingDetails, type FindingSource, type FindingType, type TriageItem } from "./triage.js";
 
 /**
  * Signals the AI worker cannot see, turned into triage findings (#115 gap 2, #118).
  *
  * - Laptop integrity hints (agent/integrity.py, INTEGRITY_HINT events): more than one display,
- *   remote access, a virtual machine, a virtual camera, another app's window hidden from capture.
+ *   remote access, a virtual machine, a virtual camera, another app's window hidden from capture
+ *   (app name only). Only with the candidate's laptop.integrity consent (#123, prepareIntegrityHint).
  * - Exam page signals (candidate page → POST /candidate/signal): the page hidden or out of full
  *   screen beyond a short grace period, and blocked copy/paste attempts.
  * - Stream and device loss the server observes itself: the phone lost or unpaired, the laptop
@@ -183,8 +185,8 @@ function excludedWindows(value: unknown) {
     const row = typeof w === "string" ? { process: w } : w;
     const process = text(row.process ?? row.app ?? row.name ?? "unknown process", 60);
     if (row.impersonation === true || EXAM_APP.test(process)) impersonation = true;
-    const title = row.title === undefined || row.title === null ? "" : text(row.title);
-    return title ? `${process}: ${title}` : process;
+    // App names only: window titles are never used or kept (#123, data minimisation).
+    return process;
   });
   if (impersonation) impersonated.add(list);
   return list;
@@ -200,6 +202,28 @@ function parseField(field: HintField, value: unknown) {
     case "virtual_cameras": return names(value);
     case "capture_excluded_windows": return excludedWindows(value);
   }
+}
+
+/**
+ * What the server keeps of an INTEGRITY_HINT event (#123), before it is stored anywhere (event
+ * log, raw outbox, signal state). Without a granted laptop.integrity record (consent-gate.ts) the
+ * hints are refused: only a stub keeps the event sequence intact. With it, each hidden window is
+ * reduced to its app name (and the capture-affinity flag): a title an older laptop app still sends
+ * is dropped on arrival, because the app name is enough to raise the review signal and a title can
+ * reveal private content (a chat partner, a document name, a medical result).
+ */
+export function prepareIntegrityHint(store: Store, sessionId: string, payload: Record<string, unknown>): { payload: Record<string, unknown>; apply: boolean } {
+  if (!integrityAllowed(store, sessionId)) return { payload: { event_type: "INTEGRITY_HINT", withheld: "no_consent" }, apply: false };
+  const hints = payload.hints;
+  if (!hints || typeof hints !== "object" || Array.isArray(hints)) return { payload, apply: true };
+  const windows = (hints as Record<string, unknown>).capture_excluded_windows;
+  if (!Array.isArray(windows)) return { payload, apply: true };
+  const minimal = windows.map((w) => {
+    if (!w || typeof w !== "object" || Array.isArray(w)) return w;
+    const row = w as { process?: unknown; affinity?: unknown };
+    return { ...(row.process !== undefined ? { process: row.process } : {}), ...(row.affinity !== undefined ? { affinity: row.affinity } : {}) };
+  });
+  return { payload: { ...payload, hints: { ...hints, capture_excluded_windows: minimal } }, apply: true };
 }
 
 /**

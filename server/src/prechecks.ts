@@ -9,6 +9,7 @@ import { ApiError, type StaffContext, type Store } from "./store.js";
 import { workerCredentialFor } from "./triage.js";
 import { dropBaselines } from "./worker-baselines.js";
 import { CHECK_STEPS, parseBody, type CheckStep } from "./validation.js";
+import { requireConsent, type ConsentCapability } from "./consent-gate.js";
 
 /**
  * Pre-exam checks (#101), implementing docs/prechecks-contract.md exactly.
@@ -53,6 +54,23 @@ export const STEP_INFO: Record<CheckStep, { on: DeviceKind; verifier: Verifier; 
   voice_sample: { on: "laptop", verifier: "worker", instructions: "Read the sentence on your laptop screen aloud." },
   beacon_sync: { on: "laptop", verifier: "server", instructions: "Nothing to do: your laptop plays a short sound when the exam starts." },
 };
+
+/**
+ * What each step captures, and so which of the candidate's notices it needs (#123). The phone steps
+ * stream (and the recorded ones are recorded on) the phone cameras: the live-video notice. The laptop
+ * steps use the webcam, or the microphone for the voice sample. beacon_sync captures nothing.
+ */
+export const STEP_CONSENT: Record<CheckStep, ConsentCapability | undefined> = {
+  pair_phone: "live_video", id_face: "camera", room_scan: "live_video", desk_sweep: "live_video", ear_check: "live_video",
+  placement: "live_video", gaze_calibration: "camera", voice_sample: "microphone", beacon_sync: undefined,
+};
+
+/** The guardian rule and the step's notice: checked before a step opens and again before it closes (and stores a still). */
+function assertMayCapture(store: Store, session: SessionRow, step: CheckStep) {
+  store.requireGuardianConsent(session.enrollmentId);
+  const capability = STEP_CONSENT[step];
+  if (capability) requireConsent(store, session.id, STEP_INFO[step].on, capability);
+}
 
 /** Steps the AI worker verifies (it posts check-results for them). */
 export const WORKER_STEPS = CHECK_STEPS.filter((step) => STEP_INFO[step].verifier === "worker");
@@ -261,6 +279,7 @@ export function startCheck(store: Store, session: SessionRow, step: CheckStep, k
   if (info.on !== kind) throw new ApiError("WRONG_DEVICE", `This step is done on your ${info.on}.`, 403);
   if (step === "beacon_sync") throw new ApiError("CONFLICT", "This step is recorded automatically.", 409);
   if (inExam(session) && !recheckOpen(store, session, step)) throw new ApiError("CONFLICT", "The exam has already started.", 409);
+  assertMayCapture(store, session, step);
   const record = checkRecord(session, step);
   if (record.state === "in_progress") return record; // a retried request: the window stays open
   if (record.state === "passed") throw new ApiError("CONFLICT", "This step has already passed.", 409);
@@ -301,6 +320,7 @@ export function completeCheck(store: Store, session: SessionRow, step: CheckStep
   if (info.on !== kind) throw new ApiError("WRONG_DEVICE", `This step is done on your ${info.on}.`, 403);
   const record = checkRecord(session, step);
   if (record.state !== "in_progress") throw new ApiError("CONFLICT", "Start this step first.", 409);
+  assertMayCapture(store, session, step);
   const submitted: CheckRecord = { ...record, state: "submitted", endedAt: Math.max(now, record.startedAt ?? now), updatedAt: now,
     ...(body.ended_at !== undefined ? { clientEndedAt: body.ended_at } : {}),
     ...(stillAssetId ? { stillAssetId } : {}), ...(body.notes ? { notes: body.notes } : {}) };
@@ -563,6 +583,7 @@ export function installPrechecks(app: Express, store: Store, cfg: AppConfig, sta
       assertOpen(store, session);
       if (STEP_INFO[step].on !== kind) throw new ApiError("WRONG_DEVICE", `This step is done on your ${STEP_INFO[step].on}.`, 403);
       if (checkRecord(session, step).state !== "in_progress") throw new ApiError("CONFLICT", "Start this step first.", 409);
+      assertMayCapture(store, session, step);
       const stillAssetId = await storeStill(session, step, body.still_base64);
       const record = completeCheck(store, session, step, kind, body, stillAssetId);
       res.json({ step, state: record.state });

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { AppConfig } from "./config.js";
 import type { MediaGrantRow, MediaRevocation, Store } from "./store.js";
 import { signJwt } from "./media.js";
+import { streamConsented } from "./consent-gate.js";
 
 /**
  * Revoking LiveKit access when control-plane access ends (#111).
@@ -9,7 +10,8 @@ import { signJwt } from "./media.js";
  * A LiveKit token is only checked when a participant joins; a participant stays in the room
  * after its token expires. So every grant the control plane issues is recorded
  * (`store.mediaGrants`), and whenever the holder loses access — staff unassigned, logged out or
- * expired, a device revoked or replaced, a session ended or blocked, the exam closed — the
+ * expired, a device revoked or replaced, a session ended or blocked, the exam closed, the
+ * candidate withdrew consent for a source the device's token publishes (#123) — the
  * grant becomes a pending revocation (`store.mediaRevocations`, checkpointed). The worker
  * removes those participants through LiveKit's RoomService API, retrying with backoff until
  * the media server confirms. The control-plane action itself never waits for LiveKit.
@@ -68,6 +70,8 @@ export function grantRevoked(store: Store, grant: MediaGrantRow, now = Date.now(
   const session = grant.sessionId ? store.sessions.get(grant.sessionId) : undefined;
   if (!device || device.revoked || !session || device.enrollmentId !== session.enrollmentId) return "device_revoked";
   if (closedSession(session)) return "session_ended";
+  // A withdrawn notice removes the participant; the device asks again and gets a token without that source.
+  if (grant.sources?.some((source) => !streamConsented(store, session.id, `${device.kind}:${source}`))) return "consent_withdrawn";
   return undefined;
 }
 

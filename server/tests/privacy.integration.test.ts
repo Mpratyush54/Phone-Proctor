@@ -85,7 +85,7 @@ test("PostgreSQL: retention job, consent records, erasure and the access log", a
   const [first, second] = candidates;
 
   // Consent from the laptop lands in consent_record (append-only).
-  const camera = notices().notices.find((n) => n.id === "laptop.camera.v2")!;
+  const camera = notices().notices.find((n) => n.id === "laptop.camera.v3")!;
   const consent = await fetch(`${base}/sessions/${first.session.id}/consent`, { method: "POST", headers: { authorization: `Bearer ${first.laptop.refresh_token}`,
     "x-device-credential-id": first.laptop.device_credential_id, "content-type": "application/json" },
   body: JSON.stringify({ consents: [{ notice_id: camera.id, notice_sha256: noticeHash(camera.text.en), granted: true }] }) });

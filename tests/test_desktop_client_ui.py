@@ -59,6 +59,7 @@ def test_laptop_token_field_label_toggle_and_kept_after_a_refusal(qt, window, mo
     monkeypatch.setattr(window, "run_agent", lambda *a: (window.problem.emit(TOKEN_REFUSED_TEXT), window.finished.emit()))
     window.token.setText("ab12 cd34")
     window.camera.setChecked(True)
+    window.integrity.setChecked(True)  # #123: both notices are required to connect
     window.start()
     window.live_worker.join(5)
     application.processEvents()

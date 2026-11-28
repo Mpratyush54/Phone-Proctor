@@ -1,3 +1,4 @@
+import { grantConsent } from "./helpers/consent.js";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
@@ -45,6 +46,8 @@ function setup(policy: Record<string, unknown>, counts: number[] = [1], store = 
       const laptop = store.redeemEnrollment(store.issueToken(ctx, enrollment.id).token, "fp-" + enrollment.id);
       const phone = store.redeemPhonePairing(laptop.session_id, store.issuePairingToken(ctx, laptop.session_id).token);
       const session = store.sessions.get(laptop.session_id)!;
+      // #123: the server ignores hints and media without the candidate's recorded consent.
+      grantConsent(store, laptop.session_id, laptop.device_credential_id); grantConsent(store, laptop.session_id, phone.device_credential_id);
       session.connectivity = "online";
       store.agentCapabilities.set(session.id, { allowed: ["camera", "screen"], observationMode: "desktop-v1", deviceId: laptop.device_credential_id });
       store.candidateAccess.set(enrollment.id, { codeHash: "used", codeExpires: 0, browserHash: "x", browserExpires: Date.now() + 3_600_000, deviceId: laptop.device_credential_id });
@@ -75,7 +78,7 @@ test("#124.1 a capture-excluded overlay renamed to the exam app's process name i
     assert.ok(held, `${process}: HIDDEN_OVERLAY held`);
     const episode = (c.session.ai?.episodes ?? []).find((e) => e.type === "HIDDEN_OVERLAY");
     assert.ok(episode, `${process}: an episode`);
-    assert.deepEqual((episode.details as { windows: string[] }).windows, [`${process}: ChatGPT answers`]);
+    assert.deepEqual((episode.details as { windows: string[] }).windows, [process], "titles are never kept (#123)");
     const impersonating = process !== "cheat-overlay.exe";
     assert.equal(episode.details?.impersonation, impersonating ? true : undefined, `${process}: impersonation detail`);
     assert.equal(alerts(store, c.session.id).length, 1, `${process}: reaches the queue`);

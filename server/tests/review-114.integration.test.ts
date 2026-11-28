@@ -16,6 +16,7 @@ import { approveCheck, checkRecord, completeCheck, redoCheck, startCheck, worker
 import { runRetention } from "../src/retention.js";
 import { Store } from "../src/store.js";
 import { readZip } from "../src/zip.js";
+import { grantConsent } from "./helpers/consent.js";
 
 const SECRET = "review-114-db-secret";
 
@@ -71,6 +72,9 @@ test("PostgreSQL (#114): pre-check erasure and export; audit retention respects 
     store.openExam(ctx, exam.id);
     const [target, held] = [...store.enrollments.values()].filter((e) => e.examId === exam.id).map((enrollment) => {
       const laptop = store.redeemEnrollment(store.issueToken(ctx, enrollment.id).token, "fp-" + enrollment.id);
+      // #123: the phone checks need the phone's live-video answer.
+      const phone = store.redeemPhonePairing(laptop.session_id, store.issuePairingToken(ctx, laptop.session_id).token);
+      grantConsent(store, laptop.session_id, phone.device_credential_id);
       return { enrollment, session: store.sessions.get(laptop.session_id)! };
     });
     // Target: a staff-reviewed desk sweep with device notes and an approval note; a failed, redone room scan.

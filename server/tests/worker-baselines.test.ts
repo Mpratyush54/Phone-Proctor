@@ -17,6 +17,7 @@ import { mintWorkerCredential } from "../src/triage.js";
 import { tickDue } from "../src/worker.js";
 import { baselinesDue, openBaseline, putBaseline, sealBaseline, sweepBaselines, type SealedBaseline } from "../src/worker-baselines.js";
 import { readZip } from "../src/zip.js";
+import { grantConsent } from "./helpers/consent.js";
 
 // ---------------------------------------------------------------- fixtures
 
@@ -43,6 +44,7 @@ function fixture() {
   store.openExam(ctx, exam.id);
   const sessions = [...store.enrollments.values()].filter((e) => e.examId === exam.id).map((enrollment) => {
     const laptop = store.redeemEnrollment(store.issueToken(ctx, enrollment.id).token, "fp-" + enrollment.id);
+    grantConsent(store, laptop.session_id, laptop.device_credential_id); // #123
     return store.sessions.get(laptop.session_id)!;
   });
   const staffHeaders = { cookie: `pp_session=${staff.raw}`, "x-csrf-token": staff.csrf, "content-type": "application/json" };
@@ -369,7 +371,9 @@ test("PostgreSQL: baselines survive a control-plane restart (sealed inside the c
       store.importRoster(ctx, exam.id, [{ student_external_id: "wbdb-1", display_name: "Candidate" }]);
       store.openExam(ctx, exam.id);
       const enrollment = [...store.enrollments.values()].find((e) => e.examId === exam.id)!;
-      const session = store.sessions.get(store.redeemEnrollment(store.issueToken(ctx, enrollment.id).token, "fp-wbdb").session_id)!;
+      const laptop = store.redeemEnrollment(store.issueToken(ctx, enrollment.id).token, "fp-wbdb");
+      grantConsent(store, laptop.session_id, laptop.device_credential_id); // #123
+      const session = store.sessions.get(laptop.session_id)!;
       submit(store, session, "id_face");
       submit(store, session, "gaze_calibration");
       putBaseline(store, exam.id, { session_id: session.id, kind: "identity_template", data, detector_version: "identity@1" });

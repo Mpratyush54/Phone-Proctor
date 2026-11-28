@@ -3,10 +3,12 @@ import type { Express, Request, RequestHandler, Response } from "express";
 import { z } from "zod";
 import type { AppConfig } from "./config.js";
 import { consentBody, consentSchema, consentsFor, publishedNotices, recordConsent } from "./consent.js";
-import { listAnswerRevisions } from "./db/persist.js";
+import { listAnswerRevisions, listSessionEvents } from "./db/persist.js";
 import { captureStore, restoreStore } from "./db/checkpoint.js";
-import { eraseCandidateRows, listAiFindings, listAuditRows, listConsentRows, listPrecheckRows } from "./db/privacy.js";
-import { assertPolicyChange, evidenceStorage, policyView, retentionPlan, retentionPolicySchema, setOrgPolicy } from "./retention.js";
+import { eraseCandidateRows, listAiFindings, listAuditRows, listConsentRows, listMarkRows, listPrecheckRows, listReleaseRows,
+  listWithdrawalRows } from "./db/privacy.js";
+import { assertPolicyChange, dropSessionRecords, evidenceStorage, policyView, retentionPlan, retentionPolicySchema, setOrgPolicy } from "./retention.js";
+import { consentChanged } from "./consent-gate.js";
 import type { ErasureToken } from "./privacy-state.js";
 import type { SessionChecks } from "./prechecks.js";
 import { ApiError, guardianRef, Store, type StaffContext } from "./store.js";
@@ -24,7 +26,9 @@ const ERASURE_TTL_MS = 10 * 60_000;
 /** Exports build outside the write queue; at most this many run at once per process. */
 const MAX_CONCURRENT_EXPORTS = 2;
 const sha = (value: Buffer | string) => createHash("sha256").update(value).digest("hex");
-
+const isoAt = (at: number | string | Date | null | undefined) => at === null || at === undefined ? null : new Date(at).toISOString();
+/** Durable events read per query when exporting. */
+const EXPORT_EVENT_PAGE = 1000;
 
 type Enrollment = NonNullable<ReturnType<Store["enrollments"]["get"]>>;
 
@@ -103,15 +107,8 @@ export async function eraseCandidate(store: Store, ctx: StaffContext, enrollment
   for (const asset of [...store.media.values()]) if (ids.has(asset.sessionId)) { files.push(asset.id); store.media.delete(asset.id); }
   let triage = 0;
   for (const item of [...store.triageItems.values()]) if (ids.has(item.sessionId)) { store.triageItems.delete(item.id); triage += 1; }
-  const findingIds = new Set([...store.findings.values()].filter((f) => ids.has(f.sessionId)).map((f) => f.id));
-  for (const id of findingIds) store.findings.delete(id);
-  for (const [id, appeal] of store.appeals) if (findingIds.has(appeal.findingId)) store.appeals.delete(id);
-  store.revisions = store.revisions.filter((row) => !findingIds.has(row.findingId));
-  store.reviewAssign = store.reviewAssign.filter((row) => !findingIds.has(row.findingId));
-  for (const [id, manifest] of store.manifests) if (ids.has(manifest.sessionId)) store.manifests.delete(id);
-  store.events = store.events.filter((event) => !ids.has(event.sessionId));
-  store.shadows = store.shadows.filter((row) => !ids.has(row.sessionId));
-  store.windows = store.windows.filter((row) => !ids.has(row.sessionId));
+  // Findings and appeals, events, the raw outbox, check records, timelines, signals (shared with retention).
+  const dropped = dropSessionRecords(store, ids);
   for (const [id, command] of store.commands) if (ids.has(command.sessionId)) store.commands.delete(id);
   for (const [id, pairing] of store.pairingTokens) if (ids.has(pairing.sessionId)) store.pairingTokens.delete(id);
   // Evidence clips: finished ones are media rows (deleted above); recordings still running are stopped and discarded.
@@ -119,13 +116,7 @@ export async function eraseCandidate(store: Store, ctx: StaffContext, enrollment
   let baselines = 0;
   for (const session of sessions) {
     baselines += dropBaselines(store, session.id);
-    store.cameraFlags.delete(session.id);
     store.agentCapabilities.delete(session.id);
-    for (const key of ["timeline", "ai", "risk", "signals", "beacon", "media", "observationSignal", "connectionSignal", "phoneSignal", "streamSignal", "placementAcceptedAt", "phoneSeenAt"] as const) {
-      delete session[key];
-    }
-    // Pre-exam checks: device notes, staff notes and redo reasons, stills' ids, windows.
-    delete (session as { checks?: SessionChecks }).checks;
     store.privacy.purged[session.id] = { at: now, batchId: "erasure" };
   }
   const attempt = store.examAttempts.get(enrollment.id);
@@ -136,8 +127,9 @@ export async function eraseCandidate(store: Store, ctx: StaffContext, enrollment
   store.candidateAccess.delete(enrollment.id);
   let consents = 0;
   for (const record of consentsFor(store, enrollment.id)) { store.consents.delete(record.id); consents += 1; }
+  consentChanged(store);
   for (const [id, tok] of store.tokens) if (tok.enrollmentId === enrollment.id) store.tokens.delete(id);
-  for (const device of store.devices.values()) if (device.enrollmentId === enrollment.id) device.revoked = true;
+  for (const device of store.devices.values()) if (device.enrollmentId === enrollment.id) { device.revoked = true; delete device.managedFingerprint; }
   const tombstone = { displayName: "Erased candidate", externalId: "erased-" + enrollment.id };
   enrollment.displayName = tombstone.displayName;
   enrollment.studentExternalId = tombstone.externalId;
@@ -149,9 +141,11 @@ export async function eraseCandidate(store: Store, ctx: StaffContext, enrollment
   store.audit.push({ orgId: enrollment.orgId, actorId: ctx.userId, action: "candidate.erased", payload: {
     enrollment_id: enrollment.id, exam_id: enrollment.examId, session_ids: [...ids], reason: token.reason,
     ...(token.requestRefSha256 ? { request_ref_sha256: token.requestRefSha256 } : {}),
-    counts: { evidence_files: files.length, triage_items: triage, findings: findingIds.size, consent_records: consents, worker_baselines: baselines, clip_jobs: clipJobs, ...durable },
+    counts: { evidence_files: files.length, triage_items: triage, findings: dropped.findings, consent_records: consents, worker_baselines: baselines, clip_jobs: clipJobs,
+      raw_outbox: dropped.raw_outbox, ...durable },
     asset_ids: files } });
-  return { files, counts: { evidence_files: files.length, triage_items: triage, findings: findingIds.size, consent_records: consents, worker_baselines: baselines, clip_jobs: clipJobs, ...durable } };
+  return { files, counts: { evidence_files: files.length, triage_items: triage, findings: dropped.findings, consent_records: consents, worker_baselines: baselines, clip_jobs: clipJobs,
+    raw_outbox: dropped.raw_outbox, ...durable } };
 }
 
 /** The candidate's data as a ZIP of JSON files, plus evidence images only when asked. */
@@ -187,6 +181,38 @@ export async function buildCandidateExport(store: Store, enrollment: Enrollment,
     released_result: store.resultReleases.has(enrollment.id) ? { points: store.resultReleases.get(enrollment.id)!.points,
       total: store.resultReleases.get(enrollment.id)!.total } : null,
   } : null);
+  // Marking history (every version, with comments), releases and withdrawn releases with their reasons (#123).
+  const durableMarks = await listMarkRows(enrollment.orgId, enrollment.id);
+  json("marks.json", durableMarks
+    ? durableMarks.map((m) => ({ question_index: Number(m.question_index), version: Number(m.version), points: Number(m.points), comment: m.comment,
+      marker_id: m.marker_id, marked_at: isoAt(m.marked_at) }))
+    // Without the database only the current mark of each question is held.
+    : Object.entries(store.resultMarks.get(enrollment.id) ?? {}).map(([question, m]) => ({ question_index: Number(question), version: m.version,
+      points: m.points, comment: m.comment, marker_id: m.markerId, marked_at: isoAt(m.markedAt) })));
+  const durableReleases = await listReleaseRows(enrollment.orgId, enrollment.id);
+  const currentRelease = store.resultReleases.get(enrollment.id);
+  json("result_releases.json", durableReleases
+    ? durableReleases.map((r) => ({ points: Number(r.points), total: Number(r.total), released_by: r.released_by, released_at: isoAt(r.released_at) }))
+    : currentRelease ? [{ points: currentRelease.points, total: currentRelease.total, released_by: currentRelease.by, released_at: isoAt(currentRelease.at) }] : []);
+  json("result_withdrawals.json", ((await listWithdrawalRows(enrollment.orgId, enrollment.id)) ?? []).map((w) => ({ released_at: isoAt(w.released_at),
+    points: Number(w.points), total: Number(w.total), reason: w.reason, withdrawn_by: w.withdrawn_by, withdrawn_at: isoAt(w.withdrawn_at) })));
+  // Laptop events, integrity hints included (durable log when there is one, else the recent in-memory window).
+  const events: { session_id: string; seq: number; payload: unknown }[] = [];
+  for (const s of sessions) {
+    let durable: Awaited<ReturnType<typeof listSessionEvents>> | undefined = [];
+    for (let offset = 0; durable; offset += EXPORT_EVENT_PAGE) {
+      const page = await listSessionEvents(enrollment.orgId, s.id, offset, EXPORT_EVENT_PAGE);
+      if (!page) { durable = undefined; break; }
+      durable.push(...page);
+      if (page.length < EXPORT_EVENT_PAGE) break;
+    }
+    const rows = durable ?? store.events.filter((e) => e.sessionId === s.id).sort((a, b) => a.seq - b.seq);
+    for (const e of rows) events.push({ session_id: s.id, seq: e.seq, payload: e.payload });
+  }
+  json("events.json", events);
+  json("hints.json", sessions.map((s) => ({ session_id: s.id,
+    latest: s.signals?.hints?.last ?? null, latest_at: isoAt(s.signals?.hints?.lastAt),
+    reports: events.filter((e) => e.session_id === s.id && (e.payload as { event_type?: string })?.event_type === "INTEGRITY_HINT") })));
   const findings = [...store.findings.values()].filter((f) => ids.has(f.sessionId));
   const durableAi = (await listAiFindings(enrollment.orgId, [...ids])) ?? undefined;
   json("flags.json", {

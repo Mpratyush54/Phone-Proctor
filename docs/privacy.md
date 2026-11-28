@@ -22,10 +22,12 @@ Under India's Digital Personal Data Protection Act, 2023 (DPDP Act):
 | Laptop | Whole-screen share (with consent, if the exam policy asks) | Live only; never stored | Invigilators assigned to the exam |
 | Laptop | Microphone (with consent, if the policy asks) | Live only, except a clip that starts at a speech flag (usually 30 s, at most 2 min) | Invigilators assigned to the exam |
 | Laptop | Connection, lifecycle and integrity events (disconnects, window focus, clipboard blocks) | Yes, as the session timeline | Exam staff |
-| Laptop | Integrity hints during the exam, re-sent every minute: number of displays, remote-access app names, a virtual-machine or virtual-camera sign, and the app name and title of any other app's window hidden from screen capture | Yes, as the session timeline; matching ones become triage findings (signals for review, not conclusions) | Exam staff |
+| Laptop | Integrity hints during the exam (with consent, `laptop.integrity.v1`), sampled about every 15 s, sent on change and at least once a minute: number of displays, remote session flag and remote-access app names, a virtual-machine sign, virtual camera names, and the **app name only** of any other app's window hidden from screen capture (window titles are never read or kept) | Yes, as events and the session's signal state; matching ones become triage findings (signals for review, not conclusions) | Exam staff |
+| Laptop (managed computers only) | Device fingerprint: the fingerprint of the institution-issued certificate on the computer (with the integrity notice) | Yes, on the device record, so the exam runs only on that computer | Nobody in the console; used by the server only |
 | Laptop / browser | Answers, every saved revision (as hashes) and the submission receipt | Yes | Exam staff, reviewers |
+| Staff | Marks and marking comments (every version), released results, withdrawn (reopened) results with the reason | Yes | Exam staff, reviewers; the candidate sees the released score |
 | Phone (paired) | Still photos of the desk and screen (with consent) | Yes, encrypted (AES-256-GCM) | Invigilators, reviewers |
-| Phone | Live desk video (with consent) | Not recorded, except: video of the room scan, desk check, ear check and phone placement; a clip that starts at a flag (usually 30 s, at most 2 min); the frame that raised a flag | Invigilators assigned to the exam |
+| Phone | Live video from both cameras (with consent, `phone.live_video.v3`): the back camera shows the desk and laptop, the front camera the room and the candidate, viewed live including at random moments | Not recorded, except: video of the room scan, desk check, ear check and phone placement; a clip that starts at a flag (usually 30 s, at most 2 min); the frame that raised a flag | Invigilators assigned to the exam |
 | Server (AI worker) | AI findings: type, confidence, time, pointers to the media moment, and the frame that raised each finding (downscaled JPEG, encrypted) | Yes | Exam staff (findings are reasons to look, never decisions) |
 | Staff | Triage queue items, review findings, appeals and their notes | Yes | Exam staff, reviewers |
 | Everyone | Access log: who viewed, exported or deleted what | Yes (hash-chained) | Exam admins |
@@ -57,20 +59,61 @@ same region. It is recorded only for evidence clips and the recorded checks (see
 
 Each device shows a notice before it starts collecting, and the server keeps a consent record:
 notice id and version, the SHA-256 of the exact text shown, the capabilities it covers, the answer,
-the time and the device. The texts live in versioned files: `server/consent/notices.v2.json` is
-published (English); `notices.v1.json` stays unchanged so records made under it still verify.
-Translations can be added under the same notice id with a new locale; changing a text needs a new
-notice id in a new file version. The server refuses a notice text it did not publish. A replaced
-notice (for example `laptop.microphone.v1`, which wrongly promised "short clips around a moment the
-system flags") is accepted only from a session that already answered it; new consent must be given
-to the current text (409 `NOTICE_RETIRED`).
+the time and the device. The texts live in versioned files: `server/consent/notices.v3.json` is
+published (English); `notices.v1.json` and `notices.v2.json` stay unchanged so records made under
+them still verify. Translations can be added under the same notice id with a new locale; changing a
+text needs a new notice id in a new file version. The server refuses a notice text it did not
+publish. A replaced notice (for example `laptop.microphone.v1`, which wrongly promised "short clips
+around a moment the system flags", or `laptop.camera.v2`, which did not mention the face template)
+is accepted only from a session that already answered it; new consent must be given to the current
+text (409 `NOTICE_RETIRED`).
 
-- **Laptop:** camera and screen notices on the connect screen, the microphone notice when the exam asks for audio.
-- **Phone:** snapshot and live-video notices (API below).
-- **Candidates under 18:** mark the roster row `minor: true`. The exam cannot start for that candidate
-  until staff record the parent or guardian consent reference (`guardian_consent_ref` in the roster
-  import, or *Record guardian consent* via `POST /api/v1/enrollments/:id/guardian-consent`). The
-  recording is audited; the reference itself is kept on the roster entry, not in the access log.
+Published notices (v3, #123):
+
+| Notice | Device | Covers |
+| --- | --- | --- |
+| `laptop.camera.v3` | Laptop | Camera analysis and live view; flag stills and clips; the recorded ID and face check; the **face template** (128-number embedding of the check-in photo) compared with the ID photo and re-matched every 10-20 minutes; the **head-pose baseline** from the eye calibration; when they are deleted |
+| `laptop.screen.v1` | Laptop | Whole-screen share |
+| `laptop.microphone.v2` | Laptop | Live microphone; clips at speech flags |
+| `laptop.integrity.v1` | Laptop | Display count, remote session and remote-access app names, VM sign, virtual camera names, app names of capture-hidden windows (no titles), the managed-computer certificate fingerprint; purpose and retention |
+| `phone.snapshot.v1` | Phone | Still photos |
+| `phone.live_video.v3` | Phone | Live video from **both** cameras (back: desk and laptop; front: room and candidate, viewed live including at random moments); recorded checks; flag stills and clips; the **phone placement reference** |
+
+**The server enforces the answers** (`server/src/consent-gate.ts`). For each session, device and
+capability the latest record decides: a yes allows, a no refuses, and a no after a yes is a
+withdrawal. Without a yes the server refuses (403 `CONSENT_REQUIRED`):
+
+- a media token, source by source (laptop camera, screen and microphone; phone live video): a token
+  carries only the sources the candidate agreed to;
+- phone snapshots and device uploads;
+- starting or completing a pre-exam check that captures media (laptop camera checks need
+  `camera`, the voice sample `microphone`, phone checks `live_video`);
+- evidence clips: a track whose notice is not a yes is never recorded;
+- integrity hints: without a yes to `laptop.integrity.v1` the event is stored as an empty stub so
+  the sequence stays intact, and nothing of the hint is kept.
+
+A withdrawal takes effect at once: the device's LiveKit participant is removed through the same
+eviction path as a revoked device (it may reconnect with a token without the withdrawn source),
+running clips of that track stop (what was recorded before the withdrawal stays evidence of the
+session), and further uploads are refused. A session that consented under v1 or v2 keeps working: its
+records still count, it may repeat those answers, and a v2-era laptop that never saw the integrity
+notice keeps sending hints.
+
+- **Laptop:** camera and integrity notices (both required) and the screen notice on the connect
+  screen; the microphone notice when the exam asks for audio. The app **must** store the answers
+  before the exam goes on: if it cannot (network, server error), it stops with a message asking the
+  candidate to check the connection and select *Reconnect to my exam*. A microphone yes turns the
+  microphone on only once the answer is stored. The app also keeps its own allowed list as a
+  client-side gate (no integrity probe, camera or microphone without the matching answer).
+- **Phone:** snapshot and live-video notices (API below). `GET /api/v1/sessions/:id/phone-status`
+  reports `consent: { snapshot, live_video }` and `guardian_consent_required`.
+- **Candidates under 18:** mark the roster row `minor: true`. Until staff record the parent or
+  guardian consent reference (`guardian_consent_ref` in the roster import, or *Record guardian
+  consent* via `POST /api/v1/enrollments/:id/guardian-consent`), nothing about that candidate is
+  captured: consent recording, phone pairing (issuing and redeeming the code), media tokens, phone
+  snapshots and device uploads, pre-exam check start and complete, and the exam start all answer
+  409 `GUARDIAN_CONSENT_REQUIRED`. The recording is audited; the reference itself is kept on the
+  roster entry, not in the access log.
 
 ### Phone consent API (for the phone app)
 
@@ -83,13 +126,16 @@ Authorization: Bearer <phone refresh token>
 X-Device-Credential-Id: <phone device credential id>
 Content-Type: application/json
 
-{ "consents": [ { "notice_id": "phone.live_video.v2", "notice_sha256": "<hex sha256 of the text shown>",
+{ "consents": [ { "notice_id": "phone.live_video.v3", "notice_sha256": "<hex sha256 of the text shown>",
                   "granted": true, "locale": "en", "answered_at": 1764300000000 } ] }
 ```
 
 201 returns the stored records. 401: bad credential. 400: unknown notice, or a notice for another
 device kind. 409 `NOTICE_MISMATCH`: the text shown is not the published text (update the app's copy).
 409 `NOTICE_RETIRED`: the notice was replaced (load the current notices and ask again).
+409 `GUARDIAN_CONSENT_REQUIRED`: a candidate under 18 without a recorded guardian consent reference.
+The phone must treat a failed POST as "not recorded" and not capture: the server refuses snapshots and
+live video without a stored yes. Posting `granted: false` later withdraws consent.
 
 ## Recordings (#107)
 
@@ -113,17 +159,33 @@ Periods count from when the exam closes. Evidence of an exam that is still open 
 
 | Data | Default | Configurable |
 | --- | --- | --- |
-| Evidence of a flagged candidate (flag stills, flag clips, check videos, AI findings, queue items) | 365 days | 30-1095 days per organisation; per exam with the policy's `retention_days`, clamped to the organisation's per-exam bounds (default 30-730) |
+Every class of personal data, with the periods the consent notices state ("kept for one year after
+the exam closes if a flag was not cleared, otherwise about 90 days"):
+
+| Data | Default | Configurable |
+| --- | --- | --- |
+| Evidence of a flagged candidate: flag stills, flag clips, check videos, phone snapshots, AI findings (`ai_finding`), triage queue items | 365 days | 30-1095 days per organisation; per exam with the policy's `retention_days`, clamped to the organisation's per-exam bounds (default 30-730) |
 | Evidence of a cleared candidate (no flag, or every flag dismissed), including check videos and the stills and clips of dismissed flags | 90 days | 7-365 days, never longer than the flagged period |
+| Integrity hints (raw values in the session's signal state and in the event log) | Same as the session's evidence (365 or 90 days) | With the evidence periods |
+| Laptop events: the in-memory window, the `event` table and the raw export outbox | Same as the session's evidence | With the evidence periods |
+| Pre-exam check records: attempts, windows, device notes, staff notes and redo reasons (on the session and in `precheck_step`) | Same as the session's evidence | With the evidence periods |
+| Server timeline of the session (connection, phone, stream, clock and check events) | Same as the session's evidence | With the evidence periods |
+| Human review findings, their decided appeals, label revisions and reviewer assignments | Same as the session's evidence; never while an appeal is undecided | With the evidence periods |
+| Managed-computer certificate fingerprint | Same as the session's evidence, and on erasure | With the evidence periods |
 | Live views (other than the recordings above) | Never stored | No |
 | AI worker baselines: face template, head-pose and phone placement references | Encrypted on the control plane while the session is active; deleted when the candidate's session ends or the exam closes, on redo of the check, and on erasure | No |
 | Voice templates | Not collected | No |
-| Access log | 7 years | 365-3650 days, never shorter than the longest evidence period |
-| Answers, receipt, consent records, roster | Until the candidate's data is erased | Erase per candidate (below) |
+| Access log (hash-chained) | 7 years | 365-3650 days, never shorter than the longest evidence period |
+| Answers, receipt, marks and marking comments (every version), released and withdrawn results, consent records, roster | Exam records: until the candidate's data is erased | Erase per candidate (below) |
 
 A candidate is *flagged* when a human finding about them is not cleared, or a triage alert was
 escalated or resolved with an action other than dismissing it. Nothing is deleted while the session
-is under legal hold or one of its findings has an undecided appeal.
+is under legal hold or one of its findings has an undecided appeal (the whole session waits, so a
+finding is never deleted under an open appeal).
+
+The access log is not purged with the evidence: its entries hold ids and fingerprints only, and it
+follows its own period so the chain stays verifiable. Entries naming a held session are kept, and
+the pruned prefix leaves a recorded anchor (`retention.audit_pruned`).
 
 The retention job runs in the worker at most once an hour (`RETENTION_JOB_ENABLED`, default `true`).
 It deletes in batches; each batch is one database transaction and one access-log entry listing the
@@ -138,14 +200,27 @@ preview on **Settings → Privacy** (`/settings/privacy`) or `GET /api/v1/retent
 Exam admins handle requests on **Settings → Privacy** (recent identity verification required):
 
 - **Access / export:** a ZIP with the session timeline, consent records, answers and receipt, flags
-  and queue items, and the list of evidence files with their SHA-256. Evidence images are included
-  only when you tick the option. Every export is in the access log.
+  and queue items, the list of evidence files with their SHA-256, the laptop events
+  (`events.json`), the integrity hints (`hints.json`: latest values and every report), the marking
+  history with comments (`marks.json`, every version), releases (`result_releases.json`) and withdrawn
+  results with their reasons (`result_withdrawals.json`), the pre-exam checks, clips and worker
+  baselines. Evidence images are included only when you tick the option. Every export is in the
+  access log.
 - **Erasure:** after the retention period, or on a verified request (enter your request reference;
   only its fingerprint is logged). You first review what will be removed, then confirm within 10
   minutes. Blocked while a legal hold or an undecided appeal exists, or while the candidate is still
-  taking the exam. Erasure removes evidence files, AI findings, queue items, findings, consent
-  records, answers, events and commands; the roster keeps an anonymous entry and the access log keeps
-  id-only entries.
+  taking the exam. Erasure removes evidence files, AI findings, queue items, findings and appeals,
+  consent records, answers and answer revisions, marks and marking comments, released and withdrawn
+  results, events (memory, `event` table and the raw export outbox), check records, signals and the
+  managed-computer fingerprint, and commands; the roster keeps an anonymous entry and the access log
+  keeps id-only entries.
+- **Erasure of append-only history (#112, #123):** `answer_revision`, `answer_mark`,
+  `result_release`, `result_withdrawal`, `ai_finding` and `consent_record` refuse edits and deletes
+  from the application. The right to erasure takes precedence: erasure deletes the candidate's rows
+  through the same privileged path the retention job uses (`app.retention_job`, set only inside
+  `server/src/db/privacy.ts` for that transaction), and the hash-chained access log keeps one
+  `candidate.erased` entry with the counts, so the deletion itself stays tamper-evident. Each
+  attempt's answer chain is self-contained, so deleting it breaks no other candidate's chain.
 - **Correction and grievance:** handled by your institution outside the product; record outcomes as
   review notes or appeals where relevant.
 

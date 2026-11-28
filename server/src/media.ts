@@ -7,6 +7,7 @@ import { candidateAdmission } from "./admission.js";
 import { recordGrant, staffIdentity } from "./media-revoke.js";
 import { applyEgressWebhook } from "./clips.js";
 import { notePhoneCameraLive } from "./prechecks.js";
+import { requireConsent, sourceCapability, streamConsented } from "./consent-gate.js";
 
 /**
  * Live media over LiveKit (zero-trust plan, #94/#96/#97/#98).
@@ -448,13 +449,17 @@ export function installMedia(app: Express, store: Store, cfg: AppConfig, staffFr
     const url = configured();
     if (store.exams.get(session.examId)?.status !== "OPEN") throw new ApiError("CONFLICT", "This exam is not open.", 409);
     if (!mayPublish(session)) throw new ApiError("CONFLICT", "Live media is only available during the exam and its pre-exam checks.", 409);
-    const sources = allowedSources(store, session.examId, kind);
-    if (!sources.length) throw new ApiError("CONFLICT", "The exam policy does not allow live media from this device.", 409);
+    store.requireGuardianConsent(session.enrollmentId);
+    const policySources = allowedSources(store, session.examId, kind);
+    if (!policySources.length) throw new ApiError("CONFLICT", "The exam policy does not allow live media from this device.", 409);
+    // Each source needs the candidate's latest answer to its notice to be a yes (#123).
+    const sources = policySources.filter((source) => streamConsented(store, session.id, `${kind}:${source}`));
+    if (!sources.length) requireConsent(store, session.id, kind, sourceCapability(kind, policySources[0])!);
     const identity = `${session.id}:${credential}:${kind}`;
     const room = roomName(session.examId);
     const issued = accessToken(cfg, { identity, room, canPublish: true, canSubscribe: false, sources,
       metadata: JSON.stringify({ session_id: session.id, kind }) });
-    recordGrant(store, { room, identity, examId: session.examId, orgId: session.orgId, kind: "device", sessionId: session.id, deviceId: credential });
+    recordGrant(store, { room, identity, examId: session.examId, orgId: session.orgId, kind: "device", sessionId: session.id, deviceId: credential, sources });
     res.json({ url, room, identity, sources, ...issued });
   });
   // Device publish tokens: the laptop through the managed-desktop path, the paired phone on its own path.

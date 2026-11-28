@@ -19,6 +19,11 @@ import { cancelClips } from "./clips.js";
  * | Evidence of a cleared (never flagged) session, including  | 90 days after the exam closes        |
  * | its recorded pre-exam checks and any dismissed flag's     |                                      |
  * | stills and clips                                          |                                      |
+ * | With the session's evidence (#123): integrity hints and   | same period as the session's         |
+ * | signals, events (memory, `event` table, raw outbox),      | evidence (flagged or cleared)        |
+ * | check records and notes (`precheck_step`), the timeline,  |                                      |
+ * | human findings with decided appeals, the managed-computer |                                      |
+ * | certificate fingerprint                                   |                                      |
  * | Live views (LiveKit, preview frames)                      | never stored                         |
  * | AI worker baselines (face template, head-pose and phone    | deleted when the session ends or the |
  * | placement references; encrypted, worker-baselines.ts)     | exam closes; voice: not collected    |
@@ -176,6 +181,47 @@ export function retentionPlan(store: Store, now = Date.now(), opts: { orgId?: st
   return { now, due, blocked, upcoming, next_due_at: nextDueAt, open_exams: openExams.size, exams_without_close_time: unstamped };
 }
 
+/** Session fields that hold personal data. The lifecycle state, ids and counters stay. */
+const SESSION_DATA_KEYS = ["timeline", "ai", "risk", "signals", "beacon", "media", "observationSignal", "connectionSignal", "phoneSignal",
+  "streamSignal", "placementAcceptedAt", "phoneSeenAt", "checks"] as const;
+
+/**
+ * In-memory records of these sessions that hold personal data, shared by erasure (privacy.ts) and
+ * retention (#123): human findings with their appeals, revisions and reviewer assignments; evidence
+ * manifests; events and the raw outbox (integrity hints included); shadow scores and feature
+ * windows; camera counters; the session's timeline, signals (raw hints), check records (device and
+ * staff notes), AI state and media state; the managed-computer certificate fingerprint of its devices.
+ * Raw outbox rows without a session id predate #123 and cannot be attributed: they are dropped too
+ * (the outbox is a bounded export buffer that nothing reads back).
+ */
+export function dropSessionRecords(store: Store, ids: Set<string>) {
+  const findingIds = new Set([...store.findings.values()].filter((f) => ids.has(f.sessionId)).map((f) => f.id));
+  for (const id of findingIds) store.findings.delete(id);
+  let appeals = 0;
+  for (const [id, appeal] of store.appeals) if (findingIds.has(appeal.findingId)) { store.appeals.delete(id); appeals += 1; }
+  store.revisions = store.revisions.filter((row) => !findingIds.has(row.findingId));
+  store.reviewAssign = store.reviewAssign.filter((row) => !findingIds.has(row.findingId));
+  for (const [id, manifest] of store.manifests) if (ids.has(manifest.sessionId)) store.manifests.delete(id);
+  const eventsBefore = store.events.length;
+  store.events = store.events.filter((event) => !ids.has(event.sessionId));
+  const outboxBefore = store.rawOutbox.length;
+  store.rawOutbox = store.rawOutbox.filter((row) => row.sessionId !== undefined && !ids.has(row.sessionId));
+  store.shadows = store.shadows.filter((row) => !ids.has(row.sessionId));
+  store.windows = store.windows.filter((row) => !ids.has(row.sessionId));
+  let checks = 0;
+  const enrollments = new Set<string>();
+  for (const id of ids) {
+    const session = store.sessions.get(id);
+    if (!session) continue;
+    enrollments.add(session.enrollmentId);
+    store.cameraFlags.delete(id);
+    checks += Object.keys((session as { checks?: object }).checks ?? {}).length;
+    for (const key of SESSION_DATA_KEYS) delete (session as Record<string, unknown>)[key];
+  }
+  for (const device of store.devices.values()) if (enrollments.has(device.enrollmentId)) delete device.managedFingerprint;
+  return { findings: findingIds.size, appeals, events: eventsBefore - store.events.length, raw_outbox: outboxBefore - store.rawOutbox.length, checks };
+}
+
 /**
  * Delete the evidence of `sessionIds` (one organisation) inside the current write transaction.
  * Blocks are re-checked here: the plan may be stale. Returns the evidence files to delete after commit.
@@ -203,13 +249,15 @@ export async function purgeSessions(store: Store, orgId: string, sessionIds: str
     const session = store.sessions.get(id)!;
     episodes += session.ai?.episodes.length ?? 0;
     dropBaselines(store, id);
-    delete session.ai;
-    delete session.risk;
     store.privacy.purged[id] = { at: now, batchId };
   }
+  // Hints and signals, events, the raw outbox, check records, the timeline, findings and decided appeals (#123).
+  const dropped = dropSessionRecords(store, set);
   const durable = ids.length ? await deleteSessionEvidenceRows(orgId, ids) : undefined;
   const counts = { sessions: ids.length, media_assets: assets.length, media_bytes: bytes,
-    ai_findings: durable?.aiFindings ?? episodes, ai_episodes_in_memory: episodes, triage_items: Math.max(triageIds.length, durable?.triageItems ?? 0) };
+    ai_findings: durable?.aiFindings ?? episodes, ai_episodes_in_memory: episodes, triage_items: Math.max(triageIds.length, durable?.triageItems ?? 0),
+    findings: dropped.findings, appeals: dropped.appeals, events_in_memory: dropped.events, events: durable?.events ?? dropped.events,
+    raw_outbox: dropped.raw_outbox, prechecks: durable?.prechecks ?? dropped.checks };
   if (ids.length) {
     store.audit.push({ orgId, action: "retention.purge", payload: { batch_id: batchId, at: new Date(now).toISOString(), counts,
       session_ids: ids, asset_ids: assets, triage_item_ids: triageIds,

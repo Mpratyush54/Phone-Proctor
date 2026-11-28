@@ -12,6 +12,7 @@ import { tickDue } from "../src/worker.js";
 import { ingestFinding, mintWorkerCredential, WORKER_CREDENTIAL_TTL_S, type FindingInput } from "../src/triage.js";
 import { LiveDesk } from "../src/live-desk.js";
 import { startedCandidate } from "./helpers/candidate.js";
+import { grantConsent } from "./helpers/consent.js";
 
 /** Second independent review (#111) and worker credential scope (#108). */
 
@@ -49,6 +50,8 @@ function fixture(policy: Record<string, unknown> = { camera: true, screen: true,
   const laptop = store.redeemEnrollment(store.issueToken(ctx, enrollment.id).token, "fp");
   const phone = store.redeemPhonePairing(laptop.session_id, store.issuePairingToken(ctx, laptop.session_id).token);
   const session = store.sessions.get(laptop.session_id)!;
+  grantConsent(store, session.id, laptop.device_credential_id); // #123: media tokens need the notices
+  grantConsent(store, session.id, phone.device_credential_id);
   session.connectivity = "online";
   session.desired = session.observed = "IN_EXAM";
   const adminHeaders = { cookie: `pp_session=${admin.raw}`, "x-csrf-token": admin.csrf, "content-type": "application/json" };
