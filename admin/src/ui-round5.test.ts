@@ -93,3 +93,47 @@ test("r5 the timeline says the counts were as of when the flag was raised; the q
   const ended = describeFinding(flag({ ended_at: now, details: { reason: "frequent", leaves: 6, away_s: 29 } }), now);
   assert.equal(ended, "Exam page left again and again: left 6 times within 5 minutes, 29 s away in total · for 1 min · reported by the exam page");
 });
+
+/**
+ * Round 6 UI judge (#138): the worker's shared finding contract (contracts/v1/fixtures/worker-finding-details.json)
+ * is worded row by row, including the still central area (`region: centre`, #136), and a whole-exam
+ * total reached in a single long leave is worded as time away, not as leaving again and again.
+ */
+const CONTRACT = JSON.parse(read("../../contracts/v1/fixtures/worker-finding-details.json")) as {
+  details: Array<{ source: string; type: string; details: Record<string, string | number> }> };
+/** STREAM_STALLED details keys the console words (stallLabel, stallQuality) or knowingly leaves out (muted_share: the reason says it). */
+const STALL_KEYS = new Set(["reason", "stream", "view", "region", "sample_gap_ms", "received", "expected_min", "muted_share"]);
+
+test("r6 every stall row in the worker contract has its own words, region included", () => {
+  for (const row of CONTRACT.details.filter((r) => r.type === "STREAM_STALLED")) {
+    for (const key of Object.keys(row.details)) assert.ok(STALL_KEYS.has(key), `${row.source}: details key "${key}" is not worded by the console`);
+    const label = findingLabel("STREAM_STALLED", row.details);
+    assert.notEqual(label, "Stream stalled", row.source);
+    assert.doesNotMatch(label, /stopped working$/, row.source);
+    if (row.details.region === "centre") {
+      assert.match(label, /where the candidate sits/, `${row.source}: ${label}`);
+      assert.doesNotMatch(label, /nothing in it changes/, `${row.source}: the edges do change`);
+    }
+  }
+});
+
+test("r6 a frozen centre is worded as the candidate's area, not the whole picture", () => {
+  assert.equal(findingLabel("STREAM_STALLED", { reason: "frozen", region: "centre" }, "laptop:camera"),
+    "Webcam picture frozen where the candidate sits (only the edges change)");
+  assert.equal(findingLabel("STREAM_STALLED", { reason: "frozen" }, "laptop:camera"), "Webcam picture frozen: nothing in it changes");
+  assert.equal(flagName("STREAM_STALLED", { reason: "frozen", region: "centre" }, "laptop:camera"),
+    "Webcam picture frozen where the candidate sits (only the edges change)");
+  assert.equal(describeFindingDetails("STREAM_STALLED", { reason: "frozen", region: "centre", sample_gap_ms: 5_100 }), "judged on samples 5 s apart");
+});
+
+test("r6 a whole-exam total from fewer than two leaves is worded as time away, not as leaving again and again", () => {
+  assert.equal(findingLabel("EXAM_WINDOW_LEFT", { reason: "cumulative", leaves: 1, away_s: 75 }), "Exam page away for a long time in total");
+  assert.equal(findingLabel("EXAM_WINDOW_LEFT", { reason: "cumulative", away_s: 75 }), "Exam page away for a long time in total");
+  assert.equal(findingLabel("EXAM_WINDOW_LEFT", { reason: "cumulative", leaves: 2, away_s: 75 }), "Exam page left again and again");
+  const line = describeFinding(flag({ details: { reason: "cumulative", leaves: 1, away_s: 75 } }), now);
+  assert.equal(line, "Exam page away for a long time in total: 1 min away during the exam so far, in one leave · reported by the exam page");
+  assert.doesNotMatch(line, /again and again|left 1 time/);
+  const raised = describeServerEvent({ id: 3, at: now, event_type: "AI_FLAG", details: { type: "EXAM_WINDOW_LEFT", phase: "start", source: "exam_page",
+    details: { reason: "cumulative", leaves: 1, away_s: 75 } } });
+  assert.equal(raised, "Exam page away for a long time in total (1 min away during the exam by then, in one leave): started. Reported by the exam page.");
+});

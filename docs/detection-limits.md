@@ -65,13 +65,15 @@ candidate used another app on the phone in between is only as reliable as the ph
 The worker flags a webcam picture that does not change for 20 s ("frozen"), one that repeats in a
 loop like a recording ("looped"), and one that stays dark for 10 s. Known misses:
 
-- a still photo with a small moving area (for example a looping animation in one corner) can count
+- the central area, where the candidate sits, is judged on its own, so a still photo with a moving
+  area at the edge or in a corner (a looping animation, a clock) is still flagged frozen ("frozen
+  where the candidate sits"). A still photo with a moving area inside the central region can count
   as "changing" and avoid the frozen check;
 - a recording with a long or uneven loop, or one that is edited to avoid exact repeats, can avoid
   the loop check;
-- a candidate who sits very still for a long time can be flagged frozen, and steady rhythmic
-  movement (rocking) can be flagged looped. These are not misconduct and must be reviewed by a
-  person.
+- a candidate who sits very still for a long time can be flagged frozen. Steady side-to-side rocking
+  is not flagged looped, but steady rhythmic movement can occasionally be flagged looped; reviewers
+  should check the clip. Neither is misconduct, and both must be reviewed by a person.
 
 When the worker samples the camera sparsely (a slow connection or a busy worker), the flag says how
 far apart the samples it judged were ("judged on samples 5 s apart"): wide gaps make both misses
@@ -86,9 +88,9 @@ which is why short leaves also add up (see "Leaving the exam page").
 
 | Rule | Threshold |
 | --- | --- |
-| Another window takes the focus | Reported by the page after 1.5 s; shorter switches are sent in batches and counted |
+| Another window takes the focus | Reported by the page after 1.5 s; shorter switches are sent in batches and counted, also when the batch arrives after the page went away or the exam was paused (only a switch that runs into that time is dropped). A return is reported once focus has stayed back 1 s, so a flickering window is one leave |
 | Unfocused-time budget on the page | More than 5 s unfocused within 60 s is reported at once, however short each switch |
-| A leave becomes a flag | Page hidden, out of full screen or without focus for more than 5 s (time paused by staff never counts) |
+| A leave becomes a flag | Page hidden, out of full screen or without focus for more than 5 s. Time the page is not active never counts: paused by staff, held by a phone or re-scan gate, or the laptop not (yet) back in the exam. A leave that went on through a pause opens only once the page, active again, says it is still away, or 10 s after its 5 s grace without a report |
 | Leaving often | 5 leaves within 5 minutes, or more than 30 s away over at least 3 leaves within 5 minutes |
 | Whole exam | More than 10 leaves, or more than 60 s away in total, over the whole exam |
 | Dating | A leave is dated from the moment the page lost the focus (the page's own clock, at most 30 s back; batched brief switches up to 2 minutes back, which can only add leaves, never shorten one) |
