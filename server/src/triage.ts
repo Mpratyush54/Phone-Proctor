@@ -270,7 +270,8 @@ const ID = z.string().regex(/^[A-Za-z0-9:_.-]{8,100}$/);
 const MS = z.number().int().positive();
 const evidenceSchema = z.strictObject({
   track_sid: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
-  stream: z.enum(["laptop:camera", "laptop:screen_share", "laptop:microphone", "phone:camera"]),
+  // phone:camera is the phone's desk view (back camera), phone:front its room view (#115).
+  stream: z.enum(["laptop:camera", "laptop:screen_share", "laptop:microphone", "phone:camera", "phone:front"]),
   from: MS,
   to: MS,
 });

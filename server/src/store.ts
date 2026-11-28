@@ -179,9 +179,11 @@ export interface StaffContext {
 }
 
 /** One published track as LiveKit webhooks report it (keyed by track SID; removed tracks stay as tombstones). */
-export type MediaTrack = { identity: string; participant?: string; kind: "laptop" | "phone"; source: string; live: boolean; at: number; real: boolean; removedAt?: number };
+export type MediaTrack = { identity: string; participant?: string; kind: "laptop" | "phone"; source: string; live: boolean; at: number; real: boolean; removedAt?: number;
+  /** `front`: the phone's room-view camera track (`phone-front`, stream `phone:front`, #115). */
+  view?: "front" };
 export type SessionMedia = {
-  /** Logical stream health per `${kind}:${source}`, derived from `tracks`. */
+  /** Logical stream health per `${kind}:${source}` (the phone's room view: `phone:front`), derived from `tracks`. */
   streams: Record<string, { live: boolean; at: number; lostAt?: number }>;
   seen: string[];
   tracks?: Record<string, MediaTrack>;

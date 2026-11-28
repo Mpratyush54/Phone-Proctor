@@ -16,6 +16,10 @@ import { parseBody } from "./validation.js";
  * | `head_pose`           | gaze_calibration window (YuNet+PnP)  | median yaw/pitch and their spread          |
  * | `placement_reference` | first in-exam phone frame, and again | 160 px wide grayscale PNG of the phone's   |
  * |                       | after staff accept a new placement   | view, plus the screen-code badge box       |
+ * |                       | (one per phone camera, `camera`)     | (back camera only)                         |
+ *
+ * The phone's two cameras (#115) are two views: `back` (desk, screen code) and `front` (room). Each
+ * keeps its own placement reference, in its own slot (`placement_reference`, `placement_reference:front`).
  *
  * The control plane is the source of truth: the worker PUTs a baseline once it derives it and GETs
  * a session's baselines on (re)join, with its exam-scoped credential. Content is sealed with the
@@ -29,9 +33,22 @@ import { parseBody } from "./validation.js";
 
 export const BASELINE_KINDS = ["identity_template", "head_pose", "placement_reference"] as const;
 export type BaselineKind = (typeof BASELINE_KINDS)[number];
+/** The phone's two cameras (#115): `back` is the desk view, `front` the room view. Each has its own placement reference. */
+export type PhoneCamera = "back" | "front";
+/**
+ * Where a session's baselines are kept: one per kind, and one placement reference per phone camera.
+ * The back camera's slot keeps the plain kind name, so references stored before #115 stay valid.
+ * The worker state lists slots, so a restarted worker knows which camera's reference it lacks.
+ */
+export const BASELINE_SLOTS = ["identity_template", "head_pose", "placement_reference", "placement_reference:front"] as const;
+export type BaselineSlot = (typeof BASELINE_SLOTS)[number];
+export const slotOf = (kind: BaselineKind, camera?: PhoneCamera): BaselineSlot =>
+  kind === "placement_reference" && camera === "front" ? "placement_reference:front" : kind;
 
 export type SealedBaseline = {
   kind: BaselineKind;
+  /** placement_reference of the phone's front camera; absent for the back camera (the default) and other kinds. */
+  camera?: "front";
   orgId: string;
   examId: string;
   /** `wb1.<key id>.<iv>.<tag>.<data>` (base64 parts). */
@@ -45,7 +62,8 @@ export type SealedBaseline = {
   sha256: string;
   storedAt: number;
 };
-export type SessionBaselines = Partial<Record<BaselineKind, SealedBaseline>>;
+export type SessionBaselines = Partial<Record<BaselineSlot, SealedBaseline>>;
+const slotOfRow = (row: SealedBaseline) => slotOf(row.kind, row.camera);
 
 const IDENTITY_BYTES = 128 * 4;
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -77,21 +95,23 @@ export const putSchema = z.discriminatedUnion("kind", [
   z.strictObject({ session_id: z.string().uuid(), kind: z.literal("identity_template"), data: identityData, detector_version: z.string().regex(/^[A-Za-z0-9_.+@-]{1,60}$/) }),
   z.strictObject({ session_id: z.string().uuid(), kind: z.literal("head_pose"), data: headPoseData, detector_version: z.string().regex(/^[A-Za-z0-9_.+@-]{1,60}$/) }),
   z.strictObject({ session_id: z.string().uuid(), kind: z.literal("placement_reference"), data: placementData, accepted_at: z.number().int().min(0),
+    /** Which phone camera the reference is for (#115); back when absent (workers before #115). */
+    camera: z.enum(["back", "front"]).optional(),
     detector_version: z.string().regex(/^[A-Za-z0-9_.+@-]{1,60}$/) }),
 ]);
 export type BaselinePut = z.infer<typeof putSchema>;
 
 type SessionRow = Store["sessions"] extends Map<string, infer S> ? S : never;
 
-const aad = (keyId: string, sessionId: string, kind: BaselineKind) => Buffer.from(`worker-baseline:${keyId}:${sessionId}:${kind}`);
+const aad = (keyId: string, sessionId: string, slot: BaselineSlot) => Buffer.from(`worker-baseline:${keyId}:${sessionId}:${slot}`);
 
-/** Seal plaintext JSON with the current `worker-baseline` key, bound to the session and kind. */
-export function sealBaseline(store: Store, sessionId: string, kind: BaselineKind, data: unknown): { sealed: string; sha256: string } {
+/** Seal plaintext JSON with the current `worker-baseline` key, bound to the session and slot (kind, and camera for a front reference). */
+export function sealBaseline(store: Store, sessionId: string, slot: BaselineSlot, data: unknown): { sealed: string; sha256: string } {
   const { id, key } = store.keyring.current("worker-baseline");
   const plain = Buffer.from(JSON.stringify(data), "utf8");
   const iv = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", key, iv);
-  cipher.setAAD(aad(id, sessionId, kind));
+  cipher.setAAD(aad(id, sessionId, slot));
   const body = Buffer.concat([cipher.update(plain), cipher.final()]);
   return { sealed: ["wb1", id, iv.toString("base64"), cipher.getAuthTag().toString("base64"), body.toString("base64")].join("."),
     sha256: createHash("sha256").update(plain).digest("hex") };
@@ -106,7 +126,7 @@ export function openBaseline(store: Store, sessionId: string, row: SealedBaselin
   if (!key) return undefined;
   try {
     const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(iv, "base64"));
-    decipher.setAAD(aad(keyId, sessionId, row.kind));
+    decipher.setAAD(aad(keyId, sessionId, slotOfRow(row)));
     decipher.setAuthTag(Buffer.from(tag, "base64"));
     return JSON.parse(Buffer.concat([decipher.update(Buffer.from(body, "base64")), decipher.final()]).toString("utf8"));
   } catch { return undefined; }
@@ -122,23 +142,26 @@ const SOURCE: Partial<Record<BaselineKind, { step: "id_face" | "gaze_calibration
   head_pose: { step: "gaze_calibration", states: ["submitted", "passed"] },
 };
 
-/** Kinds stored for a session (the worker state lists them so a restarted worker knows what to fetch). */
-export function baselineKinds(store: Store, sessionId: string): BaselineKind[] {
+/** Slots stored for a session (the worker state lists them so a restarted worker knows what to fetch). */
+export function baselineKinds(store: Store, sessionId: string): BaselineSlot[] {
   const rows = store.workerBaselines.get(sessionId);
-  return rows ? BASELINE_KINDS.filter((kind) => rows[kind]) : [];
+  return rows ? BASELINE_SLOTS.filter((slot) => rows[slot]) : [];
 }
 
 /**
  * Store (or replace) a baseline from the worker. Rules, so a leaked worker credential cannot
  * quietly swap who the candidate is: a template or pose baseline needs its pre-exam step to have
  * been submitted, and once the exam started for the session an existing one is never replaced; a
- * placement reference belongs to the session's current placement acceptance, one per acceptance.
+ * placement reference belongs to the session's current placement acceptance, one per acceptance
+ * and phone camera.
  */
 export function putBaseline(store: Store, examId: string, body: BaselinePut, now = Date.now()): SealedBaseline {
   const session = store.sessions.get(body.session_id);
   if (!session || session.examId !== examId) throw new ApiError("NOT_FOUND", "session not found in this exam", 404);
   if (closedSession(session)) throw new ApiError("SESSION_CLOSED", "This exam session is closed.", 409);
-  const existing = store.workerBaselines.get(session.id)?.[body.kind];
+  const front = body.kind === "placement_reference" && body.camera === "front";
+  const slot = slotOf(body.kind, front ? "front" : undefined);
+  const existing = store.workerBaselines.get(session.id)?.[slot];
   let attempt: number | undefined, acceptedAt: number | undefined;
   if (body.kind === "placement_reference") {
     acceptedAt = body.accepted_at;
@@ -151,38 +174,45 @@ export function putBaseline(store: Store, examId: string, body: BaselinePut, now
     if (existing && started(session)) throw new ApiError("CONFLICT", "The exam has started: this baseline can no longer be replaced.", 409);
     attempt = record.attempt;
   }
-  const { sealed, sha256 } = sealBaseline(store, session.id, body.kind, body.data);
-  const row: SealedBaseline = { kind: body.kind, orgId: session.orgId, examId, sealed, sha256, detectorVersion: body.detector_version,
-    ...(attempt !== undefined ? { attempt } : {}), ...(acceptedAt !== undefined ? { acceptedAt } : {}), storedAt: now };
+  const { sealed, sha256 } = sealBaseline(store, session.id, slot, body.data);
+  const row: SealedBaseline = { kind: body.kind, ...(front ? { camera: "front" as const } : {}), orgId: session.orgId, examId, sealed, sha256,
+    detectorVersion: body.detector_version, ...(attempt !== undefined ? { attempt } : {}), ...(acceptedAt !== undefined ? { acceptedAt } : {}), storedAt: now };
   const rows = store.workerBaselines.get(session.id) ?? {};
-  rows[body.kind] = row;
+  rows[slot] = row;
   store.workerBaselines.set(session.id, rows);
   return row;
 }
 
-/** Decrypted baselines of one session for the worker (rows that no longer open are left out). */
+/** The camera a placement reference row names (`back` unless stored for the front camera); undefined for other kinds. */
+const cameraOf = (row: SealedBaseline): PhoneCamera | undefined => row.kind === "placement_reference" ? row.camera ?? "back" : undefined;
+
+/**
+ * Decrypted baselines of one session for the worker (rows that no longer open are left out and
+ * their slots listed as unreadable). Placement references carry their `camera`.
+ */
 export function readBaselines(store: Store, sessionId: string) {
   const rows = store.workerBaselines.get(sessionId) ?? {};
   const out: Array<Record<string, unknown>> = [];
-  const unreadable: BaselineKind[] = [];
-  for (const kind of BASELINE_KINDS) {
-    const row = rows[kind];
+  const unreadable: BaselineSlot[] = [];
+  for (const slot of BASELINE_SLOTS) {
+    const row = rows[slot];
     if (!row) continue;
     const data = openBaseline(store, sessionId, row);
-    if (data === undefined) { unreadable.push(kind); continue; }
-    out.push({ kind, data, detector_version: row.detectorVersion, stored_at: row.storedAt,
+    if (data === undefined) { unreadable.push(slot); continue; }
+    const camera = cameraOf(row);
+    out.push({ kind: row.kind, ...(camera ? { camera } : {}), data, detector_version: row.detectorVersion, stored_at: row.storedAt,
       ...(row.attempt !== undefined ? { attempt: row.attempt } : {}), ...(row.acceptedAt !== undefined ? { accepted_at: row.acceptedAt } : {}) });
   }
   return { baselines: out, unreadable };
 }
 
 /** Delete some (default: all) baselines of a session. Returns how many were deleted. */
-export function dropBaselines(store: Store, sessionId: string, kinds: readonly BaselineKind[] = BASELINE_KINDS): number {
+export function dropBaselines(store: Store, sessionId: string, slots: readonly BaselineSlot[] = BASELINE_SLOTS): number {
   const rows = store.workerBaselines.get(sessionId);
   if (!rows) return 0;
   let dropped = 0;
-  for (const kind of kinds) if (rows[kind]) { delete rows[kind]; dropped += 1; }
-  if (!BASELINE_KINDS.some((kind) => rows[kind])) store.workerBaselines.delete(sessionId);
+  for (const slot of slots) if (rows[slot]) { delete rows[slot]; dropped += 1; }
+  if (!BASELINE_SLOTS.some((slot) => rows[slot])) store.workerBaselines.delete(sessionId);
   return dropped;
 }
 
@@ -217,9 +247,11 @@ export function sweepBaselines(store: Store, now = Date.now()): number {
 export function exportBaselines(store: Store, sessionIds: Iterable<string>) {
   const out: Array<Record<string, unknown>> = [];
   for (const sessionId of sessionIds) {
-    for (const [kind, row] of Object.entries(store.workerBaselines.get(sessionId) ?? {}) as Array<[BaselineKind, SealedBaseline]>) {
+    const rows = store.workerBaselines.get(sessionId) ?? {};
+    for (const row of BASELINE_SLOTS.flatMap((slot) => rows[slot] ? [rows[slot]!] : [])) {
+      const kind = row.kind;
       const data = openBaseline(store, sessionId, row) as Record<string, unknown> | string | undefined;
-      out.push({ session_id: sessionId, kind, stored_at: new Date(row.storedAt).toISOString(), detector_version: row.detectorVersion,
+      out.push({ session_id: sessionId, kind, camera: cameraOf(row) ?? null, stored_at: new Date(row.storedAt).toISOString(), detector_version: row.detectorVersion,
         attempt: row.attempt ?? null, placement_accepted_at: row.acceptedAt ?? null, sha256: row.sha256,
         content: kind === "identity_template" && typeof data === "string" ? { float32_le_base64: data, dimensions: 128 } : data ?? null });
     }
@@ -246,9 +278,10 @@ export function installWorkerBaselines(app: Express, store: Store) {
     const { exam, claims } = worker(req);
     const body = parseBody(putSchema, req.body, "baseline");
     const row = putBaseline(store, exam.id, body);
+    const camera = cameraOf(row);
     store.audit.push({ orgId: exam.orgId, action: "worker.baseline_stored", payload: { session_id: body.session_id, kind: body.kind,
-      attempt: row.attempt ?? null, accepted_at: row.acceptedAt ?? null, sha256: row.sha256, credentialId: claims.id } });
-    res.set("Cache-Control", "no-store").json({ session_id: body.session_id, kind: body.kind, stored_at: row.storedAt });
+      ...(camera ? { camera } : {}), attempt: row.attempt ?? null, accepted_at: row.acceptedAt ?? null, sha256: row.sha256, credentialId: claims.id } });
+    res.set("Cache-Control", "no-store").json({ session_id: body.session_id, kind: body.kind, ...(camera ? { camera } : {}), stored_at: row.storedAt });
   }));
 
   /** A session's baselines for a (re)joining worker. Every read is audited. */
@@ -260,7 +293,7 @@ export function installWorkerBaselines(app: Express, store: Store) {
     if (closedSession(session)) throw new ApiError("SESSION_CLOSED", "This exam session is closed.", 409);
     const result = readBaselines(store, session.id);
     store.auditAccess({ orgId: exam.orgId, action: "worker.baselines_read", payload: { session_id: session.id,
-      kinds: result.baselines.map((b) => b.kind), unreadable: result.unreadable, credentialId: claims.id } });
+      kinds: baselineKinds(store, session.id).filter((slot) => !result.unreadable.includes(slot)), unreadable: result.unreadable, credentialId: claims.id } });
     res.set("Cache-Control", "no-store").json({ session_id: session.id, ...result });
   }));
 }
