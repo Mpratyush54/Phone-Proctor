@@ -15,10 +15,11 @@ type ResultsPage = { items: ResultRow[]; total: number; counts: ResultCounts; ma
   questions: { index: number; type: "choice" | "written"; max: number }[]; exam: { id: string; code: string; title: string; status: string } };
 type Mark = { points: number; comment: string; markerId: string; markerName?: string; markedAt: number; version: number };
 type Answer =
-  | { index: number; type: "choice"; prompt: string; max: number; answer: string | null; correct: boolean; points: number | null }
-  | { index: number; type: "written"; prompt: string; rubric: string; max: number; answer: string; mark: Mark | null };
+  // prompt, rubric, the chosen option and `correct` are left out while the paper is secret (prompts_visible false, #122).
+  | { index: number; type: "choice"; prompt?: string; max: number; answer?: string | null; correct?: boolean; points: number | null }
+  | { index: number; type: "written"; prompt?: string; rubric?: string; max: number; answer: string; mark: Mark | null };
 type Detail = { enrollmentId: string; studentExternalId: string; displayName: string; status: ResultStatus; points: number; max: number;
-  unmarked: number; submittedAt: number; receiptDigest?: string; released?: { at: number }; answers: Answer[] };
+  unmarked: number; submittedAt: number; receiptDigest?: string; released?: { at: number }; prompts_visible?: boolean; answers: Answer[] };
 type Draft = { points: string; comment: string; dirty: boolean };
 
 /** Every page of results; the console filters and sorts locally so next/previous works across the whole exam. */
@@ -149,6 +150,8 @@ function Marking({ examId, enrollmentId, rows, onOpen, onSaved }: { examId: stri
   const [reopenBusy, setReopenBusy] = React.useState(false);
   const [reopenError, setReopenError] = React.useState<unknown>(null);
   const [reopenNotice, setReopenNotice] = React.useState("");
+  const [revealBusy, setRevealBusy] = React.useState(false);
+  const [revealError, setRevealError] = React.useState<unknown>(null);
   const dirty = Object.values(drafts).some((d) => d.dirty);
   useUnsavedChanges(dirty);
   const previous = neighbour(rows, enrollmentId, -1);
@@ -221,6 +224,12 @@ function Marking({ examId, enrollmentId, rows, onOpen, onSaved }: { examId: stri
     try { const result = await api("/api/v1/auth/step-up", { method: "POST", body: "{}" }); if (result.url) window.location.assign(result.url); else setReopenNotice("Identity verified. You can now reopen this result."); }
     catch (e) { setReopenError(e); } finally { setReopenBusy(false); }
   }
+  // The paper is shown to paper.read holders after a recent identity check (#122).
+  async function revealPaper() {
+    setRevealBusy(true); setRevealError(null);
+    try { const result = await api("/api/v1/auth/step-up", { method: "POST", body: "{}" }); if (result.url) window.location.assign(result.url); else detail.refresh(); }
+    catch (e) { setRevealError(e); } finally { setRevealBusy(false); }
+  }
 
   const data = detail.data;
   const released = data?.status === "released";
@@ -248,13 +257,18 @@ function Marking({ examId, enrollmentId, rows, onOpen, onSaved }: { examId: stri
       {reopenStepUp ? <div className="notice notice-warning" role="status"><Icon name="lock"/><span>Reopening a result needs a recent identity check.</span><button className="button-small" disabled={reopenBusy} onClick={() => void stepUp()}>{reopenBusy ? "Verifying…" : "Verify identity"}</button></div>
         : <ErrorNotice error={reopening ? null : reopenError}/>}
       {reopenNotice && <div className="notice notice-success" role="status"><Icon name="check"/><span>{reopenNotice}</span></div>}
+      {data.prompts_visible === false && <div className="notice" role="status"><Icon name="lock"/>
+        <span>Question text is hidden until the exam closes, along with marking guides and the options candidates chose. Points are shown.{auth.can("paper.read") ? " Verify your identity to see the paper now." : ""}</span>
+        {auth.can("paper.read") && <button className="button-small" disabled={revealBusy} onClick={() => void revealPaper()}>{revealBusy ? "Verifying…" : "Verify identity"}</button>}</div>}
+      <ErrorNotice error={revealError}/>
       <ol className="results-answers">{data.answers.map((answer) => <li key={answer.index} className="results-answer">
         <div className="results-question"><span className="results-qnum">Question {answer.index + 1}</span>
           <span className="muted">{answer.type === "choice" ? "Multiple choice" : "Written"} · {plural(answer.max, "point")}</span></div>
-        <p className="results-prompt">{answer.prompt}</p>
+        {answer.prompt !== undefined && <p className="results-prompt">{answer.prompt}</p>}
         {answer.type === "choice"
-          ? <div className="results-choice"><span>Answer: {answer.answer ?? <em className="muted">No answer</em>}</span>
-            <span className={`status ${answer.correct ? "status-good" : "status-bad"}`}><span aria-hidden="true"/>{answer.correct ? "Correct" : "Incorrect"}</span>
+          ? <div className="results-choice">{answer.correct !== undefined && <>
+            <span>Answer: {answer.answer ?? <em className="muted">No answer</em>}</span>
+            <span className={`status ${answer.correct ? "status-good" : "status-bad"}`}><span aria-hidden="true"/>{answer.correct ? "Correct" : "Incorrect"}</span></>}
             <strong>{scoreText(answer.points ?? 0, answer.max)}</strong><span className="muted">Marked automatically</span></div>
           : <WrittenAnswer answer={answer} draft={drafts[answer.index]} disabled={released || saving !== null} saving={saving === answer.index}
             error={errors[answer.index]} onChange={(change) => setDrafts((d) => ({ ...d, [answer.index]: { ...(d[answer.index] ?? { points: "", comment: "" }), ...change, dirty: true } }))}

@@ -635,7 +635,8 @@ export function installPrechecks(app: Express, store: Store, cfg: AppConfig, sta
     let blob: Buffer;
     try { blob = await storage.get(record.stillAssetId); }
     catch { throw new ApiError("UNAVAILABLE", "the still could not be read", 503); }
-    store.audit.push({ orgId: exam.orgId, action: "checks.worker_still_read",
+    // A read route (no write transaction): the row waits in the deferred audit inbox (#122).
+    store.auditAccess({ orgId: exam.orgId, action: "checks.worker_still_read",
       payload: { session_id: session.id, step: query.step, asset_id: record.stillAssetId, credentialId: claims.id } });
     res.set("Cache-Control", "no-store").type("image/jpeg").send(blob);
   }));

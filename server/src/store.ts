@@ -198,6 +198,8 @@ export type SessionMedia = {
 export type MediaGrantRow = {
   room: string; identity: string; examId: string; orgId: string; kind: "staff" | "device" | "worker"; issuedAt: number;
   staffSessionId?: string; userId?: string; sessionId?: string; deviceId?: string;
+  /** Worker grants (#122): the credential that requested the token and its refresh chain. */
+  credentialId?: string; chain?: string;
 };
 /** A participant that must be removed from LiveKit, retried until the media server confirms. */
 export type MediaRevocation = {
@@ -685,7 +687,7 @@ export class Store {
 
   require(ctx: StaffContext, perm: string, examId?: string) {
     if (!ctx.permissions.has(perm)) {
-      this.audit.push({ orgId: ctx.orgId, actorId: ctx.userId, action: "deny:" + perm, payload: { examId } });
+      this.auditAccess({ orgId: ctx.orgId, actorId: ctx.userId, action: "deny:" + perm, payload: { examId } });
       throw new ApiError("TENANT_DENIED", "You do not have access to this action.", 403);
     }
     if (STEP_UP_ACTIONS.has(perm) && (ctx.stepUpUntil || 0) < Date.now()) {
@@ -1602,7 +1604,7 @@ export class Store {
   private requireReviewLead(ctx: StaffContext, examId: string) {
     this.assertExamScope(ctx, examId);
     if (this.isReviewLead(ctx, examId)) return;
-    this.audit.push({ orgId: ctx.orgId, actorId: ctx.userId, action: "deny:review.assign", payload: { examId } });
+    this.auditAccess({ orgId: ctx.orgId, actorId: ctx.userId, action: "deny:review.assign", payload: { examId } });
     throw new ApiError("TENANT_DENIED", "Only an exam administrator or lead invigilator on this exam can choose reviewers.", 403);
   }
 
@@ -1703,7 +1705,7 @@ export class Store {
   /** Uniform 404 for exams outside the caller's organisation or assignments. */
   assertExamScope(ctx: StaffContext, examId: string) {
     if (this.hasExamScope(ctx, examId)) return;
-    this.audit.push({ orgId: ctx.orgId, actorId: ctx.userId, action: "deny:exam.scope", payload: { examId } });
+    this.auditAccess({ orgId: ctx.orgId, actorId: ctx.userId, action: "deny:exam.scope", payload: { examId } });
     throw new ApiError("NOT_FOUND", "not found", 404);
   }
 

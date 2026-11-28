@@ -966,7 +966,13 @@ paths:
     get:
       tags: [Results]
       summary: One candidate's answers and marks
-      description: Needs `results.mark`. Available after the candidate submits (409 before). The correct option is never included.
+      description: |
+        Needs `results.mark`. Available after the candidate submits (409 before).
+        The paper (prompts, rubric, chosen option text and whether it is correct) is
+        included only when the exam is CLOSED, or the caller has `paper.read` on the
+        exam with a recent step-up (`prompts_visible: true`). Otherwise each answer
+        carries its question number, points and, for written questions, the
+        candidate's answer and mark (#122).
       operationId: getResult
       parameters:
         - $ref: "#/components/parameters/Id"
@@ -1423,7 +1429,7 @@ components:
         total: { type: number }
     ResultDetail:
       type: object
-      required: [enrollmentId, studentExternalId, displayName, status, points, max, auto, unmarked, submittedAt, answers]
+      required: [enrollmentId, studentExternalId, displayName, status, points, max, auto, unmarked, submittedAt, prompts_visible, answers]
       properties:
         enrollmentId: { type: string }
         studentExternalId: { type: string }
@@ -1436,12 +1442,13 @@ components:
         submittedAt: { type: integer }
         receiptDigest: { type: string }
         released: { $ref: "#/components/schemas/ResultRelease" }
+        prompts_visible: { type: boolean, description: "False: prompt, rubric, choice answer and correct are omitted." }
         answers:
           type: array
           items:
             oneOf:
               - type: object
-                required: [index, type, prompt, max, answer, correct, points]
+                required: [index, type, max, points]
                 properties:
                   index: { type: integer }
                   type: { const: choice }
@@ -1451,7 +1458,7 @@ components:
                   correct: { type: boolean }
                   points: { type: [number, "null"] }
               - type: object
-                required: [index, type, prompt, rubric, max, answer, mark]
+                required: [index, type, max, answer, mark]
                 properties:
                   index: { type: integer }
                   type: { const: written }

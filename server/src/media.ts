@@ -19,6 +19,11 @@ import { notePhoneCameraLive } from "./prechecks.js";
 
 export const MEDIA_TOKEN_TTL_S = 600;
 /**
+ * The AI worker connects with its token at once and asks for a new one on every reconnect, so its
+ * hidden, room-wide token only needs to outlive the connect (#122): a leaked one is soon useless.
+ */
+export const WORKER_MEDIA_TOKEN_TTL_S = 120;
+/**
  * Screen-code window (#118): a code is valid for its own 6 s window plus SCREEN_CODE_SKEW_MS after
  * it, which covers the display refresh (the desktop app and the candidate page fetch the next code
  * at `valid_until`) and the phone-to-worker latency. A relay of the screen to another room must
@@ -77,12 +82,14 @@ export function verifyJwt(secret: string, token: unknown, now = Date.now()): Rec
 export interface MediaGrant {
   identity: string; room: string; name?: string; metadata?: string;
   canPublish: boolean; canSubscribe: boolean; sources?: TrackSource[]; hidden?: boolean;
+  /** Token lifetime (default MEDIA_TOKEN_TTL_S). */
+  ttlS?: number;
 }
 
 /** LiveKit access token (https://docs.livekit.io/home/get-started/authentication/). */
 export function accessToken(cfg: Pick<AppConfig, "LIVEKIT_API_KEY" | "LIVEKIT_API_SECRET">, grant: MediaGrant, now = Date.now()) {
   const iat = Math.floor(now / 1000);
-  const exp = iat + MEDIA_TOKEN_TTL_S;
+  const exp = iat + (grant.ttlS ?? MEDIA_TOKEN_TTL_S);
   const video: Record<string, unknown> = {
     room: grant.room, roomJoin: true, canPublish: grant.canPublish, canSubscribe: grant.canSubscribe,
     canPublishData: false, canUpdateOwnMetadata: false,
