@@ -34,7 +34,8 @@ Under India's Digital Personal Data Protection Act, 2023 (DPDP Act):
 | Phone | Live video from both cameras (with consent, `phone.live_video.v3`): the back camera shows the desk and laptop, the front camera the room and the candidate, viewed live including at random moments | Not recorded, except: video of the room scan, desk check, ear check and phone placement; a clip that starts at a flag (usually 30 s, at most 2 min); the frame that raised a flag | Invigilators assigned to the exam |
 | Server (AI worker) | AI findings: type, confidence, time, pointers to the media moment, and the frame that raised each finding (downscaled JPEG, encrypted) | Yes | Exam staff (findings are reasons to look, never decisions) |
 | Staff | Triage queue items, review findings, appeals and their notes | Yes | Exam staff, reviewers |
-| Everyone | Access log: who viewed, exported or deleted what | Yes (hash-chained) | Exam admins |
+| Staff | Guardian consent reference of a candidate under 18 (often a parent's name and an ID or form number) | Yes, on the roster entry; erased with the candidate | Staff who can import the roster or manage privacy (exam admins); other exam staff see only whether one is recorded |
+| Everyone | Access log: who viewed, exported or deleted what, with ids and fingerprints only (no names, staff free text or scores) | Yes (hash-chained) | Exam admins |
 
 Face template (identity check, #100): the AI worker turns the check-in selfie into a face embedding
 (a list of 128 numbers) to compare it with the ID card photo and, during the exam, with the live
@@ -160,20 +161,17 @@ log. Clips need the LiveKit egress service (`docs/clips-egress.md`); without it 
 ## Retention
 
 Periods count from when the exam closes. Evidence of an exam that is still open never expires.
-
-| Data | Default | Configurable |
-| --- | --- | --- |
 Every class of personal data, with the periods the consent notices state ("kept for one year after
 the exam closes if a flag was not cleared, otherwise about 90 days"):
 
 | Data | Default | Configurable |
 | --- | --- | --- |
-| Evidence of a flagged candidate: flag stills, flag clips, check videos, phone snapshots, AI findings (`ai_finding`), triage queue items | 365 days | 30-1095 days per organisation; per exam with the policy's `retention_days`, clamped to the organisation's per-exam bounds (default 30-730) |
+| Evidence of a flagged candidate: flag stills, flag clips, check videos, phone snapshots, AI findings (`ai_finding`, with each finding's details), triage queue items | 365 days | 30-1095 days per organisation; per exam with the policy's `retention_days`, clamped to the organisation's per-exam bounds (default 30-730) |
 | Evidence of a cleared candidate (no flag, or every flag dismissed), including check videos and the stills and clips of dismissed flags | 90 days | 7-365 days, never longer than the flagged period |
-| Integrity hints (raw values in the session's signal state and in the event log) | Same as the session's evidence (365 or 90 days) | With the evidence periods |
+| Integrity hints and exam-page leaves (raw values and leave timings in the session's signal state, and in the event log) | Same as the session's evidence (365 or 90 days) | With the evidence periods |
 | Laptop events: the in-memory window, the `event` table and the raw export outbox | Same as the session's evidence | With the evidence periods |
 | Pre-exam check records: attempts, windows, device notes, staff notes and redo reasons (on the session and in `precheck_step`) | Same as the session's evidence | With the evidence periods |
-| Server timeline of the session (connection, phone, stream, clock and check events) | Same as the session's evidence | With the evidence periods |
+| Server timeline of the session (connection, phone, stream, clock and check events, with staff's reasons for exam clock decisions) | Same as the session's evidence | With the evidence periods |
 | Human review findings, their decided appeals, label revisions and reviewer assignments | Same as the session's evidence; never while an appeal is undecided | With the evidence periods |
 | Managed-computer certificate fingerprint | Same as the session's evidence, and on erasure | With the evidence periods |
 | Live views (other than the recordings above) | Never stored | No |
@@ -187,8 +185,8 @@ escalated or resolved with an action other than dismissing it. Nothing is delete
 is under legal hold or one of its findings has an undecided appeal (the whole session waits, so a
 finding is never deleted under an open appeal).
 
-The access log is not purged with the evidence: its entries hold ids and fingerprints only, and it
-follows its own period so the chain stays verifiable. Entries naming a held session are kept, and
+The access log is not purged with the evidence: its entries hold ids and fingerprints only (see
+"Access logging"), and it follows its own period so the chain stays verifiable. Entries naming a held session are kept, and
 the pruned prefix leaves a recorded anchor (`retention.audit_pruned`).
 
 The retention job runs in the worker at most once an hour (`RETENTION_JOB_ENABLED`, default `true`).
@@ -207,7 +205,9 @@ Exam admins handle requests on **Settings → Privacy** (recent identity verific
   and queue items, the list of evidence files with their SHA-256, the laptop events
   (`events.json`), the integrity hints (`hints.json`: latest values and every report), the marking
   history with comments (`marks.json`, every version), releases (`result_releases.json`) and withdrawn
-  results with their reasons (`result_withdrawals.json`), the pre-exam checks, clips and worker
+  results with their reasons (`result_withdrawals.json`), the AI findings with their details
+  (`flags.json`), the exam clock with staff decisions and their reasons (`exam_clock.json`), the
+  exam page's leaves and time away (`exam_page.json`), the pre-exam checks, clips and worker
   baselines. Evidence images are included only when you tick the option. Every export is in the
   access log.
 - **Erasure:** after the retention period, or on a verified request (enter your request reference;
@@ -233,6 +233,19 @@ Exam admins handle requests on **Settings → Privacy** (recent identity verific
 Every evidence view (thumbnail and full), export, erasure, retention change and retention batch is
 written to the hash-chained access log. Exam admins can page it with
 `GET /api/v1/audit?exam_id=&action=&cursor=` (`action` may end in `*` for a prefix).
+
+The access log is kept for years and survives erasure, so its entries hold ids, actions, times and
+fingerprints only (#114, #142):
+
+- Staff free text is logged as its SHA-256 and length (`note_sha256`, `reason_sha256`, ...): queue
+  notes and dismissal reasons (`queue.*`), exam clock decision reasons (`exam_clock.*`), reasons for
+  reopening a result (`result.reopened`), check approval notes and redo reasons (`checks.*`), and
+  erasure request references. The text itself is kept on the queue item, the session timeline, the
+  withdrawal record or the check record, which the export includes and erasure deletes.
+- Marks and scores are not logged: `result.marked` records which question and mark version changed,
+  `result.reopened` when the release was made and by whom. The points are in the marking history
+  and release records (`answer_mark`, `result_release`, `result_withdrawal`), which erasure deletes.
+- The guardian consent reference is logged as its SHA-256 only.
 
 ## Breach runbook
 
@@ -264,7 +277,7 @@ The institution's notice should name the sub-processors in use for its deploymen
 
 ## Needs legal review
 
-- The consent notice texts in `server/consent/notices.v2.json`, their translations, and whether
+- The consent notice texts in `server/consent/notices.v3.json`, their translations, and whether
   consent or another lawful use applies to each processing purpose.
 - Retention defaults (365 / 90 days, access log 7 years) against the institution's statutory and
   examination-board record-keeping duties.
