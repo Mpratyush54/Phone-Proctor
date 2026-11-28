@@ -191,12 +191,12 @@ class Candidate {
         if (replayed) bump("wal.replayed", replayed);
         const status = this.observed === "IN_EXAM" || this.observed === "DEGRADED" ? "DEGRADED" : this.observed === "PAUSED" ? "PAUSED" : "READY";
         if (this.observed === "ENDED") { this.submitted = true; break; }
-        ws.send(JSON.stringify({ v: 1, type: "agent-status", payload: { observed_lifecycle_state: status,
-          allowed_capabilities: mic ? ["camera", "screen", "microphone"] : ["camera", "screen"], observation_mode: "desktop-v1" } }));
+        this.sendStatus(ws, status);
         if (status === "DEGRADED") { this.inExam = false; this.degradedAt ||= Date.now(); }
         break;
       }
       case "agent-status-ok":
+        this.statusPending = undefined;
         this.observed = msg.payload.observed_lifecycle_state;
         if (this.observed === "READY") void this.requestStart();
         if (this.observed === "DEGRADED" && autoResume) void this.requestResume();
@@ -213,6 +213,12 @@ class Candidate {
       }
       case "nack":
         bump("nack." + msg.payload.code);
+        // A refused status leaves the candidate DEGRADED. The shipped agent reconnects and re-sends it
+        // (agent/remote.py, retryable nack with a status pending); here it is re-sent after 2 s.
+        if (this.statusPending && msg.payload.code === "UNAVAILABLE") {
+          const pending = this.statusPending;
+          this.timers.push(setTimeout(() => { if (this.ws === ws && this.statusPending === pending) this.sendStatus(ws, pending); }, 2000));
+        }
         if (msg.payload.code === "RATE_LIMITED") bump("nack.rate_limited");
         break;
       case "command": {
@@ -239,6 +245,13 @@ class Candidate {
       case "live-demand": case "command-result-ok": break;
       default: bump("msg." + msg.type);
     }
+  }
+
+  statusPending?: string;
+  sendStatus(ws: WebSocket, status: string) {
+    this.statusPending = status;
+    ws.send(JSON.stringify({ v: 1, type: "agent-status", payload: { observed_lifecycle_state: status,
+      allowed_capabilities: mic ? ["camera", "screen", "microphone"] : ["camera", "screen"], observation_mode: "desktop-v1" } }));
   }
 
   startedAskAt = 0;
@@ -313,7 +326,14 @@ class Candidate {
     this.absorb(r.body);
   }
 
-  async autosave() {
+  finishing = false;
+  saving: Promise<unknown> = Promise.resolve();
+  autosave() {
+    if (this.finishing) return Promise.resolve();
+    return this.saving = this.saveOnce();
+  }
+
+  async saveOnce() {
     if (!this.joined || !this.inExam || !this.total) return;
     const number = this.current;
     const options = this.options.get(number);
@@ -372,6 +392,9 @@ class Candidate {
 
   async finish() {
     for (const t of this.timers) clearTimeout(t);
+    // An autosave still in flight must land before the read-back, or the audit races it.
+    this.finishing = true;
+    await this.saving.catch(() => undefined);
     if (this.joined && submit && !this.submitted) {
       // A candidate left DEGRADED by an outage cannot read answers until it is resumed: wait for that.
       for (let k = 0; k < 60 && !this.inExam && this.observed !== "ENDED"; k++) await sleep(1000);

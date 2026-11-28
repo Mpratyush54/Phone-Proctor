@@ -151,6 +151,10 @@ def main() -> None:
     from ai_worker.control import WorkerConfig
     from ai_worker.service import AiWorker
     instrument()
+    # OpenCV sizes its thread pool to every core of the host; with one process per core that
+    # oversubscribes the CPU many times over. The product worker does not set this (see the report).
+    import cv2
+    cv2.setNumThreads(int(os.environ.get("AI_WORKER_CV_THREADS", "1")))
     index, total = (int(x) for x in args.shard.split("/"))
     config = WorkerConfig(api=args.api, token=os.environ["WORKER_SERVICE_TOKEN"], exam_id=args.exam, sample_fps=args.sample_fps,
                           livekit_url=args.livekit_url, tier1=args.tier1 != "0", stats_interval_s=60.0)
