@@ -272,7 +272,9 @@ test("#128.7 (E) leaving the exam page for 4.9 s at a time opens EXAM_WINDOW_LEF
   }
   const frequent = episodes(session, "EXAM_WINDOW_LEFT", (d) => d.reason === "frequent");
   assert.equal(frequent.length, 1);
-  assert.ok(frequent[0].startedAt === t0, "from the first leave in the window");
+  // #139: dated when the threshold is crossed (the fifth leave), the first leave kept as a detail.
+  assert.equal(frequent[0].startedAt, t0 + 4 * 5_000, "at the crossing");
+  assert.equal(frequent[0].details?.first_at, t0, "the first leave in the window");
   const brief = episodes(session, "EXAM_WINDOW_LEFT", (d) => d.reason === "brief").length;
   assert.ok(brief >= 4 && brief <= 5, `short leaves before the episode are instants, then the episode covers them (${brief})`);
   assert.ok(openItems(store).length >= 1, "queued");

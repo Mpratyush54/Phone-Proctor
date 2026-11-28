@@ -316,7 +316,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
         const outcome = oidc.finish(verified, req.cookies?.pp_session);
         if (!outcome.stepUp && req.cookies?.pp_session) store.logout(req.cookies.pp_session);
         return outcome;
-      });
+      }).catch((err) => { throw shedError(err) ?? err; });
       res.clearCookie("pp_oidc", { path: "/api/v1/auth", secure: cfg.production, sameSite: "lax" });
       if (!result.stepUp) {
         res.cookie("pp_session", result.session.raw, { httpOnly: true, sameSite: "lax", secure: cfg.production, maxAge: 8 * 3600_000, path: "/" });
@@ -351,7 +351,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
       await mutate(() => {
         staffFrom(req);
         store.logout(req.rawSession!);
-      }, "normal", { maxWaitMs: QUEUE_MAX_WAIT_MS });
+      }, "normal", { maxWaitMs: QUEUE_MAX_WAIT_MS }).catch((err) => { throw shedError(err) ?? err; });
       res.clearCookie("pp_session", { path: "/", httpOnly: true, sameSite: "lax", secure: cfg.production });
       // RP-initiated logout: the console may send the browser here to end the provider session too.
       const logoutUrl = await oidc.logoutUrl();
@@ -363,7 +363,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     try {
       staffFrom(req);
       if (developmentLogin) {
-        await mutate(() => store.markStepUp(req.rawSession!));
+        await mutate(() => store.markStepUp(req.rawSession!)).catch((err) => { throw shedError(err) ?? err; });
         return res.json({ ok: true, acr: "development-only" });
       }
       if (!cfg.oidcEnabled) throw new ApiError("UNAVAILABLE", "Institution sign-in is not configured.", 503);
@@ -1007,8 +1007,13 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   app.use((_req, res) => res.status(404).json({ code: "NOT_FOUND", error: "route not found" }));
 
   app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    // A write shed by the queue (outside the queue middleware: logout, step-up, sign-in callback) is
+    // "busy, retry", never an internal error (#139 J7-4).
+    err = shedError(err) ?? err;
     if (err instanceof ApiError) {
       log.warn({ requestId: req.requestId, code: err.code }, err.message);
+      const retryAfterS = (err as ApiError & { retryAfterS?: number }).retryAfterS;
+      if (retryAfterS !== undefined) res.setHeader("Retry-After", String(retryAfterS));
       return res.status(err.status).json({ code: err.code, error: err.message });
     }
     if (err && typeof err === "object" && "type" in err && (err.type === "entity.parse.failed" || err.type === "entity.too.large")) {
@@ -1019,6 +1024,19 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   });
 
   return app;
+}
+
+/**
+ * A write the queue refused (db/checkpoint.ts): shed after waiting too long (`OVERLOADED`) or a full
+ * queue. As 503 `OVERLOADED` with Retry-After, the same answer the queue middleware gives (#139 J7-4).
+ */
+export function shedError(err: unknown): ApiError | undefined {
+  if (err instanceof ApiError) return undefined;
+  const row = err as { code?: unknown; message?: unknown; retryAfterS?: unknown } | null;
+  const shed = row?.code === "OVERLOADED" || (typeof row?.message === "string" && /queue is full/.test(row.message));
+  if (!shed) return undefined;
+  const retryAfterS = typeof row?.retryAfterS === "number" && row.retryAfterS > 0 ? Math.ceil(row.retryAfterS) : 2;
+  return Object.assign(new ApiError("OVERLOADED", "The service is busy and did not save this change. Retry in a moment.", 503), { retryAfterS });
 }
 
 export function hashPayload(payload: unknown) {

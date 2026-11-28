@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { LIFECYCLE_TYPES, type Store } from "./store.js";
 import { mediaPolicy } from "./media.js";
 import { consentWithdrawn, integrityAllowed, type ConsentCapability, type ConsentDevice } from "./consent-gate.js";
+import { supervisionLapsedAt } from "./supervision.js";
 import { persistItem, recordEpisode, type FindingDetails, type FindingSource, type FindingType, type TriageItem } from "./triage.js";
 
 /**
@@ -85,6 +86,13 @@ export const SIGNAL_TIMING = {
    * after the page says it is still away, or after its grace plus this long without a report.
    */
   resumeReportMs: 10_000,
+  /**
+   * A focus-only leave opens this much after its grace on the clock (#139 J7-2): the page holds a
+   * return RETURN_MERGE_MS (1 s, admin window-focus.ts) before sending it, so a loss just under the
+   * grace would otherwise open a full leave before its return arrives. A return dated past the grace
+   * still opens the leave when it arrives.
+   */
+  focusReturnWaitMs: 2_000,
 } as const;
 
 type SessionRow = Store["sessions"] extends Map<string, infer S> ? S : never;
@@ -124,16 +132,24 @@ type Condition = { since: number; details: FindingDetails; episodeId?: string; c
  * live clock of a leave that lasted through a pause, restarted on resume (#135); not a new leave.
  */
 type Span = { from: number; to?: number; resumed?: boolean };
-/** `unreported`: a leave restarted on resume that the page has not reported on since (#137 F2). */
-type LeaveSpan = Span & { unreported?: boolean };
+/**
+ * `unreported`: a leave restarted on resume that the page has not reported on since (#137 F2).
+ * `silent`: the page was not away when it stopped being active, and has not reported since it became
+ * active again (#139 G4): a leave may have begun while it was not listening. Not counted as a leave
+ * (nor its time) unless its episode opens or the page reports it is away.
+ */
+type LeaveSpan = Span & { unreported?: boolean; silent?: boolean };
 export type SignalState = {
   conditions: Record<string, Condition>;
   hints?: { lastAt: number; lastSeq: number; last: Record<string, unknown>; conflict?: { fields: string[]; at: number } };
   /** `leaves`: recent periods away from the exam page (#128), for the frequency and cumulative rule. */
   /** `focus`: the exam window lost focus (another window in front, #133). `total`: whole-exam leaves and time away (closed leaves). */
-  /** `paused`: a leave's live clock stopped while the exam was not live (#135). `lastAt`: the latest page signal's time (#136). */
+  /**
+   * `paused`: the page stopped being active (#135; #139: also when it was not away), so its live clock stopped.
+   * `lastAt`: the latest page signal's time (#136). `silent`: since when the page, active again, owes its first report (#139 G4).
+   */
   window?: { hidden?: number; fullscreen?: number; focus?: number; leaves?: LeaveSpan[]; total?: { leaves: number; awayMs: number; first: number };
-    paused?: boolean; lastAt?: number };
+    paused?: boolean; lastAt?: number; silent?: number };
   /** Recent losses per watched stream (#128), for the intermittent rule. */
   streams?: Record<string, Span[]>;
   clipboard?: { episodeId: string; firstAt: number; lastAt: number; count: number };
@@ -151,10 +167,23 @@ function gatedSince(store: Store, s: SessionRow): number | undefined {
   return times.length ? Math.min(...times) : undefined;
 }
 /**
- * The candidate's exam page is active and listening (#137 F1), by the page's own rule (assessment.ts
- * viewAttempt): in the exam on both sides, and not held by a gate. The leave clock runs only then.
+ * Since when the page has waited for live supervision (#139 J7-3): the supervision grace ran out
+ * (assessment.ts viewAttempt shows `awaiting_supervision`), or the attempt's clock is held for it.
  */
-const pageActive = (store: Store, s: SessionRow) => live(store, s) && s.observed === "IN_EXAM" && gatedSince(store, s) === undefined;
+function supervisionWaitSince(store: Store, s: SessionRow, now: number): number | undefined {
+  const attempt = store.examAttempts.get(s.enrollmentId);
+  if (!attempt || attempt.sessionId !== s.id || attempt.receipt) return undefined;
+  const held = attempt.hold?.reason === "supervision_lost" ? attempt.hold.since : undefined;
+  const lapsed = supervisionLapsedAt(store, s.id, attempt.startedAt, now);
+  return held === undefined ? lapsed : lapsed === undefined ? held : Math.min(held, lapsed);
+}
+/**
+ * The candidate's exam page is active and listening (#137 F1), by the page's own rule (assessment.ts
+ * viewAttempt): in the exam on both sides, not held by a gate, and not waiting for supervision (#139).
+ * The leave clock runs only then.
+ */
+const pageActive = (store: Store, s: SessionRow, now: number) => live(store, s) && s.observed === "IN_EXAM" && gatedSince(store, s) === undefined
+  && supervisionWaitSince(store, s, now) === undefined;
 const inExam = (store: Store, s: SessionRow) => s.desired === "IN_EXAM" && s.observed === "IN_EXAM" && examOpen(store, s);
 const state = (s: SessionRow): SignalState => s.signals ??= { conditions: {} };
 
@@ -169,16 +198,26 @@ function report(store: Store, s: SessionRow, key: string, c: Condition, phase: "
   }, now);
 }
 
-/** Open or close one condition's episode if its time has come. */
-function settle(store: Store, s: SessionRow, key: string, now: number) {
+/** A leave seen only as lost focus (#139 J7-2): its return may still be held on the page. */
+const focusOnly = (key: string, c: Condition) => key === "EXAM_WINDOW_LEFT" && same(c.details.how, ["focus_lost"]);
+/**
+ * How long after `since` a condition opens. `clock`: decided on the clock, with no report of its end
+ * yet, so a focus-only leave also waits for a return the page may still hold (focusReturnWaitMs).
+ */
+const openAfter = (key: string, c: Condition, clock = true) =>
+  specOf(key).openAfterMs + (c.waitMs ?? 0) + (clock && focusOnly(key, c) ? T.focusReturnWaitMs : 0);
+
+/** Open or close one condition's episode if its time has come. `clock`: see openAfter. */
+function settle(store: Store, s: SessionRow, key: string, now: number, clock = true) {
   const st = state(s);
   const c = st.conditions[key];
   if (!c) return;
   const spec = specOf(key);
-  if (!c.episodeId && c.clearedAt === undefined && now - c.since >= spec.openAfterMs + (c.waitMs ?? 0)) {
+  if (!c.episodeId && c.clearedAt === undefined && now - c.since >= openAfter(key, c, clock)) {
     if (!live(store, s)) { delete st.conditions[key]; return; }
     c.episodeId = `sig-${key.replace(/[^A-Za-z0-9_-]/g, "_")}-${c.since}-${randomUUID().slice(0, 8)}`;
     report(store, s, key, c, "start", now);
+    if (key === "EXAM_WINDOW_LEFT") countUnreported(s);
   }
   if (c.episodeId && c.clearedAt !== undefined && now - c.clearedAt >= spec.closeAfterMs) {
     delete st.conditions[key];
@@ -188,7 +227,7 @@ function settle(store: Store, s: SessionRow, key: string, now: number) {
 
 function settleDue(store: Store, s: SessionRow, key: string, c: Condition, now: number) {
   const spec = specOf(key);
-  return (!c.episodeId && c.clearedAt === undefined && now - c.since >= spec.openAfterMs + (c.waitMs ?? 0))
+  return (!c.episodeId && c.clearedAt === undefined && now - c.since >= openAfter(key, c))
     || (!!c.episodeId && c.clearedAt !== undefined && now - c.clearedAt >= spec.closeAfterMs)
     || ended(s) || (!c.episodeId && !live(store, s));
 }
@@ -218,7 +257,8 @@ function release(store: Store, s: SessionRow, key: string, at: number) {
   const st = state(s);
   const c = st.conditions[key];
   if (!c) return;
-  settle(store, s, key, at);
+  // Its end is known: past the grace it opens now, whatever the clock was still waiting for (#139 J7-2).
+  settle(store, s, key, at, false);
   if (!st.conditions[key]) return;
   if (!c.episodeId) { delete st.conditions[key]; return; }
   c.clearedAt ??= at;
@@ -259,26 +299,34 @@ function intermittentFacts(spans: readonly Span[] | undefined, now: number): Fac
   return { since: recent[0].from, details: { reason: "intermittent", losses: recent.length, absent_s: Math.round(absent / 1000) } };
 }
 
-/** Whether the exam page was left often or long enough: the facts for its episode, or undefined. */
-function frequentFacts(spans: readonly Span[] | undefined, now: number): Facts | undefined {
+/**
+ * Whether the exam page was left often or long enough: the facts for its episode, or undefined. Dated
+ * `now` (#139): a new episode opens when the threshold is crossed, so its counts are as of its own
+ * time; the first leave in the window is a detail (`first_at`).
+ */
+function frequentFacts(spans: readonly LeaveSpan[] | undefined, now: number): Facts | undefined {
   if (!spans?.length) return undefined;
-  const recent = spans.filter((span) => span.from <= now && (span.to ?? Infinity) > now - T.windowFrequentWindowMs);
+  // A silent span is not a leave until the page or the clock says so (#139 G4).
+  const recent = spans.filter((span) => !span.silent && span.from <= now && (span.to ?? Infinity) > now - T.windowFrequentWindowMs);
   const away = covered(recent, now - T.windowFrequentWindowMs, now);
   // A leave's clock restarted after a pause is the same leave (#135).
   const count = recent.filter((span) => !span.resumed).length;
   if (count < T.windowFrequentCount && !(count >= 3 && away > T.windowAwayCumulativeMs)) return undefined;
-  return { since: recent[0].from, details: { reason: "frequent", leaves: count, away_s: Math.round(away / 1000) } };
+  return { since: now, details: { reason: "frequent", leaves: count, away_s: Math.round(away / 1000), first_at: recent[0].from } };
 }
 
 type WindowState = NonNullable<SignalState["window"]>;
-/** Whether the whole exam's leaves add up (#133): the facts for its episode, or undefined. An ongoing leave counts until now. */
+/**
+ * Whether the whole exam's leaves add up (#133): the facts for its episode, or undefined. An ongoing
+ * leave counts until now. Dated `now`, when the total is crossed (#139), with the first leave as `first_at`.
+ */
 function cumulativeFacts(w: WindowState | undefined, now: number): Facts | undefined {
   const total = w?.total;
   if (!total) return undefined;
   const open = w.leaves?.at(-1);
-  const away = total.awayMs + (open && open.to === undefined ? Math.max(0, now - open.from) : 0);
+  const away = total.awayMs + (open && open.to === undefined && !open.silent ? Math.max(0, now - open.from) : 0);
   if (total.leaves <= T.examLeaveTotal && away <= T.examAwayTotalMs) return undefined;
-  return { since: total.first, details: { reason: "cumulative", leaves: total.leaves, away_s: Math.round(away / 1000) } };
+  return { since: now, details: { reason: "cumulative", leaves: total.leaves, away_s: Math.round(away / 1000), first_at: total.first } };
 }
 
 /**
@@ -509,9 +557,10 @@ export function parseExamWindowExtra(kind: ExamWindowSignal, body: Record<string
 }
 
 type WindowRow = NonNullable<SignalState["window"]>;
-const away = (w: WindowRow) => w.hidden !== undefined || w.fullscreen !== undefined || w.focus !== undefined;
+const away = (w: WindowRow) => w.hidden !== undefined || w.fullscreen !== undefined || w.focus !== undefined || w.silent !== undefined;
+/** `no_report` (#139 G4): active again, the page has not said where it stands. */
 const howAway = (w: WindowRow) => [...(w.hidden !== undefined ? ["hidden"] : []), ...(w.fullscreen !== undefined ? ["fullscreen_left"] : []),
-  ...(w.focus !== undefined ? ["focus_lost"] : [])];
+  ...(w.focus !== undefined ? ["focus_lost"] : []), ...(w.silent !== undefined && w.hidden === undefined && w.fullscreen === undefined && w.focus === undefined ? ["no_report"] : [])];
 const openLeave = (w: WindowRow | undefined) => { const last = w?.leaves?.at(-1); return last && last.to === undefined ? last : undefined; };
 
 /**
@@ -521,12 +570,29 @@ const openLeave = (w: WindowRow | undefined) => { const last = w?.leaves?.at(-1)
 function pauseLeave(s: SessionRow, w: WindowRow, now: number) {
   const open = openLeave(w);
   if (open) {
-    open.to = Math.max(open.from, now);
-    if (w.total) w.total.awayMs += open.to - open.from;
+    // Still silent with nothing opened (#139 G4): not a leave; the next resume asks again.
+    open.to = open.silent ? open.from : Math.max(open.from, now);
+    if (w.total && !open.silent) w.total.awayMs += open.to - open.from;
+    if (open.silent) delete w.silent;
   }
   w.paused = true;
   const c = s.signals?.conditions.EXAM_WINDOW_LEFT;
   if (c && !c.episodeId) delete s.signals!.conditions.EXAM_WINDOW_LEFT;
+}
+
+/**
+ * A silent span becomes a counted leave (#139 G4): its episode opened with no report, or the page
+ * reported it is away. Its time is added when it ends.
+ */
+function countUnreported(s: SessionRow) {
+  const w = s.signals?.window;
+  const open = openLeave(w);
+  if (!w || !open?.silent) return;
+  delete open.silent;
+  delete open.resumed;
+  const total = w.total ??= { leaves: 0, awayMs: 0, first: open.from };
+  total.first = Math.min(total.first, open.from);
+  total.leaves += 1;
 }
 
 /**
@@ -538,8 +604,11 @@ function pauseLeave(s: SessionRow, w: WindowRow, now: number) {
  */
 function resumeLeave(store: Store, s: SessionRow, w: WindowRow, now: number) {
   delete w.paused;
-  if (!away(w)) return;
-  (w.leaves ??= []).push({ from: now, resumed: true, unreported: true });
+  // Not away when it stopped (#139 G4): it did not listen meanwhile, so a leave may have begun. It owes a
+  // report; without one a leave opens after the grace plus resumeReportMs, dated from now.
+  const silent = !away(w);
+  if (silent) w.silent = now;
+  (w.leaves ??= []).push({ from: now, resumed: true, unreported: true, ...(silent ? { silent: true } : {}) });
   const st = state(s);
   const fresh = !st.conditions.EXAM_WINDOW_LEFT;
   hold(store, s, "EXAM_WINDOW_LEFT", now, { how: howAway(w) }, now);
@@ -547,26 +616,34 @@ function resumeLeave(store: Store, s: SessionRow, w: WindowRow, now: number) {
   if (fresh && c && !c.episodeId) c.waitMs = T.resumeReportMs;
 }
 
-/** Whether the paused-leave bookkeeping has work at `now` (a read, for signalsDue). */
-function leaveClockDue(store: Store, s: SessionRow) {
+/**
+ * Whether the paused-leave bookkeeping has work at `now` (a read, for signalsDue). Once the page has
+ * reported, every stop is noted (#139 G4), not only one during a leave: the page owes a report after it.
+ */
+function leaveClockDue(store: Store, s: SessionRow, now: number) {
   const w = s.signals?.window;
   if (!w) return false;
-  if (!pageActive(store, s)) return !!openLeave(w);
+  if (!pageActive(store, s, now)) return !!openLeave(w) || !w.paused;
   return !!w.paused;
 }
 
 function followLeaveClock(store: Store, s: SessionRow, now: number) {
   const w = s.signals?.window;
   if (!w) return;
-  if (!pageActive(store, s)) { if (openLeave(w)) pauseLeave(s, w, now); return; }
+  if (!pageActive(store, s, now)) { if (openLeave(w) || !w.paused) pauseLeave(s, w, now); return; }
   if (w.paused) resumeLeave(store, s, w, now);
+}
+
+/** The server waits for the page to say where it stands (#139 G4): the candidate view asks it to report. */
+export function pageReportOwed(s: SessionRow) {
+  return s.signals?.window?.silent !== undefined;
 }
 
 /**
  * Since when the page has not been active (#137): the staff pause (its command) or the gate, when
  * on record. Undefined when it is not known (or the exam is over): nothing is counted then.
  */
-function inactiveSince(store: Store, s: SessionRow): number | undefined {
+function inactiveSince(store: Store, s: SessionRow, now: number): number | undefined {
   if (ended(s) || !examOpen(store, s)) return undefined;
   const times: number[] = [];
   if (s.desired === "PAUSED") {
@@ -576,6 +653,8 @@ function inactiveSince(store: Store, s: SessionRow): number | undefined {
   } else if (s.desired !== "IN_EXAM" || s.observed !== "IN_EXAM") return undefined;
   const gated = gatedSince(store, s);
   if (gated !== undefined) times.push(gated);
+  const supervision = supervisionWaitSince(store, s, now);
+  if (supervision !== undefined) times.push(supervision);
   return times.length ? Math.min(...times) : undefined;
 }
 
@@ -584,7 +663,9 @@ function followLeaveRules(store: Store, s: SessionRow, w: WindowRow, now: number
   const leaves = w.leaves ??= [];
   trimSpans(leaves, now, T.windowFrequentWindowMs);
   const facts = frequentFacts(leaves, now);
-  if (facts) hold(store, s, "EXAM_WINDOW_FREQUENT", facts.since, facts.details, now);
+  // The episode's first leave stays the one it began with (#139), as its window slides on.
+  const first = s.signals?.conditions.EXAM_WINDOW_FREQUENT?.details.first_at;
+  if (facts) hold(store, s, "EXAM_WINDOW_FREQUENT", facts.since, typeof first === "number" ? { ...facts.details, first_at: first } : facts.details, now);
   else release(store, s, "EXAM_WINDOW_FREQUENT", now);
   // Whole-exam totals (#133): never released (the totals only grow); the details follow each leave.
   const total = cumulativeFacts(w, now);
@@ -600,8 +681,8 @@ function followLeaveRules(store: Store, s: SessionRow, w: WindowRow, now: number
  */
 function noteBriefLeaves(store: Store, s: SessionRow, w: WindowRow, extra: ExamWindowExtra, now: number) {
   let limit = now;
-  if (!pageActive(store, s)) {
-    const since = inactiveSince(store, s);
+  if (!pageActive(store, s, now)) {
+    const since = inactiveSince(store, s, now);
     if (since === undefined) return;
     limit = Math.min(limit, since);
   }
@@ -625,6 +706,9 @@ function noteBriefLeaves(store: Store, s: SessionRow, w: WindowRow, extra: ExamW
     const from = Math.max(row.at + shift, now - T.maxBriefBackdateMs);
     const to = Math.min(now, from + row.ms);
     if (to <= from || to > limit) continue;
+    // Already part of a leave the page reported (#139 J7-1): a short minimise is a hidden leave and,
+    // from an older page, a brief blur too. Counted once.
+    if (w.leaves?.some((span) => !span.silent && (span.to === undefined || span.to > span.from) && span.from < to && (span.to ?? Infinity) > from)) continue;
     (w.leaves ??= []).push({ from, to });
     const total = w.total ??= { leaves: 0, awayMs: 0, first: from };
     total.first = Math.min(total.first, from);
@@ -668,8 +752,11 @@ export function noteExamWindowSignal(store: Store, sessionId: string, kind: Exam
   if (kind === "focus_brief") { noteBriefLeaves(store, s, w, extra, now); return; }
   const at = signalTime(now, extra, w.lastAt);
   w.lastAt = at;
-  const isLive = pageActive(store, s);
+  const isLive = pageActive(store, s, now);
   const wasAway = away(w);
+  // Any report ends the wait for one (#139 G4): from here the page says where it stands.
+  const wasSilent = w.silent !== undefined;
+  delete w.silent;
   if (kind === "state") {
     const report = extra.state ?? {};
     // A fresh report replaces the flags: back ends them at once; away starts them only while live.
@@ -694,6 +781,8 @@ export function noteExamWindowSignal(store: Store, sessionId: string, kind: Exam
       const total = w.total ??= { leaves: 0, awayMs: 0, first: at };
       total.leaves += 1;
     }
+    // Away after a silent wait (#139 G4): the leave began no later than the resume, and counts.
+    if (wasSilent) countUnreported(s);
     // The page has reported since the resume (#137 F2): a resumed leave opens on its normal grace.
     const resumed = openLeave(w);
     if (resumed?.unreported) delete resumed.unreported;
@@ -712,6 +801,7 @@ export function noteExamWindowSignal(store: Store, sessionId: string, kind: Exam
     if (open) {
       open.to = backBeforeReport ? open.from : Math.max(open.from, at);
       delete open.unreported;
+      delete open.silent;
       if (w.total) w.total.awayMs += open.to - open.from;
     }
     // Not once the frequent episode is open: it covers them, and instants must not crowd older findings out.
@@ -1022,7 +1112,7 @@ function sessionWork(store: Store, s: SessionRow, now: number, apply: boolean) {
   }
   if (ended(s)) return due;
   // A leave's live clock stops while the exam is not live and restarts on resume (#135).
-  if (leaveClockDue(store, s)) {
+  if (leaveClockDue(store, s, now)) {
     due = true;
     if (apply) followLeaveClock(store, s, now);
   }
