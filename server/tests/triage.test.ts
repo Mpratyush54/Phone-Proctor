@@ -426,7 +426,10 @@ test("refresh: an ongoing absence keeps growing until it reaches the queue; ende
   triageTick(f.store, t0 + 31_000);
   assert.equal(f.store.triageItems.size, 0);
   triageTick(f.store, t0 + 4 * 60_000);
-  assert.equal([...f.store.triageItems.values()][0]?.severity, "medium", "four minutes absent: 2 × 0.9 × 3 = 5.4");
+  assert.equal([...f.store.triageItems.values()].find((i) => i.kind === "alert")?.severity, "medium", "four minutes absent: 2 × 0.9 × 3 = 5.4");
+  // Only the AI finding: no worker or laptop runs here, so their own findings (signals.test.ts) are left out.
+  s.ai!.episodes = s.ai!.episodes.filter((e) => e.type === "FACE_ABSENT");
+  evaluateSession(f.store, s, t0 + 4 * 60_000);
   const before = s.risk!.score;
   s.ai!.episodes[0].endedAt = t0 + 4 * 60_000;
   evaluateSession(f.store, s, t0 + 24 * 60_000);

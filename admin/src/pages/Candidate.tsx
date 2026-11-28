@@ -114,7 +114,7 @@ export function Candidate() {
     });
   }, [receiptId, hasResult, resultAccess]);
 
-  function report(kind:"hidden" | "fullscreen_left" | "clipboard_blocked") {
+  function report(kind:"hidden" | "visible" | "fullscreen_left" | "fullscreen_entered" | "clipboard_blocked") {
     if (!current.current.csrf || view?.state !== "active") return;
     void request("signal", "POST", { kind }, current.current.csrf).catch(() => undefined);
   }
@@ -131,8 +131,9 @@ export function Candidate() {
   }, [view?.state, view?.restrictClipboard]);
   React.useEffect(() => {
     if (view?.state !== "active") return;
-    const hidden = () => { if (document.hidden) report("hidden"); };
-    const fullscreen = () => { if (!document.fullscreenElement) report("fullscreen_left"); };
+    // Returning is reported too, so a brief glance away ends within the server's grace period.
+    const hidden = () => report(document.hidden ? "hidden" : "visible");
+    const fullscreen = () => report(document.fullscreenElement ? "fullscreen_entered" : "fullscreen_left");
     document.addEventListener("visibilitychange", hidden);
     document.addEventListener("fullscreenchange", fullscreen);
     return () => {

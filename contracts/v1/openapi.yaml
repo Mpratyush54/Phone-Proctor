@@ -1128,6 +1128,63 @@ paths:
           $ref: "#/components/responses/Error"
         "409":
           $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/queue:
+    get:
+      tags: [Findings]
+      summary: Invigilator triage queue
+      description: |
+        Needs `session.live_view` on the exam. Items come from AI worker findings, the
+        candidate's laptop integrity hints and exam-page signals, server-observed stream and
+        device loss, random spot checks, and exam-wide alarms (`kind: system`, no candidate).
+        Laptop and exam-page findings are reported by the candidate's own device: they are
+        signals for review, not conclusions. `ai_worker.state` is `down` when no AI worker
+        has polled for over 30 s while candidates are taking a live-media exam.
+      operationId: listQueue
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - in: query
+          name: status
+          schema: { type: string, enum: [open, resolved], default: open }
+      responses:
+        "200":
+          description: Queue items, highest priority first
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TriageQueue"
+        "403":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+  /api/v1/candidate/signal:
+    post:
+      tags: [Findings]
+      summary: Exam-page signal from the candidate's browser
+      description: |
+        Candidate cookie, desktop proof and `X-Candidate-CSRF`. Leaving the page (`hidden`,
+        `fullscreen_left`) for more than 5 s and blocked copy/paste attempts become
+        EXAM_WINDOW_LEFT and CLIPBOARD_ATTEMPT findings; `visible` and `fullscreen_entered`
+        end a period away and are not counted.
+      operationId: candidateSignal
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind]
+              properties:
+                kind: { type: string, enum: [hidden, visible, fullscreen_left, fullscreen_entered, clipboard_blocked] }
+      responses:
+        "204":
+          description: Recorded
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Error"
 components:
   securitySchemes:
     staffCookie:
@@ -1446,3 +1503,68 @@ components:
         max: { type: number }
         unmarked: { type: integer }
         reopenedAt: { type: integer, description: Epoch milliseconds }
+    FindingType:
+      type: string
+      description: |
+        Triage finding types (server/src/triage.ts). The AI worker reports FACE_ABSENT through
+        LOOKING_AWAY_PATTERN. The control plane derives the rest: laptop integrity hints
+        (MULTI_MONITOR, REMOTE_CONTROL, VM, VIRTUAL_CAMERA, HIDDEN_OVERLAY), exam-page signals
+        (EXAM_WINDOW_LEFT, CLIPBOARD_ATTEMPT), the hint stream itself (HINTS_UNAVAILABLE,
+        HINTS_INCONSISTENT), and stream and device loss (PHONE_LOST, PHONE_UNPAIRED,
+        LAPTOP_DISCONNECTED, STREAM_LOST).
+      enum: [FACE_ABSENT, MULTIPLE_FACES, SCREEN_CODE_MISSING, SCREEN_CODE_MISMATCH, PHONE_VIEW_CHANGED, SPEECH_DETECTED, SECOND_PERSON, PHONE_ON_DESK, BOOK_OR_PAPER, IDENTITY_MISMATCH, LOOKING_AWAY_PATTERN, MULTI_MONITOR, REMOTE_CONTROL, VM, VIRTUAL_CAMERA, HIDDEN_OVERLAY, EXAM_WINDOW_LEFT, CLIPBOARD_ATTEMPT, HINTS_UNAVAILABLE, HINTS_INCONSISTENT, PHONE_LOST, PHONE_UNPAIRED, LAPTOP_DISCONNECTED, STREAM_LOST]
+    TriageFinding:
+      type: object
+      required: [type, source, started_at, ended_at]
+      properties:
+        type: { $ref: "#/components/schemas/FindingType" }
+        source: { type: string, enum: [worker, laptop, exam_page, server], description: Who observed it. laptop and exam_page are reported by the candidate's device. }
+        started_at: { type: integer, description: Epoch milliseconds }
+        ended_at: { type: [integer, "null"], description: Epoch milliseconds; null while ongoing }
+        confidence: { type: number, minimum: 0, maximum: 1 }
+        details:
+          type: object
+          description: Plain facts for staff, for example monitors, tools, cameras, windows, how, attempts, reason, fields, stream.
+          additionalProperties:
+            oneOf:
+              - { type: string }
+              - { type: number }
+              - { type: boolean }
+              - { type: array, items: { type: string } }
+    AiWorkerStatus:
+      type: object
+      required: [state, last_seen_at]
+      properties:
+        state: { type: string, enum: [idle, ok, down] }
+        last_seen_at: { type: [integer, "null"], description: Last AI worker poll, epoch milliseconds }
+        silent_s: { type: integer, description: Seconds without a poll (when down) }
+    TriageQueueItem:
+      type: object
+      required: [id, session_id, display_name, kind, severity, reason, types, findings, status]
+      properties:
+        id: { type: string, format: uuid }
+        session_id: { type: [string, "null"], description: null for an exam-wide (system) item }
+        display_name: { type: string }
+        kind: { type: string, enum: [alert, spot_check, system] }
+        severity: { type: string, enum: [high, medium, low] }
+        reason: { type: string }
+        types:
+          type: array
+          items: { $ref: "#/components/schemas/FindingType" }
+        findings:
+          type: array
+          items: { $ref: "#/components/schemas/TriageFinding" }
+        risk: { type: number }
+        status: { type: string, enum: [open, resolved] }
+        escalated: { type: boolean }
+    TriageQueue:
+      type: object
+      required: [exam_id, server_time, items, total, ai_worker]
+      properties:
+        exam_id: { type: string, format: uuid }
+        server_time: { type: integer }
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/TriageQueueItem" }
+        total: { type: integer }
+        ai_worker: { $ref: "#/components/schemas/AiWorkerStatus" }

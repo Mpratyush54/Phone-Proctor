@@ -5,7 +5,8 @@ import { useAuth } from "../auth";
 import { ConfirmDialog, EmptyState, ErrorNotice, Icon, Loading, PageHeader, useResource } from "../components/ui";
 import { plural } from "../labels";
 import { needsRefresh, usePush } from "../push";
-import { ACTION_LABELS, actionsFor, ago, canClaim, describeEvidence, severityChip, type ActionSpec, type QueueItem, type QueueList } from "../queue";
+import { ACTION_LABELS, actionsFor, ago, canClaim, describeEvidence, describeFinding, severityChip, type ActionSpec, type QueueItem, type QueueList } from "../queue";
+import { AiChecksAlarm } from "../components/AiChecksAlarm";
 import "./queue.css";
 
 const POLL_MS = 4000;
@@ -61,6 +62,7 @@ export function Queue() {
         {list.data && <span className="muted queue-total">{plural(list.data.total, "item")}</span>}
       </div>
       <ErrorNotice error={list.error} retry={list.retry}/>
+      {list.data?.ai_worker?.state === "down" && <AiChecksAlarm silentS={list.data.ai_worker.silent_s}/>}
       <ErrorNotice error={error}/>
       {notice && <div className="notice notice-success" role="status"><Icon name="check"/><span>{notice}</span></div>}
       {list.loading && !list.data ? <Loading label="Loading the queue…"/>
@@ -71,8 +73,11 @@ export function Queue() {
             <div className="queue-row">
               <span className={`status status-${chip.tone}`}><span aria-hidden="true"/>{chip.label}</span>
               <div className="queue-main">
-                <strong><Link className="record-title" to={`/sessions/${item.session_id}`}>{item.display_name}</Link></strong>
+                <strong>{item.session_id ? <Link className="record-title" to={`/sessions/${item.session_id}`}>{item.display_name}</Link> : item.display_name}</strong>
                 <p>{item.reason}</p>
+                {!!item.findings?.length && <ul className="queue-findings" aria-label="What was noticed">
+                  {item.findings.map((finding, index) => <li key={`${finding.type}-${finding.started_at}-${index}`}>{describeFinding(finding, now)}</li>)}
+                </ul>}
                 <small>
                   {view === "open" ? `Raised ${ago(item.created_at, now)}` : `${ACTION_LABELS[item.action ?? "dismiss"]} ${ago(item.resolved_at ?? item.updated_at, now)}`}
                   {item.note ? ` · “${item.note}”` : ""}

@@ -8,7 +8,7 @@ import { runMigrations } from "./migrate.js";
 import { auditEntryHash, auditGenesis } from "../integrity.js";
 import { accrueClock } from "../assessment.js";
 
-const EXCLUDED = new Set(["pepper", "healthSnap", "redisDown", "presence", "liveViewers"]);
+const EXCLUDED = new Set(["pepper", "healthSnap", "redisDown", "presence", "liveViewers", "liveSignals"]);
 // State added after checkpoints already existed: older checkpoints keep the defaults.
 const ADDITIVE_MAPS = new Set(["agentCapabilities", "assessments", "candidateAccess", "examAttempts",
   "eventsIngested", "cameraFlags", "auditFlushed", "triageItems", "triageSampledAt",

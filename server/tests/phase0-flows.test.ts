@@ -262,7 +262,8 @@ test("phone polling, loss, restore and phone-initiated unpairing are recorded by
   const server = http.createServer(createApp(cfg, store));
   const base = await listen(server);
   const headers = { authorization: `Bearer ${phone.refresh_token}`, "x-device-credential-id": phone.device_credential_id };
-  const kinds = () => (session.timeline || []).map((e) => e.event_type);
+  // Loss and unpairing also raise triage findings (AI_FLAG rows, signals.test.ts); this test is about the server's own records.
+  const kinds = () => (session.timeline || []).map((e) => e.event_type).filter((kind) => kind !== "AI_FLAG");
   try {
     Object.assign(session, { desired: "IN_EXAM", observed: "IN_EXAM", connectivity: "online" });
     assert.equal((await call(base, `/api/v1/sessions/${session.id}/phone-status`, { headers })).status, 200);

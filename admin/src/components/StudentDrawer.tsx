@@ -9,6 +9,7 @@ import { ObservationMedia } from "./ObservationMedia";
 import { ChecksPanel } from "./ChecksPanel";
 import { describeReasons, stepName } from "../checks";
 import { useUnsavedChanges } from "../unsaved";
+import { FINDING_LABELS, describeFindingDetails, type FindingDetailValue } from "../queue";
 type ServerEvent = { id: number; at: number; event_type: string; details?: Record<string, unknown> };
 type SessionData = { candidate?: { display_name?: string; student_external_id?: string }; server_events?: ServerEvent[]; phone_evidence_enabled?: boolean; assessment_ready: boolean; legal_hold?: boolean; session: { id: string; examId: string; desired: string; observed: string; connectivity: string; attention: string; controlGen: number; claimOwner?: string; claimUntil?: number }; commands: Array<{ id: string; type: string; status: string; expectedObserved?: string; createdAt?: number; result?: { ok?: boolean; observed?: string; reason?: string } }>; events: Array<{ seq: number; payload: Record<string, unknown> }> };
 const names: Record<string, string> = { EXAM_START: "Start exam", EXAM_PAUSE: "Pause exam", EXAM_RESUME: "Resume exam", EXAM_END: "End exam", WARN: "Send message", RECOVER: "Let candidate continue" };
@@ -23,13 +24,6 @@ const serverEventLabels: Record<string, string> = {
   CHECK_STARTED: "Check started", CHECK_SUBMITTED: "Check sent", CHECK_PASSED: "Check passed", CHECK_NEEDS_REVIEW: "Check needs review",
   CHECK_FAILED: "Check not passed", CHECK_APPROVED: "Check approved", CHECK_REDO: "Asked to redo a check",
 };
-const flagNames: Record<string, string> = {
-  FACE_ABSENT: "Face not visible", MULTIPLE_FACES: "More than one face visible", SCREEN_CODE_MISSING: "Phone camera cannot see the screen code",
-  SCREEN_CODE_MISMATCH: "Phone camera shows a wrong or old screen code", PHONE_VIEW_CHANGED: "Phone camera view changed", SPEECH_DETECTED: "Speech detected",
-  IDENTITY_MISMATCH: "Face does not match the candidate's check-in photo", SECOND_PERSON: "Another person in view", PHONE_ON_DESK: "A phone in view",
-  BOOK_OR_PAPER: "A book in view", LOOKING_AWAY_PATTERN: "Repeatedly looking away the same way",
-};
-const lookDirections: Record<string, string> = { left: "to their left", right: "to their right", down: "down" };
 const streamNames: Record<string, string> = { "laptop:camera": "Webcam", "laptop:screen_share": "Screen share", "laptop:microphone": "Microphone", "phone:camera": "Phone camera" };
 const clockReasons: Record<string, string> = {
   paused_by_staff: "paused by staff", device_offline: "laptop offline", device_interrupted: "laptop interrupted", server_unavailable: "exam service unavailable",
@@ -41,12 +35,13 @@ function describeServerEvent(event: ServerEvent) {
   if (event.event_type === "STREAM_LOST") return `${streamNames[String(d.stream)] || "Stream"} stopped${d.reason === "participant_left" ? " (device left the media room)" : ""}.`;
   if (event.event_type === "STREAM_RESTORED") return `${streamNames[String(d.stream)] || "Stream"} back after ${plural(Math.round(Number(d.lost_ms || 0) / 1000), "second")}.`;
   if (event.event_type === "AI_FLAG") {
-    const name = flagNames[String(d.type)] || "Flag";
-    const extra = (d.details || {}) as Record<string, unknown>;
-    if (d.type === "LOOKING_AWAY_PATTERN" && extra.direction) {
-      return `${name}: ${Number(extra.excursions || 0)} times ${lookDirections[String(extra.direction)] || String(extra.direction)} within 2 minutes.`;
-    }
-    return d.phase === "end" ? `${name}: ended after ${plural(Math.round(Number(d.duration_ms || 0) / 1000), "second")}.` : d.phase === "instant" ? `${name}.` : `${name}: started.`;
+    const label = FINDING_LABELS[String(d.type)] || "Flag";
+    // Details in plain words (displays, apps, windows); laptop and exam-page reports say where they came from.
+    const detail = describeFindingDetails(String(d.type), (d.details || {}) as Record<string, FindingDetailValue>);
+    const name = detail ? `${label} (${detail})` : label;
+    const from = d.source === "laptop" ? " Reported by the candidate's laptop." : d.source === "exam_page" ? " Reported by the exam page." : "";
+    if (d.type === "LOOKING_AWAY_PATTERN" && detail) return `${label}: ${detail}.`;
+    return (d.phase === "end" ? `${name}: ended after ${plural(Math.round(Number(d.duration_ms || 0) / 1000), "second")}.` : d.phase === "instant" ? `${name}.` : `${name}: started.`) + from;
   }
   if (event.event_type.startsWith("CHECK_")) {
     const reasons = describeReasons(Array.isArray(d.reasons) ? d.reasons.map(String) : []);
