@@ -4,10 +4,13 @@ import { EmptyState, Icon } from "./ui";
 import { plural, statusLabel } from "../labels";
 import { flaggedFirst } from "../queue";
 import { joinedLabel, seatState } from "../desk-status";
-import { badgeText, type TileBadge } from "../attention";
+import { RECOVERY_SIGNALS, badgeText, tileProblems, type TileBadge } from "../attention";
 import { tileChecks, type ChecksSummary } from "../checks";
 import "./checks.css";
 import "./proctor-desk.css";
+
+/** An exam-wide open item (no candidate) for the Alerts list (#134). */
+export type WallSystemAlert = { id: string; headline: string; text: string };
 
 export type WallFeed = {
   image?: string;
@@ -67,8 +70,10 @@ function Feed({ label: column, feed }: { label: string; feed: WallFeed }) {
   </div>;
 }
 
-export function ProctorWall({ seats: rosterSeats, actions, status, description, referenceTime, onFocusChange, rosterCount, setupLink, queueLink }: { seats: WallSeat[]; actions?: React.ReactNode; status: string; description: string; referenceTime?: number; onFocusChange?: (id?: string) => void;
-  /** Candidates on the exam's roster, so the count reads "2 of 3 joined". */ rosterCount?: number; setupLink?: string; queueLink?: string }) {
+export function ProctorWall({ seats: rosterSeats, actions, status, description, referenceTime, onFocusChange, rosterCount, setupLink, queueLink, attention, systemAlerts = [] }: { seats: WallSeat[]; actions?: React.ReactNode; status: string; description: string; referenceTime?: number; onFocusChange?: (id?: string) => void;
+  /** Candidates on the exam's roster, so the count reads "2 of 3 joined". */ rosterCount?: number; setupLink?: string; queueLink?: string;
+  /** The exam's "Needs attention" count (attention.ts), so Alerts agrees with the header and the Queue button (#134). */ attention?: number;
+  /** Exam-wide open items, listed first under Alerts. */ systemAlerts?: WallSystemAlert[] }) {
   // Candidates with an open queue item first (most urgent first), then by risk, then roster order.
   const seats = React.useMemo(() => {
     const order = { bad: 3, warning: 2, info: 1 } as const;
@@ -84,9 +89,11 @@ export function ProctorWall({ seats: rosterSeats, actions, status, description, 
   const alerts = seats.flatMap((seat) => (seat.observations ?? []).map((observation) => ({
     seat, observation, key: `${seat.id}:${observation.label}`,
   }))).sort((a, b) => b.observation.at - a.observation.at);
-  // The Alerts list counts what still needs someone: open queue items, then recent live signals.
+  // The Alerts count is "Needs attention" (attention.ts): the exam's open queue items, exam-wide ones
+  // included (#134). Recent live signals are listed under it but not counted: the queue owns the count.
   const queued = seats.filter((seat) => seat.badge);
-  const alertCount = queued.length + alerts.length;
+  const alertCount = attention ?? systemAlerts.length + queued.reduce((sum, seat) => sum + seat.badge!.count, 0);
+  const listed = systemAlerts.length + queued.length + alerts.length;
   const pending = alerts.filter(({ observation, key }) => (referenceTime == null || observation.at >= referenceTime - 2 * 60_000) && dismissed[key] !== observation.at);
   const latest = pending[0];
   const dismiss = (alert: (typeof alerts)[number]) => setDismissed((current) => ({ ...current, [alert.key]: alert.observation.at }));
@@ -114,21 +121,31 @@ export function ProctorWall({ seats: rosterSeats, actions, status, description, 
       </aside>}
       {showAlerts && <section id="wall-review-alerts" className="wall-alert-list" aria-label="Alerts">
         <div className="wall-alert-list-heading"><strong>Alerts</strong><button className="icon-button" aria-label="Close alerts" onClick={() => setShowAlerts(false)}><Icon name="close" size={16}/></button></div>
-        {alertCount ? <ul>{queued.map((seat) => <li key={`queue:${seat.id}`}><div><strong>{seat.name}</strong><p>{badgeText(seat.badge!)}: waiting in the queue</p></div>
-          {queueLink ? <Link className="button button-small" to={queueLink}>Open queue</Link> : <button className="button-small" onClick={() => { setShowAlerts(false); focusSeat(seat.id); }}>View candidate</button>}</li>)}
-          {alerts.map((alert) => <li key={alert.key}><div><strong>{alert.seat.name}</strong><p>{alert.observation.label}</p></div><button className="button-small" onClick={() => { setShowAlerts(false); dismiss(alert); focusSeat(alert.seat.id); }}>View candidate</button></li>)}</ul>
+        {listed ? <>{systemAlerts.length + queued.length > 0 && <><p className="wall-alert-subheading">In the queue · {plural(alertCount, "open item")}</p><ul>
+          {systemAlerts.map((alert) => <li key={`system:${alert.id}`} className="is-system"><div><strong>{alert.headline}</strong><p>{alert.text}</p></div>
+            {queueLink && <Link className="button button-small" to={`${queueLink}#item-${alert.id}`}>Open queue</Link>}</li>)}
+          {queued.map((seat) => <li key={`queue:${seat.id}`}><div><strong>{seat.name}</strong><p>{badgeText(seat.badge!)}: {tileProblems(seat.badge!)}</p></div>
+            {queueLink ? <Link className="button button-small" to={`${queueLink}#item-${seat.badge!.itemId}`}>Open queue</Link> : <button className="button-small" onClick={() => { setShowAlerts(false); focusSeat(seat.id); }}>View candidate</button>}</li>)}</ul></>}
+          {alerts.length > 0 && <><p className="wall-alert-subheading">Recent live signals</p><ul>
+          {alerts.map((alert) => <li key={alert.key}><div><strong>{alert.seat.name}</strong><p>{alert.observation.label}</p></div><button className="button-small" onClick={() => { setShowAlerts(false); dismiss(alert); focusSeat(alert.seat.id); }}>View candidate</button></li>)}</ul></>}</>
           : <p>No alerts right now.</p>}
       </section>}
     </div>
     {seats.length ? <ol className="wall-grid">{seats.map((seat, index) => {
       const expanded = focused === seat.id;
       const hasObservations = !!seat.observations?.length;
-      return <li key={seat.id} className={`wall-seat ${expanded ? "is-focused" : ""} ${hasObservations || seat.badge ? "has-observation" : ""}`}>
+      const problem = !!seat.badge || !!seat.observations?.some(({ label }) => !RECOVERY_SIGNALS.test(label));
+      return <li key={seat.id} className={`wall-seat ${expanded ? "is-focused" : ""} ${problem ? "has-observation" : ""}`}>
         <article ref={(node) => { if (node) seatRefs.current.set(seat.id, node); else seatRefs.current.delete(seat.id); }} tabIndex={-1} aria-label={seat.name}>
           <header className="wall-seat-header"><span className="wall-seat-number">{String(index + 1).padStart(2, "0")}</span><h3 title={seat.name}>{seat.name}</h3><ChecksBadge summary={seat.checks}/>{seat.badge && <span className={`status status-${seat.badge.tone} wall-seat-badge`} title={`Open in the queue: ${badgeText(seat.badge)}`}><span aria-hidden="true"/>{badgeText(seat.badge)}</span>}</header>
           <div className={`wall-feeds ${seat.phoneFront ? "has-room-view" : ""}`}><Feed label="Screen" feed={seat.screen}/><Feed label="Webcam" feed={seat.webcam}/><Feed label="Phone" feed={seat.phone}/>
             {seat.phoneFront && <Feed label="Phone" feed={seat.phoneFront}/>}</div>
-          <footer className="wall-seat-footer"><span className="wall-seat-state">{hasObservations ? seat.observations!.map(({ label }) => <span key={label} className="wall-observation"><Icon name="alert" size={14}/> {label}</span>) : seatState(seat)}</span>
+          <footer className="wall-seat-footer"><span className="wall-seat-state">{seat.badge
+            // Open queue items decide the footer (#134): a later "restored" event is not all clear.
+            ? <span className="wall-observation" title={`Open in the queue: ${tileProblems(seat.badge)}`}><Icon name="alert" size={14}/> {tileProblems(seat.badge)}</span>
+            : hasObservations ? seat.observations!.map(({ label }) => RECOVERY_SIGNALS.test(label)
+              ? <span key={label} className="wall-observation is-recovered">{label}</span>
+              : <span key={label} className="wall-observation"><Icon name="alert" size={14}/> {label}</span>) : seatState(seat)}</span>
             {expanded && seat.details && <Link className="wall-details" to={seat.details}>Open candidate</Link>}
             <button className="button-small" aria-expanded={expanded} onClick={() => expanded ? setFocused(undefined) : focusSeat(seat.id)} aria-label={`${expanded ? "Collapse" : "Enlarge"} ${seat.name}`}>{expanded ? "Collapse" : "Enlarge"}</button></footer>
         </article>

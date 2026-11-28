@@ -5,15 +5,15 @@ import { useAuth } from "../auth";
 import { ExamsContext, isOpen } from "../exams";
 import { EmptyState, ErrorNotice, Icon, Loading, SquareIcon, Status, usePageTitle, useResource } from "../components/ui";
 import { greeting, nameList, plural } from "../labels";
-import { FINDING_LABELS, itemSummary, severityChip, type QueueItem, type QueueList } from "../queue";
-import { attentionCount, openItems } from "../attention";
+import { findingLabel, itemSummary, severityChip, type QueueItem, type QueueList } from "../queue";
+import { attentionCount, openItems, queueOrder } from "../attention";
 
 type Attention = { examId: string; examTitle: string; item: QueueItem; now: number };
 type Appeal = { id: string; findingId: string; outcome?: string; appealReviewer?: string; requestedAt?: number };
 
 /** The row's second line: the item's own summary, or its first flag, then the exam. */
 function attentionLine(row: Attention): string {
-  const flags = [...new Set((row.item.findings ?? []).map((f) => FINDING_LABELS[f.type] || "Flag"))];
+  const flags = [...new Set((row.item.findings ?? []).map((f) => findingLabel(f.type, f.details, f.stream)))];
   const listed = flags.length > 2 ? `${flags[0]} and ${plural(flags.length - 1, "more flag")}` : nameList(flags);
   return itemSummary(row.item, row.now) ?? (flags.length ? listed : "Waiting in the queue");
 }
@@ -48,10 +48,9 @@ export function Home() {
       total += attentionCount(queue);
       for (const item of openItems(queue.items)) rows.push({ examId: exam.id, examTitle: exam.title, item, now: queue.server_time });
     }));
-    // Exam-wide alarms first, then the queue's own order (escalated, severity, oldest).
-    const rank = (row: Attention) => (row.item.kind === "system" ? 10 : 0) + (row.item.escalated ? 5 : 0) + ({ high: 3, medium: 2, low: 1 }[row.item.severity] ?? 0);
-    rows.sort((a, b) => rank(b) - rank(a) || a.item.created_at - b.item.created_at);
-    return { rows, total };
+    // Exam-wide alarms first, then the queue's own order (escalated, severity, oldest): attention.ts.
+    const byItem = new Map(rows.map((row) => [row.item, row]));
+    return { rows: queueOrder(rows.map((row) => row.item)).map((item) => byItem.get(item)!), total };
   }, [openKey, canWatch]);
   const canReview = auth.can("review.annotate");
   const appeals = useResource<Appeal[]>(async () => canReview ? (await api("/api/v1/appeals")).items.filter((a: Appeal) => !a.outcome) : [], [canReview]);
