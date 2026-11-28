@@ -298,8 +298,11 @@ class RemoteAgent:
         self.beacon_player: BeaconPlayer | None = None
         self._beacon_task: asyncio.Task | None = None
         self._beacon_stop: asyncio.Event | None = None
-        # A laptop pre-exam check is running (#101): the webcam is open and published.
+        # A laptop pre-exam check is running (#101): the webcam (id_face, gaze_calibration) or the
+        # microphone (voice_sample) is open and published so the server-side worker can judge it.
         self.check_capture = False
+        self.check_camera = False
+        self.check_microphone = False
 
     def microphone_ready(self) -> bool:
         """Live microphone: policy asks for it over LiveKit, the candidate consented and a device exists."""
@@ -333,6 +336,8 @@ class RemoteAgent:
     def _read_microphone(self) -> bytes | None:
         """Microphone audio only while consent, policy and the active exam all allow it (checked per read)."""
         if self.microphone is None or not (self.microphone_ready() and self.media_active()):
+            return None
+        if self.checking() and not self.check_microphone:
             return None
         return self.microphone()
 
@@ -402,22 +407,43 @@ class RemoteAgent:
         state = self.runtime.supervisor.desired_lifecycle_state
         return self.check_capture and state not in (LifecycleState.IN_EXAM, LifecycleState.ENDED, LifecycleState.BLOCKED)
 
-    def set_check_capture(self, active: bool) -> None:
-        """Open the consented webcam for a laptop pre-exam check (published so the server-side
-        worker sees the evidence window), and close it again afterwards unless the exam runs."""
-        if active and not self.runtime.supervisor.consent.granted(Capability.CAMERA):
-            return
-        self.check_capture = active
+    def set_check_capture(self, active: bool, microphone: bool = False) -> None:
+        """Open the consented webcam (or, for the voice sample, the consented microphone) for a laptop
+        pre-exam check, published so the server-side worker sees the evidence window, and close it
+        again afterwards unless the exam runs."""
         if active:
-            self.sensor.start()
-        elif self.runtime.supervisor.desired_lifecycle_state is not LifecycleState.IN_EXAM:
+            if microphone:
+                if not self.microphone_ready():
+                    return
+                self.check_microphone = True
+            else:
+                if not self.runtime.supervisor.consent.granted(Capability.CAMERA):
+                    return
+                self.check_camera = True
+                self.sensor.start()
+            self.check_capture = True
+            return
+        camera, mic = self.check_camera, self.check_microphone
+        self.check_capture = self.check_camera = self.check_microphone = False
+        if self.runtime.supervisor.desired_lifecycle_state is LifecycleState.IN_EXAM:
+            return
+        if camera or not mic:
             self.sensor.stop()
+        if mic:
+            # The publisher unpublishes the track on its next pass; release the device now.
+            self._stop_microphone()
 
     def media_sources(self) -> set[str]:
         """Sources the candidate consented to and this laptop can currently provide."""
         if self.checking():
-            # Pre-exam checks publish the webcam only.
-            return {SOURCE_CAMERA} if self.runtime.supervisor.consent.granted(Capability.CAMERA) else set()
+            # Pre-exam checks publish only what the running step needs: the webcam, or the microphone
+            # for the voice sample.
+            sources = set()
+            if self.check_camera and self.runtime.supervisor.consent.granted(Capability.CAMERA):
+                sources.add(SOURCE_CAMERA)
+            if self.check_microphone and self.microphone_ready():
+                sources.add(SOURCE_MICROPHONE)
+            return sources
         allowed = set(self.status()["payload"]["allowed_capabilities"])
         sources = set()
         if "camera" in allowed:

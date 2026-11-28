@@ -809,16 +809,18 @@ class DesktopWindow(QMainWindow):
         read = getattr(sensor, "read_frame", None)
         return read() if callable(read) else None
 
-    def request_check_capture(self, active: bool):
-        """Open (or close) the webcam for a laptop check, on a worker thread: opening a camera blocks."""
+    def request_check_capture(self, active: bool, microphone: bool = False):
+        """Open (or close) the webcam, or the microphone for the voice sample, for a laptop check,
+        on a worker thread: opening a device blocks."""
         agent = self.agent
         if agent is None:
             return
         def run():
             try:
-                agent.set_check_capture(active)
+                agent.set_check_capture(active, microphone)
             except Exception:
-                self.problem.emit("The camera could not be opened. Close other apps that use it and try again.")
+                device = "microphone" if microphone else "camera"
+                self.problem.emit(f"The {device} could not be opened. Close other apps that use it and try again.")
         threading.Thread(target=run, daemon=True).start()
 
     def load_exam_page(self, revision: int):

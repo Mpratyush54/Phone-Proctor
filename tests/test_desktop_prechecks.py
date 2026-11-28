@@ -14,7 +14,7 @@ import pytest
 
 from agent import prechecks
 from agent.bootstrap import build_runtime, parse_args
-from agent.live_publisher import SOURCE_CAMERA
+from agent.live_publisher import MEDIA_TRANSPORT_LIVEKIT, SOURCE_CAMERA, SOURCE_MICROPHONE
 from agent.remote import RemoteAgent
 from agent.supervisor import LifecycleState
 
@@ -123,6 +123,38 @@ def test_a_laptop_check_publishes_only_the_webcam_and_closes_it_afterwards(tmp_p
         runtime.close()
 
 
+def test_the_voice_sample_publishes_only_the_consented_microphone(tmp_path, monkeypatch):
+    monkeypatch.setenv("PHONE_PROCTOR_MODE", "local")
+    monkeypatch.setenv("PHONE_PROCTOR_CONSENT_CAMERA", "1")
+    runtime = build_runtime(parse_args(["--mode", "local", "--gateway", "ws://127.0.0.1/agent"]), wal_path=tmp_path / "agent.sqlite")
+    stopped = []
+    try:
+        agent = RemoteAgent(runtime, CREDENTIALS, sensor_factory=Sensor, microphone=lambda: b"pcm",
+                            microphone_stop=lambda: stopped.append(True))
+        agent.connected = True
+        agent.media_transport = MEDIA_TRANSPORT_LIVEKIT
+        agent.microphone_enabled = True
+        # Without microphone consent the voice sample never opens the device.
+        agent.set_check_capture(True, microphone=True)
+        assert not agent.checking() and agent._read_microphone() is None
+        agent.set_microphone_consent(True)
+        agent.set_check_capture(True, microphone=True)
+        assert agent.media_active()
+        assert agent.media_sources() == {SOURCE_MICROPHONE}, "the voice sample publishes the microphone, not the webcam"
+        assert not agent.sensor.open
+        assert agent._read_microphone() == b"pcm"
+        agent.set_check_capture(False)
+        assert stopped, "the microphone is released when the step ends"
+        assert not agent.media_active() and agent._read_microphone() is None
+        # A webcam check never reads the microphone, even with consent.
+        agent.set_check_capture(True)
+        assert agent.media_sources() == {SOURCE_CAMERA}
+        assert agent._read_microphone() is None
+        agent.set_check_capture(False)
+    finally:
+        runtime.close()
+
+
 def test_no_check_capture_without_camera_consent(tmp_path, monkeypatch):
     monkeypatch.setenv("PHONE_PROCTOR_MODE", "local")
     monkeypatch.delenv("PHONE_PROCTOR_CONSENT_CAMERA", raising=False)
@@ -196,7 +228,9 @@ def panel(qt, response, microphone=True, frame=None):
     from agent.prechecks import PrechecksPanel
     client = FakeClient(response)
     captures = []
-    widget = PrechecksPanel(client, frame or (lambda: np.full((480, 640, 3), 120, np.uint8)), captures.append, lambda: microphone, poll_s=60)
+    def capture(active, microphone_step=False):
+        captures.append(("microphone", active) if microphone_step else active)
+    widget = PrechecksPanel(client, frame or (lambda: np.full((480, 640, 3), 120, np.uint8)), capture, lambda: microphone, poll_s=60)
     readiness = []
     widget.ready_changed.connect(readiness.append)
     return widget, client, captures, readiness
@@ -316,6 +350,21 @@ def test_gaze_step_in_the_panel_completes_after_the_dots(qt, monkeypatch):
     widget.dialog.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier))
     assert wait(application, lambda: ("complete", "gaze_calibration", None) in client.calls, 3)
     assert wait(application, lambda: captures == [True, False])
+    widget.deleteLater()
+    application.processEvents()
+
+
+def test_voice_sample_publishes_the_microphone_while_the_candidate_reads(qt, monkeypatch):
+    _, application = qt
+    widget, client, captures, _ = panel(qt, body([step("voice_sample")]))
+    widget.apply(body([step("voice_sample")]))
+    widget.rows["voice_sample"].button.click()
+    assert wait(application, lambda: isinstance(widget.dialog, prechecks.VoiceSample))
+    assert captures == [("microphone", True)], "the microphone is published while the step runs"
+    widget.dialog.seconds = 1
+    widget.dialog.begin()
+    assert wait(application, lambda: ("complete", "voice_sample", None) in client.calls, 5)
+    assert wait(application, lambda: captures == [("microphone", True), False])
     widget.deleteLater()
     application.processEvents()
 

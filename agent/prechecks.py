@@ -405,7 +405,7 @@ class PrechecksPanel(QWidget):
 
     ready_changed = Signal(bool)
 
-    def __init__(self, client: Any, frame_source: Callable[[], Any], capture: Callable[[bool], None],
+    def __init__(self, client: Any, frame_source: Callable[[], Any], capture: Callable[..., None],
                  microphone_allowed: Callable[[], bool], parent: QWidget | None = None, poll_s: float = POLL_S) -> None:
         super().__init__(parent)
         self.client = client
@@ -545,6 +545,9 @@ class PrechecksPanel(QWidget):
         if step in ("id_face", "gaze_calibration"):
             # The webcam is published while the step runs, so the worker sees the evidence window.
             self.capture(True)
+        elif step == "voice_sample":
+            # The microphone is published while the candidate reads aloud, so the worker hears it.
+            self.capture(True, True)
 
         def started(_result, error):
             if error is not None:
@@ -579,7 +582,7 @@ class PrechecksPanel(QWidget):
         self._run(lambda: self.client.complete(step, still), lambda _result, error: self._finish(step, error))
 
     def _finish(self, step: str, error: BaseException | None, cancelled: bool = False) -> None:
-        if step in ("id_face", "gaze_calibration"):
+        if step in ("id_face", "gaze_calibration", "voice_sample"):
             self.capture(False)
         self.busy = False
         self.dialog = None
