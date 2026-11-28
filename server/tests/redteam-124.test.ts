@@ -99,6 +99,18 @@ test("#124.1 the agent's impersonation flag is kept, and app-name-only hints (#1
   assert.equal(episode.details?.impersonation, true);
 });
 
+test("#124.1 a hidden overlay impersonating the exam app reaches the queue at once; a plain one waits for the score", () => {
+  for (const [process, immediate] of [["Phone-Proctor.exe", true], ["cheat-overlay.exe", false]] as const) {
+    const { store, cands: [c] } = setup({ camera: true, screen: true });
+    const t = Date.now();
+    store.ingestEvent(c.session.id, 1, randomUUID(), "a".repeat(64), hints([{ title: "Answers", process }]));
+    signalsTick(store, t); triageTick(store, t, 0);
+    const items = alerts(store, c.session.id);
+    assert.equal(items.length, immediate ? 1 : 0, `${process}: queued at once = ${immediate}`);
+    if (immediate) assert.equal(items[0].severity, "high");
+  }
+});
+
 // ---------------------------------------------------------------- 2. phone desk view stopped
 
 const deskView = (store: Store, exam: { id: string }, c: ReturnType<typeof setup>["cands"][number], event: string, sid: string, at: number, name = "phone-back") =>

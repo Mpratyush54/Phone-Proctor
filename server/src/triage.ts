@@ -384,7 +384,10 @@ export function evaluateSession(store: Store, session: SessionRow, now = Date.no
  * evidence the way losing the phone does (PHONE_LOST).
  */
 function urgentEpisode(e: Episode) {
-  return RISK.severity[e.type].immediate || (e.type === "STREAM_LOST" && e.details?.stream === "phone:camera");
+  return RISK.severity[e.type].immediate || (e.type === "STREAM_LOST" && e.details?.stream === "phone:camera")
+    // Another program hidden from screen capture and running under the exam app's name (#124):
+    // there is no innocent reason for that, so it reaches a person at once.
+    || (e.type === "HIDDEN_OVERLAY" && e.details?.impersonation === true);
 }
 
 /** The session's most recently resolved finding alert (not a review item). */
