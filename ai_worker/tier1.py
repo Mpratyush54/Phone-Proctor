@@ -39,8 +39,8 @@ import numpy as np
 
 from ai_worker.findings import Finding
 from ai_worker.headpose import Baseline, LookingAwayMonitor, Pose, head_pose, landmarks_of
-from ai_worker.identity import (MIN_LIVE_FRAMES, FaceAnalyzer, IdentityMonitor, IdVerdict, TemplateStore, cosine, face_area,
-                                id_face_verdict, split_id_faces, template)
+from ai_worker.identity import (MIN_LIVE_FRAMES, FaceAnalyzer, IdentityMonitor, IdVerdict, TemplateStore, card_regions, cosine,
+                                face_area, id_face_verdict, split_id_faces, template)
 from ai_worker.objects import ObjectDetector, ObjectMonitor, summarize
 
 log = logging.getLogger("ai_worker.tier1")
@@ -337,6 +337,11 @@ class TrackTier1:
     def interval(self) -> float:
         return self.runtime.scheduler.interval(self.key)
 
+    def faces_seen(self, at: int, count: int) -> None:
+        """Tier 0 face count on the webcam (identity re-checks react to faces coming and going)."""
+        if self.identity is not None:
+            self.identity.faces_seen(at, count)
+
     def _models(self) -> tuple[ObjectDetector | None, FaceAnalyzer | None]:
         if "objects" not in self._loaded:
             self._loaded.add("objects")
@@ -385,7 +390,8 @@ class TrackTier1:
             height, width = frame.shape[:2]
             faces = analyzer.faces(frame)
             counters["tier1.runs.faces"] += 1
-            _photos, live = split_id_faces(faces, height) if "id_face" in pre else ([], faces)
+            # Live frames: a smaller face is the ID card's photo only on a card-shaped region.
+            _photos, live = split_id_faces(faces, height, card_regions(frame) if faces else []) if "id_face" in pre else ([], faces)
             live_count = len(live)
             main = max(live, key=face_area) if live else None
             pose = head_pose(landmarks_of(main), width, height) if main is not None else None

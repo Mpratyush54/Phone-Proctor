@@ -318,7 +318,7 @@ def test_split_id_faces_tells_the_card_photo_from_the_candidate():
 def test_identity_recheck_flags_after_three_consecutive_mismatches_and_ends_on_a_match():
     monitor = IdentityMonitor(SESSION, "TR_cam", rng=random.Random(1), version="0.1.0+sface-2021dec")
     assert not monitor.due(T0)
-    assert 600_000 <= monitor.next_at - T0 <= 1_200_000
+    assert 30_000 <= monitor.next_at - T0 <= 90_000, "the first re-check comes soon after the exam starts (#119)"
     out = monitor.observe(T0 + 1, 0.1) + monitor.observe(T0 + 2, 0.9) + monitor.observe(T0 + 3, 0.1) + monitor.observe(T0 + 4, 0.2)
     assert out == [], "a match in between resets the run"
     assert monitor.observe(T0 + 5, None) == [] and monitor.next_at == T0 + 5 + 60_000, "no face: retried in a minute"
@@ -557,9 +557,11 @@ def test_id_face_window_collects_selfies_without_counting_the_card_and_enrolls_a
     person = emb(11)
     analyzer = FakeAnalyzer([row(200, 100, 200, 240), row(450, 300, 50, 60)], person)
     t = track(runtime, "laptop:camera", analyzer=analyzer)
+    held = FRAME.copy()
+    cv2.rectangle(held, (420, 280), (560, 370), (235, 235, 235), -1)  # the ID card around its printed photo
     for i in range(6):
         clock.t += 1
-        out, live = t.frame(FRAME, T0 + i * 500, authorized=False, steps={"id_face"})
+        out, live = t.frame(held, T0 + i * 500, authorized=False, steps={"id_face"})
         assert out == [] and live == 1, "the ID card's photo is not a second face"
     assert t._detector.calls == 0, "no object detection before the exam"
     runtime._still_analyzer = FakeAnalyzer([row(200, 100, 200, 240), row(450, 300, 50, 60)], near(person, 0.3, 5))
