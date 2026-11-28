@@ -183,7 +183,7 @@ class FakeControlPlane:
     def check_still(self, session_id, step):
         return b"jpeg"
 
-    def post_check_result(self, session_id, step, verdict, reasons, detector_version):
+    def post_check_result(self, session_id, step, verdict, reasons, detector_version, *, attempt, started_at):
         self.verdicts.append((step, verdict))
         return {}
 
