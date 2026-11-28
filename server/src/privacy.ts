@@ -4,10 +4,12 @@ import { z } from "zod";
 import type { AppConfig } from "./config.js";
 import { consentBody, consentSchema, consentsFor, publishedNotices, recordConsent } from "./consent.js";
 import { listAnswerRevisions } from "./db/persist.js";
-import { eraseCandidateRows, listAiFindings, listAuditRows, listConsentRows } from "./db/privacy.js";
+import { captureStore, restoreStore } from "./db/checkpoint.js";
+import { eraseCandidateRows, listAiFindings, listAuditRows, listConsentRows, listPrecheckRows } from "./db/privacy.js";
 import { assertPolicyChange, evidenceStorage, policyView, retentionPlan, retentionPolicySchema, setOrgPolicy } from "./retention.js";
 import type { ErasureToken } from "./privacy-state.js";
-import { ApiError, guardianRef, type StaffContext, type Store } from "./store.js";
+import type { SessionChecks } from "./prechecks.js";
+import { ApiError, guardianRef, Store, type StaffContext } from "./store.js";
 import { parseBody } from "./validation.js";
 import { buildZip } from "./zip.js";
 
@@ -17,6 +19,8 @@ import { buildZip } from "./zip.js";
  */
 
 const ERASURE_TTL_MS = 10 * 60_000;
+/** Exports build outside the write queue; at most this many run at once per process. */
+const MAX_CONCURRENT_EXPORTS = 2;
 const sha = (value: Buffer | string) => createHash("sha256").update(value).digest("hex");
 
 
@@ -24,6 +28,21 @@ type Enrollment = NonNullable<ReturnType<Store["enrollments"]["get"]>>;
 
 function candidateSessions(store: Store, enrollmentId: string) {
   return [...store.sessions.values()].filter((session) => session.enrollmentId === enrollmentId);
+}
+
+const sessionChecks = (session: ReturnType<typeof candidateSessions>[number]) => (session as { checks?: SessionChecks }).checks ?? {};
+
+/**
+ * A detached copy of the control-plane state, taken on the consistent read path, so a long
+ * export can be built from it outside the serialized write queue without seeing later writes.
+ */
+export function storeSnapshot(store: Store, enrollmentId: string): Store {
+  const copy = new Store();
+  restoreStore(copy, captureStore(store));
+  const attemptId = store.examAttempts.get(enrollmentId)?.id;
+  const revisions = attemptId ? store.answerRevisions.get(attemptId) : undefined;
+  if (attemptId && revisions) copy.answerRevisions.set(attemptId, structuredClone(revisions));
+  return copy;
 }
 
 /** Why a candidate's data cannot be erased right now (undefined when it can). */
@@ -67,7 +86,9 @@ function erasureSummary(store: Store, enrollment: Enrollment) {
     findings: [...store.findings.values()].filter((f) => ids.has(f.sessionId)).length,
     consent_records: consentsFor(store, enrollment.id).length,
     answers: store.examAttempts.has(enrollment.id) ? 1 : 0,
-    kept: ["anonymous roster tombstone (ids only)", "access log entries (ids, no personal data)"],
+    prechecks: sessions.reduce((sum, s) => sum + Object.keys(sessionChecks(s)).length, 0),
+    // Staff notes and redo reasons are in the access log only as sha256 and length (#114).
+    kept: ["anonymous roster tombstone (ids only)", "access log entries (ids and fingerprints, no personal data)"],
   };
 }
 
@@ -96,6 +117,8 @@ export async function eraseCandidate(store: Store, ctx: StaffContext, enrollment
     for (const key of ["timeline", "ai", "risk", "beacon", "media", "observationSignal", "connectionSignal", "phoneSignal", "streamSignal", "placementAcceptedAt", "phoneSeenAt"] as const) {
       delete session[key];
     }
+    // Pre-exam checks: device notes, staff notes and redo reasons, stills' ids, windows.
+    delete (session as { checks?: SessionChecks }).checks;
     store.privacy.purged[session.id] = { at: now, batchId: "erasure" };
   }
   const attempt = store.examAttempts.get(enrollment.id);
@@ -169,6 +192,16 @@ export async function buildCandidateExport(store: Store, enrollment: Enrollment,
       created_at: new Date(t.createdAt).toISOString(), resolved_at: t.resolvedAt ? new Date(t.resolvedAt).toISOString() : null })),
     ai_findings: durableAi ?? sessions.flatMap((s) => (s.ai?.episodes ?? []).map((e) => ({ session_id: s.id, ...e }))),
   });
+  const iso = (at: number | string | Date | null | undefined) => at === null || at === undefined ? null : new Date(at).toISOString();
+  const durableChecks = (await listPrecheckRows(enrollment.orgId, [...ids])) ?? undefined;
+  json("prechecks.json", durableChecks
+    ? durableChecks.map((r) => ({ session_id: r.session_id, step: r.step, attempt: r.attempt, state: r.state, started_at: iso(r.started_at),
+      ended_at: iso(r.ended_at), still_asset_id: r.still_asset_id, reasons: r.reasons, decided_via: r.decided_via, decided_at: iso(r.decided_at),
+      detector_version: r.detector_version, message: r.message, notes: r.notes, staff_note: r.staff_note }))
+    : sessions.flatMap((s) => Object.entries(sessionChecks(s)).map(([step, r]) => ({ session_id: s.id, step, attempt: r!.attempt, state: r!.state,
+      started_at: iso(r!.startedAt), ended_at: iso(r!.endedAt), still_asset_id: r!.stillAssetId ?? null, reasons: r!.reasons ?? [],
+      decided_via: r!.decidedVia ?? null, decided_at: iso(r!.decidedAt), detector_version: r!.detectorVersion ?? null,
+      message: r!.message ?? null, notes: r!.notes ?? null, staff_note: r!.staffNote ?? null }))));
   const assets = [...store.media.values()].filter((m) => ids.has(m.sessionId));
   const included: string[] = [];
   if (includeImages && storage) {
@@ -204,7 +237,14 @@ const auditQuery = z.strictObject({
   limit: z.string().regex(/^\d{1,3}$/).optional(),
 });
 
-export function installPrivacy(app: Express, store: Store, _cfg: AppConfig, staffFrom: (req: Request) => StaffContext) {
+type Mutate = <T>(work: () => T | Promise<T>) => Promise<T>;
+type Inspect = <T>(work: () => T) => Promise<T>;
+
+export function installPrivacy(app: Express, store: Store, _cfg: AppConfig, staffFrom: (req: Request) => StaffContext,
+  opts: { mutate?: Mutate; inspect?: Inspect } = {}) {
+  const mutate: Mutate = opts.mutate ?? (async (work) => work());
+  const inspect: Inspect = opts.inspect ?? (async (work) => work());
+  let exportsRunning = 0;
   const handle = (fn: (req: Request, res: Response) => unknown): RequestHandler => (req, res, next) => {
     try { Promise.resolve(fn(req, res)).catch(next); } catch (error) { next(error); }
   };
@@ -312,14 +352,27 @@ export function installPrivacy(app: Express, store: Store, _cfg: AppConfig, staf
 
   // ------------------------------------------------------------------ data rights
 
+  /**
+   * Candidate export. Self-managed (db/checkpoint.ts SELF_MANAGED): the state is snapshotted on the
+   * consistent read path, the ZIP (database reads, evidence decryption) is built outside the
+   * serialized write queue, and only the audit entry is a short write, committed before the ZIP is sent.
+   */
   app.post("/api/v1/enrollments/:id/export", handle(async (req, res) => {
-    const ctx = staff(req, "privacy.manage");
-    const enrollment = enrollmentFor(req, ctx);
+    const { ctx, snapshot, enrollmentId } = await inspect(() => {
+      const ctx = staff(req, "privacy.manage");
+      const enrollment = enrollmentFor(req, ctx);
+      return { ctx, enrollmentId: enrollment.id, snapshot: storeSnapshot(store, enrollment.id) };
+    });
+    const enrollment = snapshot.enrollments.get(enrollmentId)!;
     const body = parseBody(exportSchema, req.body ?? {}, "export");
-    const result = await buildCandidateExport(store, enrollment, body.include_images);
-    store.audit.push({ orgId: enrollment.orgId, actorId: ctx.userId, action: "privacy.export", payload: {
+    if (exportsRunning >= MAX_CONCURRENT_EXPORTS) throw new ApiError("QUOTA", "Other exports are being prepared. Try again in a minute.", 429);
+    exportsRunning += 1;
+    let result: Awaited<ReturnType<typeof buildCandidateExport>>;
+    try { result = await buildCandidateExport(snapshot, enrollment, body.include_images, evidenceStorage(store)); }
+    finally { exportsRunning -= 1; }
+    await mutate(() => store.audit.push({ orgId: enrollment.orgId, actorId: ctx.userId, action: "privacy.export", payload: {
       enrollment_id: enrollment.id, exam_id: enrollment.examId, include_images: body.include_images, files: result.fileCount,
-      asset_ids_included: result.included, zip_sha256: sha(result.zip) } });
+      asset_ids_included: result.included, zip_sha256: sha(result.zip) } }));
     res.setHeader("Content-Disposition", `attachment; filename="candidate-${enrollment.id}.zip"`);
     res.type("application/zip").send(result.zip);
   }));

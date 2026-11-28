@@ -79,7 +79,11 @@ export async function eraseCandidateRows(orgId: string, enrollmentId: string, se
       triage_items: await count("DELETE FROM triage_item WHERE org_id = $1 AND session_id = ANY($2::uuid[])", [orgId, sessions]),
       answer_revisions: await count("DELETE FROM answer_revision WHERE org_id = $1 AND enrollment_id = $2", [orgId, enrollmentId]),
       consent_records: await count("DELETE FROM consent_record WHERE enrollment_id = $1", [enrollmentId]),
-      precheck_results: await count("DELETE FROM precheck_result WHERE session_id = ANY($1::uuid[])", [sessions]),
+      // Pre-exam checks (017): every attempt, with device notes, staff notes and redo reasons.
+      prechecks: await count("DELETE FROM precheck_step WHERE org_id = $1 AND session_id = ANY($2::uuid[])", [orgId, sessions]),
+      // Legacy table (004) without org_id: scoped through the organisation's own sessions.
+      precheck_results: await count(`DELETE FROM precheck_result WHERE session_id = ANY($2::uuid[])
+        AND session_id IN (SELECT id FROM session WHERE org_id = $1)`, [orgId, sessions]),
       commands: 0,
     };
     await c.query("DELETE FROM command_delivery WHERE command_id IN (SELECT id FROM command WHERE org_id = $1 AND session_id = ANY($2::uuid[]))", [orgId, sessions]);
@@ -95,6 +99,13 @@ export async function listAiFindings(orgId: string, sessionIds: string[]) {
   return withOrg(orgId, async (c) => (await c.query(`SELECT id, session_id, finding_key, episode_id, finding_type, phase, confidence,
       started_at, ended_at, evidence, detector, detector_version, received_at
     FROM ai_finding WHERE org_id = $1 AND session_id = ANY($2::uuid[]) ORDER BY received_at, id`, [orgId, sessionIds])).rows);
+}
+
+/** Durable pre-exam check attempts of some sessions (export). */
+export async function listPrecheckRows(orgId: string, sessionIds: string[]) {
+  return withOrg(orgId, async (c) => (await c.query(`SELECT session_id, step, attempt, state, started_at, ended_at, still_asset_id, reasons,
+      decided_via, decided_at, detector_version, message, notes, staff_note
+    FROM precheck_step WHERE org_id = $1 AND session_id = ANY($2::uuid[]) ORDER BY session_id, step, attempt`, [orgId, sessionIds])).rows);
 }
 
 /** Durable consent records of one enrollment (export). */

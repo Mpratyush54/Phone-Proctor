@@ -27,7 +27,7 @@ export async function startRuntime() {
   const inspect = <T>(work: () => T) => durable.read(work);
   // Failed-attempt limits run before write-queue admission so refused or limited requests never take a slot.
   const attemptGuard = createAttemptGuard(store);
-  const application = createApp(cfg, store, live, { mutate, attemptGuard });
+  const application = createApp(cfg, store, live, { mutate, inspect, attemptGuard });
   await durable.initialize();
   const app = express();
   app.use(express.json({ limit: "512kb" }), (error: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
