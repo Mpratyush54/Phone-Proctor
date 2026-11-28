@@ -5,20 +5,25 @@ exam (#108). The worker obtains it from ``POST /exams/:id/worker/credential`` wi
 bootstrap WORKER_SERVICE_TOKEN (which can do nothing else) or its current credential, and
 refreshes it before it expires and once after a 401. Credentials are never logged.
 
-Finding reports go through a bounded outbox that retries with jittered backoff; when the
-outbox is full the oldest reports are dropped and counted. The server answers a batch with
-one result per finding, and only the findings it asks to retry are sent again.
+Finding reports go through a bounded outbox that retries with jittered backoff. With a path it
+is persisted in SQLite (like the agent WAL), so reports survive a worker crash or restart. When
+the outbox is full the oldest reports are dropped, counted (also across restarts) and logged as
+a warning. The server answers a batch with one result per finding, and only the findings it asks
+to retry are sent again.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import random
+import sqlite3
 import threading
 import time
 from collections import deque
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
 
 from ai_worker.findings import Finding
@@ -55,6 +60,8 @@ class WorkerConfig:
     model_dir: str | None = None
     state_poll_s: float = 10.0
     outbox_limit: int = 1000
+    #: SQLite file that keeps undelivered findings across a crash or restart (None: memory only).
+    outbox_path: str | None = None
     #: Initial exam credential minted by an exam admin (WORKER_CREDENTIAL). Refreshed with itself.
     credential: str | None = None
     #: Aggregate counters are logged this often (seconds).
@@ -196,6 +203,76 @@ class ControlPlane:
         return self._call("POST", "/worker/findings", {"findings": [f.to_json() for f in findings]})
 
 
+@dataclass
+class StoredFinding:
+    """A finding reloaded from the persistent outbox: only what delivery needs."""
+
+    finding_id: str
+    type: str
+    body: dict[str, Any]
+
+    def to_json(self) -> dict[str, Any]:
+        return dict(self.body)
+
+
+class OutboxStore:
+    """SQLite persistence for the outbox (WAL journal, synchronous=FULL, like the agent's EventWal)."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=FULL")
+        self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS outbox_finding (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                finding_id TEXT NOT NULL UNIQUE,
+                type TEXT NOT NULL,
+                body TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS outbox_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+            INSERT OR IGNORE INTO outbox_meta(k, v) VALUES ('dropped', '0');
+            """
+        )
+        self._conn.commit()
+
+    def load(self) -> tuple[list[StoredFinding], int]:
+        with self._lock:
+            rows = self._conn.execute("SELECT finding_id, type, body FROM outbox_finding ORDER BY seq").fetchall()
+            dropped = int(self._conn.execute("SELECT v FROM outbox_meta WHERE k = 'dropped'").fetchone()[0])
+        return [StoredFinding(fid, kind, json.loads(body)) for fid, kind, body in rows], dropped
+
+    def add(self, findings: list[Any], evicted: list[str], dropped: int) -> None:
+        with self._lock, self._conn:
+            self._conn.executemany("INSERT OR IGNORE INTO outbox_finding(finding_id, type, body) VALUES (?, ?, ?)",
+                                   [(f.finding_id, f.type, json.dumps(f.to_json(), separators=(",", ":"))) for f in findings])
+            self._delete(evicted)
+            self._conn.execute("UPDATE outbox_meta SET v = ? WHERE k = 'dropped'", (str(dropped),))
+
+    def remove(self, ids: list[str], dropped: int | None = None) -> None:
+        with self._lock, self._conn:
+            self._delete(ids)
+            if dropped is not None:
+                self._conn.execute("UPDATE outbox_meta SET v = ? WHERE k = 'dropped'", (str(dropped),))
+
+    def clear(self, dropped: int) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM outbox_finding")
+            self._conn.execute("UPDATE outbox_meta SET v = ? WHERE k = 'dropped'", (str(dropped),))
+
+    def _delete(self, ids: list[str]) -> None:
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            self._conn.execute(f"DELETE FROM outbox_finding WHERE finding_id IN ({','.join('?' * len(chunk))})", chunk)
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+
 class Outbox:
     """Bounded queue of finding reports with retry. Delivery order is preserved.
 
@@ -205,9 +282,9 @@ class Outbox:
     """
 
     def __init__(self, send: Callable[[list[Finding]], Any], limit: int = 1000, batch: int = 50,
-                 on_result: Callable[[dict[str, Any]], None] | None = None) -> None:
+                 on_result: Callable[[dict[str, Any]], None] | None = None, path: str | Path | None = None) -> None:
         self._send = send
-        self._queue: deque[Finding] = deque()
+        self._queue: deque[Any] = deque()
         self.limit = limit
         self.batch = batch
         self.dropped = 0
@@ -216,21 +293,42 @@ class Outbox:
         self.closed = False
         self._wake = asyncio.Event()
         self._on_result = on_result
+        self._store = OutboxStore(path) if path else None
+        if self._store:
+            restored, self.dropped = self._store.load()
+            self._queue.extend(restored)
+            if restored:
+                log.info("outbox restored undelivered findings", extra={"pending": len(restored)})
+                self._wake.set()
+            if self.dropped:
+                log.warning("finding outbox has dropped reports", extra={"dropped": self.dropped})
 
     def __len__(self) -> int:
         return len(self._queue)
 
     def put(self, findings: list[Finding]) -> None:
         if self.closed:
-            self.dropped += len(findings)
+            self._count_dropped(len(findings))
             return
+        evicted: list[str] = []
         for finding in findings:
             if len(self._queue) >= self.limit:
-                self._queue.popleft()
-                self.dropped += 1
+                evicted.append(self._queue.popleft().finding_id)
             self._queue.append(finding)
+        if evicted:
+            self._count_dropped(len(evicted))
+        if self._store and findings:
+            # Persist before delivery may start, so a crash right after detection loses nothing.
+            self._store.add(list(findings), evicted, self.dropped)
         if findings:
             self._wake.set()
+
+    def _count_dropped(self, count: int) -> None:
+        """Dropping reports means lost evidence: count it (exposed in the stats) and always warn."""
+        if count <= 0:
+            return
+        self.dropped += count
+        log.warning("finding outbox full: oldest reports dropped", extra={"dropped_now": count, "dropped": self.dropped, "limit": self.limit})
 
     async def run(self, stop: asyncio.Event, max_backoff: float = 30.0) -> None:
         delay = 0.5
@@ -311,12 +409,23 @@ class Outbox:
         # Reports may have been evicted meanwhile: remove exactly the settled ones, keep the order.
         if ids:
             self._queue = deque(f for f in self._queue if f.finding_id not in ids)
+            if self._store:
+                self._store.remove(sorted(ids))
 
     def close(self) -> None:
+        """The exam closed: nothing left can be delivered."""
         self.closed = True
-        self.dropped += len(self._queue)
+        self._count_dropped(len(self._queue))
         self._queue.clear()
+        if self._store:
+            self._store.clear(self.dropped)
         self._wake.set()
+
+    def shutdown(self) -> None:
+        """Release the persistent store (undelivered findings stay on disk for the next start)."""
+        if self._store:
+            self._store.close()
+            self._store = None
 
     @staticmethod
     async def _backoff(stop: asyncio.Event, delay: float) -> None:

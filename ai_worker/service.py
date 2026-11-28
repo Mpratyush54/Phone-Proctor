@@ -132,7 +132,7 @@ class AiWorker:
         self.config = config
         self.control = control or ControlPlane(config)
         self._rtc = rtc_module
-        self.outbox = Outbox(self.control.post_findings, limit=config.outbox_limit)
+        self.outbox = Outbox(self.control.post_findings, limit=config.outbox_limit, path=config.outbox_path)
         self.placements: dict[str, int] = {}
         self.tasks: dict[str, TrackWork] = {}
         self.cleanups: set[asyncio.Task] = set()
@@ -229,6 +229,8 @@ class AiWorker:
                 await asyncio.wait_for(outbox, timeout=5.0)
             except asyncio.TimeoutError:
                 log.warning("outbox not drained at shutdown", extra={"pending": len(self.outbox)})
+            # Undelivered findings stay in the persistent outbox for the next start.
+            self.outbox.shutdown()
             if not self.exam_closed and self.baselines.pending:
                 # Baselines derived just before a stop must reach the control plane, or the next worker lacks them.
                 try:

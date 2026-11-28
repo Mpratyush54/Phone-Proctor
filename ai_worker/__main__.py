@@ -19,6 +19,8 @@ Environment:
   AI_WORKER_TIER1_FPS      Tier 1 frames per second across all sessions (default 4)
   AI_WORKER_TIER1_RISK     risk score at which a session gets Tier 1 (default 4)
   AI_WORKER_AUDIT_RATE     share of sessions randomly audited every 5 minutes (default 0.05)
+  AI_WORKER_OUTBOX         SQLite file keeping undelivered findings across crashes and restarts
+                           (default .local/ai-worker/outbox-<exam id>.sqlite; "off" keeps them in memory only)
 """
 
 from __future__ import annotations
@@ -59,6 +61,11 @@ def config_from(argv: list[str] | None = None, env: dict[str, str] | None = None
     credential = env.get("WORKER_CREDENTIAL", "").strip() or None
     if not token and not credential:
         parser.error("set WORKER_SERVICE_TOKEN (bootstrap) or WORKER_CREDENTIAL (exam credential)")
+    outbox = env.get("AI_WORKER_OUTBOX", "").strip()
+    if not outbox:
+        safe = "".join(c for c in args.exam if c.isalnum() or c in "-_")[:80] or "exam"
+        outbox = os.path.join(".local", "ai-worker", f"outbox-{safe}.sqlite")
+    outbox_path = None if outbox.lower() in ("off", "0", "false", "none") else outbox
     return WorkerConfig(api=args.api, token=token, exam_id=args.exam, livekit_url=env.get("LIVEKIT_URL") or None,
                         sample_fps=max(0.1, min(args.sample_fps, 5.0)), cpu_budget_ms=float(env.get("AI_WORKER_CPU_BUDGET_MS", "250")),
                         model_dir=env.get("AI_WORKER_MODEL_DIR") or None, credential=credential,
@@ -67,7 +74,8 @@ def config_from(argv: list[str] | None = None, env: dict[str, str] | None = None
                         object_model=env.get("AI_WORKER_OBJECT_MODEL", "nanodet").strip() or "nanodet",
                         tier1_fps=max(0.1, float(env.get("AI_WORKER_TIER1_FPS", "4"))),
                         tier1_risk=float(env.get("AI_WORKER_TIER1_RISK", "4")),
-                        audit_rate=min(1.0, max(0.0, float(env.get("AI_WORKER_AUDIT_RATE", "0.05")))))
+                        audit_rate=min(1.0, max(0.0, float(env.get("AI_WORKER_AUDIT_RATE", "0.05")))),
+                        outbox_path=outbox_path)
 
 
 def main(argv: list[str] | None = None) -> int:
