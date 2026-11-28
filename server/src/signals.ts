@@ -333,7 +333,8 @@ function workerWork(store: Store, now: number, apply: boolean) {
     if (status.state === "down" && (!item || item.alarm!.recoveredAt !== undefined)) {
       due = true;
       if (!apply) continue;
-      const reason = `Automatic checks have stopped: no AI check has run for ${status.silent_s} s. Watch candidates directly until this clears.`;
+      // No duration in the text: the console words it from `alarm.since` at view time.
+      const reason = "Automatic checks have stopped. Watch candidates directly until this clears.";
       if (item) {
         item.alarm = { kind: "worker_silent", since: status.since };
         item.reason = reason;
@@ -354,7 +355,7 @@ function workerWork(store: Store, now: number, apply: boolean) {
       due = true;
       if (!apply) continue;
       item.alarm!.recoveredAt = now;
-      item.reason = `Automatic checks are running again after ${Math.round((now - item.alarm!.since) / 1000)} s without them. Review what happened meanwhile, then acknowledge.`;
+      item.reason = "Automatic checks are running again. Review what happened meanwhile, then acknowledge.";
       item.updatedAt = now;
       persistItem(item);
     }
