@@ -372,6 +372,20 @@ export async function insertResultRelease(row: {
   });
 }
 
+/** Record that a released result was withdrawn so its marks could be reopened. */
+export async function insertResultWithdrawal(row: {
+  orgId: string; examId: string; enrollmentId: string; releasedAt: number; points: number; total: number;
+  reason: string; by: string; at: number;
+}): Promise<void> {
+  await withOrg(row.orgId, async (c) => {
+    await c.query(
+      `INSERT INTO result_withdrawal (org_id, exam_id, enrollment_id, released_at, points, total, reason, withdrawn_by, withdrawn_at)
+       VALUES ($1, $2, $3, to_timestamp($4::double precision / 1000), $5, $6, $7, $8, to_timestamp($9::double precision / 1000))`,
+      [row.orgId, row.examId, row.enrollmentId, row.releasedAt, row.points, row.total, row.reason, row.by, row.at],
+    );
+  });
+}
+
 /** Current state of one attempt at one pre-exam check step (prechecks.ts). */
 export async function upsertPrecheckStep(row: {
   orgId: string; examId: string; sessionId: string; step: string; attempt: number; state: string; startedAt?: number;

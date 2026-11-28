@@ -14,6 +14,7 @@ import {
   insertAnswerRevision,
   insertAnswerMark,
   insertResultRelease,
+  insertResultWithdrawal,
 } from "./db/persist.js";
 import { mutationContext } from "./db/context.js";
 import { Keyring } from "./keyring.js";
@@ -372,6 +373,11 @@ export class Store {
 
   recordResultRelease(row: ResultRelease & { orgId: string; examId: string; enrollmentId: string }) {
     if (process.env.DATABASE_URL || mutationContext.getStore()) enqueuePersist(() => insertResultRelease(row));
+  }
+
+  /** Durable record of a withdrawn release (result_withdrawal); the reopen is also in the audit chain. */
+  recordResultWithdrawal(row: { orgId: string; examId: string; enrollmentId: string; releasedAt: number; points: number; total: number; reason: string; by: string; at: number }) {
+    if (process.env.DATABASE_URL || mutationContext.getStore()) enqueuePersist(() => insertResultWithdrawal(row));
   }
 
   /** Stop or restart the exam clock at the moment the session's state changed. */

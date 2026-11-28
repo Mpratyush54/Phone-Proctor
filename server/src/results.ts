@@ -17,6 +17,8 @@ type Enrollment = NonNullable<ReturnType<Store["enrollments"]["get"]>>;
 
 const PAGE = 50;
 const COMMENT_LIMIT = 2000;
+const REASON_MIN = 5;
+const REASON_MAX = 500;
 const round = (value: number) => Math.round(value * 100) / 100;
 
 /** One candidate's score from the stored answers and marks. MCQ points are computed on read. */
@@ -166,7 +168,7 @@ export function installResults(app: Express, store: Store, staff: (req: Request)
     if (question.type !== "written") throw new ApiError("VALIDATION", "Multiple-choice questions are marked automatically.", 400);
     const attempt: ExamAttempt | undefined = store.examAttempts.get(enrollment.id);
     if (!attempt?.receipt) throw new ApiError("CONFLICT", "Answers can be marked after the candidate submits.", 409);
-    if (store.resultReleases.has(enrollment.id)) throw new ApiError("CONFLICT", "This result was released to the candidate and can no longer be changed.", 409);
+    if (store.resultReleases.has(enrollment.id)) throw new ApiError("CONFLICT", "This result was released to the candidate. Reopen it before changing marks.", 409);
     const max = questionPoints(question);
     const { points, comment = "", version } = req.body ?? {};
     if (typeof points !== "number" || !Number.isFinite(points) || points < 0 || points > max || round(points) !== points) {
@@ -218,5 +220,29 @@ export function installResults(app: Express, store: Store, staff: (req: Request)
       payload: { examId: exam.id, partial, released: ready.map((row) => row.enrollment.id), held: held.map((row) => row.enrollmentId) } });
     res.json({ released: ready.map((row) => ({ enrollmentId: row.enrollment.id, displayName: row.enrollment.displayName, points: row.points, total: row.max })),
       held, inProgress });
+  }));
+
+  /**
+   * Reopen a released result (#113). A released result is the only frozen state, so reopening
+   * withdraws the release: the candidate stops seeing the score at once, the marks can change again,
+   * and the result has to be released again. Needs the release permission (and its step-up) and a reason.
+   */
+  app.post("/api/v1/exams/:id/results/:enrollmentId/reopen", handle((req, res) => {
+    const { ctx, exam, paper } = examFor(req, "results.release");
+    const enrollment = enrollmentFor(exam, String(req.params.enrollmentId));
+    const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
+    if (reason.length < REASON_MIN || reason.length > REASON_MAX) {
+      throw new ApiError("VALIDATION", `Give a reason for reopening (${REASON_MIN} to ${REASON_MAX} characters).`, 400);
+    }
+    const release = store.resultReleases.get(enrollment.id);
+    if (!release) throw new ApiError("CONFLICT", "This result hasn't been released, so its marks can already be changed.", 409);
+    const at = Date.now();
+    store.resultReleases.delete(enrollment.id);
+    store.recordResultWithdrawal({ orgId: exam.orgId, examId: exam.id, enrollmentId: enrollment.id, releasedAt: release.at,
+      points: release.points, total: release.total, reason, by: ctx.userId, at });
+    store.audit.push({ orgId: exam.orgId, actorId: ctx.userId, action: "result.reopened",
+      payload: { examId: exam.id, enrollmentId: enrollment.id, reason, release: { at: release.at, by: release.by, points: release.points, total: release.total } } });
+    const result = candidateResult(store, paper, enrollment.id);
+    res.json({ enrollmentId: enrollment.id, status: result.status, points: result.points, max: result.max, unmarked: result.unmarked, reopenedAt: at });
   }));
 }
