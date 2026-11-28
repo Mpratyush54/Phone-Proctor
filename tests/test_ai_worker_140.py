@@ -73,6 +73,16 @@ def test_the_frozen_comparison_averages_the_noise_away():
     assert stall.frozen_thumbnail(None) is None
 
 
+def test_the_loop_checks_keep_the_nearest_pixel_thumbnail():
+    # Only the frozen comparison is averaged: the poses (one-axis test) and loop areas are tuned on the nearest-pixel one.
+    frame = _noisy(_person(_background(1), W / 2, H / 2 - 20), np.random.default_rng(0), 8)
+    monitor = ContentMonitor(S, "TR", "laptop:camera")
+    monitor.observe(T0, frame, True)
+    blurred = stall.smooth(stall.thumbnail(frame))
+    assert np.array_equal(monitor.poses[0][1], stall.pose(stall.centre(blurred)))
+    assert np.array_equal(monitor.areas[0][1], stall.loop_area(blurred).astype(np.float16))
+
+
 @pytest.mark.parametrize("gain,flat,sigma,quality", [(1.0, 0.6, 10, 80), (0.7, 0.7, 10, 80), (1.0, 0.4, 6, None)])
 def test_washed_out_stills_are_still_frozen(gain, flat, sigma, quality):
     out = _run(_washed_out(40, gain, flat, sigma, quality))

@@ -852,7 +852,7 @@ class ContentMonitor:
                 cached = (np.zeros(0, np.int64), np.zeros((0, LOOP_BLOCKS[0] * LOOP_BLOCKS[1]), np.float32))
             self.areas.append((at, area.astype(np.float16), cached))
             self.flats.append((at, flat_area(blurred).astype(np.float16)))
-            self.poses.append((at, pose(middle)))
+            self.poses.append((at, pose(centre(blurred))))
             self.poses = [p for p in self.poses if at - p[0] <= LOOP_HISTORY_MS]
             self.areas = [entry for entry in self.areas if at - entry[0] <= LOOP_HISTORY_MS]
             self.flats = self.flats[-len(self.areas):]
