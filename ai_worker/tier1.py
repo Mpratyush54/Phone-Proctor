@@ -12,10 +12,16 @@ identity, head pose) runs on a session's tracks only while one of these triggers
 
 Identity re-checks run on their own random schedule (identity.py) through the same budget.
 
-Budget: at most ``fps_budget`` Tier 1 frames per second across every session (a token bucket),
-shared fairly: with n tracks asking, one track gets at most one frame every n / fps_budget
-seconds. A frame that is not admitted is skipped, never queued, so a busy worker falls behind on
-coverage, not on latency.
+Budget: two token buckets, each shared fairly (with n tracks asking a bucket, one track gets at
+most one frame every n / budget seconds, and never more than ``track_fps``):
+
+* ``objects`` (``fps_budget``): the COCO object detector, on phone and laptop frames;
+* ``pose`` (``pose_fps_budget``): YuNet faces, head pose and identity, on laptop frames only.
+
+Head pose needs closely spaced samples (an excursion spans a few seconds, headpose.py), so it
+has its own share: phone tracks never consume it, and a laptop frame admitted for pose runs the
+object detector only if the objects bucket admits it too. A frame that is not admitted is
+skipped, never queued, so a busy worker falls behind on coverage, not on latency.
 """
 
 from __future__ import annotations
@@ -47,8 +53,10 @@ KEEP_SAMPLES = 400
 
 @dataclass
 class Tier1Config:
-    #: Tier 1 frames per second across all sessions (one frame = every Tier 1 detector for that track).
+    #: Object-detector frames per second across all sessions (phone and laptop tracks).
     fps_budget: float = 4.0
+    #: Face / head-pose / identity frames per second across all laptop tracks (cheap: YuNet + PnP).
+    pose_fps_budget: float = 4.0
     #: Per-track ceiling, so one triggered session cannot use the whole budget when alone.
     track_fps: float = 2.0
     risk_threshold: float = 4.0
@@ -59,6 +67,25 @@ class Tier1Config:
     active_window_s: float = 3.0
 
 
+POOL_OBJECTS = "objects"
+POOL_POSE = "pose"
+
+
+def pool_of(key: str) -> str:
+    """The bucket a track draws from by default: laptop webcams sample for head pose."""
+    return POOL_POSE if key.endswith(":laptop:camera") else POOL_OBJECTS
+
+
+@dataclass
+class _Bucket:
+    """One token bucket and its fair-share bookkeeping."""
+    budget: float
+    tokens: float = 0.0
+    refilled: float | None = None
+    last: dict[str, float] = field(default_factory=dict)
+    asked: dict[str, float] = field(default_factory=dict)
+
+
 @dataclass
 class Tier1Scheduler:
     config: Tier1Config = field(default_factory=Tier1Config)
@@ -66,10 +93,7 @@ class Tier1Scheduler:
     risks: dict[str, float] = field(default_factory=dict)
     audits: dict[str, float] = field(default_factory=dict)
     _round: int | None = None
-    _tokens: float = 0.0
-    _refilled: float | None = None
-    _last: dict[str, float] = field(default_factory=dict)
-    _asked: dict[str, float] = field(default_factory=dict)
+    _buckets: dict[str, _Bucket] = field(default_factory=dict)
     admitted: int = 0
     skipped: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -101,37 +125,46 @@ class Tier1Scheduler:
 
     # ------------------------------------------------------------ budget
 
-    def admit(self, key: str, now: float) -> bool:
-        """May track `key` run Tier 1 on a frame now? Skips (returns False) rather than queueing.
-        Thread-safe: tracks are processed in worker threads."""
-        with self._lock:
-            return self._admit(key, now)
+    def _bucket(self, pool: str) -> _Bucket:
+        bucket = self._buckets.get(pool)
+        if bucket is None:
+            budget = self.config.pose_fps_budget if pool == POOL_POSE else self.config.fps_budget
+            bucket = self._buckets[pool] = _Bucket(max(budget, 0.01))
+        return bucket
 
-    def _admit(self, key: str, now: float) -> bool:
-        self._asked[key] = now
-        for other in [k for k, at in self._asked.items() if now - at > self.config.active_window_s]:
-            del self._asked[other]
-            self._last.pop(other, None)
-        budget = max(self.config.fps_budget, 0.01)
-        if self._refilled is None:
-            self._tokens = min(1.0, budget)
+    def admit(self, key: str, now: float, pool: str | None = None) -> bool:
+        """May track `key` run Tier 1 on a frame now (from `pool`, by default the track's own)?
+        Skips (returns False) rather than queueing. Thread-safe: tracks are processed in worker threads."""
+        with self._lock:
+            return self._admit(self._bucket(pool or pool_of(key)), key, now)
+
+    def _admit(self, bucket: _Bucket, key: str, now: float) -> bool:
+        bucket.asked[key] = now
+        for other in [k for k, at in bucket.asked.items() if now - at > self.config.active_window_s]:
+            del bucket.asked[other]
+            bucket.last.pop(other, None)
+        budget = bucket.budget
+        if bucket.refilled is None:
+            bucket.tokens = min(1.0, budget)
         else:
-            self._tokens = min(max(1.0, budget), self._tokens + (now - self._refilled) * budget)
-        self._refilled = now
-        share = max(len(self._asked) / budget, 1.0 / max(self.config.track_fps, 0.01))
-        last = self._last.get(key)
-        if (last is not None and now - last < share) or self._tokens < 1.0:
+            bucket.tokens = min(max(1.0, budget), bucket.tokens + (now - bucket.refilled) * budget)
+        bucket.refilled = now
+        share = max(len(bucket.asked) / budget, 1.0 / max(self.config.track_fps, 0.01))
+        last = bucket.last.get(key)
+        if (last is not None and now - last < share) or bucket.tokens < 1.0:
             self.skipped += 1
             return False
-        self._tokens -= 1.0
-        self._last[key] = now
+        bucket.tokens -= 1.0
+        bucket.last[key] = now
         self.admitted += 1
         return True
 
-    def interval(self, key: str) -> float:
-        """Sampling interval a triggered track should use (its fair share)."""
-        n = max(1, len(self._asked) or 1)
-        return max(n / max(self.config.fps_budget, 0.01), 1.0 / max(self.config.track_fps, 0.01))
+    def interval(self, key: str, pool: str | None = None) -> float:
+        """Sampling interval a triggered track should use (its fair share of its pool)."""
+        with self._lock:
+            bucket = self._bucket(pool or pool_of(key))
+            n = max(1, len(bucket.asked) or 1)
+            return max(n / bucket.budget, 1.0 / max(self.config.track_fps, 0.01))
 
 
 # ---------------------------------------------------------------- runtime
@@ -333,7 +366,12 @@ class TrackTier1:
             out += self.objects.close()
         if not (triggered or pre or identity_due):
             return out, None
-        if not runtime.scheduler.admit(self.key, runtime.clock()):
+        now = runtime.clock()
+        # Laptop: faces / pose / identity from the pose bucket, objects only if the objects bucket
+        # also admits this frame. Phone: objects only.
+        faces_ok = self.laptop and runtime.scheduler.admit(self.key, now, POOL_POSE)
+        objects_ok = triggered and runtime.scheduler.admit(self.key, now, POOL_OBJECTS)
+        if not (faces_ok or objects_ok):
             counters["tier1.skipped"] += 1
             return out, None
         counters["tier1.frames"] += 1
@@ -341,7 +379,9 @@ class TrackTier1:
             counters[f"tier1.trigger.{reason}"] += 1
         detector, analyzer = self._models()
         live_count: int | None = None
-        if analyzer is not None:
+        if self.gaze is not None:
+            self.gaze.max_gap_ms = self.gaze.max_gap_ms_for(self.interval())
+        if analyzer is not None and faces_ok:
             height, width = frame.shape[:2]
             faces = analyzer.faces(frame)
             counters["tier1.runs.faces"] += 1
@@ -366,7 +406,7 @@ class TrackTier1:
                     similarity = cosine(enrolled, analyzer.embed(frame, main))
                 counters["tier1.runs.identity"] += 1
                 out += self.identity.observe(at, similarity)
-        if triggered and detector is not None:
+        if objects_ok and detector is not None:
             detections = detector.detect(frame)
             counters["tier1.runs.objects"] += 1
             out += self.objects.observe(summarize(at, detections, self.stream, frame.shape[:2]))
