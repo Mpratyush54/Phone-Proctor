@@ -6,7 +6,7 @@ import { useUnsavedChanges } from "../unsaved";
 import { plural } from "../labels";
 import { ConfirmDialog, EmptyState, ErrorNotice, Icon, Loading, PageHeader, useResource } from "../components/ui";
 import {
-  arrangeResults, formatPoints, neighbour, parsePoints, releasePlan, resultStatusLabel, resultStatusTone, scoreText,
+  arrangeResults, canReopen, formatPoints, neighbour, parsePoints, releasePlan, REOPEN_REASON, reopenReason, resultStatusLabel, resultStatusTone, scoreText,
   markable, type ResultCounts, type ResultFilter, type ResultRow, type ResultStatus,
 } from "../results";
 import "./results.css";
@@ -70,7 +70,7 @@ export function Results() {
     setBusy(true); setError(null);
     try {
       const outcome = await api(`/api/v1/exams/${id}/results/release`, { method: "POST", body: JSON.stringify({ partial: plan.partial }) });
-      setNotice(`Released ${plural(outcome.released.length, "result")}. Candidates see their score the next time they open the candidate page.`
+      setNotice(`Released ${plural(outcome.released.length, "result")}. Candidates see their score on the candidate page within a few minutes.`
         + (outcome.held.length ? ` ${plural(outcome.held.length, "candidate")} still ${outcome.held.length === 1 ? "has" : "have"} answers to mark.` : ""));
       setConfirm(null); results.refresh();
     } catch (e) { setError(e); setConfirm(null); } finally { setBusy(false); }
@@ -128,7 +128,7 @@ export function Results() {
     {confirm === "release" && <ConfirmDialog title={plan.partial ? "Release marked results only?" : "Release results?"}
       description={plan.partial
         ? `${plural(plan.ready, "candidate")} will see their score. ${plural(plan.toMark, "candidate")} still ${plan.toMark === 1 ? "has" : "have"} answers to mark and will not be released yet.`
-        : `${plural(plan.ready, "candidate")} will see their score on the candidate page. Released marks can no longer be changed.`}
+        : `${plural(plan.ready, "candidate")} will see their score on the candidate page. To change a mark after release, reopen that result.`}
       confirmLabel={plan.partial ? "Release marked results" : "Release results"} busyLabel="Releasing…" busy={busy}
       onConfirm={() => void release()} onCancel={() => setConfirm(null)}/>}
     {confirm === "export" && <ConfirmDialog title="Export results?" description="The CSV file contains candidate IDs, names, points for each question, totals and receipt references. Store it securely."
@@ -143,6 +143,12 @@ function Marking({ examId, enrollmentId, rows, onOpen, onSaved }: { examId: stri
   const [saving, setSaving] = React.useState<number | null>(null);
   const [errors, setErrors] = React.useState<Record<number, unknown>>({});
   const [leave, setLeave] = React.useState<string | null | undefined>(undefined);
+  const auth = useAuth();
+  const [reopening, setReopening] = React.useState(false);
+  const [reason, setReason] = React.useState("");
+  const [reopenBusy, setReopenBusy] = React.useState(false);
+  const [reopenError, setReopenError] = React.useState<unknown>(null);
+  const [reopenNotice, setReopenNotice] = React.useState("");
   const dirty = Object.values(drafts).some((d) => d.dirty);
   useUnsavedChanges(dirty);
   const previous = neighbour(rows, enrollmentId, -1);
@@ -199,8 +205,26 @@ function Marking({ examId, enrollmentId, rows, onOpen, onSaved }: { examId: stri
     } finally { setSaving(null); }
   }
 
+  async function reopen() {
+    const checked = reopenReason(reason);
+    if (!checked.ok) { setReopenError(new Error(checked.message)); return; }
+    setReopenBusy(true); setReopenError(null);
+    try {
+      await api(`/api/v1/exams/${examId}/results/${enrollmentId}/reopen`, { method: "POST", body: JSON.stringify({ reason: checked.value }) });
+      setReopening(false); setReason("");
+      setReopenNotice("Result reopened. The candidate no longer sees a score. Release the result again when the marks are corrected.");
+      detail.refresh(); onSaved();
+    } catch (e) { setReopenError(e); setReopening(false); } finally { setReopenBusy(false); }
+  }
+  async function stepUp() {
+    setReopenBusy(true); setReopenError(null);
+    try { const result = await api("/api/v1/auth/step-up", { method: "POST", body: "{}" }); if (result.url) window.location.assign(result.url); else setReopenNotice("Identity verified. You can now reopen this result."); }
+    catch (e) { setReopenError(e); } finally { setReopenBusy(false); }
+  }
+
   const data = detail.data;
   const released = data?.status === "released";
+  const reopenStepUp = reopenError instanceof ApiError && reopenError.code === "STEP_UP_REQUIRED";
   return <section className="panel results-marking" aria-labelledby="marking-title">
     <div className="panel-heading results-marking-heading">
       <div><h2 id="marking-title">{data?.displayName ?? "Candidate"}</h2>
@@ -219,7 +243,11 @@ function Marking({ examId, enrollmentId, rows, onOpen, onSaved }: { examId: stri
         <span className={`status ${resultStatusTone(data.status) === "neutral" ? "" : `status-${resultStatusTone(data.status)}`}`}><span aria-hidden="true"/>{resultStatusLabel(data.status)}</span>
         <span className="muted">{data.unmarked ? `${plural(data.unmarked, "answer")} to mark` : "All answers marked"}</span>
       </div>
-      {released && <div className="notice" role="status"><Icon name="lock"/><span>This result was released to the candidate, so marks can no longer be changed.</span></div>}
+      {released && <div className="notice" role="status"><Icon name="lock"/><span>This result was released to the candidate, so marks can't be changed.{canReopen(data.status, auth.can("results.release")) ? " Reopen it to correct a mark." : ""}</span>
+        {canReopen(data.status, auth.can("results.release")) && <button className="button-small" disabled={reopenBusy} onClick={() => { setReopenError(null); setReopening(true); }}>Reopen result</button>}</div>}
+      {reopenStepUp ? <div className="notice notice-warning" role="status"><Icon name="lock"/><span>Reopening a result needs a recent identity check.</span><button className="button-small" disabled={reopenBusy} onClick={() => void stepUp()}>{reopenBusy ? "Verifying…" : "Verify identity"}</button></div>
+        : <ErrorNotice error={reopening ? null : reopenError}/>}
+      {reopenNotice && <div className="notice notice-success" role="status"><Icon name="check"/><span>{reopenNotice}</span></div>}
       <ol className="results-answers">{data.answers.map((answer) => <li key={answer.index} className="results-answer">
         <div className="results-question"><span className="results-qnum">Question {answer.index + 1}</span>
           <span className="muted">{answer.type === "choice" ? "Multiple choice" : "Written"} · {plural(answer.max, "point")}</span></div>
@@ -236,6 +264,13 @@ function Marking({ examId, enrollmentId, rows, onOpen, onSaved }: { examId: stri
     </div>}
     {leave !== undefined && <ConfirmDialog title="Discard unsaved marks?" description="You entered marks for this candidate that haven't been saved." confirmLabel="Discard" danger
       onConfirm={() => { const target = leave; setLeave(undefined); setDrafts({}); onOpen(target); }} onCancel={() => setLeave(undefined)}/>}
+    {reopening && <ConfirmDialog title="Reopen this result?"
+      description={`${data?.displayName ?? "The candidate"} will stop seeing their score straight away. Marks can then be changed, and the result has to be released again. Your name, the time and the reason are kept in the audit log.`}
+      confirmLabel="Reopen result" busyLabel="Reopening…" busy={reopenBusy} danger confirmDisabled={!reopenReason(reason).ok}
+      onConfirm={() => void reopen()} onCancel={() => { setReopening(false); setReopenError(null); }}>
+      <label className="form-stack">Reason<textarea required minLength={REOPEN_REASON.min} maxLength={REOPEN_REASON.max} rows={3} value={reason} onChange={(e) => setReason(e.target.value)}
+        placeholder="For example: a second marker found an adding-up error in question 2."/></label>
+      {reopenError !== null && <ErrorNotice error={reopenError}/>}</ConfirmDialog>}
   </section>;
 }
 
