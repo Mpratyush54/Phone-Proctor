@@ -45,7 +45,10 @@ async function call(method: string, route: string, body?: unknown, extra: Record
 
 const started = Date.now();
 const exam = await call("POST", "/api/v1/exams", { code: `LOAD-${run}`, title: `Load test ${run} (synthetic)`,
-  policy: { camera: true, screen: true, microphone: mic, phone_evidence: phone, media_transport: "livekit" } });
+  policy: { camera: true, screen: true, microphone: mic, phone_evidence: phone, media_transport: "livekit",
+    // The secure default requires every pre-exam check (ID, room scan, placement...) before EXAM_START (#118).
+    // This harness measures the exam itself; set --prechecks 1 to keep them (candidates then stay READY).
+    prechecks: a.prechecks === "1" } });
 const paper = Array.from({ length: questions }, (_, i) => i % 4 === 3
   ? { type: "written", prompt: `Synthetic written question ${i + 1}.` }
   : { type: "choice", prompt: `Synthetic choice question ${i + 1}?`, options: ["A", "B", "C", "D"], correct: i % 4 });

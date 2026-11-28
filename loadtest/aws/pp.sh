@@ -24,7 +24,7 @@ AMI=${AMI:-ami-032eca770b5d15e72}   # ubuntu-noble-24.04-amd64-server-20261120
 # role:type:market  (default fits an 8 spot + 8 on-demand vCPU quota)
 ROLES=${ROLES:-"cp:c7i.large:od lk:c7i.xlarge:spot wk:c7i.xlarge:od gen1:c7i.xlarge:spot gen2:c7i.large:od"}
 MODELS=${MODELS:-/d/Phone-Proctor/.local/models}
-WK_SHARDS_TOTAL=${WK_SHARDS_TOTAL:-4}
+WK_SHARDS_TOTAL=${WK_SHARDS_TOTAL:-8}
 WK_SHARDS_RUN=${WK_SHARDS_RUN:-4}
 SAMPLE_FPS=${SAMPLE_FPS:-1}
 MIX=${MIX:-camera=1,screen=1,mic=0.2,phone=1}

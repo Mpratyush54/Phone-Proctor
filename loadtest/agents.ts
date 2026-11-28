@@ -85,6 +85,7 @@ class Candidate {
   inExam = false;
   submitted = false;
   current = 0;
+  reached = 0;
   total = 0;
   options = new Map<number, string[]>();
   lastAnswers = new Map<number, string>();
@@ -318,7 +319,11 @@ class Candidate {
   async poll() {
     if (!this.joined) return;
     // The candidate moves to another question about once a minute.
-    if (this.total && Math.random() < pollEvery / 60) this.current = Math.floor(Math.random() * this.total);
+    // Questions open in order (#118): usually the next one, sometimes back to one already seen.
+    if (this.total && Math.random() < pollEvery / 60) {
+      this.current = Math.random() < 0.8 ? Math.min(this.total - 1, this.reached + 1) : Math.floor(Math.random() * (this.reached + 1));
+      this.reached = Math.max(this.reached, this.current);
+    }
     const r = await request(api, "GET", `/api/v1/candidate/assessment?number=${this.current}`, { headers: this.candidateHeaders() }).catch(() => undefined);
     if (!r) { bump("poll.neterr"); return; }
     H.poll.add(r.ms); total.poll.add(r.ms);
