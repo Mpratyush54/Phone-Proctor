@@ -87,6 +87,10 @@ def _kernel32():
         ("Process32FirstW", [wintypes.HANDLE, ctypes.c_void_p], wintypes.BOOL),
         ("Process32NextW", [wintypes.HANDLE, ctypes.c_void_p], wintypes.BOOL),
         ("CloseHandle", [wintypes.HANDLE], wintypes.BOOL),
+        ("OpenProcess", [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE),
+        ("QueryFullProcessImageNameW", [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                        ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL),
+        ("GetProcessTimes", [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4, wintypes.BOOL),
     ):
         fn = getattr(dll, name)
         fn.argtypes, fn.restype = args, result
@@ -279,20 +283,64 @@ EXAM_APP_NAMES = ("phone-proctor.exe", "phone-proctor-preview.exe", "qtwebengine
 MAX_TREE_DEPTH = 32
 
 
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+FILETIME_UNIX_EPOCH = 116_444_736_000_000_000  # 1601-01-01 to 1970-01-01, in 100 ns ticks
+#: The only image the native fallback accepts as one of the agent's helpers (Qt WebEngine).
+QT_HELPER_NAME = "qtwebengineprocess.exe"
+
+
+def process_details(pid: int) -> tuple[str | None, float | None]:
+    """(image path, start time in Unix seconds) through Win32, without psutil. Either is None when
+    Windows refuses or the process is gone: unknown, never guessed."""
+    kernel = _kernel32()
+    handle = kernel.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return None, None
+    try:
+        exe = None
+        size = wintypes.DWORD(32_768)
+        buffer = ctypes.create_unicode_buffer(size.value)
+        if kernel.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)) and buffer.value:
+            exe = buffer.value
+        created = None
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if kernel.GetProcessTimes(handle, *(ctypes.byref(item) for item in times)):
+            ticks = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+            if ticks:
+                created = (ticks - FILETIME_UNIX_EPOCH) / 10_000_000
+        return exe, created
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def process_table() -> dict[int, dict]:
-    """pid -> {pid, name, ppid, exe, created}. psutil gives image paths and start times; the native
-    Toolhelp fallback gives only names and parents (``exe`` and ``created`` are None)."""
+    """pid -> {pid, name, ppid, exe, created}. psutil, when installed, gives image paths and start
+    times; otherwise (the packaged agent ships without it) or where psutil is denied, the Toolhelp
+    snapshot plus process_details fills them in and the row is marked ``native`` (the fallback)."""
     _windows()
     try:
-        import psutil  # Optional; never a new desktop dependency.
+        import psutil  # Optional, not shipped: the native path below gives the same details.
     except ImportError:
-        return {pid: {"pid": pid, "name": name or UNKNOWN, "ppid": parent, "exe": None, "created": None}
-                for pid, parent, name in windows_process_entries()}
-    table = {}
-    for process in psutil.process_iter(["pid", "name", "ppid", "exe", "create_time"]):
-        info = process.info
-        table[info["pid"]] = {"pid": info["pid"], "name": info.get("name") or UNKNOWN, "ppid": info.get("ppid"),
-                              "exe": info.get("exe") or None, "created": info.get("create_time")}
+        table = {pid: {"pid": pid, "name": name or UNKNOWN, "ppid": parent, "exe": None, "created": None,
+                       "native": True} for pid, parent, name in windows_process_entries()}
+    else:
+        table = {}
+        for process in psutil.process_iter(["pid", "name", "ppid", "exe", "create_time"]):
+            info = process.info
+            row = {"pid": info["pid"], "name": info.get("name") or UNKNOWN, "ppid": info.get("ppid"),
+                   "exe": info.get("exe") or None, "created": info.get("create_time")}
+            if row["exe"] is None or row["created"] is None:
+                row["native"] = True  # psutil was denied: fall back to the Win32 details.
+            table[row["pid"]] = row
+    for row in table.values():
+        if not row.get("native"):
+            continue
+        try:
+            exe, created = process_details(row["pid"])
+        except (OSError, ValueError, TypeError, ctypes.ArgumentError):
+            exe = created = None
+        row["exe"] = row["exe"] or exe
+        row["created"] = row["created"] if row["created"] is not None else created
     return table
 
 
@@ -309,29 +357,42 @@ def _helper_roots() -> list[str]:
     return [_norm(root) for root in roots if root]
 
 
+def _helper(row: dict, roots: list[str]) -> bool:
+    """A row that may be one of the agent's helpers: its image path and start time are known (fail
+    closed), the image lives in the agent's install or Qt folder, and, in the native fallback, it is
+    Qt WebEngine's helper (the only child the agent starts)."""
+    exe = row.get("exe")
+    if not exe or row.get("created") is None:
+        return False
+    path = _norm(exe)
+    if not any(path.startswith(root + os.sep) for root in roots):
+        return False
+    return not row.get("native") or os.path.basename(path).lower() == QT_HELPER_NAME
+
+
 def own_process_tree(table: dict[int, dict]) -> set[int]:
     """The agent's PID and its descendants (Qt WebEngine helpers), verified by parent chain, never by name.
 
-    A descendant counts only when every link of its chain started after its parent (a reused parent
-    PID does not make a stranger a child) and, where its image path is known, the image lives in the
-    agent's own install directory or Qt's (a child running something from elsewhere is reported)."""
+    A descendant counts only when every process on its chain up to the agent is a proven helper
+    (_helper: known path and start time, inside the agent's install or Qt folder) and every link
+    started no earlier than its parent (a reused parent PID does not make a stranger a child).
+    Unknown details fail closed: the process is reported."""
     me = os.getpid()
     own = {me}
     roots = _helper_roots()
     for pid, row in table.items():
         if pid == me:
             continue
-        exe = row.get("exe")
-        if exe and not any(_norm(exe).startswith(root + os.sep) for root in roots):
-            continue
         current, linked = row, False
         for _ in range(MAX_TREE_DEPTH):
+            if not _helper(current, roots):
+                break
             parent_pid = current.get("ppid")
             parent = table.get(parent_pid) if parent_pid not in (None, current.get("pid")) else None
             if parent is None:
                 break
             born, parent_born = current.get("created"), parent.get("created")
-            if born is not None and parent_born is not None and born < parent_born:
+            if born is None or parent_born is None or born < parent_born:
                 break
             if parent_pid == me:
                 linked = True
