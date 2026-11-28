@@ -4,30 +4,18 @@ import { api } from "../api/client";
 import { useAuth } from "../auth";
 import { ExamsContext, isOpen } from "../exams";
 import { EmptyState, ErrorNotice, Icon, Loading, SquareIcon, Status, usePageTitle, useResource } from "../components/ui";
-import { greeting } from "../labels";
+import { greeting, nameList, plural } from "../labels";
+import { FINDING_LABELS, itemSummary, severityChip, type QueueItem, type QueueList } from "../queue";
+import { attentionCount, openItems } from "../attention";
 
-type Session = { session_id: string; display_name?: string; lifecycle: string; desired?: string; connectivity: string;
-  observation_signal?: { kind: string; at: number }; phone_signal?: { kind: string; at: number }; connection_signal?: { kind: string; at: number };
-  stream_signal?: { kind: string; at: number }; risk?: number };
-type Attention = { examId: string; examTitle: string; session: Session; reason: string };
+type Attention = { examId: string; examTitle: string; item: QueueItem; now: number };
 type Appeal = { id: string; findingId: string; outcome?: string; appealReviewer?: string; requestedAt?: number };
 
-const signalLabels: Record<string, string> = {
-  FACE_ABSENT: "Face not visible", MULTIPLE_FACES: "More than one face visible", OBSERVATION_UNAVAILABLE: "Observation interrupted",
-  DISCONNECTED: "Laptop disconnected", PHONE_LOST: "Phone stopped responding", PHONE_UNPAIRED: "Phone unpaired", STREAM_LOST: "Live stream stopped",
-};
-const RECENT_MS = 15 * 60_000;
-/** Risk score at which the server queues a candidate for an invigilator (server/src/triage.ts). */
-const FLAGGED_RISK = 4;
-const FLAGGED_REASON = "Flagged by the automatic checks";
-
-export function attentionReason(s: Session, now: number): string | null {
-  if (s.lifecycle === "DEGRADED") return "Exam interrupted";
-  if (s.lifecycle === "BLOCKED") return "Blocked before starting";
-  if ((s.desired ?? s.lifecycle) === "IN_EXAM" && s.connectivity !== "online") return "Laptop offline during the exam";
-  if (Number(s.risk || 0) >= FLAGGED_RISK) return FLAGGED_REASON;
-  const recent = [s.observation_signal, s.phone_signal, s.connection_signal, s.stream_signal].filter((x): x is { kind: string; at: number } => !!x && now - x.at < RECENT_MS && !!signalLabels[x.kind]).sort((a, b) => b.at - a.at)[0];
-  return recent ? signalLabels[recent.kind] : null;
+/** The row's second line: the item's own summary, or its first flag, then the exam. */
+function attentionLine(row: Attention): string {
+  const flags = [...new Set((row.item.findings ?? []).map((f) => FINDING_LABELS[f.type] || "Flag"))];
+  const listed = flags.length > 2 ? `${flags[0]} and ${plural(flags.length - 1, "more flag")}` : nameList(flags);
+  return itemSummary(row.item, row.now) ?? (flags.length ? listed : "Waiting in the queue");
 }
 
 function firstName(name?: string, email?: string) {
@@ -50,14 +38,21 @@ export function Home() {
   const { exams } = React.useContext(ExamsContext);
   const open = exams.filter(isOpen);
   const openKey = open.map((e) => e.id).join(",");
-  const attention = useResource<Attention[]>(async () => {
-    const now = Date.now(); const rows: Attention[] = [];
+  // "Needs attention" = each open exam's open queue items, exam-wide alarms included (attention.ts).
+  const canWatch = auth.can("session.live_view");
+  const attention = useResource<{ rows: Attention[]; total: number }>(async () => {
+    if (!canWatch) return { rows: [], total: 0 };
+    const rows: Attention[] = []; let total = 0;
     await Promise.all(open.slice(0, 10).map(async (exam) => {
-      const snap: { sessions: Session[] } = await api(`/api/v1/console/snapshot?exam_id=${exam.id}&limit=500`);
-      for (const session of snap.sessions) { const reason = attentionReason(session, now); if (reason) rows.push({ examId: exam.id, examTitle: exam.title, session, reason }); }
+      const queue: QueueList = await api(`/api/v1/exams/${exam.id}/queue?status=open`);
+      total += attentionCount(queue);
+      for (const item of openItems(queue.items)) rows.push({ examId: exam.id, examTitle: exam.title, item, now: queue.server_time });
     }));
-    return rows;
-  }, [openKey]);
+    // Exam-wide alarms first, then the queue's own order (escalated, severity, oldest).
+    const rank = (row: Attention) => (row.item.kind === "system" ? 10 : 0) + (row.item.escalated ? 5 : 0) + ({ high: 3, medium: 2, low: 1 }[row.item.severity] ?? 0);
+    rows.sort((a, b) => rank(b) - rank(a) || a.item.created_at - b.item.created_at);
+    return { rows, total };
+  }, [openKey, canWatch]);
   const canReview = auth.can("review.annotate");
   const appeals = useResource<Appeal[]>(async () => canReview ? (await api("/api/v1/appeals")).items.filter((a: Appeal) => !a.outcome) : [], [canReview]);
   const name = firstName(auth.staff?.name, auth.staff?.email);
@@ -75,17 +70,20 @@ export function Home() {
           action={auth.can("exam.write") ? <Link className="button" to="/exams?create=1"><Icon name="plus" size={16}/>New exam</Link> : <Link className="button" to="/exams">View exams</Link>}/>}
     </Section>
 
-    <Section title="Needs attention" count={attention.data?.length} link={open.length ? { to: "/live", label: "Live desk" } : undefined}>
+    {canWatch && <Section title="Needs attention" count={attention.data?.total} link={open.length ? { to: "/live", label: "Live desk" } : undefined}>
       <ErrorNotice error={attention.error} retry={attention.retry}/>
-      {attention.loading && open.length ? <Loading label="Checking candidates…"/> : attention.data?.length ? <ul className="row-list">{attention.data.slice(0, 8).map((row) => <li key={row.session.session_id}>
-        <span className="record-icon"><Icon name="alert" size={16}/></span>
-        <div><strong>{String(row.session.display_name || "Candidate")}</strong><small>{row.reason} · {row.examTitle}</small></div>
-        <Status value={row.session.lifecycle}/>{row.reason === FLAGGED_REASON
-          ? <Link className="button button-small" to={`/exams/${row.examId}/queue`}>Open queue</Link>
-          : <Link className="button button-small" to={`/sessions/${row.session.session_id}`}>View</Link>}
-      </li>)}</ul>
-        : !attention.error && <EmptyState title="Nothing needs attention" description={open.length ? "Candidates with interruptions or recent alerts will appear here." : "When an exam is open, candidates who need a closer look appear here."}/>}
-    </Section>
+      {attention.loading && open.length ? <Loading label="Checking the queues…"/> : attention.data?.rows.length ? <ul className="row-list">{attention.data.rows.slice(0, 8).map((row) => {
+        const chip = severityChip(row.item);
+        return <li key={row.item.id}>
+          <span className="record-icon"><Icon name="alert" size={16}/></span>
+          <div><strong>{row.item.display_name}</strong><small>{attentionLine(row)} · {row.examTitle}</small></div>
+          <span className={`status status-${chip.tone}`}><span aria-hidden="true"/>{chip.label}</span>
+          <Link className="button button-small" to={`/exams/${row.examId}/queue`}>Open queue</Link>
+        </li>;
+      })}</ul>
+        : !attention.error && <EmptyState title="Nothing needs attention" description={open.length ? "Open items in an exam's queue appear here: flags from the automatic checks, spot checks and exam-wide alarms." : "When an exam is open, items waiting in its queue appear here."}/>}
+      {!!attention.data && attention.data.total > 8 && <p className="field-help">Showing 8 of {plural(attention.data.total, "open item")}. Open an exam's queue to see the rest.</p>}
+    </Section>}
 
     {canReview && <Section title="Pending appeals" count={appeals.data?.length} link={{ to: "/appeals", label: "View all" }}>
       <ErrorNotice error={appeals.error} retry={appeals.retry}/>

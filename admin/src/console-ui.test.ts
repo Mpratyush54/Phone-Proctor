@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { examCrumb, isExamsSection, isLiveDeskSection } from "./navigation.ts";
-import { joinedLabel, liveIndicatorLabel, messageUnavailableReason, readinessReason, resumeUnavailableReason, startUnavailableReason } from "./desk-status.ts";
+import { joinedLabel, liveIndicatorLabel, messageUnavailableReason, readinessReason, resumeUnavailableReason, startUnavailableReason, whoIsUnsettled } from "./desk-status.ts";
+import { formatDuration, nameList, parseReference } from "./labels.ts";
+import { seatState } from "./desk-status.ts";
 import { parseRosterCsv, ROSTER_HEADER, rosterRowErrors } from "./roster.ts";
 import { serviceRows } from "./platform.ts";
 import { lastRunLine, PRIVACY_GUIDE_URL, RETENTION_FIELDS, type RetentionRun } from "./privacy.ts";
@@ -42,6 +44,25 @@ test("readiness always comes with a reason", () => {
   assert.equal(readinessReason({ ...base, joined: 3, unsettled: 2, examStatus: "OPEN", readiness: "Degraded" }), "2 candidates are offline, interrupted or not yet on the exam page.");
   assert.match(readinessReason({ ...base, joined: 3, examStatus: "OPEN", readiness: "Incident" })!, /queue/);
   assert.equal(readinessReason({ ...base, joined: 3, examStatus: "OPEN", readiness: "Ready" }), null);
+});
+
+test("#125 an interrupted exam says who is offline or interrupted, and the tile agrees", () => {
+  const base = { joined: 8, roster: 8, blocked: 0, unsettled: 2, examStatus: "OPEN", readiness: "Degraded" };
+  assert.equal(readinessReason({ ...base, offlineNames: ["Fatima Zahra", "Hana Kobayashi"], interruptedNames: [] }), "Fatima Zahra and Hana Kobayashi are offline.");
+  assert.equal(readinessReason({ ...base, offlineNames: ["Fatima Zahra"], interruptedNames: ["Aarav Sharma"] }), "Fatima Zahra is offline. Aarav Sharma's exam is interrupted.");
+  assert.equal(whoIsUnsettled([], ["A", "B", "C", "D"]), "Exams interrupted: A, B and 2 others.");
+  assert.match(readinessReason({ ...base, joined: 3, examStatus: "OPEN", readiness: "Incident" })!, /A flag is open/);
+  // An offline laptop's tile leads with that, not with its last state alone.
+  assert.equal(seatState({ state: "Ready", connection: "offline" }), "Laptop offline · last reported ready");
+  assert.equal(seatState({ state: "In progress", connection: "online" }), "In progress");
+});
+
+test("#125 durations share one format; names and references read naturally", () => {
+  assert.deepEqual([45_000, 59_400, 60_000, 12 * 60_000, 6_094_000, 3 * 3600_000].map(formatDuration), ["45 s", "59 s", "1 min", "12 min", "1 h 42 min", "3 h"]);
+  assert.equal(nameList(["Ana"]), "Ana");
+  assert.equal(nameList(["Ana", "Ben", "Cy"]), "Ana, Ben and Cy");
+  assert.equal(parseReference("c259 9f2d"), "C2599F2D");
+  assert.equal(parseReference("not-a-ref"), null);
 });
 
 test("disabled bulk actions explain why", () => {

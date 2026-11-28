@@ -8,6 +8,26 @@ export function plural(n: number, one: string, many = one + "s"): string {
   return `${n.toLocaleString("en-US")} ${n === 1 ? one : many}`;
 }
 
+/**
+ * The one duration format in the console: "45 s", "12 min", "1 h 42 min", "3 h". The server sends
+ * numbers and timestamps; every duration on screen goes through this.
+ */
+export function formatDuration(ms: number): string {
+  const seconds = Math.max(0, Math.round(ms / 1000));
+  if (seconds < 60) return `${seconds} s`;
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60), rest = minutes % 60;
+  return rest ? `${hours} h ${rest} min` : `${hours} h`;
+}
+
+/** "Ana", "Ana and Ben", "Ana, Ben and Cy", "Ana, Ben and 3 others". */
+export function nameList(names: readonly string[], max = 3): string {
+  if (names.length <= 1) return names[0] ?? "";
+  if (names.length > max) return `${names.slice(0, max - 1).join(", ")} and ${plural(names.length - max + 1, "other")}`;
+  return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
 export type Tone = "good" | "warning" | "bad" | "info" | "neutral";
 
 const statusLabels: Record<string, string> = {
@@ -100,6 +120,12 @@ export function statusTone(value: unknown): Tone {
 /** Short, human reference for a long identifier (e.g. a session UUID). */
 export function shortReference(id: string): string {
   return id.replace(/-/g, "").slice(0, 8).toUpperCase();
+}
+
+/** A typed candidate reference ("c2599f2d", "C259 9F2D") as shown on the candidate page, or null. */
+export function parseReference(text: string): string | null {
+  const compact = text.replace(/[\s-]/g, "").toUpperCase();
+  return /^[0-9A-F]{8}$/.test(compact) ? compact : null;
 }
 
 /** First 12 characters of a receipt digest in groups of four: "AbCd EfGh IjKl". */

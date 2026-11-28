@@ -8,6 +8,7 @@ import { statusLabel } from "../labels";
 import { LiveTile, useLiveKitDesk, type LiveKitDesk } from "./LiveKitView";
 import { coveredSessions, mediaHeader, newlyReceiving, receivingNow, type MediaReport } from "../live-desk-media";
 import { SLOT_LABELS, healthBadge, slotHealth, streamKey, tileKey, type Slot } from "../livekit-view";
+import type { TileBadge } from "../attention";
 
 export const LIVE_ROOM_LIMIT = 100;
 /** Live desk read cadence while push is down; the lease heartbeat while it is live; the minimum spacing of pushed wake-ups. */
@@ -60,7 +61,8 @@ function liveFeed(desk: LiveKitDesk, row: Candidate, slot: Slot): WallFeed {
     preview: <LiveTile desk={desk} tileId={tileKey(row.session_id, slot)} track={health === "live" ? tile.track : undefined} label={label} message={shown.message}/> };
 }
 
-export function ProctorDesk({ examId, sessions, canWatch, onCoverage, mediaTransport, rosterCount, setupLink }: { examId: string; sessions: Candidate[]; canWatch: boolean; onCoverage?: (sessionIds: string[]) => void; mediaTransport?: string; rosterCount?: number; setupLink?: string }) {
+export function ProctorDesk({ examId, sessions, canWatch, onCoverage, mediaTransport, rosterCount, setupLink, badges, queueLink }: { examId: string; sessions: Candidate[]; canWatch: boolean; onCoverage?: (sessionIds: string[]) => void; mediaTransport?: string; rosterCount?: number; setupLink?: string;
+  /** Open queue items per candidate (attention.ts): the tile's badge. */ badges?: Map<string, TileBadge>; queueLink?: string }) {
   const [watching, setWatching] = React.useState(false);
   const [focused, setFocused] = React.useState<string>();
   // LiveKit falls back to JPEG previews for this viewing after repeated connection failures.
@@ -207,13 +209,14 @@ export function ProctorDesk({ examId, sessions, canWatch, onCoverage, mediaTrans
       details: `/sessions/${row.session_id}`,
       risk: Number(row.risk || 0),
       checks: row.checks as WallSeat["checks"],
+      badge: badges?.get(row.session_id),
     };
   });
   return <><ErrorNotice error={error}/>
     {sorted.length > LIVE_ROOM_LIMIT && <div className="notice notice-warning" role="status"><Icon name="alert"/><span>Live previews cover the first {LIVE_ROOM_LIMIT} candidates in roster order.</span></div>}
     {mediaTransport === "livekit" && fallback && watching && <div className="notice notice-warning" role="status"><Icon name="alert"/><span>The live video server is unreachable. Showing still previews instead.</span></div>}
     <ProctorWall seats={seats} status={canWatch ? desk && desk.state !== "connected" && watching ? "Connecting live video…" : status : "Invigilator access required"} referenceTime={serverTime}
-      onFocusChange={setFocused} rosterCount={rosterCount} setupLink={setupLink}
+      onFocusChange={setFocused} rosterCount={rosterCount} setupLink={setupLink} queueLink={queueLink}
       description={livekit ? "Live screen, webcam and phone video for each candidate." : "Screen, webcam and the latest phone snapshot for each candidate."}
       actions={canWatch && !!ids && <button className={watching ? "button-danger-quiet" : "button-primary"} onClick={() => setWatching(!watching)}>{watching ? "Stop live viewing" : "Start live viewing"}</button>}/>
   </>;
