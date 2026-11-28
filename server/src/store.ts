@@ -707,6 +707,7 @@ export class Store {
     if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, exam.orgId);
     this.require(ctx, "exam.write");
+    this.requireOnExam(ctx, "exam.write", exam.id);
     if (exam.status !== "DRAFT") throw new ApiError("CONFLICT", "only a draft exam can be opened", 409);
     exam.status = "OPEN";
     exam.version += 1;
@@ -733,6 +734,7 @@ export class Store {
     if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, exam.orgId);
     this.require(ctx, "exam.end");
+    this.requireOnExam(ctx, "exam.end", exam.id);
     if (exam.status !== "OPEN") throw new ApiError("CONFLICT", "Only an open exam can be closed.", 409);
     const active = this.activeExamSessions(examId);
     if (active.length && !force) {
@@ -756,6 +758,7 @@ export class Store {
     const exam = this.exams.get(examId);
     if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, exam.orgId);
+    this.requireOnExam(ctx, "exam.write", exam.id);
     const pol = [...this.policies.values()].find((p) => p.examId === examId);
     if (exam.status !== "DRAFT" || pol?.immutable) {
       throw new ApiError("CONFLICT", "policy immutable after OPEN", 409);
@@ -771,6 +774,7 @@ export class Store {
     const exam = this.exams.get(examId);
     if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, exam.orgId);
+    this.requireOnExam(ctx, "roster.import", exam.id);
     if (exam.status === "CLOSED") throw new ApiError("CONFLICT", "This exam is closed.", 409);
     const results = [];
     for (const row of rows) {
@@ -801,6 +805,7 @@ export class Store {
     const en = this.enrollments.get(enrollmentId);
     if (!en) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, en.orgId);
+    this.requireOnExam(ctx, "roster.import", en.examId);
     if (this.exams.get(en.examId)?.status === "CLOSED") throw new ApiError("CONFLICT", "This exam is closed.", 409);
     const session = [...this.sessions.values()].find((s) => s.enrollmentId === en.id);
     if (session?.desired === "ENDED" || session?.observed === "ENDED") throw new ApiError("CONFLICT", "ended enrollment cannot issue new credentials", 409);
@@ -908,6 +913,7 @@ export class Store {
     const session = this.sessions.get(sessionId);
     if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, session.orgId);
+    this.requireOnExam(ctx, "session.command", session.examId);
     if (session.desired === "ENDED" || session.observed === "ENDED") throw new ApiError("CONFLICT", "ended sessions cannot pair devices", 409);
     if (this.exams.get(session.examId)?.status === "CLOSED") throw new ApiError("CONFLICT", "This exam is closed.", 409);
     for (const earlier of this.pairingTokens.values()) {
@@ -929,6 +935,7 @@ export class Store {
     const session = this.sessions.get(sessionId);
     if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, session.orgId);
+    this.requireOnExam(ctx, "session.command", session.examId);
     for (const t of this.pairingTokens.values()) {
       if (t.sessionId === sessionId) t.redeemed = true;
     }
@@ -1131,6 +1138,7 @@ export class Store {
     this.assertOrg(ctx, session.orgId);
     const perm = type === "EXAM_END" || type === "END" ? "exam.end" : type === "WARN" ? "session.warn" : type === "KICK" ? "session.terminate" : "session.command";
     this.require(ctx, perm);
+    this.requireOnExam(ctx, perm, session.examId);
     if (typeof idempotencyKey !== "string" || !idempotencyKey.trim() || idempotencyKey.length > 200) throw new ApiError("VALIDATION", "idempotency key is required", 400);
     const commandTypes = ["EXAM_START", "EXAM_PAUSE", "EXAM_RESUME", "EXAM_END", "WARN", "REQUEST_CLIP", "UPDATE_POLICY", "KICK", "STOP_LIVE", "START", "PAUSE", "RESUME", "END"];
     if (!commandTypes.includes(type)) throw new ApiError("VALIDATION", "unknown command type", 400);
@@ -1348,6 +1356,7 @@ export class Store {
     const s = this.sessions.get(sessionId);
     if (!s) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, s.orgId);
+    this.requireOnExam(ctx, "assignment.claim", s.examId);
     if (s.claimOwner && s.claimOwner !== ctx.userId && (s.claimUntil || 0) > Date.now()) {
       throw new ApiError("CONFLICT", "claimed", 409);
     }
@@ -1363,7 +1372,11 @@ export class Store {
     const s = this.sessions.get(sessionId);
     if (!s) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, s.orgId);
+    this.requireOnExam(ctx, "assignment.claim", s.examId);
     if (!this.memberships.has(this.memKey(s.orgId, toUserId))) throw new ApiError("TENANT_DENIED", "handoff target is outside organization", 403);
+    if (typeof toUserId !== "string" || !this.canOnExam(s.orgId, toUserId, "assignment.claim", s.examId)) {
+      throw new ApiError("TENANT_DENIED", "Hand over only to staff who can handle candidates on this exam.", 403);
+    }
     if (s.claimOwner !== ctx.userId || (s.claimUntil || 0) < Date.now()) throw new ApiError("CONFLICT", "an active claim is required for handoff", 409);
     s.claimOwner = toUserId;
     s.claimUntil = Date.now() + 30_000;
@@ -1399,6 +1412,7 @@ export class Store {
     const session = this.sessions.get(sessionId);
     if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, session.orgId);
+    this.requireOnExam(ctx, "session.read", session.examId);
     const asset = [...this.media.values()].reverse().find((m) => m.sessionId === sessionId && m.status === "verified" && !(m as { purpose?: string }).purpose);
     if (!asset) return { available: false };
     return { available: true, url: `/api/v1/media/${asset.id}/thumbnail`, expires_s: 0,
@@ -1411,6 +1425,7 @@ export class Store {
     const session = this.sessions.get(sessionId);
     if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, session.orgId);
+    this.requireOnExam(ctx, "session.live_view", session.examId);
     const watched = [...this.sessions.values()].filter((s) => s.claimOwner === ctx.userId).length;
     if (role === "subscribe" && watched > 1) throw new ApiError("QUOTA", "one watched student", 507);
     this.audit.push({ orgId: ctx.orgId, actorId: ctx.userId, action: "livekit:" + role, payload: { sessionId } });
@@ -1422,6 +1437,7 @@ export class Store {
     const session = this.sessions.get(sessionId);
     if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, session.orgId);
+    this.requireOnExam(ctx, "review.annotate", session.examId);
     if (typeof label !== "string" || !label.trim() || label.length > 2000) throw new ApiError("VALIDATION", "finding note is required", 400);
     const id = uuid();
     this.findings.set(id, { id, sessionId, orgId: session.orgId, label, status: "provisional", actorId: ctx.userId, createdAt: Date.now() });
@@ -1583,6 +1599,19 @@ export class Store {
     return scoped;
   }
 
+  /** A staff member's organisation roles as a context without a sign-in, to check what they may do on an exam. */
+  staffMember(orgId: string, userId: string): StaffContext {
+    const roles = [...new Set(this.roles.filter((r) => r.orgId === orgId && r.userId === userId && !r.examId).map((r) => r.role))];
+    return { userId, orgId, roles, permissions: new Set(roles.flatMap((role) => ROLE_PERMS[role] || [])) };
+  }
+
+  /** Whether a member of the organisation holds `perm` through the roles that apply on this exam. */
+  canOnExam(orgId: string, userId: string, perm: string, examId: string) {
+    if (!this.memberships.has(this.memKey(orgId, userId))) return false;
+    const member = this.staffMember(orgId, userId);
+    return this.hasExamScope(member, examId) && this.examContext(member, examId).permissions.has(perm);
+  }
+
   /** Uniform 404 for exams outside the caller's organisation or assignments. */
   assertExamScope(ctx: StaffContext, examId: string) {
     if (this.hasExamScope(ctx, examId)) return;
@@ -1594,7 +1623,7 @@ export class Store {
     this.require(ctx, "exam.write");
     const exam = this.exams.get(examId);
     if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
-    this.assertExamScope(ctx, examId);
+    this.requireOnExam(ctx, "exam.write", examId);
     if (typeof role !== "string" || !(EXAM_ROLES as readonly string[]).includes(role)) {
       throw new ApiError("VALIDATION", `role must be one of ${EXAM_ROLES.join(", ")}`, 400);
     }

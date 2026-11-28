@@ -185,6 +185,11 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   // Per-purpose keys from SESSION_SECRET and the optional dedicated keys (see keyring.ts).
   store.keyring = Keyring.fromEnv(cfg as unknown as Parameters<typeof Keyring.fromEnv>[0]);
   const app = express();
+  // Exact route matching (#116): before the first route or middleware creates the router.
+  // `/API/v1/...` or `/api/v1/x/` never reaches a handler, so a path the exam-scope check
+  // below does not recognise cannot reach one either.
+  app.set("case sensitive routing", true);
+  app.set("strict routing", true);
   const oidc = new OidcLogin(cfg, store);
   const developmentLogin = !cfg.production && cfg.DEV_LOGIN_ENABLED === "true";
   const proxyHeaders = ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "via"];
@@ -347,8 +352,9 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   // Exam scope for every staff route that names a resource in its path (or exam_id on console reads).
   // exam_admin sees every exam in the organisation; other roles only exams they are assigned to.
   // Handlers still authenticate, check CSRF and permissions; this resolves the owning exam only.
-  const scopedResource = /^\/api\/v1\/(exams|sessions|enrollments|findings|appeals|commands|media)\/([^/]+)/;
-  const deviceRoute = /^\/api\/v1\/sessions\/[^/]+\/(?:phone-(?:pair|unpair|status|snapshots)|media\/uploads)$/;
+  // Matched case-insensitively as a second line of defence; the routes themselves are exact.
+  const scopedResource = /^\/api\/v1\/(exams|sessions|enrollments|findings|appeals|commands|media)\/([^/]+)/i;
+  const deviceRoute = /^\/api\/v1\/sessions\/[^/]+\/(?:phone-(?:pair|unpair|status|snapshots)|media\/uploads)$/i;
   function owningExam(kind: string, id: string): string | undefined {
     const sessionExam = (sessionId?: string) => sessionId ? store.sessions.get(sessionId)?.examId : undefined;
     const findingExam = (findingId?: string) => findingId ? sessionExam(store.findings.get(findingId)?.sessionId) : undefined;
@@ -365,12 +371,12 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   }
   app.use((req, _res, next) => {
     const raw = req.cookies?.pp_session;
-    if (typeof raw !== "string" || !req.path.startsWith("/api/v1/") || deviceRoute.test(req.path)) return next();
+    if (typeof raw !== "string" || !/^\/api\/v1\//i.test(req.path) || deviceRoute.test(req.path)) return next();
     let examId: string | undefined;
     const match = scopedResource.exec(req.path);
     if (match) {
-      try { examId = owningExam(match[1], decodeURIComponent(match[2])); } catch { return next(); }
-    } else if (req.path.startsWith("/api/v1/console/") && typeof req.query.exam_id === "string") examId = req.query.exam_id;
+      try { examId = owningExam(match[1].toLowerCase(), decodeURIComponent(match[2])); } catch { return next(); }
+    } else if (/^\/api\/v1\/console\//i.test(req.path) && typeof req.query.exam_id === "string") examId = req.query.exam_id;
     if (!examId) return next();
     const ctx = store.lookupStaff(raw);
     if (!ctx) return next();
@@ -411,7 +417,8 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     const exam = store.exams.get(id);
     if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
     store.assertOrg(ctx, exam.orgId);
-    store.assertExamScope(ctx, exam.id);
+    // The roles assigned on this exam, not the organisation roles, decide (#116).
+    store.requireOnExam(ctx, permission, exam.id);
     return exam;
   }
 
@@ -421,14 +428,14 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     const session = store.sessions.get(id);
     if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
     store.assertOrg(ctx, session.orgId);
-    store.assertExamScope(ctx, session.examId);
+    store.requireOnExam(ctx, permission, session.examId);
     return session;
   }
 
-  /** Whether a session-linked row (finding, appeal) is inside the caller's exam scope. */
-  function sessionInScope(ctx: StaffContext, sessionId: string | undefined) {
+  /** Whether a session-linked row (finding, appeal, command) is in the caller's exams with `permission` there. */
+  function sessionInScope(ctx: StaffContext, sessionId: string | undefined, permission: string) {
     const session = sessionId ? store.sessions.get(sessionId) : undefined;
-    return !!session && store.hasExamScope(ctx, session.examId);
+    return !!session && store.hasExamScope(ctx, session.examId) && store.examContext(ctx, session.examId).permissions.has(permission);
   }
 
   function requireLiveProctor(type: unknown, sessionIds: string[]) {
@@ -447,7 +454,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     const finding = store.findings.get(id);
     if (!finding) throw new ApiError("NOT_FOUND", "not found", 404);
     store.assertOrg(ctx, finding.orgId);
-    if (!sessionInScope(ctx, finding.sessionId)) throw new ApiError("NOT_FOUND", "not found", 404);
+    if (!sessionInScope(ctx, finding.sessionId, "review.annotate")) throw new ApiError("NOT_FOUND", "not found", 404);
     return finding;
   }
 
@@ -488,7 +495,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     const exam = store.exams.get(req.params.id);
     if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
     store.assertOrg(ctx, exam.orgId);
-    store.assertExamScope(ctx, exam.id);
+    store.requireOnExam(ctx, "exam.read", exam.id);
     res.json({ ...exam, policy: [...store.policies.values()].find((p) => p.examId === exam.id),
       start_requires_live_viewing: cfg.production && store.assessments.has(exam.id),
       media_transport: store.capturePolicy(exam.id).livekit ? "livekit" : "preview", media_available: mediaEnabled(cfg) });
@@ -532,6 +539,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   });
 
   app.post("/api/v1/exams/:id/roster", (req, res) => {
+    examFrom(req, req.params.id, "roster.import");
     const rows = Array.isArray(req.body.rows) ? req.body.rows : [];
     res.json({ results: store.importRoster(staffFrom(req), req.params.id, rows) });
   });
@@ -560,6 +568,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   });
 
   app.post("/api/v1/sessions/:id/phone-pair/revoke", (req, res) => {
+    sessionFrom(req, req.params.id, "session.command");
     res.json(store.revokePhonePairing(staffFrom(req), req.params.id, req.body.device_credential_id));
   });
 
@@ -587,7 +596,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
       const s = store.sessions.get(req.params.id);
       if (!s) throw new ApiError("NOT_FOUND", "not found", 404);
       store.assertOrg(ctx, s.orgId);
-      store.assertExamScope(ctx, s.examId);
+      store.requireOnExam(ctx, "session.read", s.examId);
       const cursor = Number(req.query.cursor || 0);
       // Memory keeps a recent window only; PostgreSQL holds the full history.
       const items = (process.env.DATABASE_URL ? await listSessionEvents(s.orgId, s.id, cursor, 100) : undefined)
@@ -602,7 +611,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     const cmd = store.commands.get(req.params.id);
     if (!cmd) throw new ApiError("NOT_FOUND", "not found", 404);
     store.assertOrg(ctx, cmd.orgId);
-    if (!sessionInScope(ctx, cmd.sessionId)) throw new ApiError("NOT_FOUND", "not found", 404);
+    if (!sessionInScope(ctx, cmd.sessionId, "session.read")) throw new ApiError("NOT_FOUND", "not found", 404);
     res.json(cmd);
   });
 
@@ -640,10 +649,12 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   });
 
   app.post("/api/v1/sessions/:id/claim", (req, res) => {
+    sessionFrom(req, req.params.id, "assignment.claim");
     res.json(store.claim(staffFrom(req), req.params.id));
   });
 
   app.post("/api/v1/sessions/:id/handoff", (req, res) => {
+    sessionFrom(req, req.params.id, "assignment.claim");
     res.json(store.handoff(staffFrom(req), req.params.id, req.body.to_user_id));
   });
 
@@ -653,7 +664,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     const s = store.sessions.get(req.params.id);
     if (!s) throw new ApiError("NOT_FOUND", "not found", 404);
     store.assertOrg(ctx, s.orgId);
-    store.assertExamScope(ctx, s.examId);
+    store.requireOnExam(ctx, "session.read", s.examId);
     const cmds = store.sessionCommands(s.id);
     const events = store.recentEvents(s.id, 50);
     const policy = store.capturePolicy(s.examId);
@@ -702,6 +713,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   });
 
   app.post("/api/v1/sessions/:id/findings", (req, res) => {
+    sessionFrom(req, req.params.id, "review.annotate");
     res.json(store.addFinding(staffFrom(req), req.params.id, req.body.label, req.body.event_seq));
   });
 
@@ -733,7 +745,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
       const exam = store.exams.get(examId);
       if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
       store.assertOrg(ctx, exam.orgId);
-      store.assertExamScope(ctx, exam.id);
+      store.requireOnExam(ctx, "review.annotate", exam.id);
     }
     const rawStatus = req.query.status;
     if (rawStatus !== undefined && typeof rawStatus !== "string") throw new ApiError("VALIDATION", "invalid status", 400);
@@ -742,7 +754,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     const appealed = new Set([...store.appeals.values()].map((a) => a.findingId));
     const matches = (f: { id: string; status: string }) => !statuses.length || statuses.some((value) =>
       value === "appealed" ? appealed.has(f.id) || ["upheld", "overturned", "modified"].includes(f.status) : f.status === value);
-    const all = [...store.findings.values()].filter((f) => f.orgId === ctx.orgId && sessionInScope(ctx, f.sessionId)
+    const all = [...store.findings.values()].filter((f) => f.orgId === ctx.orgId && sessionInScope(ctx, f.sessionId, "review.annotate")
       && (examId === undefined || store.sessions.get(f.sessionId)?.examId === examId) && matches(f));
     const after = decodeFindingCursor(req.query.cursor);
     const rawLimit = req.query.limit === undefined ? FINDINGS_PAGE : Number(req.query.limit);
@@ -780,7 +792,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     store.require(req.staff!, "review.annotate");
     res.json({ items: [...store.appeals.values()].filter((a) => {
       const finding = store.findings.get(a.findingId);
-      return finding?.orgId === req.staff!.orgId && sessionInScope(req.staff!, finding.sessionId);
+      return finding?.orgId === req.staff!.orgId && sessionInScope(req.staff!, finding.sessionId, "review.annotate");
     }) });
   });
 
@@ -952,7 +964,8 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     res.sendFile(path.join(adminDir, "index.html"), (error) => { if (error) next(error); });
   });
   app.use(express.static(adminDir));
-  app.use(["/api", "/health", "/metrics"], (_req, res) => res.status(404).json({ code: "NOT_FOUND", error: "route not found" }));
+  // Any spelling of an API path (`/API/...`, a trailing slash) is a missing route, never the console page.
+  app.use((req, res, next) => /^\/(?:api|health|metrics)(?:\/|$)/i.test(req.path) ? res.status(404).json({ code: "NOT_FOUND", error: "route not found" }) : next());
   app.get("*", (req, res, next) => {
     if (!req.accepts("html")) return next();
     res.sendFile(path.join(adminDir, "index.html"), (error) => { if (error) next(); });

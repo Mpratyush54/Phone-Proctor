@@ -259,11 +259,11 @@ export function installPrivacy(app: Express, store: Store, _cfg: AppConfig, staf
     store.require(ctx, permission);
     return ctx;
   };
-  const enrollmentFor = (req: Request, ctx: StaffContext) => {
+  const enrollmentFor = (req: Request, ctx: StaffContext, permission: string) => {
     const enrollment = store.enrollments.get(String(req.params.id));
     if (!enrollment) throw new ApiError("NOT_FOUND", "not found", 404);
     store.assertOrg(ctx, enrollment.orgId);
-    store.assertExamScope(ctx, enrollment.examId);
+    store.requireOnExam(ctx, permission, enrollment.examId);
     return enrollment;
   };
   const deleteAfterCommit = (res: Response, files: string[]) => {
@@ -298,7 +298,7 @@ export function installPrivacy(app: Express, store: Store, _cfg: AppConfig, staf
 
   app.get("/api/v1/enrollments/:id/consents", handle((req, res) => {
     const ctx = staff(req, "exam.read");
-    const enrollment = enrollmentFor(req, ctx);
+    const enrollment = enrollmentFor(req, ctx, "exam.read");
     res.json({ items: consentsFor(store, enrollment.id).map(consentBody), minor: !!enrollment.minor,
       guardian_consent_recorded: !!enrollment.guardianConsentRef });
   }));
@@ -306,7 +306,7 @@ export function installPrivacy(app: Express, store: Store, _cfg: AppConfig, staf
   /** Staff record a parent or guardian consent reference for a candidate under 18 (audited). */
   app.post("/api/v1/enrollments/:id/guardian-consent", handle((req, res) => {
     const ctx = staff(req, "roster.import");
-    const enrollment = enrollmentFor(req, ctx);
+    const enrollment = enrollmentFor(req, ctx, "roster.import");
     const ref = guardianRef(parseBody(guardianSchema, req.body, "guardian consent").guardian_consent_ref)!;
     if (enrollment.erasedAt) throw new ApiError("CONFLICT", "This candidate's data was erased.", 409);
     enrollment.minor = true;
@@ -366,7 +366,7 @@ export function installPrivacy(app: Express, store: Store, _cfg: AppConfig, staf
   app.post("/api/v1/enrollments/:id/export", handle(async (req, res) => {
     const { ctx, snapshot, enrollmentId } = await inspect(() => {
       const ctx = staff(req, "privacy.manage");
-      const enrollment = enrollmentFor(req, ctx);
+      const enrollment = enrollmentFor(req, ctx, "privacy.manage");
       return { ctx, enrollmentId: enrollment.id, snapshot: storeSnapshot(store, enrollment.id) };
     });
     const enrollment = snapshot.enrollments.get(enrollmentId)!;
@@ -385,7 +385,7 @@ export function installPrivacy(app: Express, store: Store, _cfg: AppConfig, staf
 
   app.post("/api/v1/enrollments/:id/erasure/preview", handle((req, res) => {
     const ctx = staff(req, "privacy.manage");
-    const enrollment = enrollmentFor(req, ctx);
+    const enrollment = enrollmentFor(req, ctx, "privacy.manage");
     const body = parseBody(erasurePreviewSchema, req.body, "erasure request");
     const now = Date.now();
     for (const [hash, pending] of Object.entries(store.privacy.erasures)) if (pending.expires <= now) delete store.privacy.erasures[hash];
@@ -401,7 +401,7 @@ export function installPrivacy(app: Express, store: Store, _cfg: AppConfig, staf
 
   app.post("/api/v1/enrollments/:id/erasure/confirm", handle(async (req, res) => {
     const ctx = staff(req, "privacy.manage");
-    const enrollment = enrollmentFor(req, ctx);
+    const enrollment = enrollmentFor(req, ctx, "privacy.manage");
     const { token } = parseBody(erasureConfirmSchema, req.body, "erasure confirmation");
     const hash = sha(token);
     const pending = store.privacy.erasures[hash];
@@ -430,7 +430,7 @@ export function installPrivacy(app: Express, store: Store, _cfg: AppConfig, staf
       const exam = store.exams.get(query.exam_id);
       if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
       store.assertOrg(ctx, exam.orgId);
-      store.assertExamScope(ctx, exam.id);
+      store.requireOnExam(ctx, "audit.read", exam.id);
       sessionIds = [...store.sessions.values()].filter((s) => s.examId === exam.id).map((s) => s.id);
       enrollmentIds = [...store.enrollments.values()].filter((e) => e.examId === exam.id).map((e) => e.id);
     }

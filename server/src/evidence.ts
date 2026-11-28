@@ -308,8 +308,12 @@ export function installPhoneEvidence(app: Express, cfg: AppConfig, store: Store)
       const asset = store.media.get(assetId);
       if (!asset || asset.status !== "verified") throw new ApiError("NOT_FOUND", "verified evidence unavailable", 404);
       const thumbnail = req.path.endsWith("/thumbnail");
-      store.require(req.staff!, thumbnail ? "session.read" : "media.read");
+      const permission = thumbnail ? "session.read" : "media.read";
+      store.require(req.staff!, permission);
       store.assertOrg(req.staff!, asset.orgId);
+      const examId = store.sessions.get(asset.sessionId)?.examId;
+      if (!examId) throw new ApiError("NOT_FOUND", "verified evidence unavailable", 404);
+      store.requireOnExam(req.staff!, permission, examId);
       if (!storage) throw new ApiError("UNAVAILABLE", "private evidence storage is not configured", 503);
       let blob: Buffer | undefined = thumbnail ? thumbnails.get(asset.id) : undefined;
       if (!blob) {

@@ -202,7 +202,10 @@ test("F5: nested writes fail fast and a hung request releases the write queue", 
       fetch(base + "/api/v1/auth/step-up/", { method: "POST", headers: { cookie, "x-csrf-token": csrf, "content-type": "application/json" }, body: "{}" }).then((r) => r.status),
       new Promise((resolve) => setTimeout(() => resolve("deadlock"), 3000)),
     ]);
-    assert.equal(stepUp, 200);
+    // Strict routing (#116): the alias is no longer a route, and answering it never deadlocks the queue.
+    assert.equal(stepUp, 404);
+    const direct = await fetch(base + "/api/v1/auth/step-up", { method: "POST", headers: { cookie, "x-csrf-token": csrf, "content-type": "application/json" }, body: "{}" });
+    assert.equal(direct.status, 200);
     // A handler that never ends must not hold the transaction forever.
     const session = store.createStaffSession([...store.orgs.keys()][0], [...store.users.keys()][0]);
     const hung = fetch(base + "/api/test/hang", { method: "POST", headers: { cookie: `pp_session=${session.raw}`, "x-csrf-token": session.csrf } }).catch(() => "reset");

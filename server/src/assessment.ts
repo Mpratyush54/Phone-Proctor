@@ -304,7 +304,8 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
     const exam = store.exams.get(String(req.params.id));
     if (!exam) throw new ApiError("NOT_FOUND", "Exam not found", 404);
     store.assertOrg(ctx, exam.orgId);
-    return { ctx, exam };
+    // The roles that apply on this exam decide what else the caller may see (paper.read, roster.import).
+    return { ctx: store.requireOnExam(ctx, "exam.write", exam.id), exam };
   }
   function candidate(req: Request, write = false, replayReceipt = false) {
     // A closed (ended/blocked) session can still read its own receipt, never write.
@@ -431,6 +432,7 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
       const exam = store.exams.get(String(req.params.id));
       if (!exam) throw new ApiError("NOT_FOUND", "Exam not found", 404);
       store.assertOrg(ctx, exam.orgId);
+      store.requireOnExam(ctx, "submission.verify", exam.id);
       const enrollment = store.enrollments.get(String(req.params.enrollmentId));
       if (!enrollment || enrollment.examId !== exam.id) throw new ApiError("NOT_FOUND", "Submission not found", 404);
       const attempt = store.examAttempts.get(enrollment.id);
