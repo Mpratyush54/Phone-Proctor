@@ -10,6 +10,8 @@ import { Store } from "../src/store.js";
 import { accrueClock, ANSWER_GRACE_MS, decideClock, HOLD_REVIEW_AFTER_MS, settleAssessments, startAssessmentForSession } from "../src/assessment.js";
 import { installSupervision, SUPERVISION_GRACE_MS } from "../src/supervision.js";
 import { tickDue } from "../src/worker.js";
+import { mintWorkerCredential, triageTick } from "../src/triage.js";
+import { SIGNAL_TIMING, signalsDue, signalsTick } from "../src/signals.js";
 
 /**
  * Follow-ups of #121: the exam clock past the time-back limit when live supervision is lost
@@ -234,4 +236,59 @@ test("#121.2 a laptop still interrupted after a server outage is part of that ou
   accrueClock(restarted, attempt, t0 + 60_000);
   assert.equal(attempt.hold?.reason, "device_interrupted");
   assert.equal(attempt.hold?.confirmed, true);
+});
+
+// ---------------------------------------------------------------- 2b. a DEGRADED laptop is still watched (round-2 red team)
+
+const findingBody = (sessionId: string, type = "SECOND_PERSON") => ({ finding_id: "f-" + randomUUID(), episode_id: "e-" + randomUUID(), session_id: sessionId,
+  type, phase: "start", confidence: 0.95, started_at: Date.now() - 1000, evidence: [], detector: { name: "t", version: "0" } });
+
+test("#121 a laptop reporting DEGRADED mid-exam does not blind the AI: findings are accepted and the worker keeps analysing", async () => {
+  const f = exam({ camera: true, prechecks: false });
+  const s = f.candidates[0].session;
+  f.start(s);
+  s.observed = "DEGRADED";
+  const W = { authorization: `Bearer ${mintWorkerCredential(f.store, f.exam).credential}` };
+  const { call, close } = await serve(f.store);
+  try {
+    const state = await call("GET", `/exams/${f.exam.id}/worker/state`, W);
+    assert.equal(state.status, 200);
+    assert.equal(state.body.sessions[0].in_exam, true, "the worker keeps running detectors while DEGRADED");
+    for (const type of ["SECOND_PERSON", "PHONE_ON_DESK", "SCREEN_CODE_MISMATCH"]) {
+      const r = await call("POST", `/exams/${f.exam.id}/worker/findings`, W, findingBody(s.id, type));
+      assert.equal(r.status, 200, `${type}: ${JSON.stringify(r.body)}`);
+      assert.equal(r.body.status, "accepted");
+    }
+    // Staff pausing still stops analysis: only an exam in progress counts.
+    s.desired = "PAUSED";
+    const paused = await call("POST", `/exams/${f.exam.id}/worker/findings`, W, findingBody(s.id));
+    assert.equal(paused.status, 409);
+    assert.equal(paused.body.code, "SESSION_NOT_IN_EXAM");
+    const pausedState = await call("GET", `/exams/${f.exam.id}/worker/state`, W);
+    assert.equal(pausedState.body.sessions[0].in_exam, false);
+  } finally { await close(); }
+});
+
+test("#121 a laptop DEGRADED for more than 30 s raises a queue item; a short blip does not", () => {
+  const f = exam({ camera: true, prechecks: false }, 2);
+  const [s, blip] = f.candidates.map((c) => c.session);
+  for (const c of f.candidates) f.start(c.session);
+  const t = Date.now();
+  s.observed = "DEGRADED"; blip.observed = "DEGRADED";
+  signalsTick(f.store, t); triageTick(f.store, t);
+  assert.equal(signalsDue(f.store, t + SIGNAL_TIMING.degradedGraceMs - 1), false, "nothing due inside the grace");
+  blip.observed = "IN_EXAM";
+  signalsTick(f.store, t + 5_000);
+  assert.equal(signalsDue(f.store, t + SIGNAL_TIMING.degradedGraceMs), true);
+  signalsTick(f.store, t + SIGNAL_TIMING.degradedGraceMs); triageTick(f.store, t + SIGNAL_TIMING.degradedGraceMs);
+  const degraded = (row: Session) => (row.ai?.episodes ?? []).filter((e) => e.type === "LAPTOP_DEGRADED");
+  assert.equal(degraded(s).length, 1);
+  assert.equal(degraded(s)[0].startedAt, t);
+  const items = [...f.store.triageItems.values()].filter((i) => i.sessionId === s.id && i.status === "open" && i.types.includes("LAPTOP_DEGRADED" as never));
+  assert.equal(items.length, 1, "staff get a queue item");
+  assert.equal(degraded(blip).length, 0, "a short blip is not a finding");
+  assert.equal([...f.store.triageItems.values()].filter((i) => i.sessionId === blip.id).length, 0);
+  s.observed = "IN_EXAM";
+  signalsTick(f.store, t + 60_000);
+  assert.equal(degraded(s)[0].endedAt, t + 60_000, "the episode ends when the laptop recovers");
 });

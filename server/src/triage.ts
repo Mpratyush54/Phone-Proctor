@@ -36,7 +36,7 @@ export const WORKER_FINDING_TYPES = ["FACE_ABSENT", "MULTIPLE_FACES", "SCREEN_CO
  * server observes (#118). The AI worker can never report these.
  */
 export const SIGNAL_FINDING_TYPES = ["MULTI_MONITOR", "REMOTE_CONTROL", "VM", "VIRTUAL_CAMERA", "HIDDEN_OVERLAY", "EXAM_WINDOW_LEFT",
-  "CLIPBOARD_ATTEMPT", "HINTS_UNAVAILABLE", "HINTS_INCONSISTENT", "PHONE_LOST", "PHONE_UNPAIRED", "LAPTOP_DISCONNECTED", "STREAM_LOST"] as const;
+  "CLIPBOARD_ATTEMPT", "HINTS_UNAVAILABLE", "HINTS_INCONSISTENT", "PHONE_LOST", "PHONE_UNPAIRED", "LAPTOP_DISCONNECTED", "STREAM_LOST", "LAPTOP_DEGRADED"] as const;
 export const FINDING_TYPES = [...WORKER_FINDING_TYPES, ...SIGNAL_FINDING_TYPES] as const;
 export type FindingType = typeof FINDING_TYPES[number];
 /**
@@ -72,6 +72,7 @@ export type TriageLevel = "high" | "medium" | "low";
  * | PHONE_LOST            | 3.5      | yes (high)     | the paired phone stopped responding (server)    |
  * | STREAM_LOST           | 2.5      | no             | webcam or screen stream gone > 15 s (server)    |
  * | LAPTOP_DISCONNECTED   | 2        | no             | laptop offline > 30 s (server)                  |
+ * | LAPTOP_DEGRADED       | 2        | yes (medium)   | laptop reports itself DEGRADED > 30 s (#121)     |
  * | HIDDEN_OVERLAY        | 3        | no             | laptop: another app's window is hidden from capture |
  * | REMOTE_CONTROL        | 3        | no             | laptop: remote session or remote-access tool    |
  * | MULTI_MONITOR         | 2        | no             | laptop: more than one display                   |
@@ -129,6 +130,7 @@ export const RISK = {
     PHONE_LOST: { weight: 3.5, immediate: true },
     STREAM_LOST: { weight: 2.5, immediate: false },
     LAPTOP_DISCONNECTED: { weight: 2, immediate: false },
+    LAPTOP_DEGRADED: { weight: 2, immediate: false },
     HIDDEN_OVERLAY: { weight: 3, immediate: false },
     REMOTE_CONTROL: { weight: 3, immediate: false },
     MULTI_MONITOR: { weight: 2, immediate: false },
@@ -141,7 +143,7 @@ export const RISK = {
     STREAM_STALLED: { weight: 2, immediate: false },
   } satisfies Record<FindingType, { weight: number; immediate: boolean }>,
   /** An episode of this type open (or lasting) at least this long queues a medium item on its own. */
-  queueAfterMs: { SPEECH_DETECTED: 2 * 60_000 } as Partial<Record<FindingType, number>>,
+  queueAfterMs: { SPEECH_DETECTED: 2 * 60_000, LAPTOP_DEGRADED: 0 } as Partial<Record<FindingType, number>>,
   duration: { floor: 0.5, perMinute: 1, cap: 3 },
   halfLifeMs: 10 * 60_000,
   /** Episodes that touch within this gap count as overlapping (instant findings have no length). */
@@ -178,6 +180,7 @@ export const FINDING_LABELS: Record<FindingType, string> = {
   PHONE_LOST: "Phone stopped responding",
   STREAM_LOST: "Live webcam or screen stream stopped",
   LAPTOP_DISCONNECTED: "Laptop disconnected",
+  LAPTOP_DEGRADED: "Laptop reports a problem with its exam app (DEGRADED)",
   HIDDEN_OVERLAY: "Laptop reports a window hidden from screen capture",
   REMOTE_CONTROL: "Laptop reports remote access",
   MULTI_MONITOR: "Laptop reports more than one display",
@@ -436,7 +439,12 @@ export const findingSchema = z.strictObject({
 export type FindingInput = z.infer<typeof findingSchema>;
 const findingsBody = z.union([findingSchema, z.strictObject({ findings: z.array(findingSchema).min(1).max(50) })]);
 
-const inExam = (s: SessionRow) => s.desired === "IN_EXAM" && s.observed === "IN_EXAM";
+/**
+ * The candidate is taking the exam, as far as the AI is concerned: staff want them in the exam and
+ * the laptop is in it or reports itself DEGRADED (#121, round-2 red team). A laptop can say DEGRADED
+ * on its own, so it must not blind the worker: its findings still count and it keeps analysing.
+ */
+const inExam = (s: SessionRow) => s.desired === "IN_EXAM" && (s.observed === "IN_EXAM" || s.observed === "DEGRADED");
 
 /**
  * Why one finding cannot be stored, or undefined. Never mutates: a refused finding leaves no
