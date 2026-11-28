@@ -101,7 +101,7 @@ export function describeFindingDetails(type: string, details: Record<string, Fin
     case "STREAM_LOST": return [STREAMS[String(details.stream)] ?? "", STREAM_LOSS[String(details.reason)] ?? ""].filter(Boolean).join(", ")
       + (details.reason === "intermittent" && typeof details.losses === "number" ? ` (${details.losses} ${details.losses === 1 ? "loss" : "losses"} in 5 minutes)` : "");
     case "CONSENT_WITHDRAWN": return [CAPABILITIES[String(details.capability)] ?? "", details.device === "phone" ? "on the phone" : ""].filter(Boolean).join(" ");
-    case "STREAM_STALLED": return STALL_REASONS[String(details.reason)] ?? "";
+    case "STREAM_STALLED": return [STREAMS[String(details.stream)] ?? "", STALL_REASONS[String(details.reason)] ?? ""].filter(Boolean).join(": ");
     case "PHONE_LOST": return typeof details.silent_s === "number" ? `no contact for ${formatDuration(details.silent_s * 1000)}` : "";
     case "LOOKING_AWAY_PATTERN": return details.direction
       ? `${Number(details.excursions || 0)} times ${LOOK_DIRECTIONS[String(details.direction)] || String(details.direction)} within 2 minutes` : "";

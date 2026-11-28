@@ -92,6 +92,7 @@ test("findings read as plain sentences with their details, never raw JSON", () =
   assert.equal(describeFindingDetails("EXAM_WINDOW_LEFT", { reason: "frequent", leaves: 6, away_s: 29 }), "left 6 times within 5 minutes, 29 s away in total");
   assert.equal(describeFindingDetails("EXAM_WINDOW_LEFT", { how: ["hidden"], reason: "brief" }), "page hidden or another window in front, back within 5 s");
   assert.equal(describeFindingDetails("STREAM_STALLED", { reason: "silent" }), "microphone sends only silence (muted on the computer or by a switch)");
+  assert.equal(describeFindingDetails("STREAM_STALLED", { reason: "missing", stream: "laptop:screen_share" }), "Screen share: required stream not in the room");
   assert.equal(describeFinding({ type: "PHONE_UNPAIRED", source: "server", started_at: now, ended_at: null }, now), "Phone unpaired during the exam · ongoing");
   for (const type of Object.keys(FINDING_LABELS)) {
     const line = describeFinding({ type, source: "laptop", started_at: now, ended_at: now, details: { monitors: 2, tools: ["x"], how: ["hidden"], reason: "stopped", fields: ["hints"] } }, now);

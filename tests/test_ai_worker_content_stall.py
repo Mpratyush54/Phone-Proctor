@@ -44,7 +44,9 @@ def test_identical_frames_for_long_raise_stream_stalled_frozen_and_end_when_the_
     assert kinds(out) == [("STREAM_STALLED", "start", "frozen")]
     assert out[0].started_at == T0, "frozen since the first unchanged frame"
     assert out[0].evidence and out[0].evidence[0].stream == "laptop:camera"
-    end = monitor.observe(T0 + (steps + 1) * 1000, live(still, 1), True)
+    # Fresh noise on the same picture is no longer taken for life (#128): the scene itself has to change.
+    assert monitor.observe(T0 + (steps + 1) * 1000, live(still, 1), True) == []
+    end = monitor.observe(T0 + (steps + 2) * 1000, live(scene(9), 1), True)
     assert kinds(end) == [("STREAM_STALLED", "end", None)]
 
 

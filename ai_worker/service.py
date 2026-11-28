@@ -42,14 +42,14 @@ from ai_worker import DETECTOR_VERSION
 from ai_worker.baselines import (BaselineSync, PlacementReference, decode_pose, decode_reference, decode_template, encode_pose,
                                  encode_reference, encode_template, slot_of)
 from ai_worker.control import ControlError, ControlPlane, ExamClosed, Outbox, WorkerConfig
-from ai_worker.desk_view import DeskViewWatch
+from ai_worker.desk_view import LAPTOP_STREAMS, DeskViewWatch, TrackPresenceWatch
 from ai_worker.faces import FaceCounter, FacePresenceMonitor, RoomPeopleMonitor
 from ai_worker.findings import Finding, now_ms
 from ai_worker.placement import PlacementMonitor, ViewComparator
 from ai_worker.prechecks import CHECK_DETECTOR, CheckTracker, Observation, PanEstimator, evaluate, evaluate_gaze
 from ai_worker.screen_code import Check, QrReader, ScreenCodeMonitor, cache_fresh
 from ai_worker.stills import StillSink
-from ai_worker.stall import CONTENT_WATCHED, TICK_S, WATCHED, ContentMonitor, StallMonitor
+from ai_worker.stall import CONTENT_WATCHED, REPUBLISH_KEEP_MS, TICK_S, WATCHED, ContentMonitor, SilenceMonitor, StallMonitor
 from ai_worker.tier1 import Tier1Config, Tier1Runtime, TrackTier1
 from ai_worker.vad import SpeechMonitor, VoiceSampler
 
@@ -213,6 +213,13 @@ class AiWorker:
         self.phone_camera_required = False
         self.desk_view_lost: set[str] = set()
         self.desk_views: dict[str, DeskViewWatch] = {}
+        #: The same for the laptop's required streams (#128): which the exam requires (state `laptop_camera`,
+        #: `screen`, `microphone`), which the server reports lost per session (`streams_lost`), one watch each.
+        self.laptop_required: set[str] = set()
+        self.streams_lost: dict[str, set[str]] = {}
+        self.track_watches: dict[tuple[str, str], TrackPresenceWatch] = {}
+        #: Frame watchdogs per (session, stream), kept across a republish (a new track SID, #128).
+        self.stalls: dict[tuple[str, str], StallMonitor] = {}
         if config.tier1:
             self.tier1 = Tier1Runtime(
                 Tier1Config(fps_budget=config.tier1_fps, risk_threshold=config.tier1_risk, audit_rate=config.audit_rate,
@@ -294,9 +301,13 @@ class AiWorker:
             if self.cleanups:
                 await asyncio.wait(set(self.cleanups), timeout=10.0)
             closing = now_ms()
-            for watch in self.desk_views.values():
+            for watch in [*self.desk_views.values(), *self.track_watches.values()]:
                 self.emit(watch.close(closing))
             self.desk_views.clear()
+            self.track_watches.clear()
+            for monitor in self.stalls.values():
+                self.emit(monitor.close(monitor.detached_at or closing))
+            self.stalls.clear()
             drained.set()
             try:
                 await asyncio.wait_for(outbox, timeout=5.0)
@@ -567,6 +578,10 @@ class AiWorker:
         self.phone_camera_required = state.get("phone_camera") is True
         self.desk_view_lost = {row["session_id"] for row in sessions
                                if isinstance(row.get("session_id"), str) and row.get("desk_view_lost") is True}
+        self.laptop_required = {stream for stream, flag in (("laptop:camera", "laptop_camera"), ("laptop:screen_share", "screen"),
+                                                            ("laptop:microphone", "microphone")) if state.get(flag) is True}
+        self.streams_lost = {row["session_id"]: {s for s in row["streams_lost"] if isinstance(s, str)} for row in sessions
+                             if isinstance(row.get("session_id"), str) and isinstance(row.get("streams_lost"), list)}
         left = self.in_exam - current
         self.in_exam = current
         for work in list(self.tasks.values()):
@@ -644,9 +659,13 @@ class AiWorker:
             self._watch(work, publication)
         elif kind == "laptop" and source == rtc.TrackSource.SOURCE_MICROPHONE:
             monitor = SpeechMonitor(session_id, AUDIO_RATE, publication.sid)
+            # Digital silence (OS mute, hardware switch) on a published, unmuted mic (#128).
+            silence = SilenceMonitor(session_id, publication.sid)
             log.debug("listening to laptop microphone", extra={"session_id": session_id})
-            self._start(publication.sid, session_id, "laptop:microphone", lambda work: self._audio(work, track, monitor),
-                        lambda at: monitor.close(at))
+            work = self._start(publication.sid, session_id, "laptop:microphone", lambda work: self._audio(work, track, monitor, silence),
+                               lambda at: monitor.close(at) + silence.close(at))
+            # Muted in LiveKit or no audio arriving (#128).
+            self._watch(work, publication)
         else:
             return
         self.counters[f"tracks.{kind}"] += 1
@@ -813,11 +832,27 @@ class AiWorker:
         """Give a watched track a frame watchdog (stall.py); its episode closes with the track's."""
         if work is None or work.kind not in WATCHED:  # tests may stub _start
             return
-        stall = work.stall = StallMonitor(work.session_id, work.key, work.kind)
+        # One monitor per session and stream, kept across a republish (#128): toggling the track
+        # (unpublish, publish again under a new SID) neither resets its mute history nor ends its episode.
+        stall = self.stalls.get((work.session_id, work.kind))
+        if stall is None:
+            stall = self.stalls[(work.session_id, work.kind)] = StallMonitor(work.session_id, work.key, work.kind)
+        stall.attach(work.key)
+        work.stall = stall
         work.publication = publication
         work.on_stall = on_stall
         closer = work.closer
-        work.closer = lambda at: closer(at) + stall.close(at)
+
+        def close(at: int) -> list[Finding]:
+            # The session left the exam: the episode ends now. The track went away: kept for a republish
+            # (watch_tick ends it after REPUBLISH_KEEP_MS).
+            if self.authorized(work.session_id) and not self.exam_closed:
+                if stall.track_sid == work.key:
+                    stall.detach(at)
+                return closer(at)
+            return closer(at) + (stall.close(at) if stall.track_sid == work.key else [])
+
+        work.closer = close
         if work.kind in CONTENT_WATCHED:
             # Frozen or dark content (#121): a separate check with its own episode and reason.
             content = work.content = ContentMonitor(work.session_id, work.key, work.kind)
@@ -841,19 +876,45 @@ class AiWorker:
     async def watch_tick(self, at: int) -> None:
         """One watchdog pass: STREAM_STALLED for muted or frame-less watched tracks, and the missing
         time fed to their detectors. A track busy processing a frame is not stalled: skipped."""
+        attached: set[int] = set()
         for work in list(self.tasks.values()):
-            if work.stall is None or work.retired or work.lock.locked():
+            if work.stall is None or work.retired:
+                continue
+            attached.add(id(work.stall))
+            if work.lock.locked():
                 continue
             async with work.lock:
                 authorized = self.authorized(work.session_id)
                 muted = bool(getattr(work.publication, "muted", False))
+                if work.stall.detached_at is not None:
+                    work.stall.attach(work.key)  # back after a detector restart
                 findings = work.stall.tick(at, authorized, muted)
-                if work.stall.stalled and authorized and work.on_stall is not None:
+                # Missing time is fed to the track's detectors; on the laptop camera a mute of any length
+                # counts as no face (#128), so repeated short mutes still add up to FACE_ABSENT.
+                if authorized and work.on_stall is not None and (work.stall.stalled or (muted and work.kind == "laptop:camera")):
                     findings = findings + work.on_stall(at)
                 if findings:
                     self.counters[f"stalled.{work.kind}"] += sum(1 for f in findings if f.type == "STREAM_STALLED" and f.phase == "start")
                 self.emit(findings)
+        self.emit(self.orphan_tick(at, attached))
         self.emit(self.desk_view_tick(at))
+
+    def orphan_tick(self, at: int, attached: set[int]) -> list[Finding]:
+        """Watchdogs whose track went away (#128): an open episode waits REPUBLISH_KEEP_MS for a republish of
+        the same session and stream, then ends when the track went away; the monitor is dropped once its
+        session is out of the exam."""
+        out: list[Finding] = []
+        for key, monitor in list(self.stalls.items()):
+            if id(monitor) in attached:
+                continue
+            if monitor.detached_at is None:
+                monitor.detached_at = at
+            gone = monitor.detached_at
+            if monitor.stalled and (not self.authorized(key[0]) or at - gone >= REPUBLISH_KEEP_MS):
+                out += monitor.close(gone)
+            if not self.authorized(key[0]):
+                del self.stalls[key]
+        return out
 
     def desk_view_tick(self, at: int) -> list[Finding]:
         """Expected desk view missing (desk_view.py): for each session in the exam, or with an episode
@@ -869,6 +930,19 @@ class AiWorker:
             out += found
             if not expected and not watch.missing:
                 del self.desk_views[session_id]
+        # The laptop's required streams (#128): the same check, quiet for streams the server reports lost.
+        live = {(work.session_id, work.kind) for work in self.tasks.values() if work.kind in LAPTOP_STREAMS and not work.retired}
+        keys = {(session_id, stream) for session_id in self.in_exam for stream in self.laptop_required} | set(self.track_watches)
+        for key in keys:
+            session_id, stream = key
+            watch = self.track_watches.setdefault(key, TrackPresenceWatch(session_id, stream))
+            expected = stream in self.laptop_required and self.authorized(session_id)
+            found = watch.tick(at, expected, key in live, stream in self.streams_lost.get(session_id, ()))
+            if found:
+                self.counters["stalled.laptop_stream_missing"] += sum(1 for f in found if f.phase == "start")
+            out += found
+            if not expected and not watch.missing:
+                del self.track_watches[key]
         return out
 
     async def _drain(self, work: TrackWork, track) -> None:
@@ -1020,20 +1094,26 @@ class AiWorker:
             for observation in sampler.feed(at, samples):
                 self.prechecks.record(session_id, "laptop:microphone", observation)
 
-    async def _audio(self, work: TrackWork, track, monitor: SpeechMonitor) -> None:
+    async def _audio(self, work: TrackWork, track, monitor: SpeechMonitor, silence: SilenceMonitor | None = None) -> None:
         rtc = self.rtc
         stream = rtc.AudioStream(track, sample_rate=AUDIO_RATE, num_channels=1, capacity=50)
         sampler = VoiceSampler(AUDIO_RATE)
         try:
             async for event in stream:
+                if work.stall is not None:
+                    work.stall.frame(now_ms())
                 frame = event.frame
                 samples = np.frombuffer(frame.data, dtype=np.int16)
                 at = now_ms() - int(frame.samples_per_channel * 1000 / frame.sample_rate)
                 self.voice_check_sample(work.session_id, sampler, at, samples)
-                if not self.authorized(work.session_id):
+                authorized = self.authorized(work.session_id)
+                if not authorized:
+                    if silence is not None and silence.episode.open:
+                        async with work.lock:
+                            self.emit(silence.feed(at, samples, False))
                     continue
                 async with work.lock:
-                    self.emit(monitor.feed(at, samples))
+                    self.emit(monitor.feed(at, samples) + (silence.feed(at, samples, True) if silence is not None else []))
         finally:
             try:
                 await stream.aclose()

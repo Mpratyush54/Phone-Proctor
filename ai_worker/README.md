@@ -5,18 +5,25 @@ environment in `__main__.py`). It reports findings with evidence pointers; a per
 
 * **Tier 0** (every sampled frame, ~1 fps): face count (`faces.py`), rotating screen code
   (`screen_code.py`), phone placement (`placement.py`), speech (`vad.py`), pre-exam check
-  verdicts (`prechecks.py`), and a frame watchdog (`stall.py`): `STREAM_STALLED` when the
-  phone's back camera, the laptop camera or the screen share is muted for 12 s (a phone glance
-  mutes the back camera for a few seconds: not a stall) or sends no frame for 15 s during the
-  exam (the missing time also feeds face absence and the missing screen code).
-  A desk view that is required (state `phone_camera`) but not in the room at all for 20 s (never
-  published, only `phone-front`, or unsubscribed) is `STREAM_STALLED` with `reason: missing`
-  (`desk_view.py`, #124). A desk view that was live and then unpublished is the server's
-  `STREAM_LOST` (queued high at once); while state says `desk_view_lost` the worker stays quiet,
-  so one loss is reported once.
-  A separate content check on the laptop camera and the phone's back camera (never the screen
-  share) raises `STREAM_STALLED` with reason `frozen` when the picture does not change at all for
-  20 s (a live camera always has sensor noise) and `dark` after 10 s of dark frames (#121).
+  verdicts (`prechecks.py`), and a frame watchdog (`stall.py`): `STREAM_STALLED` when a watched
+  stream is muted beyond its grace period (12 s on the phone's back camera, where glances mute it;
+  2 s on the laptop camera, screen share and microphone, #128), is muted more than 30 % of the
+  last 2 minutes over repeated short mutes (`muted_often`), or sends nothing for 15 s during the
+  exam (the missing time, and on the laptop camera any muted time, also feeds face absence and the
+  missing screen code). The watchdog belongs to the session and stream, so a republish (new track
+  SID) keeps its history. A laptop microphone sending only digital silence (OS mute, hardware
+  switch) for 60 s is `silent`; a quiet room's noise floor is not.
+  A required stream (desk view: state `phone_camera`; laptop camera, screen share, microphone:
+  `laptop_camera`, `screen`, `microphone`) not in the room at all for 20 s is `STREAM_STALLED` with
+  `reason: missing` (`desk_view.py`, #124, #128). A stream that was live and then went away is the
+  server's `STREAM_LOST`; while state says `desk_view_lost` / lists it in `streams_lost` the worker
+  stays quiet, so one loss is reported once.
+  A separate content check raises `STREAM_STALLED` with reason `dark` after 10 s of dark frames on
+  the laptop camera or the phone's back camera (#121), and on the laptop camera only `frozen` when
+  the picture stays static for 20 s against both the previous sample and one from 5-10 s before
+  (noise-robust: synthetic noise or a brightness blip on a still is still static) and `looped`
+  when it repeats at a fixed period (#128). The desk view is never "frozen": a static desk at a
+  low bitrate cannot be told from a still, and its rotating screen code covers a replay.
   Black frames from a camera privacy toggle also raise `FACE_ABSENT` / `SCREEN_CODE_MISSING`.
   Sessions whose laptop reports itself DEGRADED stay in the exam for the worker (`in_exam`).
   Flag stills persist with the SQLite outbox, so findings restored after a restart keep them.

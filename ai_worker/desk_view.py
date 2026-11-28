@@ -14,6 +14,11 @@ worker state says ``desk_view_lost`` for the session, this check stays quiet (an
 episode), so the same loss is never reported twice. The worker covers what the server cannot see:
 a desk view that never reached the room (never published, only ``phone-front``, or not
 subscribable).
+
+#128: ``TrackPresenceWatch`` does the same for the laptop camera, screen share and microphone
+(detector ``laptop_stream_watch``, details ``stream``), with the same split: the server reports a
+laptop stream that was live and went away whenever the candidate is meant to be in the exam
+(worker state ``streams_lost``), the worker one that never reached the room.
 """
 
 from __future__ import annotations
@@ -25,14 +30,24 @@ STREAM = "phone:camera"
 #: The desk view absent for this long while expected: missing.
 MISSING_MS = 20_000
 
+#: The same check for the laptop's required streams (#128): camera, screen share and (when the
+#: policy asks for audio) microphone. Worker state `laptop_camera`, `screen`, `microphone` say which
+#: are required; `streams_lost` lists those the server reports lost itself, for which it stays quiet.
+LAPTOP_DETECTOR = "laptop_stream_watch"
+LAPTOP_STREAMS = ("laptop:camera", "laptop:screen_share", "laptop:microphone")
 
-class DeskViewWatch:
-    """The missing-desk-view episode for one session."""
 
-    def __init__(self, session_id: str) -> None:
-        self.episode = Episode(session_id, STREAM_STALLED, DETECTOR)
-        #: Since when the desk view has been expected but absent (None: present or not expected).
+class TrackPresenceWatch:
+    """The missing-track episode for one session's required stream."""
+
+    def __init__(self, session_id: str, stream: str = STREAM, detector: str = LAPTOP_DETECTOR) -> None:
+        self.stream = stream
+        self.episode = Episode(session_id, STREAM_STALLED, detector)
+        #: Since when the stream has been expected but absent (None: present or not expected).
         self.missing_since: int | None = None
+
+    def _details(self) -> dict:
+        return {"reason": "missing", "stream": self.stream}
 
     @property
     def missing(self) -> bool:
@@ -47,10 +62,20 @@ class DeskViewWatch:
         if self.missing_since is None:
             self.missing_since = at
         if not self.episode.open and at - self.missing_since >= MISSING_MS:
-            return [self.episode.start(self.missing_since, 0.9, [], details={"reason": "missing", "view": "desk"})]
+            return [self.episode.start(self.missing_since, 0.9, [], details=self._details())]
         return []
 
     def close(self, at: int) -> list[Finding]:
         if not self.episode.open:
             return []
         return [self.episode.end(at, [])]
+
+
+class DeskViewWatch(TrackPresenceWatch):
+    """The missing-desk-view episode for one session."""
+
+    def __init__(self, session_id: str) -> None:
+        super().__init__(session_id, STREAM, DETECTOR)
+
+    def _details(self) -> dict:
+        return {"reason": "missing", "view": "desk"}
