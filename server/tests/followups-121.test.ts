@@ -22,7 +22,7 @@ import { runMigrations } from "../src/db/migrate.js";
  */
 
 const PAPER = { version: 1, durationMinutes: 30, instructions: "", restrictClipboard: false,
-  questions: [{ type: "written" as const, prompt: "Q-A" }, { type: "written" as const, prompt: "Q-B" }] };
+  questions: [{ type: "written" as const, prompt: "Q-A" }, { type: "written" as const, prompt: "Q-B" }, { type: "written" as const, prompt: "Q-C" }] };
 
 type Session = NonNullable<ReturnType<Store["sessions"]["get"]>>;
 
@@ -351,6 +351,22 @@ test("J1 a staff pause over a lone laptop outage credits only the online part; a
   assert.equal(attempt.deadline - deadline0, 60_000 + decided.pending_ms, "approval credits the offline part");
 });
 
+test("J1 approving an outage still in progress under a staff pause credits the offline stretch when it ends", () => {
+  const f = exam({ camera: true, prechecks: false, rescan_after_offline_seconds: 0 });
+  const s = f.candidates[0].session;
+  const attempt = f.start(s);
+  const t0 = Date.now();
+  const deadline0 = attempt.deadline;
+  accrueClock(f.store, attempt, t0);
+  s.desired = "PAUSED"; settleAssessments(f.store, t0 + 1_000);
+  s.connectivity = "offline"; settleAssessments(f.store, t0 + 2_000);
+  decideClock(f.store, attempt, "approve_credit", "staff", t0 + 3_000);
+  s.connectivity = "online"; settleAssessments(f.store, t0 + 5 * 60_000 + 2_000);
+  s.desired = "IN_EXAM"; settleAssessments(f.store, t0 + 5 * 60_000 + 3_000);
+  assert.equal(attempt.deadline - deadline0, 5 * 60_000 + 2_000, "paused online, then offline (approved), then online again: all credited");
+  assert.equal((attempt.pendingCredits ?? []).length, 0);
+});
+
 test("J1 a confirmed (exam-wide) outage under a staff pause is credited in full", () => {
   const f = exam({ camera: true, prechecks: false, rescan_after_offline_seconds: 0 }, 3);
   const attempts = f.candidates.map((c) => f.start(c.session));
@@ -389,6 +405,11 @@ test("J3 reading the paper never writes; opening a question is a checkpointed wr
     assert.equal(again.status, 200, "a reached question can be read again");
     const saved = await call("PATCH", "/candidate/answer", headers, { number: 1, value: "x", version: attempt.version });
     assert.equal(saved.status, 200, JSON.stringify(saved.body));
+    // Even where a read may serve a question (answered before: restored state), it records nothing.
+    attempt.answers[attempt.order[2]] = "restored";
+    const before = attempt.reached;
+    assert.equal((await call("GET", "/candidate/assessment?number=2", headers)).status, 200);
+    assert.equal(attempt.reached, before, "a read never writes the furthest question reached");
   } finally { await close(); }
 });
 
