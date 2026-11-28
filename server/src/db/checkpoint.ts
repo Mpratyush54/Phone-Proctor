@@ -569,15 +569,18 @@ export class DurableStore {
     }
   }
 
-  /** Undo recorded changes, newest first; derived indexes are rebuilt when anything was touched. */
+  /**
+   * Undo recorded changes, newest first. Only the derived indexes over the fields the undone jobs
+   * touched are dropped (#131): the others still describe the store exactly.
+   */
   private undo(recorders: Recorder[]) {
-    let touched = false;
+    const touched = new Set<string>();
     for (const recorder of recorders) {
       if (recorder.empty) continue;
       this.tracker!.undo(recorder);
-      touched = true;
+      for (const field of this.tracker!.touched(recorder)) touched.add(field);
     }
-    if (touched) this.store.afterRestore();
+    if (touched.size) this.store.afterRestore(touched);
   }
 
   private mismatch(what: string, detail: string) {

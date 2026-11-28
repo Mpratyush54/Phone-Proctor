@@ -508,6 +508,16 @@ export class StoreTracker {
     for (const [field, held] of recorder.values) this.adopt(field, held.v);
   }
 
+  /** The store fields a job touched: what undoing it can change (derived indexes over them are stale). */
+  touched(recorder: Recorder): Set<string> {
+    const out = new Set<string>([...recorder.fields.keys(), ...recorder.values.keys()]);
+    for (const collection of [...recorder.maps.keys(), ...recorder.arrays.keys(), ...recorder.sets.keys()]) {
+      const field = this.field(collection);
+      if (field) out.add(field);
+    }
+    return out;
+  }
+
   /** What a committed job changed, as checkpoint rows to rewrite. */
   absorb(recorder: Recorder, into: Dirty) {
     for (const [field] of recorder.fields) {
