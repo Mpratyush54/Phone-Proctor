@@ -7,7 +7,8 @@ import "../components/exam-tools.css";
 import { daysLabel, erasureExpired, erasureRequest, lastRunLine, PRIVACY_GUIDE_URL, RETENTION_FIELDS, retentionProblems,
   type ErasureReason, type RetentionPolicy, type RetentionView } from "../privacy";
 
-type Enrollment = { id: string; studentExternalId: string; displayName: string; minor?: boolean; guardianConsentRef?: string; erasedAt?: number };
+// GET /exams/:id/enrollments (#142): guardianConsentRef only for roster.import or privacy.manage.
+type Enrollment = { id: string; studentExternalId: string; displayName: string; minor?: boolean; guardian_consent_recorded?: boolean; guardianConsentRef?: string; erasedAt?: number | null };
 type Preview = { totals: { sessions: number; media_assets: number; media_bytes: number; ai_episodes: number; triage_items: number };
   blocked: { session_id: string; blocked: string }[]; upcoming_sessions: number; next_due_at: string | null; open_exams: number };
 type AuditItem = { id: string; at: string | null; actor_id: string | null; action: string; payload: Record<string, unknown> };

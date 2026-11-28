@@ -36,8 +36,11 @@ const NOTE_MAX = 500;
  * staff review; a long enough one still needs the worker's verdict on the media in it (#118).
  */
 export const MIN_WINDOW_MS: Partial<Record<CheckStep, number>> = { gaze_calibration: 8_000, voice_sample: 3_000 };
-/** Staff free text goes to the audit log only as a fingerprint; the text stays on the check record. */
-const textFingerprint = (name: string, text: string) => ({
+/**
+ * Staff free text goes to the audit log only as a fingerprint (#114, #142); the text stays on the
+ * record it belongs to (check record, queue item, timeline, withdrawal), which erasure deletes.
+ */
+export const textFingerprint = (name: string, text: string) => ({
   [`${name}_sha256`]: createHash("sha256").update(text, "utf8").digest("hex"), [`${name}_length`]: text.length,
 });
 

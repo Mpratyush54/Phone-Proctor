@@ -134,7 +134,7 @@ export async function eraseCandidateRows(orgId: string, enrollmentId: string, se
 /** Durable AI finding reports of some sessions (export). */
 export async function listAiFindings(orgId: string, sessionIds: string[]) {
   return withOrg(orgId, async (c) => (await c.query(`SELECT id, session_id, finding_key, episode_id, finding_type, phase, confidence,
-      started_at, ended_at, evidence, detector, detector_version, received_at
+      started_at, ended_at, evidence, detector, detector_version, received_at, details
     FROM ai_finding WHERE org_id = $1 AND session_id = ANY($2::uuid[]) ORDER BY received_at, id`, [orgId, sessionIds])).rows);
 }
 

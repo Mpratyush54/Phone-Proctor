@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import http from "node:http";
 import test from "node:test";
@@ -193,7 +194,10 @@ test("results: mark bounds, auto MCQ score, and concurrent-marker version confli
     const again = await call(markUrl(1), b, "PUT", { points: 3, comment: "Revised", version: 1 });
     assert.equal(again.status, 200);
     assert.equal(again.json.status, "submitted", "question 3 is still unmarked");
-    assert.ok(store.audit.some((row) => row.action === "result.marked"));
+    const marked = store.audit.filter((row) => row.action === "result.marked");
+    assert.equal(marked.length, 2);
+    // #142: which mark changed and its version, not the points (they are in the marking history).
+    assert.deepEqual(Object.keys(marked[1].payload as object).sort(), ["enrollmentId", "examId", "questionIndex", "version"]);
 
     const list = (await call(c.url, a)).json;
     assert.equal(list.items[0].status, "submitted");
@@ -311,9 +315,16 @@ test("results: reopening a released result withdraws the release, needs the rele
     assert.equal((await c.candidate("assessment")).json.result, undefined, "the candidate stops seeing the withdrawn result");
     const entry = store.audit.find((row) => row.action === "result.reopened");
     assert.ok(entry, "reopen is audited");
-    const payload = entry.payload as { examId: string; enrollmentId: string; reason: string; release: { points: number; total: number } };
-    assert.deepEqual([payload.examId, payload.enrollmentId, payload.reason], [c.exam.id, c.enrollment.id, reason]);
-    assert.deepEqual([payload.release.points, payload.release.total], [8, 8]);
+    // #142: no staff free text and no score in the access log; the reason and the withdrawn score are
+    // kept on the withdrawal record (result_withdrawal), which erasure deletes.
+    const payload = entry.payload as { examId: string; enrollmentId: string; reason_sha256: string; reason_length: number; release: Record<string, unknown> };
+    assert.deepEqual([payload.examId, payload.enrollmentId, payload.reason_sha256, payload.reason_length],
+      [c.exam.id, c.enrollment.id, createHash("sha256").update(reason, "utf8").digest("hex"), reason.length]);
+    assert.deepEqual(Object.keys(payload).sort(), ["enrollmentId", "examId", "reason_length", "reason_sha256", "release"]);
+    assert.deepEqual(Object.keys(payload.release).sort(), ["at", "by"]);
+    for (const row of store.audit.filter((r) => r.action.startsWith("result"))) {
+      assert.ok(!/"(points|total|previous|reason)"/.test(JSON.stringify(row.payload)), `${row.action}: no score or free text: ${JSON.stringify(row.payload)}`);
+    }
     assert.equal((await call(reopen, admin, "POST", { reason })).status, 409, "already reopened");
 
     // Marks change again, then the result is released again with the new score.

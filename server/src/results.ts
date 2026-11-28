@@ -1,6 +1,7 @@
 import type { Express, Request, RequestHandler } from "express";
 import { ApiError, type StaffContext, type Store } from "./store.js";
 import { questionPoints, type Assessment, type ExamAttempt } from "./assessment.js";
+import { textFingerprint } from "./prechecks.js";
 
 /** The current mark for one written answer. Every change is also appended to answer_mark. */
 export type ResultMark = { points: number; comment: string; markerId: string; markedAt: number; version: number };
@@ -196,7 +197,8 @@ export function installResults(app: Express, store: Store, staff: (req: Request)
     store.resultMarks.set(enrollment.id, marks);
     store.recordAnswerMark({ orgId: exam.orgId, examId: exam.id, enrollmentId: enrollment.id, attemptId: attempt.id, questionIndex: index, ...mark });
     store.audit.push({ orgId: exam.orgId, actorId: ctx.userId, action: "result.marked",
-      payload: { examId: exam.id, enrollmentId: enrollment.id, questionIndex: index, points, version: mark.version, previous: current?.points ?? null } });
+      // No points (#142): the marking history (answer_mark) holds them and erasure deletes it; the access log is kept for years.
+      payload: { examId: exam.id, enrollmentId: enrollment.id, questionIndex: index, version: mark.version } });
     const result = candidateResult(store, paper, enrollment.id);
     res.json({ mark: { ...mark, markerName: markerName(mark.markerId) }, status: result.status, points: result.points, max: result.max, unmarked: result.unmarked });
   }));
@@ -249,7 +251,8 @@ export function installResults(app: Express, store: Store, staff: (req: Request)
     store.recordResultWithdrawal({ orgId: exam.orgId, examId: exam.id, enrollmentId: enrollment.id, releasedAt: release.at,
       points: release.points, total: release.total, reason, by: ctx.userId, at });
     store.audit.push({ orgId: exam.orgId, actorId: ctx.userId, action: "result.reopened",
-      payload: { examId: exam.id, enrollmentId: enrollment.id, reason, release: { at: release.at, by: release.by, points: release.points, total: release.total } } });
+      // The reason and the withdrawn score are on result_withdrawal (erased with the candidate); here only the reason's fingerprint (#142).
+      payload: { examId: exam.id, enrollmentId: enrollment.id, ...textFingerprint("reason", reason), release: { at: release.at, by: release.by } } });
     const result = candidateResult(store, paper, enrollment.id);
     res.json({ enrollmentId: enrollment.id, status: result.status, points: result.points, max: result.max, unmarked: result.unmarked, reopenedAt: at });
   }));

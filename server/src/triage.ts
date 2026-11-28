@@ -7,7 +7,7 @@ import { accessToken, mediaPolicy, roomName, screenCode, SCREEN_CODE_WINDOW_MS, 
 import { reconcileGrants, recordGrant } from "./media-revoke.js";
 import { ApiError, type StaffContext, type Store } from "./store.js";
 import { parseBody } from "./validation.js";
-import { workerChecks } from "./prechecks.js";
+import { textFingerprint, workerChecks } from "./prechecks.js";
 import { baselineKinds } from "./worker-baselines.js";
 import { aiWorkerStatus, deskViewLost, lostStreams, noteWorkerPoll, signalsDue, signalsTick } from "./signals.js";
 import { MAX_WORKER_SHARDS, shardOf } from "./shard.js";
@@ -599,7 +599,8 @@ export function recordEpisode(store: Store, session: SessionRow, report: Episode
   }, at);
   persist(() => insertAiFinding({ id: randomUUID(), orgId: session.orgId, examId: session.examId, sessionId: session.id, findingKey: report.findingKey,
     episodeId: report.episodeId, type: report.type, phase: report.phase, confidence: report.confidence, startedAt: report.startedAt,
-    endedAt: report.endedAt, evidence, detector: report.detector, detectorVersion: report.detectorVersion, receivedAt: now }));
+    endedAt: report.endedAt, evidence, detector: report.detector, detectorVersion: report.detectorVersion, receivedAt: now,
+    ...(report.details ? { details: report.details } : {}) }));
   const item = evaluateSession(store, session, now, report.phase === "end" ? undefined : episode);
   return { episode, item };
 }
@@ -722,7 +723,7 @@ export function resolveItem(store: Store, ctx: StaffContext, examId: string, ite
   }
   const note = body.reason || undefined;
   store.audit.push({ orgId: item.orgId, actorId: ctx.userId, action: `queue.${body.action}`,
-    payload: { itemId, sessionId: item.sessionId, examId, ...(note ? { note } : {}), ...(command ? { commandId: command.id } : {}) } });
+    payload: { itemId, sessionId: item.sessionId, examId, ...(note ? textFingerprint("note", note) : {}), ...(command ? { commandId: command.id } : {}) } });
   if (body.action === "escalated") {
     // Back in the queue, at the top, for a lead invigilator.
     item.escalated = true;

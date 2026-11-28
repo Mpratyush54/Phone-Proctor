@@ -307,17 +307,17 @@ const toTimestamp = (ms: number | undefined) => (ms === undefined ? null : new D
 export async function insertAiFinding(row: {
   id: string; orgId: string; examId: string; sessionId: string; findingKey: string; episodeId: string; type: string;
   phase: string; confidence: number; startedAt: number; endedAt?: number; evidence: unknown; detector: string;
-  detectorVersion: string; receivedAt: number;
+  detectorVersion: string; receivedAt: number; details?: Record<string, unknown>;
 }): Promise<void> {
   await withOrg(row.orgId, async (c) => {
     await c.query(
       `INSERT INTO ai_finding (id, org_id, exam_id, session_id, finding_key, episode_id, finding_type, phase, confidence,
-         started_at, ended_at, evidence, detector, detector_version, received_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+         started_at, ended_at, evidence, detector, detector_version, received_at, details)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb)
        ON CONFLICT (session_id, finding_key) DO NOTHING`,
       [row.id, row.orgId, row.examId, row.sessionId, row.findingKey, row.episodeId, row.type, row.phase, row.confidence,
         toTimestamp(row.startedAt), toTimestamp(row.endedAt), JSON.stringify(row.evidence ?? []), row.detector,
-        row.detectorVersion, toTimestamp(row.receivedAt)],
+        row.detectorVersion, toTimestamp(row.receivedAt), row.details ? JSON.stringify(row.details) : null],
       );
     });
   }
