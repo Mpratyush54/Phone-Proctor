@@ -80,7 +80,7 @@ export type TriageLevel = "high" | "medium" | "low";
  * | MULTI_MONITOR         | 2        | no             | laptop: more than one display                   |
  * | VIRTUAL_CAMERA        | 2        | no             | laptop: a virtual camera device is present      |
  * | VM                    | 2        | no             | laptop: looks like a virtual machine            |
- * | EXAM_WINDOW_LEFT      | 2        | no             | exam page hidden or out of full screen > 5 s, or often or long in total in short bursts (#128) |
+ * | EXAM_WINDOW_LEFT      | 2        | no             | exam page hidden, out of full screen or unfocused > 5 s, often or long in total in short bursts (#128), or > 10 leaves or > 60 s away over the exam (#133) |
  * | CLIPBOARD_ATTEMPT     | 1        | no             | blocked copy/paste attempts, grouped per 2 min  |
  * | HINTS_INCONSISTENT    | 1.5      | no             | laptop hints contradict themselves              |
  * | HINTS_UNAVAILABLE     | 1        | no             | laptop hints missing, stopped or all unknown    |
@@ -479,8 +479,11 @@ export const findingSchema = z.strictObject({
   ended_at: MS.optional(),
   evidence: z.array(evidenceSchema).max(10).default([]),
   detector: z.strictObject({ name: z.string().regex(/^[a-z0-9_.-]{1,40}$/), version: z.string().regex(/^[A-Za-z0-9_.+-]{1,40}$/) }),
-  /** A few plain facts for the timeline (direction, counts, similarity). Never biometric data. */
-  details: z.record(z.string().regex(/^[a-z_]{1,32}$/), z.union([z.string().regex(/^[a-z0-9_. -]{1,32}$/), z.number().finite()]))
+  /**
+   * A few plain facts for the timeline (direction, counts, similarity). Never biometric data. String
+   * values may hold ':' (#134): stream names such as `laptop:screen_share` are facts the worker sends.
+   */
+  details: z.record(z.string().regex(/^[a-z_]{1,32}$/), z.union([z.string().regex(/^[a-z0-9_.: -]{1,32}$/), z.number().finite()]))
     .refine((value) => Object.keys(value).length <= 8, "at most 8 details").optional(),
 }).superRefine((value, ctx) => {
   if (value.phase === "end" && value.ended_at === undefined) ctx.addIssue({ code: "custom", path: ["ended_at"], message: "an end report needs ended_at" });
@@ -491,7 +494,20 @@ export const findingSchema = z.strictObject({
   }
 });
 export type FindingInput = z.infer<typeof findingSchema>;
-const findingsBody = z.union([findingSchema, z.strictObject({ findings: z.array(findingSchema).min(1).max(50) })]);
+/**
+ * A batch is checked item by item (#134): only its envelope can fail the whole request. One malformed
+ * finding is answered as `rejected` with code VALIDATION in its own result row, and the rest are stored.
+ */
+const findingsBatch = z.strictObject({ findings: z.array(z.unknown()).min(1).max(50) });
+
+/** The result row for a finding that does not match `findingSchema`: never retryable (the same body fails again). */
+function invalidFinding(raw: unknown, index: number, error: z.ZodError) {
+  const id = (raw as { finding_id?: unknown } | null)?.finding_id;
+  const issue = error.issues[0];
+  const where = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+  return { index, ...(typeof id === "string" && id.length <= 100 ? { finding_id: id } : {}), status: "rejected" as const, code: "VALIDATION",
+    error: `invalid finding: ${where}${issue?.message ?? "malformed"}`.slice(0, 300), retryable: false };
+}
 
 /**
  * The candidate is taking the exam, as far as the AI is concerned: staff want them in the exam and
@@ -1116,7 +1132,6 @@ export function installTriage(app: Express, store: Store, cfg: AppConfig, staffF
   app.post("/api/v1/exams/:id/worker/findings", handle((req, res) => {
     const { exam } = worker(req);
     openOnly(exam);
-    const body = parseBody(findingsBody, req.body, "finding");
     const now = Date.now();
     const accepted = (finding: FindingInput) => {
       const result = ingestFinding(store, exam.id, finding, now);
@@ -1124,11 +1139,17 @@ export function installTriage(app: Express, store: Store, cfg: AppConfig, staffF
         risk: result.session.risk?.score ?? 0, placement_accepted_at: result.session.placementAcceptedAt ?? null,
         ...(result.item ? { queue_item_id: result.item.id } : {}) };
     };
-    if (!("findings" in body)) { res.json(accepted(body)); return; }
-    const results = body.findings.map((finding) => {
+    const isBatch = typeof req.body === "object" && req.body !== null && "findings" in req.body;
+    if (!isBatch) { res.json(accepted(parseBody(findingSchema, req.body, "finding"))); return; }
+    const body = parseBody(findingsBatch, req.body, "finding batch");
+    // One row per finding, in request order (`index`), whatever happened to the others.
+    const results = body.findings.map((raw, index) => {
+      const parsed = findingSchema.safeParse(raw);
+      if (!parsed.success) return invalidFinding(raw, index, parsed.error);
+      const finding = parsed.data;
       const problem = findingProblem(store, exam.id, finding, now);
-      if (problem) return { finding_id: finding.finding_id, status: "rejected", code: problem.code, error: problem.message, retryable: false };
-      return accepted(finding);
+      if (problem) return { index, finding_id: finding.finding_id, status: "rejected", code: problem.code, error: problem.message, retryable: false };
+      return { index, ...accepted(finding) };
     });
     res.json({ results });
   }));
