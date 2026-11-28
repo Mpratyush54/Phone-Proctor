@@ -594,9 +594,29 @@ class Outbox:
                 self.close()
                 return
             except ControlError as error:
+                if error.status in (400, 409) and len(batch) > 1:
+                    # One bad report must not cost the whole batch (#134): send them one by one and drop
+                    # only those refused for good.
+                    log.warning("finding batch refused: retrying one by one", extra={"status": error.status, "count": len(batch)})
+                    try:
+                        retry = await self._send_singly(batch)
+                    except ExamClosed:
+                        log.info("exam closed: finding delivery stopped", extra={"pending": len(self._queue)})
+                        self.close()
+                        return
+                    except Exception as failure:  # network or a server error: keep the rest for later
+                        log.warning("finding delivery failed", extra={"error": type(failure).__name__})
+                        retry = 1
+                    if retry:
+                        if await back_off():
+                            return
+                    else:
+                        delay = 0.5
+                    continue
                 if error.status in (400, 404, 409):
-                    # The control plane refuses the whole request for good (validation, unknown exam): drop it.
-                    log.warning("finding batch refused", extra={"status": error.status, "count": len(batch)})
+                    # The control plane refuses the request for good (validation, unknown exam): drop it.
+                    log.warning("finding refused", extra={"status": error.status, "code": error.code, "count": len(batch),
+                                                          "types": sorted({f.type for f in batch})})
                     self.rejected += len(batch)
                     self._remove({f.finding_id for f in batch})
                     continue
@@ -615,29 +635,55 @@ class Outbox:
             else:
                 delay = 0.5
 
+    async def _send_singly(self, batch: list[Finding]) -> int:
+        """Send each report on its own (after the batch was refused): settle the delivered ones, drop those
+        refused for good (logged), and return how many are left to retry. Other errors propagate, and the
+        reports not sent yet stay queued."""
+        retry = 0
+        for finding in batch:
+            try:
+                result = await asyncio.to_thread(self._send, [finding])
+            except ExamClosed:
+                raise
+            except ControlError as error:
+                if error.status not in (400, 404, 409):
+                    raise
+                log.warning("finding refused", extra={"status": error.status, "code": error.code, "type": finding.type,
+                                                      "finding_id": finding.finding_id})
+                self.rejected += 1
+                self._remove({finding.finding_id})
+                continue
+            retry += self._settle([finding], result)
+        return retry
+
     def _settle(self, batch: list[Finding], result: Any) -> int:
         """Remove what the server settled; return how many findings it asked to retry."""
         rows = result.get("results") if isinstance(result, dict) else None
-        by_id = {row.get("finding_id"): row for row in rows if isinstance(row, dict)} if isinstance(rows, list) else {}
+        rows = [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+        by_id = {row["finding_id"]: row for row in rows if row.get("finding_id")}
+        # A row without a finding_id (a malformed finding, #134) is matched by its request index.
+        by_index = {row["index"]: row for row in rows if not row.get("finding_id") and isinstance(row.get("index"), int)}
         done: set[str] = set()
         retry = 0
-        for finding in batch:
-            row = by_id.get(finding.finding_id)
+        for index, finding in enumerate(batch):
+            row = by_id.get(finding.finding_id) or by_index.get(index)
             status = row.get("status") if row else None
             if status == "rejected":
                 if row.get("retryable"):
                     retry += 1
                     continue
                 self.rejected += 1
-                log.warning("finding refused", extra={"code": row.get("code"), "type": finding.type})
+                log.warning("finding refused", extra={"code": row.get("code"), "type": finding.type, "finding_id": finding.finding_id})
             else:
                 # accepted, duplicate, or a server that answers without per-item results.
+                if rows and row is None:
+                    log.warning("finding without a result row: counted as delivered", extra={"type": finding.type, "finding_id": finding.finding_id})
                 self.sent += 1
                 if row and self._on_result:
                     self._on_result(row)
             done.add(finding.finding_id)
         self._remove(done)
-        if self._on_result and isinstance(result, dict) and not by_id:
+        if self._on_result and isinstance(result, dict) and not rows:
             self._on_result(result)
         return retry
 
