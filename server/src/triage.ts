@@ -3,8 +3,8 @@ import type { Express, Request, RequestHandler } from "express";
 import { z } from "zod";
 import { mediaEnabled, type AppConfig } from "./config.js";
 import { enqueuePersist, insertAiFinding, upsertTriageItem } from "./db/persist.js";
-import { accessToken, mediaPolicy, roomName, screenCode, SCREEN_CODE_WINDOW_MS, verifyScreenCode } from "./media.js";
-import { recordGrant } from "./media-revoke.js";
+import { accessToken, mediaPolicy, roomName, screenCode, SCREEN_CODE_WINDOW_MS, verifyScreenCode, WORKER_MEDIA_TOKEN_TTL_S } from "./media.js";
+import { reconcileGrants, recordGrant } from "./media-revoke.js";
 import { ApiError, type StaffContext, type Store } from "./store.js";
 import { parseBody } from "./validation.js";
 import { workerChecks } from "./prechecks.js";
@@ -957,6 +957,9 @@ export function installTriage(app: Express, store: Store, cfg: AppConfig, staffF
     });
     store.audit.push({ orgId: exam.orgId, actorId: ctx.userId, action: "worker.credential_revoked", payload: { examId: exam.id,
       credentialIds: revoked, ...(body.credential_id ? { credentialId: body.credential_id } : { all: true }) } });
+    // The LiveKit subscribers those credentials opened are queued for eviction now, in this
+    // transaction, rather than at the next worker tick (#122).
+    reconcileGrants(store, now);
     res.json({ revoked });
   }));
 
@@ -968,8 +971,9 @@ export function installTriage(app: Express, store: Store, cfg: AppConfig, staffF
     if (mediaPolicy(store, exam.id).transport !== "livekit") throw new ApiError("CONFLICT", "This exam does not use live media.", 409);
     const identity = `ai-worker:${randomBytes(4).toString("hex")}`;
     const room = roomName(exam.id);
-    const issued = accessToken(cfg, { identity, room, canPublish: false, canSubscribe: true, hidden: true });
-    recordGrant(store, { room, identity, examId: exam.id, orgId: exam.orgId, kind: "worker" });
+    const issued = accessToken(cfg, { identity, room, canPublish: false, canSubscribe: true, hidden: true, ttlS: WORKER_MEDIA_TOKEN_TTL_S });
+    // Bound to the requesting credential and its chain: revoking or outliving them evicts this subscriber (#122).
+    recordGrant(store, { room, identity, examId: exam.id, orgId: exam.orgId, kind: "worker", credentialId: claims.id, chain: claims.chain ?? claims.id });
     store.audit.push({ orgId: exam.orgId, action: "media.worker_token", payload: { examId: exam.id, identity, credentialId: claims.id } });
     res.json({ url: cfg.LIVEKIT_URL!.trim(), room, identity, ...issued });
   }));

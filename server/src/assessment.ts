@@ -618,7 +618,7 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
       return;
     }
     store.require(ctx, "paper.read"); // full paper with correct answers: recent step-up required
-    store.audit.push({ orgId: exam.orgId, actorId: ctx.userId, action: "assessment.viewed", payload: { examId: exam.id } });
+    store.auditAccess({ orgId: exam.orgId, actorId: ctx.userId, action: "assessment.viewed", payload: { examId: exam.id } }); // read route (#122)
     res.json({ assessment: paper || null, locked: exam.status !== "DRAFT" });
   }));
   app.put("/api/v1/exams/:id/assessment", handle((req, res) => {

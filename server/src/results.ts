@@ -134,26 +134,34 @@ export function installResults(app: Express, store: Store, staff: (req: Request)
     res.end();
   }));
 
+  // A candidate's answers for marking. The paper itself (prompts, rubric, option text and which
+  // option is correct) follows the submissions rule (#116, #122): shown when the exam is CLOSED,
+  // or to staff with paper.read on this exam and a recent step-up. Otherwise markers get question
+  // numbers, the written answers and points, with prompts_visible: false.
   app.get("/api/v1/exams/:id/results/:enrollmentId", handle((req, res) => {
-    const { exam, paper } = examFor(req, "results.mark");
+    const { ctx, exam, paper } = examFor(req, "results.mark");
     const enrollment = enrollmentFor(exam, String(req.params.enrollmentId));
     const result = candidateResult(store, paper, enrollment.id);
     const attempt = result.attempt;
     if (!attempt?.receipt) throw new ApiError("CONFLICT", "Answers can be marked after the candidate submits.", 409);
     const marks = store.resultMarks.get(enrollment.id) ?? {};
+    const prompts = exam.status === "CLOSED" || (ctx.permissions.has("paper.read") && (ctx.stepUpUntil || 0) >= Date.now());
     res.json({
       enrollmentId: enrollment.id, studentExternalId: enrollment.studentExternalId, displayName: enrollment.displayName,
       status: result.status, points: result.points, max: result.max, auto: result.auto, unmarked: result.unmarked,
       submittedAt: attempt.receipt.at, receiptDigest: attempt.receipt.digest, released: result.release,
+      prompts_visible: prompts,
       answers: (paper?.questions ?? []).map((q, index) => {
         const raw = attempt.answers[index];
         if (q.type === "choice") {
+          // The chosen option's text and its correctness would reveal the paper and its key.
+          if (!prompts) return { index, type: q.type, max: questionPoints(q), points: result.questions[index].points };
           const chosen = raw === undefined ? undefined : q.options[Number(raw)];
           return { index, type: q.type, prompt: q.prompt, max: questionPoints(q), answer: chosen ?? null,
             correct: raw !== undefined && raw === String(q.correct), points: result.questions[index].points };
         }
         const mark = marks[index];
-        return { index, type: q.type, prompt: q.prompt, rubric: q.rubric ?? "", max: questionPoints(q), answer: raw ?? "",
+        return { index, type: q.type, ...(prompts ? { prompt: q.prompt, rubric: q.rubric ?? "" } : {}), max: questionPoints(q), answer: raw ?? "",
           mark: mark ? { ...mark, markerName: markerName(mark.markerId) } : null };
       }),
     });

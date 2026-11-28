@@ -142,8 +142,18 @@ test("results: permissions and per-exam scoping (unassigned staff get 404)", asy
     // Writes need the CSRF token.
     const { "x-csrf-token": _csrf, ...noCsrf } = reviewer;
     assert.equal((await call(mark, noCsrf, "PUT", { points: 1, version: 0 })).status, 403);
-    // The detail never leaks the correct option.
+    // While the exam is open the paper stays secret from markers (#122): points and written answers only.
+    const open = (await call(detail, reviewer)).json;
+    assert.equal(open.prompts_visible, false);
+    assert.equal(open.answers[0].correct, undefined);
+    assert.equal(open.answers[0].answer, undefined);
+    assert.equal(open.answers[0].points, 2);
+    assert.equal(open.answers[1].rubric, undefined);
+    assert.equal(open.answers[1].prompt, undefined);
+    // Once the exam closes markers see the paper; the option list itself is never included.
+    store.exams.get(c.exam.id)!.status = "CLOSED";
     const body = (await call(detail, reviewer)).json;
+    assert.equal(body.prompts_visible, true);
     assert.equal(body.answers[0].correct, true);
     assert.equal(body.answers[0].answer, "4");
     assert.equal(body.answers[1].rubric, "Light, water, CO2, glucose.");
@@ -196,7 +206,7 @@ test("results: mark bounds, auto MCQ score, and concurrent-marker version confli
     const detail = (await call(`${c.url}/${c.enrollment.id}`, a)).json;
     assert.equal(detail.answers[1].mark.points, 3);
     assert.equal(detail.answers[1].mark.markerName, "marker-b");
-    assert.equal(detail.answers[0].correct, false);
+    assert.equal(detail.answers[0].points, 0, "the wrong choice scores 0 (its text stays hidden while the exam is open)");
   } finally { await server.close(); }
 });
 

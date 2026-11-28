@@ -384,7 +384,7 @@ export function installPrivacy(app: Express, store: Store, _cfg: AppConfig, staf
     let result: Awaited<ReturnType<typeof buildCandidateExport>>;
     try { result = await buildCandidateExport(snapshot, enrollment, body.include_images, evidenceStorage(store)); }
     finally { exportsRunning -= 1; }
-    await mutate(() => store.audit.push({ orgId: enrollment.orgId, actorId: ctx.userId, action: "privacy.export", payload: {
+    await mutate(() => store.auditAccess({ orgId: enrollment.orgId, actorId: ctx.userId, action: "privacy.export", payload: {
       enrollment_id: enrollment.id, exam_id: enrollment.examId, include_images: body.include_images, files: result.fileCount,
       asset_ids_included: result.included, zip_sha256: sha(result.zip) } }));
     res.setHeader("Content-Disposition", `attachment; filename="candidate-${enrollment.id}.zip"`);

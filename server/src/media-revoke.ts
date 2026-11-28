@@ -34,11 +34,30 @@ export function recordGrant(store: Store, grant: Omit<MediaGrantRow, "issuedAt">
   for (const [id, row] of store.mediaRevocations) if (row.room === grant.room && row.identity === grant.identity) store.mediaRevocations.delete(id);
 }
 
+/**
+ * A worker grant holds while its credential is unrevoked and its refresh chain still has a live,
+ * unrevoked credential (#122). The worker refreshes its credential while staying connected, so an
+ * expired first credential alone does not end the grant; a revoked chain, or one that ran out
+ * (expired records are pruned), does. Grants recorded before credentials were bound to them
+ * hold while any live credential of the exam exists.
+ */
+function workerGrantHolds(store: Store, grant: MediaGrantRow, now: number) {
+  if (grant.credentialId && store.workerCredentials.get(grant.credentialId)?.revokedAt !== undefined) return false;
+  for (const row of store.workerCredentials.values()) {
+    if (row.examId !== grant.examId || row.revokedAt !== undefined || row.exp * 1000 <= now) continue;
+    if (grant.chain === undefined || row.chain === grant.chain) return true;
+  }
+  return false;
+}
+
 /** Why a grant no longer holds, or undefined while it still does. Pure: never mutates. */
-export function grantRevoked(store: Store, grant: MediaGrantRow): string | undefined {
+export function grantRevoked(store: Store, grant: MediaGrantRow, now = Date.now()): string | undefined {
   const exam = store.exams.get(grant.examId);
   if (!exam || exam.status === "CLOSED") return "exam_closed";
-  if (grant.kind === "worker") return exam.status === "OPEN" ? undefined : "exam_closed";
+  if (grant.kind === "worker") {
+    if (exam.status !== "OPEN") return "exam_closed";
+    return workerGrantHolds(store, grant, now) ? undefined : "worker_credential_revoked";
+  }
   if (grant.kind === "staff") {
     const ctx = grant.staffSessionId ? store.lookupStaffSession(grant.staffSessionId) : null;
     if (!ctx || ctx.userId !== grant.userId) return "staff_session_ended";
@@ -53,8 +72,8 @@ export function grantRevoked(store: Store, grant: MediaGrantRow): string | undef
 }
 
 /** True when reconcileGrants would queue a revocation. Must not mutate anything. */
-export function grantsDue(store: Store) {
-  for (const grant of store.mediaGrants.values()) if (grantRevoked(store, grant)) return true;
+export function grantsDue(store: Store, now = Date.now()) {
+  for (const grant of store.mediaGrants.values()) if (grantRevoked(store, grant, now)) return true;
   return false;
 }
 
@@ -62,7 +81,7 @@ export function grantsDue(store: Store) {
 export function reconcileGrants(store: Store, now = Date.now()) {
   const queued: MediaRevocation[] = [];
   for (const [key, grant] of store.mediaGrants) {
-    const reason = grantRevoked(store, grant);
+    const reason = grantRevoked(store, grant, now);
     if (!reason) continue;
     store.mediaGrants.delete(key);
     const row: MediaRevocation = { id: randomUUID(), room: grant.room, identity: grant.identity, examId: grant.examId, orgId: grant.orgId,
