@@ -106,7 +106,7 @@ export function readPathAuditViolations(sources: Array<[string, string]>, storeS
 
 test("read-path handlers never push to store.audit directly (use store.auditAccess)", () => {
   const files = readdirSync(SRC).filter((f) => f.endsWith(".ts"));
-  const sources = files.map((file) => [file, readFileSync(new URL(file, SRC), "utf8")] as [string, string]);
+  const sources = files.map((file) => [file, readFileSync(new URL(file, SRC), "utf8").replace(/\r\n/g, "\n")] as [string, string]);
   const { violations, routes, pushers } = readPathAuditViolations(sources, sources.find(([file]) => file === "store.ts")![1]);
   assert.ok(routes > 100, `the scan found ${routes} routes; the route pattern no longer matches the code`);
   assert.ok(pushers.has("createExam") && !pushers.has("require"), "the Store method scan no longer matches the code");
