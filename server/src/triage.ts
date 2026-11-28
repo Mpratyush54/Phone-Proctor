@@ -23,7 +23,9 @@ import { baselineKinds } from "./worker-baselines.js";
 
 export const FINDING_TYPES = ["FACE_ABSENT", "MULTIPLE_FACES", "SCREEN_CODE_MISSING", "SCREEN_CODE_MISMATCH", "PHONE_VIEW_CHANGED", "SPEECH_DETECTED",
   // Tier 1 (#100): triggered, budgeted detectors (ai_worker/tier1.py).
-  "SECOND_PERSON", "PHONE_ON_DESK", "BOOK_OR_PAPER", "IDENTITY_MISMATCH", "LOOKING_AWAY_PATTERN"] as const;
+  "SECOND_PERSON", "PHONE_ON_DESK", "BOOK_OR_PAPER", "IDENTITY_MISMATCH", "LOOKING_AWAY_PATTERN",
+  // Media health (#119): a watched track (phone back camera, laptop camera, screen share) muted or frozen.
+  "STREAM_STALLED"] as const;
 export type FindingType = typeof FINDING_TYPES[number];
 export type TriageLevel = "high" | "medium" | "low";
 
@@ -46,6 +48,7 @@ export type TriageLevel = "high" | "medium" | "low";
  * | PHONE_ON_DESK         | 3        | no             | a (second) phone in view                        |
  * | BOOK_OR_PAPER         | 2        | no             | a book in view (loose paper is not detectable)  |
  * | LOOKING_AWAY_PATTERN  | 1.5      | no             | ≥ 4 long glances the same way within 2 min; weak alone |
+ * | STREAM_STALLED        | 2        | no             | a watched camera or screen share muted or frozen |
  *
  * Tier 1 findings come from generic COCO / face models that make mistakes on real desks, so only
  * the two with a strong, specific signal (a second person, a different face) queue at once; the
@@ -79,6 +82,7 @@ export const RISK = {
     PHONE_ON_DESK: { weight: 3, immediate: false },
     BOOK_OR_PAPER: { weight: 2, immediate: false },
     LOOKING_AWAY_PATTERN: { weight: 1.5, immediate: false },
+    STREAM_STALLED: { weight: 2, immediate: false },
   } satisfies Record<FindingType, { weight: number; immediate: boolean }>,
   duration: { floor: 0.5, perMinute: 1, cap: 3 },
   halfLifeMs: 10 * 60_000,
@@ -109,6 +113,7 @@ export const FINDING_LABELS: Record<FindingType, string> = {
   PHONE_ON_DESK: "A phone in view",
   BOOK_OR_PAPER: "A book in view",
   LOOKING_AWAY_PATTERN: "Repeatedly looking away the same way",
+  STREAM_STALLED: "A camera or screen share stopped sending video",
 };
 
 export const CLAIM_TTL_MS = 3 * 60_000;

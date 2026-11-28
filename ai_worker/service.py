@@ -43,6 +43,7 @@ from ai_worker.findings import Finding, now_ms
 from ai_worker.placement import PlacementMonitor, ViewComparator
 from ai_worker.prechecks import CHECK_DETECTOR, CheckTracker, Observation, PanEstimator, evaluate
 from ai_worker.screen_code import Check, QrReader, ScreenCodeMonitor
+from ai_worker.stall import TICK_S, WATCHED, StallMonitor
 from ai_worker.tier1 import Tier1Config, Tier1Runtime, TrackTier1
 from ai_worker.vad import SpeechMonitor
 
@@ -126,6 +127,11 @@ class TrackWork:
     failures: int = 0
     retired: bool = False
     tier1: TrackTier1 | None = None
+    #: Frame watchdog (stall.py) for watched streams: the LiveKit publication (mute state) and what
+    #: the track's own detectors make of the missing time.
+    stall: StallMonitor | None = None
+    publication: Any = None
+    on_stall: Callable[[int], list[Finding]] | None = None
 
 
 class AiWorker:
@@ -212,6 +218,7 @@ class AiWorker:
         relay = asyncio.create_task(self._relay(stop, self.halt))
         outbox = asyncio.create_task(self.outbox.run(drained))
         poller = asyncio.create_task(self._poll_state(self.halt))
+        watchdog = asyncio.create_task(self._watchdog(self.halt))
         try:
             # Know who is in the exam (and that it is open) before watching anyone.
             await self.refresh_state()
@@ -222,6 +229,7 @@ class AiWorker:
             for key in list(self.tasks):
                 self._stop_track(key)
             poller.cancel()
+            watchdog.cancel()
             relay.cancel()
             if self.cleanups:
                 await asyncio.wait(set(self.cleanups), timeout=10.0)
@@ -502,18 +510,26 @@ class AiWorker:
             laptop = LaptopView(session_id, publication.sid, FacePresenceMonitor(session_id, publication.sid), FaceCounter(self.config.model_dir))
             laptop.tier1 = TrackTier1(self.tier1, session_id, publication.sid, "laptop:camera") if self.tier1 is not None else None
             log.debug("watching laptop camera", extra={"session_id": session_id, "backend": laptop.counter.backend})
-            self._start(publication.sid, session_id, "laptop:camera",
-                        lambda work: self._video(work, track, lambda frame, at, tier0=True: self.laptop_frame(laptop, frame, at, tier0)),
-                        lambda at: laptop.monitor.close(at) + (laptop.tier1.close(at) if laptop.tier1 else []), laptop.tier1)
+            work = self._start(publication.sid, session_id, "laptop:camera",
+                               lambda work: self._video(work, track, lambda frame, at, tier0=True: self.laptop_frame(laptop, frame, at, tier0)),
+                               lambda at: laptop.monitor.close(at) + (laptop.tier1.close(at) if laptop.tier1 else []), laptop.tier1)
+            # No frames: the webcam shows no face.
+            self._watch(work, publication, lambda at: laptop.monitor.observe(at, 0, 1.0))
         elif kind == "phone" and source == rtc.TrackSource.SOURCE_CAMERA:
             view = PhoneView(session_id, publication.sid, ScreenCodeMonitor(session_id, publication.sid), PlacementMonitor(session_id, publication.sid))
             view.placement.baseline_at = self.placements.get(session_id, 0)
             view.tier1 = TrackTier1(self.tier1, session_id, publication.sid, "phone:camera") if self.tier1 is not None else None
             log.debug("watching phone camera", extra={"session_id": session_id})
-            self._start(publication.sid, session_id, "phone:camera",
-                        lambda work: self._video(work, track, lambda frame, at, tier0=True: self.phone_frame(view, frame, at, tier0)),
-                        lambda at: view.code.close(at) + view.placement.close(at) + (view.tier1.close(at) if view.tier1 else []),
-                        view.tier1)
+            work = self._start(publication.sid, session_id, "phone:camera",
+                               lambda work: self._video(work, track, lambda frame, at, tier0=True: self.phone_frame(view, frame, at, tier0)),
+                               lambda at: view.code.close(at) + view.placement.close(at) + (view.tier1.close(at) if view.tier1 else []),
+                               view.tier1)
+            # No frames: no screen code is seen.
+            self._watch(work, publication, view.code.stalled)
+        elif kind == "laptop" and source == getattr(rtc.TrackSource, "SOURCE_SCREENSHARE", None):
+            # Not analysed; only watched, so a frozen or muted screen share is reported.
+            work = self._start(publication.sid, session_id, "laptop:screen_share", lambda work: self._drain(work, track), lambda at: [])
+            self._watch(work, publication)
         elif kind == "laptop" and source == rtc.TrackSource.SOURCE_MICROPHONE:
             monitor = SpeechMonitor(session_id, AUDIO_RATE, publication.sid)
             log.debug("listening to laptop microphone", extra={"session_id": session_id})
@@ -542,6 +558,8 @@ class AiWorker:
                 self.prechecks.record(session_id, "laptop:camera", Observation(at, live if live is not None else count))
             if authorized:
                 out = view.monitor.observe(at, count, score) + out
+                if view.tier1 is not None:
+                    view.tier1.faces_seen(at, count)
         return out
 
     def phone_frame(self, view: PhoneView, frame: np.ndarray, at: int, tier0: bool = True) -> list[Finding]:
@@ -646,6 +664,59 @@ class AiWorker:
         work.task = asyncio.create_task(self._supervise(work))
         return work
 
+    def _watch(self, work: TrackWork, publication: Any, on_stall: Callable[[int], list[Finding]] | None = None) -> None:
+        """Give a watched track a frame watchdog (stall.py); its episode closes with the track's."""
+        if work.kind not in WATCHED:
+            return
+        stall = work.stall = StallMonitor(work.session_id, work.key, work.kind)
+        work.publication = publication
+        work.on_stall = on_stall
+        closer = work.closer
+        work.closer = lambda at: closer(at) + stall.close(at)
+
+    async def _watchdog(self, stop: asyncio.Event) -> None:
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=TICK_S)
+            except asyncio.TimeoutError:
+                pass
+            if stop.is_set():
+                return
+            try:
+                await self.watch_tick(now_ms())
+            except Exception as error:
+                self.counters["watchdog_errors"] += 1
+                log.warning("watchdog error", extra={"error": type(error).__name__})
+
+    async def watch_tick(self, at: int) -> None:
+        """One watchdog pass: STREAM_STALLED for muted or frame-less watched tracks, and the missing
+        time fed to their detectors. A track busy processing a frame is not stalled: skipped."""
+        for work in list(self.tasks.values()):
+            if work.stall is None or work.retired or work.lock.locked():
+                continue
+            async with work.lock:
+                authorized = self.authorized(work.session_id)
+                muted = bool(getattr(work.publication, "muted", False))
+                findings = work.stall.tick(at, authorized, muted)
+                if work.stall.stalled and authorized and work.on_stall is not None:
+                    findings = findings + work.on_stall(at)
+                if findings:
+                    self.counters[f"stalled.{work.kind}"] += sum(1 for f in findings if f.type == "STREAM_STALLED" and f.phase == "start")
+                self.emit(findings)
+
+    async def _drain(self, work: TrackWork, track) -> None:
+        """Consume a track's frames only to feed the watchdog."""
+        stream = self.rtc.VideoStream(track, capacity=1)
+        try:
+            async for _event in stream:
+                if work.stall is not None:
+                    work.stall.frame(now_ms())
+        finally:
+            try:
+                await stream.aclose()
+            except Exception:
+                pass
+
     def _spawn(self, coro) -> asyncio.Task:
         task = asyncio.create_task(coro)
         self.cleanups.add(task)
@@ -729,6 +800,8 @@ class AiWorker:
         stream = rtc.VideoStream(track, format=rtc.VideoBufferType.RGB24, capacity=2)
         try:
             async for event in stream:
+                if work.stall is not None:
+                    work.stall.frame(now_ms())
                 started = time.monotonic()
                 checking = self.prechecks.watching(work.session_id, work.kind)
                 tier0 = pacer.due(started) or (checking and started - last >= fast)

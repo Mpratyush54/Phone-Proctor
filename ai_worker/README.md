@@ -5,7 +5,9 @@ environment in `__main__.py`). It reports findings with evidence pointers; a per
 
 * **Tier 0** (every sampled frame, ~1 fps): face count (`faces.py`), rotating screen code
   (`screen_code.py`), phone placement (`placement.py`), speech (`vad.py`), pre-exam check
-  verdicts (`prechecks.py`).
+  verdicts (`prechecks.py`), and a frame watchdog (`stall.py`): `STREAM_STALLED` when the
+  phone's back camera, the laptop camera or the screen share is muted or sends no frame for
+  15 s during the exam (the missing time also feeds face absence and the missing screen code).
 * **Tier 1** (triggered and budgeted, `tier1.py`, #100): objects and people (`objects.py`),
   identity (`identity.py`), head pose (`headpose.py`).
 
@@ -20,10 +22,13 @@ A session's camera tracks get Tier 1 only while at least one trigger holds:
 | `audit` | a random audit picked it: every 5 min each session in the exam is picked with probability `AI_WORKER_AUDIT_RATE` (0.05, about 1 in 20) and watched for 60 s |
 | `precheck` | its `id_face` or `gaze_calibration` window is open (before the exam) |
 
-Identity re-checks run on their own random 10-20 minute schedule. Every Tier 1 frame goes
-through one global budget, `AI_WORKER_TIER1_FPS` (default 4 frames/s across all sessions), shared
-fairly (with n tracks asking, each gets at most one frame every n / budget seconds, and at most
-2 fps alone). Frames over budget are skipped, never queued.
+Identity re-checks run on their own schedule (first 30-90 s into the exam, then every 10-20 min,
+30-60 s after a miss, and 2 s after a face reappears or the face count changes, at most once a
+minute). Tier 1 frames go through two budgets, each shared fairly (with n tracks asking, each gets
+at most one frame every n / budget seconds, and at most 2 fps alone): `AI_WORKER_TIER1_FPS`
+(default 4 frames/s) for the object detector on every camera, and a separate 4 frames/s for
+faces, head pose and identity on laptop webcams only, so head pose keeps closely spaced samples
+however many phone tracks are triggered. Frames over budget are skipped, never queued.
 
 ## Tier 1 detectors
 
@@ -33,7 +38,7 @@ fairly (with n tracks asking, each gets at most one frame every n / budget secon
 | `PHONE_ON_DESK` | phone, webcam | a cell phone (score ≥ 0.45) in ≥ 3 of 5. The companion phone films the scene, so on the phone camera any phone counts. On the webcam the companion phone can stand behind the candidate: a phone counts only if it covers ≥ 1 % of the frame and overlaps the candidate's (enlarged) person box |
 | `BOOK_OR_PAPER` | phone, webcam | a book (score ≥ 0.45) in ≥ 3 of 5. **Loose paper is not a COCO class and is not detected**; staff review the desk sweep |
 | `IDENTITY_MISMATCH` | webcam | 3 consecutive random re-checks with cosine similarity < 0.363 to the enrolled selfie; a later match ends it. No face: retried after a minute, nothing counted |
-| `LOOKING_AWAY_PATTERN` | webcam | ≥ 4 excursions towards the same side (left, right, down) within 2 min, each ≥ 1.5 s beyond baseline + 2.5 σ (σ ≥ 4°). Single glances never flag. No calibration baseline: never flags |
+| `LOOKING_AWAY_PATTERN` | webcam | ≥ 4 excursions towards the same side (left, right, down) within 2 min, each ≥ 1.5 s beyond baseline + 2.5 σ (σ ≥ 4°). A turn that loses the face counts if it was sustained first and the face returns within 10 s. Samples further apart than 2.5 sampling intervals (≥ 3 s) break an excursion. Single glances never flag. No calibration baseline: never flags |
 
 When the trigger ends, open Tier 1 object episodes close at the last observation (the worker
 stopped looking, so it cannot say more). Findings carry `detector.version` = worker version +
