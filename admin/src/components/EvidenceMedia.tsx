@@ -39,7 +39,7 @@ function StillViewer({ still, flag, onClose }: { still: EvidenceStill; flag: str
 export function StillStrip({ stills, fallbackFlag }: { stills: EvidenceStill[]; fallbackFlag?: string }) {
   const [open, setOpen] = React.useState<EvidenceStill | null>(null);
   if (!stills.length) return null;
-  const flagOf = (still: EvidenceStill) => flagName(still.type ?? fallbackFlag);
+  const flagOf = (still: EvidenceStill) => flagName(still.type ?? fallbackFlag, still.details, still.stream ?? undefined);
   return <>
     <ul className="evidence-stills" aria-label="Frames that raised the flag">
       {stills.map((still) => <Still key={still.asset_id} still={still} flag={flagOf(still)} onOpen={() => setOpen(still)}/>)}

@@ -22,17 +22,19 @@ export function attentionCount(list: Pick<QueueList, "items" | "total"> | undefi
   return openList ? Math.max(list.total, openItems(list.items).length) : openItems(list.items).length;
 }
 
-const RANK: Record<string, number> = { system: 6, escalated: 5, high: 4, medium: 3, low: 2, spot_check: 1 };
-const rank = (item: AttentionItem) => item.kind === "system" ? RANK.system : item.escalated ? RANK.escalated
-  : item.kind === "spot_check" ? RANK.spot_check : RANK[item.severity] ?? 0;
+const RANK: Record<string, number> = { system: 5, escalated: 4, high: 3, medium: 2, low: 1 };
+/** A spot check ranks by its severity (low), like any item: the server's queue does the same (#135). */
+const rank = (item: AttentionItem) => item.kind === "system" ? RANK.system : item.escalated ? RANK.escalated : RANK[item.severity] ?? 0;
 
 /**
  * The order every list of open items uses (#134): exam-wide alarms first (they affect every candidate),
- * then escalated, then by severity, oldest first within a level.
+ * then escalated, then by severity, oldest first within a level. The same order as the server's queue
+ * (server/src/triage.ts orderItems, #135; server/tests/queue-order-135.test.ts checks they agree).
  */
 export function queueOrder<T extends AttentionItem>(items: readonly T[]): T[] {
   return items.map((item, index) => ({ item, index }))
-    .sort((a, b) => rank(b.item) - rank(a.item) || (a.item.created_at ?? 0) - (b.item.created_at ?? 0) || a.index - b.index)
+    .sort((a, b) => Number(b.item.kind === "system") - Number(a.item.kind === "system") || Number(!!b.item.escalated) - Number(!!a.item.escalated)
+      || (RANK[b.item.severity] ?? 0) - (RANK[a.item.severity] ?? 0) || (a.item.created_at ?? 0) - (b.item.created_at ?? 0) || a.index - b.index)
     .map(({ item }) => item);
 }
 

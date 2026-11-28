@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { AppConfig } from "./config.js";
 import { evidenceServices, validateSnapshot } from "./evidence.js";
 import { ApiError, type Store } from "./store.js";
-import { workerCredentialFor, type TriageItem } from "./triage.js";
+import { workerCredentialFor, type FindingDetails, type TriageItem } from "./triage.js";
 import { parseBody } from "./validation.js";
 import { streamConsentedAt } from "./consent-gate.js";
 
@@ -81,12 +81,14 @@ export function itemStills(store: Store, item: TriageItem) {
   const session = store.sessions.get(item.sessionId);
   const ids = new Set(item.stills ?? []);
   for (const episode of session?.ai?.episodes ?? []) if (item.episodeIds.includes(episode.id)) for (const id of episode.stills ?? []) ids.add(id);
-  const rows: { asset_id: string; url: string; type: string | null; stream: string | null; captured_at: number | null }[] = [];
+  const rows: { asset_id: string; url: string; type: string | null; stream: string | null; captured_at: number | null; details: FindingDetails | null }[] = [];
+  const episodes = new Map((session?.ai?.episodes ?? []).map((e) => [e.id, e]));
   for (const id of ids) {
     const asset = store.media.get(id) as MediaRow | undefined;
     if (!asset || asset.status !== "verified" || asset.purpose !== "flag_still") continue;
+    // The finding's details (#136): the console words the caption like the flag (a slow or looped camera is not "frozen").
     rows.push({ asset_id: id, url: `/api/v1/media/${id}/thumbnail`, type: asset.still?.type ?? null, stream: asset.still?.stream ?? null,
-      captured_at: asset.still?.capturedAt ?? null });
+      captured_at: asset.still?.capturedAt ?? null, details: episodes.get(asset.still?.episodeId ?? "")?.details ?? null });
   }
   return rows.sort((a, b) => (a.captured_at ?? 0) - (b.captured_at ?? 0)).slice(-ITEM_STILLS_KEPT);
 }

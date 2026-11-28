@@ -211,3 +211,32 @@ test("stills: the phone's room view (phone:front) may send a still; the screen a
   for (const stream of ["laptop:camera", "phone:camera", "phone:front"]) assert.equal(stillSchema.safeParse(body(stream)).success, true, stream);
   for (const stream of ["laptop:screen_share", "laptop:microphone"]) assert.equal(stillSchema.safeParse(body(stream)).success, false, stream);
 });
+
+test("#136 a still carries its finding's details, so the console captions a low-rate or looped camera like its flag", async () => {
+  await withEvidenceDir(async () => {
+    const f = fixture();
+    const { base, close } = await serve(f.store);
+    const worker = { authorization: `Bearer ${mintWorkerCredential(f.store, f.exam).credential}`, "content-type": "application/json" };
+    try {
+      const post = async (sessionId: string, input: FindingInput) => {
+        const stored = await fetch(`${base}/exams/${f.exam.id}/worker/stills`, { method: "POST", headers: worker,
+          body: JSON.stringify(stillBody(sessionId, input.episode_id, await jpeg(), { finding_id: input.finding_id })) });
+        assert.equal(stored.status, 201, await stored.clone().text());
+      };
+      // A stall (not queued on its own): the candidate's evidence list carries its details.
+      const stall = finding(f.sessions[0].id, { type: "STREAM_STALLED", detector: { name: "stream_watchdog", version: "1.0.0" },
+        details: { reason: "low_rate", received: 3, expected_min: 8 } });
+      ingestFinding(f.store, f.exam.id, stall);
+      await post(f.sessions[0].id, stall);
+      const evidence = await (await fetch(`${base}/sessions/${f.sessions[0].id}/evidence`, { headers: f.invigilator.headers })).json();
+      assert.deepEqual([evidence.stills[0].type, evidence.stills[0].details], ["STREAM_STALLED", { reason: "low_rate", received: 3, expected_min: 8 }]);
+      // A queued flag: the queue's still carries the details too.
+      const faces = finding(f.sessions[1].id, { details: { faces: 2 } });
+      const { item } = ingestFinding(f.store, f.exam.id, faces);
+      assert.ok(item);
+      await post(f.sessions[1].id, faces);
+      const still = listQueue(f.store, f.invigilator.ctx, f.exam.id).items.find((i) => i.id === item.id)!.stills[0];
+      assert.deepEqual([still.type, still.stream, still.details], ["MULTIPLE_FACES", "laptop:camera", { faces: 2 }]);
+    } finally { await close(); }
+  });
+});

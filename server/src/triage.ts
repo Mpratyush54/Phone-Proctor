@@ -611,7 +611,8 @@ export function claimActive(item: TriageItem, now = Date.now()) {
 }
 
 /** Open items: exam-wide (system) alarms first, they affect every candidate (#134); then escalated, severity, oldest. */
-function orderItems(a: TriageItem, b: TriageItem) {
+/** Open queue order (the console mirrors it in admin/src/attention.ts queueOrder, #135). */
+export function orderItems(a: Pick<TriageItem, "kind" | "escalated" | "severity" | "createdAt">, b: Pick<TriageItem, "kind" | "escalated" | "severity" | "createdAt">) {
   return Number(b.kind === "system") - Number(a.kind === "system")
     || Number(!!b.escalated) - Number(!!a.escalated)
     || LEVEL_RANK[b.severity] - LEVEL_RANK[a.severity]
