@@ -149,6 +149,11 @@ test("#122-2: a worker grant holds across credential refreshes and ends with its
   assert.equal(grantRevoked(f.store, ownGrant), undefined);
   f.store.workerCredentials.get(own.claims.id)!.revokedAt = Date.now();
   assert.equal(grantRevoked(f.store, ownGrant), "worker_credential_revoked");
+  // ...even when a later credential of its chain is (somehow) still unrevoked.
+  const next = mintWorkerCredential(f.store, f.exam, Date.now(), { rootMs: own.claims.root! * 1000, chain: own.claims.chain });
+  assert.equal(next.claims.chain, own.claims.chain);
+  assert.equal(grantRevoked(f.store, ownGrant), "worker_credential_revoked");
+  assert.equal(grantRevoked(f.store, { ...ownGrant, credentialId: next.claims.id }), undefined);
   // A closed exam still wins.
   f.store.exams.get(f.exam.id)!.status = "CLOSED";
   assert.equal(grantRevoked(f.store, ownGrant), "exam_closed");
@@ -254,10 +259,11 @@ test("#122-3 (database): a read-path audit row survives the rollback of the next
     assert.equal(viewed.status, 200);
     // The next batch holds only a job that fails: its rollback must not erase the read's audit row.
     await assert.rejects(run(() => { throw new Error("unrelated job failed"); }));
-    await run(() => { store.audit.push({ orgId, action: "job.after", payload: {} }); });
+    await run(() => { store.audit.push({ orgId, action: "job.after", payload: { examId } }); });
     const client = new pg.Client({ connectionString: url });
     await client.connect();
-    const { rows } = await client.query("SELECT action FROM audit_action WHERE org_id = $1 ORDER BY chain_seq", [orgId]);
+    // This run's rows only: the development organisation is reused across runs.
+    const { rows } = await client.query("SELECT action FROM audit_action WHERE org_id = $1 AND payload->>'examId' = $2 ORDER BY chain_seq", [orgId, examId]);
     await client.end();
     const actions = rows.map((row) => row.action);
     assert.ok(actions.includes("job.after"), actions.join());
