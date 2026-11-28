@@ -16,7 +16,7 @@ Staff configure the paper under **Exam setup → Assessment** and issue a laptop
 
 On Linux or macOS, start PostgreSQL with `docker compose -f infra/docker-compose.yml up -d postgres`, set `DATABASE_URL`, then run `npm --prefix server ci`, `npm --prefix admin ci`, `npm run build`, and `npm --prefix server start`.
 
-The development account is for synthetic data. Real exam use requires institutional sign-in and the controls in [release readiness](docs/release-readiness.md).
+The development account is for synthetic data. Real exam use requires institutional sign-in and the controls in [release readiness](docs/release-readiness.md). Exam owners should read [detection limits](docs/detection-limits.md): what client-side capture cannot prove, the thresholds in use and the recommended mitigations.
 
 ## Candidate laptop
 

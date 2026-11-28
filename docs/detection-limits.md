@@ -1,0 +1,129 @@
+# What the automatic checks cannot prove
+
+A plain-language note for exam owners. Phone-Proctor watches the exam through the candidate's own
+devices: the laptop app, the exam page in its browser and the paired phone. Every signal from those
+devices is a **review signal, not proof**. A determined candidate who controls the device can
+weaken or fake some of them. This page lists what client-side capture cannot establish, the
+thresholds the checks use today, and what to do about it.
+
+Nothing on this page means a flag is wrong when it is raised. It means the absence of a flag is not
+proof that nothing happened.
+
+## Limits of client-side capture
+
+### Virtual cameras that are renamed or installed per user
+
+The laptop reports a virtual camera (OBS, ManyCam and similar) by matching the camera's device name
+against a list of known products. A virtual camera that is renamed, built from scratch, or
+registered only for the signed-in user (on Windows, under the user's own registry hive rather than
+for the whole computer) may not appear in the list the laptop reads. The webcam picture can then
+come from a video file or another computer without a virtual-camera flag.
+
+What still helps: the identity check against the check-in photo, the frozen, looped and dark
+picture checks, and a person watching the live webcam view.
+
+### Modified clients
+
+The laptop app, the exam page and the phone app run on the candidate's hardware. Someone able to
+change them can:
+
+- send made-up integrity hints (one display, no remote access, no virtual camera);
+- stop sending exam-page signals (page hidden, full screen left, focus lost) or send only "back";
+- feed the camera or screen stream with noise or recorded content that passes the automatic
+  picture checks.
+
+The server notices some of this: a laptop that stops reporting its checks, reports conflicting
+values, or a stream that stops, stalls, repeats or goes dark is flagged. It cannot detect a
+modified client that keeps sending plausible, consistent data.
+
+### Windows that stay on top without taking the focus
+
+The exam page reports when another window takes the keyboard focus, when the page is hidden and
+when it leaves full screen. A window that floats on top of the exam without taking the focus (an
+"always on top, no activate" overlay, some screen readers and assistive tools behave like this)
+does none of these. The laptop reports windows hidden from screen capture, but an overlay that is
+visible in the screen share is not singled out: **the screen share is shown to invigilators but is
+not analysed by the automatic checks**.
+
+### A second monitor
+
+Whether a second display is connected comes from the laptop's own report (the integrity hint). A
+modified laptop app, a display connected through hardware that hides itself from the operating
+system (some capture devices and splitters) or a second computer next to the laptop is not seen
+by it. The phone's desk view and the room scan are the independent checks for the desk and the
+room.
+
+### Leaving the phone app
+
+The phone app notices when the candidate leaves it (another app, the home screen, the camera
+covered by a call) and enforces its own limits on how long and how often. That enforcement happens
+**on the phone**. The server sees the phone's streams and snapshots stop or stall, but whether the
+candidate used another app on the phone in between is only as reliable as the phone app itself.
+
+### Pictures that barely move, or repeat
+
+The worker flags a webcam picture that does not change for 20 s ("frozen"), one that repeats in a
+loop like a recording ("looped"), and one that stays dark for 10 s. Known misses:
+
+- a still photo with a small moving area (for example a looping animation in one corner) can count
+  as "changing" and avoid the frozen check;
+- a recording with a long or uneven loop, or one that is edited to avoid exact repeats, can avoid
+  the loop check;
+- a candidate who sits very still for a long time can be flagged frozen, and steady rhythmic
+  movement (rocking) can be flagged looped. These are not misconduct and must be reviewed by a
+  person.
+
+When the worker samples the camera sparsely (a slow connection or a busy worker), the flag says how
+far apart the samples it judged were ("judged on samples 5 s apart"): wide gaps make both misses
+and false flags more likely.
+
+## Thresholds in use
+
+These are the defaults. A candidate who stays under every one of them is not flagged by that rule,
+which is why short leaves also add up (see "Leaving the exam page").
+
+### Leaving the exam page
+
+| Rule | Threshold |
+| --- | --- |
+| Another window takes the focus | Reported by the page after 1.5 s; shorter switches are sent in batches and counted |
+| Unfocused-time budget on the page | More than 5 s unfocused within 60 s is reported at once, however short each switch |
+| A leave becomes a flag | Page hidden, out of full screen or without focus for more than 5 s (time paused by staff never counts) |
+| Leaving often | 5 leaves within 5 minutes, or more than 30 s away over at least 3 leaves within 5 minutes |
+| Whole exam | More than 10 leaves, or more than 60 s away in total, over the whole exam |
+| Dating | A leave is dated from the moment the page lost the focus (the page's own clock, at most 30 s back) |
+
+### Streams and devices
+
+| Rule | Threshold |
+| --- | --- |
+| A webcam, screen share or phone desk view stops | Flagged after 15 s (repeated short losses: 3 within 2 minutes, or more than 30 % of 5 minutes) |
+| No frames | Webcam 3 s, microphone 2 s, phone desk view and screen share 15 s |
+| Too few frames ("low rate") | Within about 10 s: fewer than 8 webcam frames, 5 desk-view frames, 3 screen-share frames, or 2.5 s of sound |
+| Muted | Laptop camera, screen share or microphone muted for 2 s; phone desk camera for 12 s |
+| Frozen, dark | Unchanged for 20 s; dark for 10 s |
+| Laptop offline | Flagged after 30 s |
+| Laptop checks silent | No integrity report for 3 minutes while online (2 minutes after the exam starts) |
+| Automatic checks stopped | No worker contact for 30 s during a live exam: an exam-wide alarm |
+
+## Recommended mitigations
+
+1. **Use managed laptops for high-stakes exams.** Institution-issued computers with the exam app
+   installed by IT, a non-administrator exam account, application allowlisting and a device
+   certificate (see [managed desktop](managed-desktop.md)) close most of the modified-client and
+   virtual-camera gaps. Bring-your-own laptops cannot be made equally trustworthy.
+2. **Keep a live proctor sampling candidates.** Random spot checks put each candidate in front of a
+   person for a minute at random times. Staff should also open the live webcam, screen and phone
+   views of candidates the queue points at, and of candidates with no flags at all. The automatic
+   checks only point; an invigilator always decides.
+3. **Sample the screen share.** The screen share is not analysed automatically. Have invigilators
+   look at screen shares at random moments, especially for overlays that stay on top without taking
+   the focus and for content on a second screen that the laptop did not report.
+4. **Use the phone's desk and room views.** The phone is the independent view of the desk, the
+   laptop screen and the room. Require it for exams where a second device or a second person is a
+   concern, and do the room scan at the start.
+5. **Review flags as signals.** Read the details on each flag (how the page was left, how many
+   times, the sample gaps behind a picture check) before acting, and record what you observed, not
+   intent.
+
+See also [privacy, consent and retention](privacy.md) for what is collected and who sees it.
