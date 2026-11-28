@@ -4,7 +4,7 @@ import { mediaEnabled, type AppConfig } from "./config.js";
 import { ApiError, type BeaconChirp, type SessionMedia, type StaffContext, type Store } from "./store.js";
 import { managedFingerprint, requireDesktop } from "./desktop.js";
 import { candidateAdmission } from "./admission.js";
-import { recordGrant, staffIdentity } from "./media-revoke.js";
+import { noteParticipant, recordGrant, staffIdentity, tokenIdentity } from "./media-revoke.js";
 import { applyEgressWebhook } from "./clips.js";
 import { notePhoneCameraLive } from "./prechecks.js";
 import { requireConsent, sourceCapability, streamConsented } from "./consent-gate.js";
@@ -47,7 +47,8 @@ export type TrackSource = "camera" | "microphone" | "screen_share" | "screen_sha
 
 export const roomName = (examId: string) => `exam-${examId}`;
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
-const IDENTITY = new RegExp(`^(${UUID}):(${UUID}):(laptop|phone)$`, "i");
+// `session:device:kind`, and since #129 a per-token suffix (`:<hex>`, media-revoke.ts tokenIdentity).
+const IDENTITY = new RegExp(`^(${UUID}):(${UUID}):(laptop|phone)(?::[0-9a-f]{8,32})?$`, "i");
 const ROOM = new RegExp(`^exam-(${UUID})$`, "i");
 
 // ---------------------------------------------------------------- JWT (HS256), as LiveKit uses it
@@ -257,7 +258,7 @@ export const AUXILIARY_STREAMS = new Set(["phone:front"]);
 const SID = /^[A-Za-z0-9_-]{1,64}$/;
 const TRACKS_KEPT = 200;
 const LEFT_KEPT = 50;
-const STAFF_IDENTITY = new RegExp(`^staff:(${UUID}):(${UUID}|local)$`, "i");
+const STAFF_IDENTITY = new RegExp(`^staff:(${UUID}):(${UUID}|local)(?::[0-9a-f]{8,32})?$`, "i");
 
 /** A staff participant joining or leaving an exam room (live desk coverage, #111). */
 export function staffWebhook(event: WebhookEvent) {
@@ -455,11 +456,13 @@ export function installMedia(app: Express, store: Store, cfg: AppConfig, staffFr
     // Each source needs the candidate's latest answer to its notice to be a yes (#123).
     const sources = policySources.filter((source) => streamConsented(store, session.id, `${kind}:${source}`));
     if (!sources.length) requireConsent(store, session.id, kind, sourceCapability(kind, policySources[0])!);
-    const identity = `${session.id}:${credential}:${kind}`;
+    // One identity per token (#129): a withdrawn or revoked token cannot rejoin under a newer grant.
+    const identity = tokenIdentity(`${session.id}:${credential}:${kind}`);
     const room = roomName(session.examId);
     const issued = accessToken(cfg, { identity, room, canPublish: true, canSubscribe: false, sources,
       metadata: JSON.stringify({ session_id: session.id, kind }) });
-    recordGrant(store, { room, identity, examId: session.examId, orgId: session.orgId, kind: "device", sessionId: session.id, deviceId: credential, sources });
+    recordGrant(store, { room, identity, examId: session.examId, orgId: session.orgId, kind: "device", sessionId: session.id, deviceId: credential, sources,
+      expiresAt: Date.parse(issued.expires_at) });
     res.json({ url, room, identity, sources, ...issued });
   });
   // Device publish tokens: the laptop through the managed-desktop path, the paired phone on its own path.
@@ -508,10 +511,11 @@ export function installMedia(app: Express, store: Store, cfg: AppConfig, staffFr
     store.requireOnExam(ctx, "session.live_view", exam.id);
     if (exam.status === "CLOSED") throw new ApiError("CONFLICT", "This exam is closed.", 409);
     const url = configured();
-    const identity = staffIdentity(ctx.userId, ctx.staffSessionId);
+    const identity = tokenIdentity(staffIdentity(ctx.userId, ctx.staffSessionId));
     const room = roomName(exam.id);
     const issued = accessToken(cfg, { identity, room, canPublish: false, canSubscribe: true, hidden: true });
-    recordGrant(store, { room, identity, examId: exam.id, orgId: exam.orgId, kind: "staff", userId: ctx.userId, staffSessionId: ctx.staffSessionId });
+    recordGrant(store, { room, identity, examId: exam.id, orgId: exam.orgId, kind: "staff", userId: ctx.userId, staffSessionId: ctx.staffSessionId,
+      expiresAt: Date.parse(issued.expires_at) });
     store.audit.push({ orgId: exam.orgId, actorId: ctx.userId, action: "media.subscribe_token", payload: { examId: exam.id } });
     res.json({ url, room, identity, ...issued });
   }));
@@ -530,6 +534,8 @@ export function installMedia(app: Express, store: Store, cfg: AppConfig, staffFr
     if (!event || typeof event !== "object") throw new ApiError("VALIDATION", "invalid webhook body", 400);
     // Egress results for evidence clips (clips.ts).
     if ((event as { egressInfo?: unknown }).egressInfo) { res.json(applyEgressWebhook(store, event as { egressInfo?: unknown })); return; }
+    // A participant joining (or publishing) without a live grant, or with a revoked token, is evicted (#129).
+    noteParticipant(store, event);
     const staff = staffWebhook(event);
     if (staff) {
       hooks.staffMedia?.(staff.identity, staff.examId, staff.joined);

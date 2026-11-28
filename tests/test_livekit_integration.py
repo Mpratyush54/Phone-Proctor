@@ -10,6 +10,7 @@ which records STREAM_LOST when the laptop leaves and STREAM_RESTORED when it ret
 import asyncio
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -23,7 +24,9 @@ import pytest
 pytestmark = pytest.mark.skipif(os.environ.get("PROCTOR_TEST_LIVEKIT") != "1", reason="set PROCTOR_TEST_LIVEKIT=1 to run against livekit-server")
 
 ROOT = Path(__file__).resolve().parents[1]
-LK_PORT, LK_TCP, LK_UDP = 17880, 17881, 17882
+# PROCTOR_TEST_LIVEKIT_PORT moves the media server's three ports, so parallel runs do not collide.
+LK_PORT = int(os.environ.get("PROCTOR_TEST_LIVEKIT_PORT", "17880"))
+LK_TCP, LK_UDP = LK_PORT + 1, LK_PORT + 2
 KEY, SECRET = "devkey", "secret"
 
 
@@ -158,7 +161,9 @@ def test_laptop_publishes_staff_subscribes_and_stream_loss_is_alerted(stack):
         assert received.get("microphone") == 1, "the consented microphone is published"
         print("simulcast:", simulcast)
         assert simulcast.get("camera") is True, "camera published with simulcast layers"
-        assert identities == {f"{info['session_id']}:{info['credentials']['device_credential_id']}:laptop"}
+        # One identity per token (#129): `session:device:kind:<hex>`.
+        assert len(identities) >= 1 and all(re.fullmatch(f"{info['session_id']}:{info['credentials']['device_credential_id']}:laptop:[0-9a-f]{{12}}", i)
+                                            for i in identities), identities
 
         # The laptop leaves (pause, crash or network loss): the media server's signed webhook raises the alert.
         active["on"] = False
@@ -207,3 +212,70 @@ def test_laptop_publishes_staff_subscribes_and_stream_loss_is_alerted(stack):
     # LiveKit webhook times have one-second resolution, so a stream that returns within the same
     # second is reported as 0 ms lost; the duration is never negative or missing.
     assert all(isinstance(e["details"]["lost_ms"], int) and e["details"]["lost_ms"] >= 0 for e in restored)
+
+
+def _harness(info, command: str) -> dict:
+    harness = info["_harness"]
+    harness.stdin.write(command + "\n")
+    harness.stdin.flush()
+    return json.loads(harness.stdout.readline())
+
+
+def test_evicted_participants_cannot_rejoin_with_their_still_valid_tokens(stack):
+    """#129: a staff viewer and an AI worker removed from the room rejoin with the token they still
+    hold; LiveKit lets them in, its signed participant_joined webhook reaches the control plane, and
+    the eviction loop removes them again (judge3's rejoin.py, against a real livekit-server)."""
+    import requests
+    from livekit import rtc
+    info, log_path = stack
+    viewer = requests.post(f"{info['api']}/api/v1/exams/{info['exam_id']}/media/token",
+                           headers={"cookie": info["viewer"]["cookie"], "x-csrf-token": info["viewer"]["csrf"]}, timeout=5).json()
+    worker = requests.post(f"{info['api']}/api/v1/exams/{info['exam_id']}/media/worker-token",
+                           headers={"authorization": f"Bearer {info['worker']['credential']}"}, timeout=5).json()
+    assert viewer["identity"] != worker["identity"]
+
+    async def connected(grant):
+        room = rtc.Room()
+        await room.connect(grant["url"], grant["token"])
+        assert room.connection_state == rtc.ConnectionState.CONN_CONNECTED
+        return room
+
+    async def gone(room, seconds: float) -> bool:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline and room.connection_state == rtc.ConnectionState.CONN_CONNECTED:
+            await asyncio.sleep(0.2)
+        return room.connection_state != rtc.ConnectionState.CONN_CONNECTED
+
+    async def evict_again(grant) -> dict:
+        # The worker's eviction loop, run until the rejoin's webhook has queued a removal and it ran.
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            result = await asyncio.to_thread(_harness, info, "process")
+            if result["removed"]:
+                return result
+            await asyncio.sleep(0.3)
+        raise AssertionError(f"no removal queued for the rejoined {grant['identity']}")
+
+    async def scenario():
+        for grant, command, reason in [(viewer, "revoke-viewer", "staff_session_ended"), (worker, "revoke-worker", "worker_credential_revoked")]:
+            first = await connected(grant)
+            revoked = await asyncio.to_thread(_harness, info, command)
+            print(command, revoked)
+            assert {"identity": grant["identity"], "reason": reason} in revoked["queued"]
+            assert revoked["removed"] >= 1
+            assert await gone(first, 10), f"{grant['identity']} removed"
+            await first.disconnect()
+            # Rejoin with the same, still valid token: admitted by LiveKit, then evicted again.
+            again = await connected(grant)
+            print("rejoined:", grant["identity"])
+            result = await evict_again(grant)
+            print("evicted again:", result)
+            assert {"identity": grant["identity"], "reason": "rejoined_after_revocation"} in result["queued"]
+            assert await gone(again, 10), f"the rejoined {grant['identity']} was evicted again"
+            await again.disconnect()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        print("--- livekit-server log tail ---")
+        print("\n".join(log_path.read_text(errors="replace").splitlines()[-15:]))

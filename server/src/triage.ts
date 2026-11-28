@@ -1034,7 +1034,8 @@ export function installTriage(app: Express, store: Store, cfg: AppConfig, staffF
     const room = roomName(exam.id);
     const issued = accessToken(cfg, { identity, room, canPublish: false, canSubscribe: true, hidden: true, ttlS: WORKER_MEDIA_TOKEN_TTL_S });
     // Bound to the requesting credential and its chain: revoking or outliving them evicts this subscriber (#122).
-    recordGrant(store, { room, identity, examId: exam.id, orgId: exam.orgId, kind: "worker", credentialId: claims.id, chain: claims.chain ?? claims.id });
+    recordGrant(store, { room, identity, examId: exam.id, orgId: exam.orgId, kind: "worker", credentialId: claims.id, chain: claims.chain ?? claims.id,
+      expiresAt: Date.parse(issued.expires_at) });
     store.audit.push({ orgId: exam.orgId, action: "media.worker_token", payload: { examId: exam.id, identity, credentialId: claims.id } });
     res.json({ url: cfg.LIVEKIT_URL!.trim(), room, identity, ...issued });
   }));

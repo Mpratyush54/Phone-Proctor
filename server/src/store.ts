@@ -202,7 +202,13 @@ export type MediaGrantRow = {
   credentialId?: string; chain?: string;
   /** Device grants: the track sources the token allows (each needs the candidate's consent, consent-gate.ts). */
   sources?: string[];
+  /** When the token stops being accepted for a join (its `exp`), ms (#129). */
+  expiresAt?: number;
+  /** Signed webhooks: when the participant last joined and left the room (#129). */
+  joinedAt?: number; leftAt?: number;
 };
+/** A revoked identity: a join with its token (still valid until `until`) is evicted again (#129). */
+export type MediaTombstone = { room: string; identity: string; examId: string; orgId: string; kind: MediaGrantRow["kind"]; reason: string; at: number; until: number };
 /** A participant that must be removed from LiveKit, retried until the media server confirms. */
 export type MediaRevocation = {
   id: string; room: string; identity: string; examId: string; orgId: string; reason: string;
@@ -273,6 +279,8 @@ export class Store {
   mediaGrants = new Map<string, MediaGrantRow>();
   /** LiveKit participants awaiting removal because their control-plane access ended. */
   mediaRevocations = new Map<string, MediaRevocation>();
+  /** Revoked LiveKit identities, `${room}|${identity}`, kept until their token can no longer join (#129). */
+  mediaTombstones = new Map<string, MediaTombstone>();
   /** Invigilator triage queue (triage.ts). */
   triageItems = new Map<string, TriageItem>();
   /** Last random spot check per exam (triage.ts). */

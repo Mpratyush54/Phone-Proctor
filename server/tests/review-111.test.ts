@@ -97,11 +97,9 @@ test("#111-1 LiveKit access ends with control-plane access: unassign, logout, re
   const { base, close } = await serve(f.store);
   const later = () => Date.now() + 120_000;
   try {
-    // Grants: staff (deterministic per sign-in), laptop, phone, worker.
+    // Grants: staff (the sign-in's identity plus a per-token suffix, #129), laptop, phone, worker.
     const staffGrant = await (await fetch(`${base}/exams/${f.exam.id}/media/token`, { method: "POST", headers: f.invigilator.headers })).json();
-    assert.equal(staffGrant.identity, `staff:${f.invigilator.id}:${f.invigilator.staffSessionId}`, "staff identity is fixed per staff sign-in");
-    const again = await (await fetch(`${base}/exams/${f.exam.id}/media/token`, { method: "POST", headers: f.invigilator.headers })).json();
-    assert.equal(again.identity, staffGrant.identity);
+    assert.match(staffGrant.identity, new RegExp(`^staff:${f.invigilator.id}:${f.invigilator.staffSessionId}:[0-9a-f]{12}$`), "staff identity names the sign-in");
     const laptopGrant = await (await fetch(`${base}/desktop/${f.session.id}/media/token`, { method: "POST", headers: device(f.laptop) })).json();
     const phoneGrant = await (await fetch(`${base}/sessions/${f.session.id}/media/token`, { method: "POST", headers: device(f.phone) })).json();
     const worker = { authorization: `Bearer ${mintWorkerCredential(f.store, f.exam).credential}` };
@@ -164,7 +162,7 @@ test("#111-1 LiveKit access ends with control-plane access: unassign, logout, re
   } finally { await close(); await fake.close(); }
 });
 
-test("#111-1 a re-authorized identity cancels its pending removal; a failing media server is audited and retried", async () => {
+test("#111-1 re-authorized staff get a new identity (the old token's removal stands); a failing media server is audited and retried", async () => {
   const f = fixture();
   const fake = await fakeRoomService();
   const { base, close } = await serve(f.store);
@@ -174,18 +172,21 @@ test("#111-1 a re-authorized identity cancels its pending removal; a failing med
     reconcileGrants(f.store);
     assert.equal(f.store.mediaRevocations.size, 1);
     f.store.assignStaff(f.ctx, f.exam.id, f.invigilator.id, "invigilator");
-    assert.equal((await fetch(`${base}/exams/${f.exam.id}/media/token`, { method: "POST", headers: f.invigilator.headers })).status, 200);
-    assert.equal(f.store.mediaRevocations.size, 0, "authorized again: the pending removal must not kick the new connection");
+    const renewed = await fetch(`${base}/exams/${f.exam.id}/media/token`, { method: "POST", headers: f.invigilator.headers });
+    assert.equal(renewed.status, 200);
+    const fresh = (await renewed.json()).identity;
+    assert.notEqual(fresh, grant.identity, "#129: the new token is a new participant, so removing the old one never kicks it");
+    assert.deepEqual([...f.store.mediaRevocations.values()].map((row) => row.identity), [grant.identity], "the revoked token's removal stands");
     f.store.unassignStaff(f.ctx, f.exam.id, f.invigilator.id, "invigilator");
     reconcileGrants(f.store);
     fake.state.fail = 100;
     let clock = Date.now();
     for (let i = 0; i < 6; i++) { await processRevocations(f.store, fake.service, undefined, () => clock); clock += 61_000; }
-    const row = [...f.store.mediaRevocations.values()][0];
-    assert.equal(row.identity, grant.identity);
+    const row = [...f.store.mediaRevocations.values()].find((r) => r.identity === grant.identity)!;
     assert.equal(row.attempts, 6);
     assert.equal(row.lastError, "503 unavailable");
-    assert.equal(f.store.audit.filter((a) => a.action === "media.revocation_failing").length, 1, "audited once when it keeps failing");
+    assert.equal(f.store.audit.filter((a) => a.action === "media.revocation_failing" && (a.payload as { identity: string }).identity === grant.identity).length, 1,
+      "audited once when it keeps failing");
   } finally { await close(); await fake.close(); }
 });
 
@@ -269,8 +270,14 @@ test("#111-3 the LiveKit desk covers a candidate only after the console reports 
     assert.equal((await (await heartbeat()).json()).items[0].covered, false);
     assert.equal((await heartbeat({ connected: true, receiving: [f.session.id] })).status, 200);
     assert.equal(live.hasCoverage(f.session.id), false, "no staff join seen by the media server yet");
-    live.staffMedia(`staff:${f.invigilator.id}:${f.invigilator.staffSessionId}`, f.exam.id, true);
+    // #129: each token has its own identity, `<sign-in>:<suffix>`; a reconnect's new token joins before the old one leaves.
+    const signIn = `staff:${f.invigilator.id}:${f.invigilator.staffSessionId}`;
+    live.staffMedia(`${signIn}:00112233aabb`, f.exam.id, true);
     assert.equal((await (await heartbeat({ connected: true, receiving: [f.session.id] })).json()).items[0].covered, true);
+    live.staffMedia(`${signIn}:44556677ccdd`, f.exam.id, true);
+    live.staffMedia(`${signIn}:00112233aabb`, f.exam.id, false);
+    assert.equal((await (await heartbeat({ connected: true, receiving: [f.session.id] })).json()).items[0].covered, true, "the newer token is still in");
+    live.staffMedia(`staff:${f.invigilator.id}:${randomUUID()}:8899aabbccdd`, f.exam.id, false);
     assert.equal((await (await heartbeat({ connected: false, receiving: [f.session.id] })).json()).items[0].covered, false, "disconnected");
     assert.equal((await heartbeat("not json")).status, 400);
     const posted = await fetch(`${path}/media`, { method: "POST", headers: { ...f.invigilator.headers, "x-live-desk": lease }, body: JSON.stringify({ connected: true, receiving: [f.session.id] }) });
