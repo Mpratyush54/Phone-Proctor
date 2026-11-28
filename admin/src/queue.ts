@@ -1,19 +1,95 @@
 /** Invigilator queue: wording and rules shared by the Queue page (server: server/src/triage.ts). */
 
 export type QueueEvidence = { track_sid: string; stream: string; from: number; to: number };
+export type FindingDetailValue = string | number | boolean | string[];
+/** One finding behind a queue item, as plain facts (server: listQueue). */
+export type QueueFinding = {
+  type: string; source: "worker" | "laptop" | "exam_page" | "server"; started_at: number; ended_at: number | null; confidence?: number;
+  details?: Record<string, FindingDetailValue>;
+};
 export type QueueItem = {
-  id: string; session_id: string; display_name: string; kind: "alert" | "spot_check"; severity: "high" | "medium" | "low";
-  reason: string; types: string[]; evidence: QueueEvidence[]; risk: number; status: "open" | "resolved"; escalated: boolean;
+  /** `system`: about the whole exam (for example the automatic checks stopping), with no candidate. */
+  id: string; session_id: string | null; display_name: string; kind: "alert" | "spot_check" | "system"; severity: "high" | "medium" | "low";
+  reason: string; types: string[]; findings?: QueueFinding[]; evidence: QueueEvidence[]; risk: number; status: "open" | "resolved"; escalated: boolean;
   created_at: number; updated_at: number; claimed_by: string | null; claimed_by_me: boolean; claim_until: number | null;
   lifecycle?: string; resolved_by?: string; resolved_at?: number; action?: QueueAction; note?: string;
 };
-export type QueueList = { exam_id: string; server_time: number; items: QueueItem[]; total: number };
+/** Whether the AI checks are running for the exam (server: signals.ts aiWorkerStatus). */
+export type AiWorkerStatus = { state: "idle" | "ok" | "down"; last_seen_at: number | null; silent_s?: number };
+export type QueueList = { exam_id: string; server_time: number; items: QueueItem[]; total: number; ai_worker?: AiWorkerStatus };
+
+/** Plain wording for every finding type (server: FINDING_LABELS in server/src/triage.ts). */
+export const FINDING_LABELS: Record<string, string> = {
+  FACE_ABSENT: "Face not visible", MULTIPLE_FACES: "More than one face visible", SCREEN_CODE_MISSING: "Phone camera cannot see the screen code",
+  SCREEN_CODE_MISMATCH: "Phone camera shows a wrong or old screen code", PHONE_VIEW_CHANGED: "Phone camera view changed", SPEECH_DETECTED: "Speech detected",
+  IDENTITY_MISMATCH: "Face does not match the candidate's check-in photo", SECOND_PERSON: "Another person in view", PHONE_ON_DESK: "A phone in view",
+  BOOK_OR_PAPER: "A book in view", LOOKING_AWAY_PATTERN: "Repeatedly looking away the same way",
+  PHONE_UNPAIRED: "Phone unpaired during the exam", PHONE_LOST: "Phone stopped responding", STREAM_LOST: "Live webcam or screen stream stopped",
+  LAPTOP_DISCONNECTED: "Laptop disconnected", HIDDEN_OVERLAY: "Laptop reports a window hidden from screen capture", REMOTE_CONTROL: "Laptop reports remote access",
+  MULTI_MONITOR: "Laptop reports more than one display", VIRTUAL_CAMERA: "Laptop reports a virtual camera", VM: "Laptop reports a virtual machine",
+  EXAM_WINDOW_LEFT: "Exam page not in view", CLIPBOARD_ATTEMPT: "Copy or paste attempt (blocked)",
+  HINTS_INCONSISTENT: "Laptop checks reported conflicting values", HINTS_UNAVAILABLE: "Laptop checks not reporting",
+};
+
+const LOOK_DIRECTIONS: Record<string, string> = { left: "to their left", right: "to their right", down: "down" };
+const HINT_FIELDS: Record<string, string> = {
+  monitor_count: "number of displays", remote_session: "remote session", remote_tools: "remote-access apps", hypervisor: "virtual machine",
+  virtual_cameras: "virtual cameras", capture_excluded_windows: "hidden windows", hints: "the whole report",
+};
+const HINT_GAPS: Record<string, string> = {
+  not_received: "nothing received since the exam started", stopped: "reports stopped arriving while the laptop was online",
+  probe_failed: "every check failed on the laptop", unreadable: "the report could not be read",
+};
+const STREAMS: Record<string, string> = { "laptop:camera": "Webcam", "laptop:screen_share": "Screen share", "laptop:microphone": "Microphone", "phone:camera": "Phone camera" };
+const list = (value: FindingDetailValue | undefined) => Array.isArray(value) ? value.map(String) : [];
+const plain = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+/**
+ * A finding's details as one plain sentence fragment (no JSON): "2 displays", "Running: anydesk.exe",
+ * "overlay.exe: Notes". Empty when there is nothing to add to the label.
+ */
+export function describeFindingDetails(type: string, details: Record<string, FindingDetailValue> = {}): string {
+  switch (type) {
+    case "MULTI_MONITOR": return typeof details.monitors === "number" ? `${details.monitors} displays connected` : "";
+    case "REMOTE_CONTROL": return [details.remote_session === true ? "remote desktop session" : "", list(details.tools).length ? `running: ${list(details.tools).join(", ")}` : ""]
+      .filter(Boolean).join("; ");
+    case "VIRTUAL_CAMERA": return list(details.cameras).length ? `camera devices: ${list(details.cameras).join(", ")}` : "";
+    case "HIDDEN_OVERLAY": return list(details.windows).length ? `windows: ${list(details.windows).join("; ")}` : "";
+    case "EXAM_WINDOW_LEFT": return list(details.how).map((how) => how === "hidden" ? "page hidden or another window in front" : "left full screen").join(" and ");
+    case "CLIPBOARD_ATTEMPT": return typeof details.attempts === "number" ? plain(details.attempts, "attempt") : "";
+    case "HINTS_UNAVAILABLE": return HINT_GAPS[String(details.reason)] ?? "";
+    case "HINTS_INCONSISTENT": return list(details.fields).length ? `about ${list(details.fields).map((f) => HINT_FIELDS[f] ?? "another value").join(", ")}` : "";
+    case "STREAM_LOST": return STREAMS[String(details.stream)] ?? "";
+    case "PHONE_LOST": return typeof details.silent_s === "number" ? `no contact for ${plain(details.silent_s, "second")}` : "";
+    case "LOOKING_AWAY_PATTERN": return details.direction
+      ? `${Number(details.excursions || 0)} times ${LOOK_DIRECTIONS[String(details.direction)] || String(details.direction)} within 2 minutes` : "";
+    default: return "";
+  }
+}
+
+/** The exam-wide alarm shown when the automatic checks stop (server: signals.ts). */
+export function aiAlarmText(silentS?: number): string {
+  const since = silentS ? ` for ${silentS >= 120 ? `${Math.round(silentS / 60)} minutes` : plain(silentS, "second")}` : "";
+  return `Automatic checks have not run${since}. Nothing new will be flagged until they are back: watch candidates directly.`;
+}
+
+const SOURCES: Record<string, string> ={ laptop: "reported by the candidate's laptop", exam_page: "reported by the exam page" };
+
+/** One line per finding for the queue: label, details, how long, and who reported it. */
+export function describeFinding(finding: QueueFinding, now: number): string {
+  const label = FINDING_LABELS[finding.type] || "Flag";
+  const detail = describeFindingDetails(finding.type, finding.details);
+  const seconds = Math.round(((finding.ended_at ?? now) - finding.started_at) / 1000);
+  const span = finding.ended_at === null ? "ongoing" : seconds >= 2 ? `for ${plain(seconds, "second")}` : "";
+  return [detail ? `${label}: ${detail}` : label, span, SOURCES[finding.source] ?? ""].filter(Boolean).join(" · ");
+}
 export type QueueAction = "dismiss" | "warned" | "redo_placement" | "placement_accepted" | "paused" | "escalated";
 
 /** Severity chip: label and the status tone used by `.status-*`. */
 export function severityChip(item: Pick<QueueItem, "severity" | "kind" | "escalated">): { label: string; tone: "bad" | "warning" | "info" } {
   if (item.escalated) return { label: "Escalated", tone: "bad" };
   if (item.kind === "spot_check") return { label: "Spot check", tone: "info" };
+  if (item.kind === "system") return { label: "Whole exam", tone: "bad" };
   return item.severity === "high" ? { label: "High", tone: "bad" } : item.severity === "medium" ? { label: "Medium", tone: "warning" } : { label: "Low", tone: "info" };
 }
 
@@ -33,7 +109,16 @@ export function canClaim(item: Pick<QueueItem, "escalated" | "claimed_by">, can:
   return can("queue.handle") && !item.claimed_by && (!item.escalated || can("session.command"));
 }
 
-export function actionsFor(item: Pick<QueueItem, "types" | "escalated">, can: (permission: string) => boolean): ActionSpec[] {
+export function actionsFor(item: Pick<QueueItem, "types" | "escalated"> & { kind?: QueueItem["kind"] }, can: (permission: string) => boolean): ActionSpec[] {
+  if (item.kind === "system") {
+    // About the whole exam: nobody to warn or pause. Acknowledge it, or hand it to a lead.
+    return [
+      { action: "dismiss", button: "Acknowledge", title: "Acknowledge this alarm?", description: "Use this once you have checked the exam. The item moves to Resolved.",
+        confirm: "Acknowledge", busy: "Saving…", note: true },
+      ...(!item.escalated ? [{ action: "escalated" as const, button: "Escalate", title: "Escalate to a lead invigilator?", description: "The item goes back to the top of the queue for a lead invigilator.",
+        confirm: "Escalate", busy: "Escalating…", note: true }] : []),
+    ];
+  }
   const out: ActionSpec[] = [
     { action: "dismiss", button: "Dismiss", title: "Dismiss this item?", description: "Nothing is sent to the candidate. Say what you saw so the decision can be reviewed later.",
       confirm: "Dismiss", busy: "Dismissing…", needsReason: true },

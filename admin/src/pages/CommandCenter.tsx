@@ -6,7 +6,9 @@ import { LIVE_ROOM_LIMIT, ProctorDesk, rosterOrder } from "../components/Proctor
 import { ConfirmDialog, EmptyState, ErrorNotice, Icon, Loading, MoreMenu, PageHeader, Status, useMediaQuery, useResource } from "../components/ui";
 import { plural } from "../labels";
 import { applyBatch, applyDelta, type DeltaBatch, type Snapshot } from "../stream";
-import { usePush, type PushEvent } from "../push";
+import { needsRefresh, usePush, type PushEvent } from "../push";
+import { AiChecksAlarm } from "../components/AiChecksAlarm";
+import type { AiWorkerStatus, QueueList } from "../queue";
 import { describeOutcome, runInBatches } from "../bulk";
 import { joinedLabel, liveIndicatorLabel, messageUnavailableReason, readinessReason, resumeUnavailableReason, startUnavailableReason } from "../desk-status";
 const isNotFound = (error: unknown) => error instanceof ApiError && error.status === 404;
@@ -109,6 +111,12 @@ export function CommandCenter() {
   const { live, pollNow } = usePush(id ? { topic: "exam.deltas", exam_id: id } : null, onPush,
     { poll, intervalMs: 2000, cursor: () => current.current?.stream_seq });
   React.useEffect(() => { if (revision) { current.current = null; pollNow(); } }, [revision]);
+  // Exam-wide alarm when the automatic checks stop (#118): the alarm opens a queue item, so queue pushes refresh it.
+  const [aiWorker, setAiWorker] = React.useState<AiWorkerStatus | undefined>();
+  React.useEffect(() => setAiWorker(undefined), [id]);
+  const refreshAi = () => { if (auth.can("session.live_view")) api(`/api/v1/exams/${id}/queue?status=open`).then((q: QueueList) => setAiWorker(q.ai_worker)).catch(() => undefined); };
+  usePush(id ? { topic: "exam.queue", exam_id: id } : null, (event) => { if (needsRefresh(event)) refreshAi(); }, { poll: refreshAi, intervalMs: 10_000 });
+  const aiStatus = aiWorker ?? (snap as (Snapshot & { ai_worker?: AiWorkerStatus }) | null)?.ai_worker;
   /** Header indicator: Live while pushed, Reconnecting… while the console falls back to polling. */
   const indicator = !snap && connection === "connecting" ? "connecting" : live && connection === "connected" ? "connected" : "reconnecting";
   async function bulkWarn() {
@@ -161,6 +169,7 @@ export function CommandCenter() {
       {auth.can("session.warn") && <button disabled={busy || !!messageReason} title={messageReason ?? undefined} onClick={() => setConfirm(true)}>Message all candidates</button>}
       {auth.can("session.command") && startReason && <span className="field-help" id="desk-actions-help">{startReason}</span>}</div>
     {liveRequired && auth.can("session.command") && (ready.length > startable.length || interrupted.length > recoverable.length) && <div className="notice notice-warning" role="status"><Icon name="alert"/><span>Candidates can only start or resume while an invigilator watches them live. Select “Start live viewing” below first.</span></div>}
+    {aiStatus?.state === "down" && <AiChecksAlarm silentS={aiStatus.silent_s}/>}
     <ErrorNotice error={error} retry={() => setRevision((n) => n + 1)}/>{progress && <div className="notice" role="status"><span>{progress}</span></div>}{receipt && <div className="notice notice-success" role="status"><Icon name="check"/><span>{receipt}</span></div>}
     {failures && <div className="notice notice-warning" role="alert"><Icon name="alert"/><span>{failures}</span></div>}
     {snap ? <ProctorDesk key={id} examId={id} sessions={snap.sessions} rosterCount={rosterSize} setupLink={`/exams/${id}/setup`} canWatch={auth.can("session.live_view")} onCoverage={setCovered} mediaTransport={exam?.media_available ? exam?.media_transport : undefined}/> : <Loading label="Connecting to the live desk…"/>}

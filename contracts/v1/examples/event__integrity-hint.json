@@ -16,6 +16,7 @@
       "capture_excluded_windows": "unknown",
       "errors": ["capture_excluded_windows: OSError"]
     },
-    "changed": ["monitor_count", "remote_session", "remote_tools", "hypervisor", "virtual_cameras", "capture_excluded_windows", "errors"]
+    "changed": ["monitor_count", "remote_session", "remote_tools", "hypervisor", "virtual_cameras", "capture_excluded_windows", "errors"],
+    "observed_at": 1764288000.5
   }
 }

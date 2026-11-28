@@ -1,0 +1,416 @@
+import { randomUUID } from "node:crypto";
+import type { Store } from "./store.js";
+import { mediaPolicy } from "./media.js";
+import { persistItem, recordEpisode, type FindingDetails, type FindingSource, type FindingType, type TriageItem } from "./triage.js";
+
+/**
+ * Signals the AI worker cannot see, turned into triage findings (#115 gap 2, #118).
+ *
+ * - Laptop integrity hints (agent/integrity.py, INTEGRITY_HINT events): more than one display,
+ *   remote access, a virtual machine, a virtual camera, another app's window hidden from capture.
+ * - Exam page signals (candidate page → POST /candidate/signal): the page hidden or out of full
+ *   screen beyond a short grace period, and blocked copy/paste attempts.
+ * - Stream and device loss the server observes itself: the phone lost or unpaired, the laptop
+ *   offline beyond a grace period, the webcam or screen stream gone.
+ * - AI worker liveness: no worker poll for 30 s while candidates are taking a live-media exam.
+ *
+ * Hints and page signals come from the candidate's own device. They are review signals, never
+ * proof: a stream that stops, never starts, reports nothing or contradicts itself is noted too.
+ *
+ * Each condition is an episode that opens while it holds (after `openAfterMs`) and closes when a
+ * later report clears it. A clear must hold for `closeAfterMs` before the episode ends, so a value
+ * that flaps back within that window stays one episode.
+ */
+
+export const SIGNAL_TIMING = {
+  /** A hint condition must stay clear this long before its episode ends (flapping debounce). */
+  hintCloseAfterMs: 60_000,
+  /** The laptop re-sends its hints at least every minute (agent/remote.py); this much silence while online is a gap. */
+  hintStaleMs: 3 * 60_000,
+  /** The first hint is expected within this long of the session going live. */
+  hintFirstMs: 2 * 60_000,
+  /** The exam page may be hidden or leave full screen this long before it counts. */
+  windowGraceMs: 5_000,
+  windowCloseAfterMs: 10_000,
+  /** Copy/paste attempts this close together are one episode. */
+  clipboardMergeMs: 2 * 60_000,
+  /** A laptop disconnect counts after this long (a short network blip does not). */
+  disconnectGraceMs: 30_000,
+  /** A lost webcam or screen stream counts after this long (a quick republish does not). */
+  streamGraceMs: 15_000,
+  /** No AI worker poll for longer than this during a live exam raises the alarm. */
+  workerSilentMs: 30_000,
+} as const;
+
+type SessionRow = Store["sessions"] extends Map<string, infer S> ? S : never;
+
+type Spec = { type: FindingType; source: FindingSource; detector: string; openAfterMs: number; closeAfterMs: number; confidence: number };
+const T = SIGNAL_TIMING;
+/** Condition kinds. Client-reported hints carry less than full confidence. */
+const SPECS: Record<string, Spec> = {
+  MULTI_MONITOR: { type: "MULTI_MONITOR", source: "laptop", detector: "laptop-hints", openAfterMs: 0, closeAfterMs: T.hintCloseAfterMs, confidence: 0.9 },
+  REMOTE_CONTROL: { type: "REMOTE_CONTROL", source: "laptop", detector: "laptop-hints", openAfterMs: 0, closeAfterMs: T.hintCloseAfterMs, confidence: 0.8 },
+  VM: { type: "VM", source: "laptop", detector: "laptop-hints", openAfterMs: 0, closeAfterMs: T.hintCloseAfterMs, confidence: 0.8 },
+  VIRTUAL_CAMERA: { type: "VIRTUAL_CAMERA", source: "laptop", detector: "laptop-hints", openAfterMs: 0, closeAfterMs: T.hintCloseAfterMs, confidence: 0.7 },
+  HIDDEN_OVERLAY: { type: "HIDDEN_OVERLAY", source: "laptop", detector: "laptop-hints", openAfterMs: 0, closeAfterMs: T.hintCloseAfterMs, confidence: 0.9 },
+  HINTS_UNAVAILABLE: { type: "HINTS_UNAVAILABLE", source: "server", detector: "hint-stream", openAfterMs: 0, closeAfterMs: 0, confidence: 1 },
+  EXAM_WINDOW_LEFT: { type: "EXAM_WINDOW_LEFT", source: "exam_page", detector: "exam-page", openAfterMs: T.windowGraceMs, closeAfterMs: T.windowCloseAfterMs, confidence: 0.9 },
+  PHONE_LOST: { type: "PHONE_LOST", source: "server", detector: "phone-presence", openAfterMs: 0, closeAfterMs: 0, confidence: 1 },
+  PHONE_UNPAIRED: { type: "PHONE_UNPAIRED", source: "server", detector: "phone-presence", openAfterMs: 0, closeAfterMs: 0, confidence: 1 },
+  LAPTOP_DISCONNECTED: { type: "LAPTOP_DISCONNECTED", source: "server", detector: "laptop-presence", openAfterMs: T.disconnectGraceMs, closeAfterMs: 0, confidence: 1 },
+  STREAM_LOST: { type: "STREAM_LOST", source: "server", detector: "media-webhook", openAfterMs: T.streamGraceMs, closeAfterMs: 0, confidence: 1 },
+};
+const DETECTOR_VERSION = "1";
+const specOf = (key: string) => SPECS[key.split(":")[0]];
+
+type Condition = { since: number; details: FindingDetails; episodeId?: string; clearedAt?: number };
+export type SignalState = {
+  conditions: Record<string, Condition>;
+  hints?: { lastAt: number; lastSeq: number; last: Record<string, unknown>; conflict?: { fields: string[]; at: number } };
+  window?: { hidden?: number; fullscreen?: number };
+  clipboard?: { episodeId: string; firstAt: number; lastAt: number; count: number };
+};
+
+const examOpen = (store: Store, s: SessionRow) => store.exams.get(s.examId)?.status === "OPEN";
+const ended = (s: SessionRow) => s.desired === "ENDED" || s.observed === "ENDED";
+/** The candidate is meant to be taking the exam (the laptop may be offline or degraded). */
+const live = (store: Store, s: SessionRow) => s.desired === "IN_EXAM" && !ended(s) && examOpen(store, s);
+const inExam = (store: Store, s: SessionRow) => s.desired === "IN_EXAM" && s.observed === "IN_EXAM" && examOpen(store, s);
+const state = (s: SessionRow): SignalState => s.signals ??= { conditions: {} };
+
+// ---------------------------------------------------------------- condition episodes
+
+function report(store: Store, s: SessionRow, key: string, c: Condition, phase: "start" | "end", now: number) {
+  const spec = specOf(key);
+  recordEpisode(store, s, {
+    findingKey: `${c.episodeId}:${phase}`, episodeId: c.episodeId!, type: spec.type, phase, confidence: spec.confidence,
+    startedAt: c.since, ...(phase === "end" ? { endedAt: c.clearedAt } : {}), detector: spec.detector, detectorVersion: DETECTOR_VERSION,
+    details: c.details, source: spec.source,
+  }, now);
+}
+
+/** Open or close one condition's episode if its time has come. */
+function settle(store: Store, s: SessionRow, key: string, now: number) {
+  const st = state(s);
+  const c = st.conditions[key];
+  if (!c) return;
+  const spec = specOf(key);
+  if (!c.episodeId && c.clearedAt === undefined && now - c.since >= spec.openAfterMs) {
+    if (!live(store, s)) { delete st.conditions[key]; return; }
+    c.episodeId = `sig-${key.replace(/[^A-Za-z0-9_-]/g, "_")}-${c.since}-${randomUUID().slice(0, 8)}`;
+    report(store, s, key, c, "start", now);
+  }
+  if (c.episodeId && c.clearedAt !== undefined && now - c.clearedAt >= spec.closeAfterMs) {
+    delete st.conditions[key];
+    report(store, s, key, c, "end", now);
+  }
+}
+
+function settleDue(store: Store, s: SessionRow, key: string, c: Condition, now: number) {
+  const spec = specOf(key);
+  return (!c.episodeId && c.clearedAt === undefined && now - c.since >= spec.openAfterMs)
+    || (!!c.episodeId && c.clearedAt !== undefined && now - c.clearedAt >= spec.closeAfterMs)
+    || ended(s) || (!c.episodeId && !live(store, s));
+}
+
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+/** The condition holds (from `since`, when it is new). New conditions open only while the candidate is taking the exam. */
+function hold(store: Store, s: SessionRow, key: string, since: number, details: FindingDetails, now = since) {
+  const st = state(s);
+  let c = st.conditions[key];
+  if (!c) {
+    if (!live(store, s)) return;
+    c = st.conditions[key] = { since, details };
+  } else {
+    delete c.clearedAt;
+    if (!same(c.details, details)) {
+      c.details = details;
+      const episode = c.episodeId ? s.ai?.episodes.find((e) => e.id === c!.episodeId) : undefined;
+      if (episode) episode.details = details;
+    }
+  }
+  settle(store, s, key, Math.max(now, since));
+}
+
+/** The condition no longer holds at `at`. Before its grace period it leaves no trace. */
+function release(store: Store, s: SessionRow, key: string, at: number) {
+  const st = state(s);
+  const c = st.conditions[key];
+  if (!c) return;
+  settle(store, s, key, at);
+  if (!st.conditions[key]) return;
+  if (!c.episodeId) { delete st.conditions[key]; return; }
+  c.clearedAt ??= at;
+  settle(store, s, key, at);
+}
+
+function instant(store: Store, s: SessionRow, type: FindingType, source: FindingSource, detector: string, at: number, details: FindingDetails, now: number) {
+  const episodeId = `sig-${type}-${at}-${randomUUID().slice(0, 8)}`;
+  recordEpisode(store, s, { findingKey: `${episodeId}:instant`, episodeId, type, phase: "instant", confidence: 1, startedAt: at, endedAt: at,
+    detector, detectorVersion: DETECTOR_VERSION, details, source }, now);
+}
+
+// ---------------------------------------------------------------- laptop integrity hints
+
+const HINT_FIELDS = ["monitor_count", "remote_session", "remote_tools", "hypervisor", "virtual_cameras", "capture_excluded_windows"] as const;
+type HintField = typeof HINT_FIELDS[number];
+const UNKNOWN = Symbol("unknown");
+const INVALID = Symbol("invalid");
+/** The exam app's own windows are capture-protected on purpose (agent/desktop_client.py). */
+const EXAM_APP = /^phone-proctor(-preview)?(\.exe)?$/i;
+const MAX_NAMES = 10;
+const text = (value: unknown, max = 80) => String(value).replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, max);
+const names = (value: unknown) => Array.isArray(value) && value.every((v) => typeof v === "string") ? value.slice(0, MAX_NAMES).map((v) => text(v)) : INVALID;
+
+function parseField(field: HintField, value: unknown) {
+  if (value === "unknown" || value === undefined) return UNKNOWN;
+  switch (field) {
+    case "monitor_count": return Number.isInteger(value) && (value as number) >= 1 && (value as number) <= 64 ? value as number : INVALID;
+    case "remote_session":
+    case "hypervisor": return typeof value === "boolean" ? value : INVALID;
+    case "remote_tools":
+    case "virtual_cameras": return names(value);
+    case "capture_excluded_windows": {
+      if (!Array.isArray(value) || !value.every((w) => w && typeof w === "object" && !Array.isArray(w))) return INVALID;
+      return (value as { title?: unknown; process?: unknown }[])
+        .filter((w) => !EXAM_APP.test(String(w.process ?? "").trim()))
+        .slice(0, MAX_NAMES)
+        .map((w) => { const process = text(w.process ?? "unknown process", 60); const title = text(w.title ?? ""); return title ? `${process}: ${title}` : process; });
+    }
+  }
+}
+
+/**
+ * One INTEGRITY_HINT event (store.ingestEvent). Hints are applied in sequence order; an older
+ * event that arrives after a newer one changes nothing.
+ */
+export function noteIntegrityHint(store: Store, sessionId: string, seq: number, payload: unknown, now = Date.now()) {
+  const s = store.sessions.get(sessionId);
+  if (!s || ended(s)) return;
+  const st = state(s);
+  const body = (payload ?? {}) as { hints?: unknown; changed?: unknown; observed_at?: unknown };
+  if (st.hints && seq <= st.hints.lastSeq) return;
+  const previous = st.hints;
+  // The laptop's own clock places a late (buffered) hint; it can never move time backwards or ahead.
+  const floor = Math.max(previous?.lastAt ?? 0, now - 10 * 60_000);
+  const observed = typeof body.observed_at === "number" && Number.isFinite(body.observed_at) ? body.observed_at * 1000 : now;
+  const at = Math.min(now, Math.max(floor, observed));
+  const hints = body.hints && typeof body.hints === "object" && !Array.isArray(body.hints) ? body.hints as Record<string, unknown> : undefined;
+  // Every earlier event has arrived: a value that changed must be in the changed list.
+  const inOrder = (store.cursors.get(sessionId) ?? 0) >= seq;
+  st.hints = { lastAt: at, lastSeq: seq, last: hints ? Object.fromEntries(HINT_FIELDS.map((f) => [f, hints[f]])) : {} };
+  if (!store.liveSignals.hintWatch.has(sessionId)) store.liveSignals.hintWatch.set(sessionId, at);
+
+  const values = Object.fromEntries(HINT_FIELDS.map((f) => [f, hints ? parseField(f, hints[f]) : INVALID])) as Record<HintField, unknown>;
+  const conflicting = new Set<string>(HINT_FIELDS.filter((f) => values[f] === INVALID));
+  if (!hints) conflicting.add("hints");
+  if (hints && previous && inOrder && Array.isArray(body.changed)) {
+    for (const f of HINT_FIELDS) if (!same(previous.last[f], hints[f]) && !body.changed.includes(f)) conflicting.add(f);
+  }
+  // A laptop that keeps sending the same bad values is noted once per 10 minutes, not every minute.
+  const fields = [...conflicting].sort();
+  const noted = previous?.conflict;
+  if (fields.length && live(store, s) && !(noted && same(noted.fields, fields) && at - noted.at < 10 * 60_000)) {
+    instant(store, s, "HINTS_INCONSISTENT", "laptop", "laptop-hints", at, { fields }, now);
+    st.hints.conflict = { fields, at };
+  } else if (noted) st.hints.conflict = noted;
+
+  const known = (f: HintField) => values[f] !== UNKNOWN && values[f] !== INVALID;
+  if (HINT_FIELDS.every((f) => !known(f))) hold(store, s, "HINTS_UNAVAILABLE", at, { reason: hints && !conflicting.size ? "probe_failed" : "unreadable" }, now);
+  else release(store, s, "HINTS_UNAVAILABLE", at);
+
+  const flag = (key: string, field: HintField, on: (value: never) => boolean, details: (value: never) => FindingDetails) => {
+    if (!known(field)) return;
+    const value = values[field] as never;
+    if (on(value)) hold(store, s, key, at, details(value), now); else release(store, s, key, at);
+  };
+  flag("MULTI_MONITOR", "monitor_count", (n: number) => n >= 2, (n: number) => ({ monitors: n }));
+  flag("VM", "hypervisor", (v: boolean) => v, () => ({}));
+  flag("VIRTUAL_CAMERA", "virtual_cameras", (list: string[]) => list.length > 0, (list: string[]) => ({ cameras: list }));
+  flag("HIDDEN_OVERLAY", "capture_excluded_windows", (list: string[]) => list.length > 0, (list: string[]) => ({ windows: list }));
+  // Remote access: either sign is enough to hold it; only both known and clear release it.
+  const tools = known("remote_tools") ? values.remote_tools as string[] : undefined;
+  const session = known("remote_session") ? values.remote_session as boolean : undefined;
+  if (session === true || (tools && tools.length)) hold(store, s, "REMOTE_CONTROL", at, { tools: tools ?? [], remote_session: session === true }, now);
+  else if (session === false && tools) release(store, s, "REMOTE_CONTROL", at);
+}
+
+// ---------------------------------------------------------------- exam page
+
+export type ExamWindowSignal = "hidden" | "visible" | "fullscreen_left" | "fullscreen_entered" | "clipboard_blocked";
+export const EXAM_WINDOW_SIGNALS: readonly ExamWindowSignal[] = ["hidden", "visible", "fullscreen_left", "fullscreen_entered", "clipboard_blocked"];
+
+/** One signal from the candidate's exam page. */
+export function noteExamWindowSignal(store: Store, sessionId: string, kind: ExamWindowSignal, now = Date.now()) {
+  const s = store.sessions.get(sessionId);
+  if (!s || ended(s)) return;
+  const st = state(s);
+  if (kind === "clipboard_blocked") {
+    if (!live(store, s)) return;
+    const group = st.clipboard && now - st.clipboard.lastAt <= T.clipboardMergeMs ? st.clipboard
+      : st.clipboard = { episodeId: `sig-CLIPBOARD_ATTEMPT-${now}-${randomUUID().slice(0, 8)}`, firstAt: now, lastAt: now, count: 0 };
+    group.count += 1;
+    group.lastAt = Math.max(group.lastAt, now);
+    recordEpisode(store, s, { findingKey: `${group.episodeId}:${group.count}`, episodeId: group.episodeId, type: "CLIPBOARD_ATTEMPT", phase: "instant",
+      confidence: 0.9, startedAt: group.firstAt, endedAt: group.lastAt, detector: "exam-page", detectorVersion: DETECTOR_VERSION,
+      details: { attempts: group.count }, source: "exam_page" }, now);
+    return;
+  }
+  const w = st.window ??= {};
+  if (kind === "hidden") w.hidden ??= now;
+  if (kind === "visible") delete w.hidden;
+  if (kind === "fullscreen_left") w.fullscreen ??= now;
+  if (kind === "fullscreen_entered") delete w.fullscreen;
+  const how = [...(w.hidden !== undefined ? ["hidden"] : []), ...(w.fullscreen !== undefined ? ["fullscreen_left"] : [])];
+  if (how.length) hold(store, s, "EXAM_WINDOW_LEFT", Math.min(w.hidden ?? Infinity, w.fullscreen ?? Infinity), { how }, now);
+  else release(store, s, "EXAM_WINDOW_LEFT", now);
+}
+
+// ---------------------------------------------------------------- server-observed loss
+
+const WATCHED_STREAMS = new Set(["laptop:camera", "laptop:screen_share"]);
+
+/** A server timeline event (store.recordServerEvent): stream, phone and laptop loss and recovery. */
+export function noteServerSignal(store: Store, sessionId: string, eventType: string, details: Record<string, unknown> | undefined, at: number) {
+  const s = store.sessions.get(sessionId);
+  if (!s) return;
+  const stream = typeof details?.stream === "string" ? details.stream : "";
+  switch (eventType) {
+    case "DISCONNECTED": return hold(store, s, "LAPTOP_DISCONNECTED", at, typeof details?.reason === "string" ? { reason: text(details.reason, 40) } : {});
+    case "RECONNECTED": return release(store, s, "LAPTOP_DISCONNECTED", at);
+    case "PHONE_LOST": return hold(store, s, "PHONE_LOST", at, typeof details?.silent_ms === "number" ? { silent_s: Math.round(details.silent_ms / 1000) } : {});
+    case "PHONE_RESTORED": release(store, s, "PHONE_LOST", at); return release(store, s, "PHONE_UNPAIRED", at);
+    case "PHONE_UNPAIRED": return hold(store, s, "PHONE_UNPAIRED", at, {});
+    case "STREAM_LOST": if (WATCHED_STREAMS.has(stream)) hold(store, s, `STREAM_LOST:${stream}`, at, { stream }); return;
+    case "STREAM_RESTORED": if (WATCHED_STREAMS.has(stream)) release(store, s, `STREAM_LOST:${stream}`, at); return;
+  }
+}
+
+/** A phone is polling for this session again (a new pairing after an unpair). */
+export function notePhoneBack(store: Store, sessionId: string, at: number) {
+  const s = store.sessions.get(sessionId);
+  if (s?.signals?.conditions.PHONE_UNPAIRED) release(store, s, "PHONE_UNPAIRED", at);
+}
+
+// ---------------------------------------------------------------- AI worker liveness
+
+/** The AI worker polled /worker/state for this exam (its heartbeat). In memory only: a restart restarts the clock. */
+export function noteWorkerPoll(store: Store, examId: string, now = Date.now()) {
+  store.liveSignals.workerSeen.set(examId, now);
+}
+
+function watchedExams(store: Store) {
+  const exams = new Set<string>();
+  for (const s of store.sessions.values()) if (inExam(store, s)) exams.add(s.examId);
+  for (const examId of exams) if (mediaPolicy(store, examId).transport !== "livekit") exams.delete(examId);
+  return exams;
+}
+
+/** Whether the AI checks are running for an exam: idle (nobody taking a live-media exam), ok, or down. */
+export function aiWorkerStatus(store: Store, examId: string, now = Date.now(), watched = watchedExams(store)) {
+  const seen = store.liveSignals.workerSeen.get(examId);
+  if (!watched.has(examId)) return { state: "idle" as const, last_seen_at: seen ?? null };
+  const since = Math.max(seen ?? 0, store.liveSignals.workerWatch.get(examId) ?? now);
+  const silent = now - since;
+  return silent > T.workerSilentMs
+    ? { state: "down" as const, last_seen_at: seen ?? null, silent_s: Math.round(silent / 1000), since }
+    : { state: "ok" as const, last_seen_at: seen ?? null };
+}
+
+const workerItem = (store: Store, examId: string) =>
+  [...store.triageItems.values()].find((i) => i.examId === examId && i.kind === "system" && i.status === "open" && i.alarm?.kind === "worker_silent");
+
+function workerWork(store: Store, now: number, apply: boolean) {
+  const watched = watchedExams(store);
+  const watch = store.liveSignals.workerWatch;
+  for (const examId of [...watch.keys()]) if (!watched.has(examId)) watch.delete(examId);
+  for (const examId of watched) if (!watch.has(examId)) watch.set(examId, now);
+  let due = false;
+  for (const examId of watched) {
+    const status = aiWorkerStatus(store, examId, now, watched);
+    const item = workerItem(store, examId);
+    if (status.state === "down" && (!item || item.alarm!.recoveredAt !== undefined)) {
+      due = true;
+      if (!apply) continue;
+      const reason = `Automatic checks have stopped: no AI check has run for ${status.silent_s} s. Watch candidates directly until this clears.`;
+      if (item) {
+        item.alarm = { kind: "worker_silent", since: status.since };
+        item.reason = reason;
+        item.severity = "high";
+        item.updatedAt = now;
+        persistItem(item);
+        continue;
+      }
+      const exam = store.exams.get(examId)!;
+      const created: TriageItem = {
+        id: randomUUID(), orgId: exam.orgId, examId, sessionId: "", kind: "system", severity: "high", reason, types: [], episodeIds: [], evidence: [],
+        riskAtCreation: 0, status: "open", createdAt: now, updatedAt: now, alarm: { kind: "worker_silent", since: status.since },
+      };
+      store.triageItems.set(created.id, created);
+      store.audit.push({ orgId: exam.orgId, action: "worker.silent", payload: { examId, itemId: created.id, lastSeenAt: status.last_seen_at } });
+      persistItem(created);
+    } else if (status.state === "ok" && item && item.alarm!.recoveredAt === undefined) {
+      due = true;
+      if (!apply) continue;
+      item.alarm!.recoveredAt = now;
+      item.reason = `Automatic checks are running again after ${Math.round((now - item.alarm!.since) / 1000)} s without them. Review what happened meanwhile, then acknowledge.`;
+      item.updatedAt = now;
+      persistItem(item);
+    }
+  }
+  return due;
+}
+
+// ---------------------------------------------------------------- periodic work
+
+/** Time a live session's hint stream became overdue, if it has. */
+function hintsOverdue(store: Store, s: SessionRow, now: number) {
+  const watch = store.liveSignals.hintWatch;
+  if (!inExam(store, s)) { watch.delete(s.id); return undefined; }
+  if (s.connectivity === "offline") return undefined;
+  if (!watch.has(s.id)) watch.set(s.id, now);
+  const hints = s.signals?.hints;
+  const reconnected = s.connectionSignal?.kind === "RECONNECTED" ? s.connectionSignal.at : 0;
+  const from = Math.max(hints ? Math.max(hints.lastAt, watch.get(s.id)!) : watch.get(s.id)!, reconnected);
+  const due = from + (hints ? T.hintStaleMs : T.hintFirstMs);
+  return now >= due && !s.signals?.conditions.HINTS_UNAVAILABLE ? { at: due, reason: hints ? "stopped" : "not_received" } : undefined;
+}
+
+function sessionWork(store: Store, s: SessionRow, now: number, apply: boolean) {
+  let due = false;
+  const st = s.signals;
+  if (st) {
+    for (const [key, c] of Object.entries(st.conditions)) {
+      if (!settleDue(store, s, key, c, now)) continue;
+      due = true;
+      if (!apply) continue;
+      if (ended(s)) {
+        // The exam is over for this candidate: nothing stays open.
+        if (c.episodeId) { c.clearedAt ??= now; delete st.conditions[key]; report(store, s, key, c, "end", now); } else delete st.conditions[key];
+      } else settle(store, s, key, now);
+    }
+    if (ended(s) && (st.window || st.clipboard)) {
+      due = true;
+      if (apply) { delete st.window; delete st.clipboard; }
+    }
+  }
+  const overdue = hintsOverdue(store, s, now);
+  if (overdue) {
+    due = true;
+    if (apply) hold(store, s, "HINTS_UNAVAILABLE", overdue.at, { reason: overdue.reason }, now);
+  }
+  return due;
+}
+
+/** True when signalsTick would change something. Only in-memory clocks (never checkpointed) are touched. */
+export function signalsDue(store: Store, now = Date.now()) {
+  for (const s of store.sessions.values()) if (sessionWork(store, s, now, false)) return true;
+  return workerWork(store, now, false);
+}
+
+/** Open and close signal episodes whose time has come, note overdue hint streams, and watch the AI worker. */
+export function signalsTick(store: Store, now = Date.now()) {
+  for (const s of store.sessions.values()) sessionWork(store, s, now, true);
+  workerWork(store, now, true);
+}

@@ -8,6 +8,7 @@ import { describeIssues } from "./validation.js";
 import { answerEntryHash, answerGenesis, answerValueHash, computeReceipt, walkAnswerChain, type AnswerRevision } from "./integrity.js";
 import { listAnswerRevisions } from "./db/persist.js";
 import { releasedResult } from "./results.js";
+import { EXAM_WINDOW_SIGNALS, noteExamWindowSignal, type ExamWindowSignal } from "./signals.js";
 
 const questionSchema = z.discriminatedUnion("type", [
   z.object({
@@ -533,12 +534,16 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
   app.post("/api/v1/candidate/signal", handle((req, res) => {
     const { enrollmentId } = candidate(req, true);
     const { attempt, state } = assessmentView(enrollmentId);
-    const kind = req.body?.kind as keyof ExamAttempt["signals"];
-    if (!["hidden", "fullscreen_left", "clipboard_blocked"].includes(kind)) throw assessmentError("Unknown browser signal.", 400);
-    if (state === "active" && attempt && (attempt.lastSignal[kind] || 0) + 15_000 <= Date.now()) {
-      attempt.signals[kind]++;
-      attempt.lastSignal[kind] = Date.now();
+    const kind = req.body?.kind as ExamWindowSignal;
+    if (!EXAM_WINDOW_SIGNALS.includes(kind)) throw assessmentError("Unknown browser signal.", 400);
+    // "visible" and "fullscreen_entered" only end a period away from the page: they are not counted.
+    const counted = kind === "hidden" || kind === "fullscreen_left" || kind === "clipboard_blocked" ? kind : undefined;
+    if (counted && state === "active" && attempt && (attempt.lastSignal[counted] || 0) + 15_000 <= Date.now()) {
+      attempt.signals[counted]++;
+      attempt.lastSignal[counted] = Date.now();
     }
+    // Every signal also feeds the triage queue (signals.ts): away beyond a grace period, grouped copy attempts.
+    if (attempt && (state === "active" || !counted)) noteExamWindowSignal(store, attempt.sessionId, kind);
     res.status(204).end();
   }));
 }

@@ -351,7 +351,7 @@ export async function upsertTriageItem(row: {
          status = EXCLUDED.status, escalated = EXCLUDED.escalated, updated_at = EXCLUDED.updated_at,
          claimed_by = EXCLUDED.claimed_by, claim_until = EXCLUDED.claim_until, resolved_by = EXCLUDED.resolved_by,
          resolved_at = EXCLUDED.resolved_at, action = EXCLUDED.action, note = EXCLUDED.note`,
-      [row.id, row.orgId, row.examId, row.sessionId, row.kind, row.severity, row.reason, JSON.stringify(row.types),
+      [row.id, row.orgId, row.examId, row.sessionId || null, row.kind, row.severity, row.reason, JSON.stringify(row.types),
         JSON.stringify(row.episodeIds), JSON.stringify(row.evidence ?? []), row.riskAtCreation, row.status, !!row.escalated,
         toTimestamp(row.createdAt), toTimestamp(row.updatedAt), row.claimedBy ?? null, toTimestamp(row.claimUntil),
         row.resolvedBy ?? null, toTimestamp(row.resolvedAt), row.action ?? null, row.note ?? null],

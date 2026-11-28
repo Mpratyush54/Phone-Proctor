@@ -118,7 +118,7 @@ export async function eraseCandidate(store: Store, ctx: StaffContext, enrollment
     baselines += dropBaselines(store, session.id);
     store.cameraFlags.delete(session.id);
     store.agentCapabilities.delete(session.id);
-    for (const key of ["timeline", "ai", "risk", "beacon", "media", "observationSignal", "connectionSignal", "phoneSignal", "streamSignal", "placementAcceptedAt", "phoneSeenAt"] as const) {
+    for (const key of ["timeline", "ai", "risk", "signals", "beacon", "media", "observationSignal", "connectionSignal", "phoneSignal", "streamSignal", "placementAcceptedAt", "phoneSeenAt"] as const) {
       delete session[key];
     }
     // Pre-exam checks: device notes, staff notes and redo reasons, stills' ids, windows.

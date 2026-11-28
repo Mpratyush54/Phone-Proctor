@@ -22,6 +22,7 @@ Under India's Digital Personal Data Protection Act, 2023 (DPDP Act):
 | Laptop | Whole-screen share (with consent, if the exam policy asks) | Live only; never stored | Invigilators assigned to the exam |
 | Laptop | Microphone (with consent, if the policy asks) | Live only; short clips only around a flagged moment | Invigilators assigned to the exam |
 | Laptop | Connection, lifecycle and integrity events (disconnects, window focus, clipboard blocks) | Yes, as the session timeline | Exam staff |
+| Laptop | Integrity hints during the exam, re-sent every minute: number of displays, remote-access app names, a virtual-machine or virtual-camera sign, and the app name and title of any other app's window hidden from screen capture | Yes, as the session timeline; matching ones become triage findings (signals for review, not conclusions) | Exam staff |
 | Laptop / browser | Answers, every saved revision (as hashes) and the submission receipt | Yes | Exam staff, reviewers |
 | Phone (paired) | Still photos of the desk and screen (with consent) | Yes, encrypted (AES-256-GCM) | Invigilators, reviewers |
 | Phone | Live desk video (with consent) | Never stored | Invigilators assigned to the exam |

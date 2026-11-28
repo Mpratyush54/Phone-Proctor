@@ -261,6 +261,23 @@ def test_remote_emits_on_start_and_changes_only_regardless_of_screen_policy(tmp_
         agent.runtime.wal.close()
 
 
+def test_remote_resends_unchanged_hints_as_a_keep_alive(tmp_path):
+    """The server notes a hint stream that stops (#115): unchanged hints are re-sent every minute."""
+    agent = make_agent(tmp_path, SimpleNamespace(snapshot=lambda: {"monitor_count": 1, "errors": []}))
+    agent.runtime.supervisor.desired_lifecycle_state = LifecycleState.IN_EXAM
+    async def exercise():
+        for now in (0, 15, 30, 45, 59.9, 75, 90, 105, 120, 135):
+            agent._integrity_next = 0.0  # sample on every poll in this test
+            await finish_probe(agent, now)
+    try:
+        asyncio.run(exercise())
+        rows = [json.loads(row["payload_json"]) for row in agent.runtime.wal.pending()]
+        assert [row["changed"] for row in rows] == [["monitor_count", "errors"], [], []]
+        assert all(isinstance(row["observed_at"], float) for row in rows)
+    finally:
+        agent.runtime.wal.close()
+
+
 def test_remote_probe_failure_is_an_observation(tmp_path):
     def failed(): raise OSError("unavailable")
     agent = make_agent(tmp_path, SimpleNamespace(snapshot=failed))

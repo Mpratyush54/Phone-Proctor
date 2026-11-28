@@ -9,6 +9,7 @@ import { ApiError, type StaffContext, type Store } from "./store.js";
 import { parseBody } from "./validation.js";
 import { workerChecks } from "./prechecks.js";
 import { baselineKinds } from "./worker-baselines.js";
+import { aiWorkerStatus, noteWorkerPoll, signalsDue, signalsTick } from "./signals.js";
 
 /**
  * Server-side AI findings, risk score and the invigilator triage queue (#99, #102).
@@ -21,9 +22,18 @@ import { baselineKinds } from "./worker-baselines.js";
 
 // ---------------------------------------------------------------- finding types and weights
 
-export const FINDING_TYPES = ["FACE_ABSENT", "MULTIPLE_FACES", "SCREEN_CODE_MISSING", "SCREEN_CODE_MISMATCH", "PHONE_VIEW_CHANGED", "SPEECH_DETECTED",
+/** Findings the AI worker may report (POST /worker/findings). */
+export const WORKER_FINDING_TYPES = ["FACE_ABSENT", "MULTIPLE_FACES", "SCREEN_CODE_MISSING", "SCREEN_CODE_MISMATCH", "PHONE_VIEW_CHANGED", "SPEECH_DETECTED",
   // Tier 1 (#100): triggered, budgeted detectors (ai_worker/tier1.py).
   "SECOND_PERSON", "PHONE_ON_DESK", "BOOK_OR_PAPER", "IDENTITY_MISMATCH", "LOOKING_AWAY_PATTERN"] as const;
+/**
+ * Findings the control plane derives itself (signals.ts): laptop integrity hints and exam-page
+ * signals, which the candidate's own device reports (#115), and stream and device loss the
+ * server observes (#118). The AI worker can never report these.
+ */
+export const SIGNAL_FINDING_TYPES = ["MULTI_MONITOR", "REMOTE_CONTROL", "VM", "VIRTUAL_CAMERA", "HIDDEN_OVERLAY", "EXAM_WINDOW_LEFT",
+  "CLIPBOARD_ATTEMPT", "HINTS_UNAVAILABLE", "HINTS_INCONSISTENT", "PHONE_LOST", "PHONE_UNPAIRED", "LAPTOP_DISCONNECTED", "STREAM_LOST"] as const;
+export const FINDING_TYPES = [...WORKER_FINDING_TYPES, ...SIGNAL_FINDING_TYPES] as const;
 export type FindingType = typeof FINDING_TYPES[number];
 export type TriageLevel = "high" | "medium" | "low";
 
@@ -46,6 +56,24 @@ export type TriageLevel = "high" | "medium" | "low";
  * | PHONE_ON_DESK         | 3        | no             | a (second) phone in view                        |
  * | BOOK_OR_PAPER         | 2        | no             | a book in view (loose paper is not detectable)  |
  * | LOOKING_AWAY_PATTERN  | 1.5      | no             | ≥ 4 long glances the same way within 2 min; weak alone |
+ * | PHONE_UNPAIRED        | 4        | yes (high)     | the phone was unpaired during the exam (server) |
+ * | PHONE_LOST            | 3.5      | yes (high)     | the paired phone stopped responding (server)    |
+ * | STREAM_LOST           | 2.5      | no             | webcam or screen stream gone > 15 s (server)    |
+ * | LAPTOP_DISCONNECTED   | 2        | no             | laptop offline > 30 s (server)                  |
+ * | HIDDEN_OVERLAY        | 3        | no             | laptop: another app's window is hidden from capture |
+ * | REMOTE_CONTROL        | 3        | no             | laptop: remote session or remote-access tool    |
+ * | MULTI_MONITOR         | 2        | no             | laptop: more than one display                   |
+ * | VIRTUAL_CAMERA        | 2        | no             | laptop: a virtual camera device is present      |
+ * | VM                    | 2        | no             | laptop: looks like a virtual machine            |
+ * | EXAM_WINDOW_LEFT      | 2        | no             | exam page hidden or out of full screen > 5 s    |
+ * | CLIPBOARD_ATTEMPT     | 1        | no             | blocked copy/paste attempts, grouped per 2 min  |
+ * | HINTS_INCONSISTENT    | 1.5      | no             | laptop hints contradict themselves              |
+ * | HINTS_UNAVAILABLE     | 1        | no             | laptop hints missing, stopped or all unknown    |
+ *
+ * Laptop and exam-page findings are reported by the candidate's own device, so they are review
+ * signals: confidence is below 1, none queues at once on its own, and a missing or contradictory
+ * hint stream is itself a finding (signals.ts). SPEECH_DETECTED open for 2 minutes or more queues
+ * on its own (`queueAfterMs`), whatever its score.
  *
  * Tier 1 findings come from generic COCO / face models that make mistakes on real desks, so only
  * the two with a strong, specific signal (a second person, a different face) queue at once; the
@@ -59,12 +87,17 @@ export type TriageLevel = "high" | "medium" | "low";
  * | SPEECH_DETECTED + MULTIPLE_FACES           | 4     |
  * | FACE_ABSENT + PHONE_VIEW_CHANGED           | 3     |
  * | SCREEN_CODE_MISSING + PHONE_VIEW_CHANGED   | 2     |
- * | FACE_ABSENT + SPEECH_DETECTED              | 2     |
  * | LOOKING_AWAY_PATTERN + PHONE_ON_DESK       | 3     |
  * | LOOKING_AWAY_PATTERN + BOOK_OR_PAPER       | 3     |
  * | SECOND_PERSON + SPEECH_DETECTED            | 3     |
+ * | SPEECH_DETECTED + LOOKING_AWAY_PATTERN     | 3, queues |
+ * | SPEECH_DETECTED + FACE_ABSENT              | 2, queues |
+ * | EXAM_WINDOW_LEFT + MULTI_MONITOR           | 2     |
+ * | EXAM_WINDOW_LEFT + REMOTE_CONTROL          | 2     |
  *
- * Queue thresholds: score ≥ 4 opens a medium item, ≥ 8 a high one.
+ * Queue thresholds: score ≥ 4 opens a medium item, ≥ 8 a high one. A combination marked
+ * "queues" opens at least a medium item whenever the two overlap (#118: talking while looking
+ * away or off camera is worth a look even when each signal on its own is weak).
  */
 export const RISK = {
   severity: {
@@ -79,7 +112,22 @@ export const RISK = {
     PHONE_ON_DESK: { weight: 3, immediate: false },
     BOOK_OR_PAPER: { weight: 2, immediate: false },
     LOOKING_AWAY_PATTERN: { weight: 1.5, immediate: false },
+    PHONE_UNPAIRED: { weight: 4, immediate: true },
+    PHONE_LOST: { weight: 3.5, immediate: true },
+    STREAM_LOST: { weight: 2.5, immediate: false },
+    LAPTOP_DISCONNECTED: { weight: 2, immediate: false },
+    HIDDEN_OVERLAY: { weight: 3, immediate: false },
+    REMOTE_CONTROL: { weight: 3, immediate: false },
+    MULTI_MONITOR: { weight: 2, immediate: false },
+    VIRTUAL_CAMERA: { weight: 2, immediate: false },
+    VM: { weight: 2, immediate: false },
+    EXAM_WINDOW_LEFT: { weight: 2, immediate: false },
+    CLIPBOARD_ATTEMPT: { weight: 1, immediate: false },
+    HINTS_INCONSISTENT: { weight: 1.5, immediate: false },
+    HINTS_UNAVAILABLE: { weight: 1, immediate: false },
   } satisfies Record<FindingType, { weight: number; immediate: boolean }>,
+  /** An episode of this type open (or lasting) at least this long queues a medium item on its own. */
+  queueAfterMs: { SPEECH_DETECTED: 2 * 60_000 } as Partial<Record<FindingType, number>>,
   duration: { floor: 0.5, perMinute: 1, cap: 3 },
   halfLifeMs: 10 * 60_000,
   /** Episodes that touch within this gap count as overlapping (instant findings have no length). */
@@ -88,11 +136,14 @@ export const RISK = {
     { a: "SPEECH_DETECTED", b: "MULTIPLE_FACES", boost: 4 },
     { a: "FACE_ABSENT", b: "PHONE_VIEW_CHANGED", boost: 3 },
     { a: "SCREEN_CODE_MISSING", b: "PHONE_VIEW_CHANGED", boost: 2 },
-    { a: "FACE_ABSENT", b: "SPEECH_DETECTED", boost: 2 },
     { a: "LOOKING_AWAY_PATTERN", b: "PHONE_ON_DESK", boost: 3 },
     { a: "LOOKING_AWAY_PATTERN", b: "BOOK_OR_PAPER", boost: 3 },
     { a: "SECOND_PERSON", b: "SPEECH_DETECTED", boost: 3 },
-  ] as { a: FindingType; b: FindingType; boost: number }[],
+    { a: "SPEECH_DETECTED", b: "LOOKING_AWAY_PATTERN", boost: 3, queues: true },
+    { a: "SPEECH_DETECTED", b: "FACE_ABSENT", boost: 2, queues: true },
+    { a: "EXAM_WINDOW_LEFT", b: "MULTI_MONITOR", boost: 2 },
+    { a: "EXAM_WINDOW_LEFT", b: "REMOTE_CONTROL", boost: 2 },
+  ] as { a: FindingType; b: FindingType; boost: number; queues?: boolean }[],
   thresholds: { medium: 4, high: 8 },
 } as const;
 
@@ -109,6 +160,19 @@ export const FINDING_LABELS: Record<FindingType, string> = {
   PHONE_ON_DESK: "A phone in view",
   BOOK_OR_PAPER: "A book in view",
   LOOKING_AWAY_PATTERN: "Repeatedly looking away the same way",
+  PHONE_UNPAIRED: "Phone unpaired during the exam",
+  PHONE_LOST: "Phone stopped responding",
+  STREAM_LOST: "Live webcam or screen stream stopped",
+  LAPTOP_DISCONNECTED: "Laptop disconnected",
+  HIDDEN_OVERLAY: "Laptop reports a window hidden from screen capture",
+  REMOTE_CONTROL: "Laptop reports remote access",
+  MULTI_MONITOR: "Laptop reports more than one display",
+  VIRTUAL_CAMERA: "Laptop reports a virtual camera",
+  VM: "Laptop reports a virtual machine",
+  EXAM_WINDOW_LEFT: "Exam page not in view",
+  CLIPBOARD_ATTEMPT: "Copy or paste attempt (blocked)",
+  HINTS_INCONSISTENT: "Laptop checks reported conflicting values",
+  HINTS_UNAVAILABLE: "Laptop checks not reporting",
 };
 
 export const CLAIM_TTL_MS = 3 * 60_000;
@@ -121,18 +185,26 @@ const MAX_PAST_MS = 12 * 3600_000;
 const MAX_FUTURE_MS = 60_000;
 
 export type Evidence = { track_sid: string; stream: string; from: number; to: number };
+/** Plain facts shown to staff with a finding (counts, names, reasons). Never biometric data. */
+export type FindingDetails = Record<string, string | number | boolean | string[]>;
+/** Who observed a finding: the AI worker, the candidate's laptop or exam page, or the server itself. */
+export type FindingSource = "worker" | "laptop" | "exam_page" | "server";
 export type Episode = {
   id: string; type: FindingType; confidence: number; startedAt: number; endedAt?: number;
   evidence: Evidence[]; detector: string; detectorVersion: string; receivedAt: number;
+  details?: FindingDetails; source?: FindingSource;
 };
 export type SessionAi = { episodes: Episode[]; seen: string[] };
 export type SessionRisk = { score: number; level?: TriageLevel; at: number };
 export type TriageAction = "dismiss" | "warned" | "redo_placement" | "placement_accepted" | "paused" | "escalated";
 export type TriageItem = {
-  id: string; orgId: string; examId: string; sessionId: string; kind: "alert" | "spot_check"; severity: TriageLevel;
+  /** `system`: an exam-wide item with no candidate (sessionId ""), such as the AI worker going silent. */
+  id: string; orgId: string; examId: string; sessionId: string; kind: "alert" | "spot_check" | "system"; severity: TriageLevel;
   reason: string; types: FindingType[]; episodeIds: string[]; evidence: Evidence[]; riskAtCreation: number;
   status: "open" | "resolved"; escalated?: boolean; createdAt: number; updatedAt: number;
   claimedBy?: string; claimUntil?: number; resolvedBy?: string; resolvedAt?: number; action?: TriageAction; note?: string;
+  /** For `system` items: what the alarm is about, when it began and when it cleared. */
+  alarm?: { kind: "worker_silent"; since: number; recoveredAt?: number };
 };
 
 const LEVEL_RANK: Record<TriageLevel, number> = { high: 3, medium: 2, low: 1 };
@@ -174,6 +246,25 @@ export function riskLevel(score: number): TriageLevel | undefined {
   return score >= RISK.thresholds.high ? "high" : score >= RISK.thresholds.medium ? "medium" : undefined;
 }
 
+/**
+ * The least level some evidence demands whatever the score (#118): an overlapping "queues"
+ * combination, or an episode of a `queueAfterMs` type that has lasted long enough.
+ */
+export function floorLevel(parts: readonly RiskPart[], episodes: Map<string, Episode>, now: number): TriageLevel | undefined {
+  for (const part of parts) {
+    if (part.kind === "combo") {
+      if (RISK.combos.some((c) => c.queues && c.a === part.types[0] && c.b === part.types[1])) return "medium";
+      continue;
+    }
+    const e = episodes.get(part.episodeIds[0]);
+    const after = e && RISK.queueAfterMs[e.type];
+    if (e && after !== undefined && (e.endedAt ?? now) - e.startedAt >= after) return "medium";
+  }
+  return undefined;
+}
+
+const maxLevel = (a: TriageLevel | undefined, b: TriageLevel | undefined) => !a ? b : !b ? a : LEVEL_RANK[a] >= LEVEL_RANK[b] ? a : b;
+
 const round1 = (value: number) => Math.round(value * 10) / 10;
 
 function describe(parts: RiskPart[], episodes: Map<string, Episode>, now: number) {
@@ -198,7 +289,7 @@ function describe(parts: RiskPart[], episodes: Map<string, Episode>, now: number
 function persist(work: () => Promise<void>) {
   if (process.env.DATABASE_URL) enqueuePersist(work);
 }
-const persistItem = (item: TriageItem) => persist(() => upsertTriageItem(item));
+export const persistItem = (item: TriageItem) => persist(() => upsertTriageItem(item));
 
 type SessionRow = Store["sessions"] extends Map<string, infer S> ? S : never;
 const ended = (s: SessionRow) => s.desired === "ENDED" || s.observed === "ENDED";
@@ -207,7 +298,8 @@ const ended = (s: SessionRow) => s.desired === "ENDED" || s.observed === "ENDED"
 export function evaluateSession(store: Store, session: SessionRow, now = Date.now(), trigger?: Episode) {
   const episodes = session.ai?.episodes ?? [];
   const { score, parts } = riskScore(episodes, now);
-  const level = riskLevel(score);
+  const byId = new Map(episodes.map((e) => [e.id, e]));
+  const level = maxLevel(riskLevel(score), floorLevel(parts, byId, now));
   const previous = session.risk;
   session.risk = { score: round1(score), ...(level ? { level } : {}), at: now };
   if (!previous || Math.abs(previous.score - session.risk.score) >= 0.1 || previous.level !== level) {
@@ -215,7 +307,6 @@ export function evaluateSession(store: Store, session: SessionRow, now = Date.no
   }
   if (ended(session)) return undefined;
 
-  const byId = new Map(episodes.map((e) => [e.id, e]));
   const open = [...store.triageItems.values()].find((i) => i.sessionId === session.id && i.kind === "alert" && i.status === "open");
   // A new high-severity finding (start or instant report) queues at once, whatever the score.
   const urgent = trigger && RISK.severity[trigger.type].immediate ? trigger : undefined;
@@ -246,7 +337,7 @@ export function evaluateSession(store: Store, session: SessionRow, now = Date.no
     .filter((i) => i.sessionId === session.id && i.kind === "alert" && i.status === "resolved").map((i) => i.resolvedAt ?? 0));
   const fresh = episodes.filter((e) => e.receivedAt > lastResolved && (e.endedAt ?? now) > lastResolved);
   const freshRisk = riskScore(fresh, now);
-  const freshLevel = urgent && urgent.receivedAt > lastResolved ? "high" : riskLevel(freshRisk.score);
+  const freshLevel = urgent && urgent.receivedAt > lastResolved ? "high" : maxLevel(riskLevel(freshRisk.score), floorLevel(freshRisk.parts, byId, now));
   if (!freshLevel) return undefined;
   const episodeIds = [...new Set([...(urgent ? [urgent.id] : []), ...freshRisk.parts.filter((p) => p.value > 0.05).flatMap((p) => p.episodeIds)])];
   const item: TriageItem = {
@@ -279,7 +370,7 @@ export const findingSchema = z.strictObject({
   finding_id: ID,
   episode_id: ID,
   session_id: z.string().uuid(),
-  type: z.enum(FINDING_TYPES),
+  type: z.enum(WORKER_FINDING_TYPES),
   phase: z.enum(["start", "end", "instant"]),
   confidence: z.number().min(0).max(1),
   started_at: MS,
@@ -333,36 +424,60 @@ export function ingestFinding(store: Store, examId: string, input: FindingInput,
   if (ai.seen.includes(input.finding_id)) return { duplicate: true, session };
   ai.seen.push(input.finding_id);
   if (ai.seen.length > SEEN_KEPT) ai.seen.splice(0, ai.seen.length - SEEN_KEPT);
+  const { episode, item } = recordEpisode(store, session, {
+    findingKey: input.finding_id, episodeId: input.episode_id, type: input.type, phase: input.phase, confidence: input.confidence,
+    startedAt: input.started_at, endedAt: input.ended_at, evidence: input.evidence, detector: input.detector.name,
+    detectorVersion: input.detector.version, details: input.details, source: "worker",
+  }, now);
+  return { duplicate: false, session, episode, item };
+}
 
-  let episode = ai.episodes.find((e) => e.id === input.episode_id);
-  const endedAt = input.phase === "instant" ? input.ended_at ?? input.started_at : input.ended_at;
+export type EpisodeReport = {
+  findingKey: string; episodeId: string; type: FindingType; phase: "start" | "end" | "instant"; confidence: number;
+  startedAt: number; endedAt?: number; evidence?: Evidence[]; detector: string; detectorVersion: string;
+  details?: FindingDetails; source: FindingSource;
+};
+
+/**
+ * Store one accepted report on its episode, put it on the timeline and in ai_finding, and
+ * re-evaluate the session's risk and queue item. Shared by AI worker findings and the
+ * control plane's own signals (signals.ts); callers have already checked and de-duplicated it.
+ */
+export function recordEpisode(store: Store, session: SessionRow, report: EpisodeReport, now = Date.now()) {
+  const ai = session.ai ??= { episodes: [], seen: [] };
+  const evidence = report.evidence ?? [];
+  let episode = ai.episodes.find((e) => e.id === report.episodeId);
+  const endedAt = report.phase === "instant" ? report.endedAt ?? report.startedAt : report.endedAt;
   if (!episode) {
-    episode = { id: input.episode_id, type: input.type, confidence: input.confidence, startedAt: input.started_at,
-      evidence: [], detector: input.detector.name, detectorVersion: input.detector.version, receivedAt: now };
+    episode = { id: report.episodeId, type: report.type, confidence: report.confidence, startedAt: report.startedAt,
+      evidence: [], detector: report.detector, detectorVersion: report.detectorVersion, receivedAt: now,
+      ...(report.source !== "worker" ? { source: report.source } : {}) };
     ai.episodes.push(episode);
     if (ai.episodes.length > EPISODES_KEPT) {
       const closed = ai.episodes.findIndex((e) => e.endedAt !== undefined);
       ai.episodes.splice(closed >= 0 ? closed : 0, 1);
     }
   } else {
-    episode.confidence = Math.max(episode.confidence, input.confidence);
-    episode.startedAt = Math.min(episode.startedAt, input.started_at);
+    episode.confidence = Math.max(episode.confidence, report.confidence);
+    episode.startedAt = Math.min(episode.startedAt, report.startedAt);
   }
+  if (report.details) episode.details = report.details;
   if (endedAt !== undefined) episode.endedAt = Math.min(Math.max(endedAt, episode.startedAt), now + MAX_FUTURE_MS);
-  episode.evidence = [...episode.evidence, ...input.evidence].slice(-10);
+  episode.evidence = [...episode.evidence, ...evidence].slice(-10);
 
-  const at = Math.min(input.phase === "end" ? input.ended_at! : input.started_at, now);
+  const at = Math.min(report.phase === "end" ? report.endedAt! : report.startedAt, now);
   store.recordServerEvent(session.id, "AI_FLAG", {
-    type: input.type, phase: input.phase, confidence: Math.round(input.confidence * 100) / 100, episode_id: input.episode_id,
+    type: report.type, phase: report.phase, confidence: Math.round(report.confidence * 100) / 100, episode_id: report.episodeId,
     started_at: episode.startedAt, ...(episode.endedAt !== undefined ? { ended_at: episode.endedAt, duration_ms: episode.endedAt - episode.startedAt } : {}),
-    detector: `${input.detector.name}@${input.detector.version}`,
-    ...(input.details ? { details: input.details } : {}),
+    detector: `${report.detector}@${report.detectorVersion}`,
+    ...(report.source !== "worker" ? { source: report.source } : {}),
+    ...(report.details ? { details: report.details } : {}),
   }, at);
-  persist(() => insertAiFinding({ id: randomUUID(), orgId: session.orgId, examId, sessionId: session.id, findingKey: input.finding_id,
-    episodeId: input.episode_id, type: input.type, phase: input.phase, confidence: input.confidence, startedAt: input.started_at,
-    endedAt: input.ended_at, evidence: input.evidence, detector: input.detector.name, detectorVersion: input.detector.version, receivedAt: now }));
-  const item = evaluateSession(store, session, now, input.phase === "end" ? undefined : episode);
-  return { duplicate: false, session, episode, item };
+  persist(() => insertAiFinding({ id: randomUUID(), orgId: session.orgId, examId: session.examId, sessionId: session.id, findingKey: report.findingKey,
+    episodeId: report.episodeId, type: report.type, phase: report.phase, confidence: report.confidence, startedAt: report.startedAt,
+    endedAt: report.endedAt, evidence, detector: report.detector, detectorVersion: report.detectorVersion, receivedAt: now }));
+  const item = evaluateSession(store, session, now, report.phase === "end" ? undefined : episode);
+  return { episode, item };
 }
 
 // ---------------------------------------------------------------- queue
@@ -381,12 +496,18 @@ export function listQueue(store: Store, ctx: StaffContext, examId: string, statu
   const items = [...store.triageItems.values()].filter((i) => i.examId === examId && i.status === status);
   items.sort(status === "open" ? orderItems : (a, b) => (b.resolvedAt ?? 0) - (a.resolvedAt ?? 0));
   const view = items.slice(0, 500).map((item) => {
-    const session = store.sessions.get(item.sessionId);
+    const session = item.sessionId ? store.sessions.get(item.sessionId) : undefined;
     const enrollment = session ? store.enrollments.get(session.enrollmentId) : undefined;
     const claimed = claimActive(item, now);
+    const byId = new Map((session?.ai?.episodes ?? []).map((e) => [e.id, e]));
+    // What each finding was, in plain facts (labels are applied by the console).
+    const findings = item.episodeIds.map((id) => byId.get(id)).filter((e): e is Episode => !!e).slice(-20).map((e) => ({
+      type: e.type, source: e.source ?? "worker", started_at: e.startedAt, ended_at: e.endedAt ?? null, confidence: Math.round(e.confidence * 100) / 100,
+      ...(e.details ? { details: e.details } : {}),
+    }));
     return {
-      id: item.id, session_id: item.sessionId, display_name: enrollment?.displayName ?? "Candidate", kind: item.kind,
-      severity: item.severity, reason: item.reason, types: item.types, evidence: item.evidence, risk: session?.risk?.score ?? 0,
+      id: item.id, session_id: item.sessionId || null, display_name: item.kind === "system" ? "All candidates" : enrollment?.displayName ?? "Candidate", kind: item.kind,
+      severity: item.severity, reason: item.reason, types: item.types, findings, evidence: item.evidence, risk: session?.risk?.score ?? 0,
       status: item.status, escalated: !!item.escalated, created_at: item.createdAt, updated_at: item.updatedAt,
       claimed_by: claimed ? item.claimedBy : null, claimed_by_me: claimed && item.claimedBy === ctx.userId,
       claim_until: claimed ? item.claimUntil : null,
@@ -394,7 +515,7 @@ export function listQueue(store: Store, ctx: StaffContext, examId: string, statu
       ...(item.status === "resolved" ? { resolved_by: item.resolvedBy, resolved_at: item.resolvedAt, action: item.action, note: item.note } : {}),
     };
   });
-  return { exam_id: examId, server_time: now, items: view, total: items.length };
+  return { exam_id: examId, server_time: now, items: view, total: items.length, ai_worker: aiWorkerStatus(store, examId, now) };
 }
 
 function itemFor(store: Store, examId: string, itemId: string) {
@@ -451,16 +572,19 @@ export function resolveItem(store: Store, ctx: StaffContext, examId: string, ite
   if (item.status !== "open") throw new ApiError("CONFLICT", "This item was already resolved.", 409);
   if (!claimActive(item, now) || item.claimedBy !== ctx.userId) throw new ApiError("CONFLICT", "Claim this item before acting on it.", 409);
   if (item.escalated && body.action !== "escalated") store.require(ctx, "session.command");
-  if (body.action === "dismiss" && (!body.reason || body.reason.length < 3)) throw new ApiError("VALIDATION", "Say why you are dismissing this item.", 400);
-  const session = store.sessions.get(item.sessionId);
-  if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
+  if (item.kind === "system") {
+    // An exam-wide alarm has no candidate to warn, pause or re-place: acknowledge or escalate it.
+    if (body.action !== "dismiss" && body.action !== "escalated") throw new ApiError("VALIDATION", "This item is about the whole exam: acknowledge or escalate it.", 400);
+  } else if (body.action === "dismiss" && (!body.reason || body.reason.length < 3)) throw new ApiError("VALIDATION", "Say why you are dismissing this item.", 400);
+  const session = item.sessionId ? store.sessions.get(item.sessionId) : undefined;
+  if (!session && item.kind !== "system") throw new ApiError("NOT_FOUND", "not found", 404);
   let command: { id: string; status: string } | undefined;
-  if (body.action === "warned") command = store.acceptCommand(ctx, session.id, "WARN", `triage:${item.id}:warn`, body.message ? { message: body.message } : {});
-  if (body.action === "redo_placement") command = store.acceptCommand(ctx, session.id, "WARN", `triage:${item.id}:placement`, { message: REDO_PLACEMENT_MESSAGE });
-  if (body.action === "paused") command = store.acceptCommand(ctx, session.id, "EXAM_PAUSE", `triage:${item.id}:pause`, {});
+  if (body.action === "warned") command = store.acceptCommand(ctx, session!.id, "WARN", `triage:${item.id}:warn`, body.message ? { message: body.message } : {});
+  if (body.action === "redo_placement") command = store.acceptCommand(ctx, session!.id, "WARN", `triage:${item.id}:placement`, { message: REDO_PLACEMENT_MESSAGE });
+  if (body.action === "paused") command = store.acceptCommand(ctx, session!.id, "EXAM_PAUSE", `triage:${item.id}:pause`, {});
   if (body.action === "placement_accepted") {
-    session.placementAcceptedAt = now;
-    store.recordServerEvent(session.id, "PLACEMENT_ACCEPTED", { by: "invigilator" }, now);
+    session!.placementAcceptedAt = now;
+    store.recordServerEvent(session!.id, "PLACEMENT_ACCEPTED", { by: "invigilator" }, now);
   }
   const note = body.reason || undefined;
   store.audit.push({ orgId: item.orgId, actorId: ctx.userId, action: `queue.${body.action}`,
@@ -516,6 +640,8 @@ function openExamSessions(store: Store) {
 
 /** True when triageTick would change state. Must not mutate anything. */
 export function triageDue(store: Store, now = Date.now(), spotCheckMs = 0) {
+  // Laptop, exam-page and server signals with a transition due, and AI worker liveness (signals.ts).
+  if (signalsDue(store, now)) return true;
   for (const s of store.sessions.values()) {
     if (s.risk && s.risk.score > 0 && now - s.risk.at >= RISK_REFRESH_MS) return true;
   }
@@ -530,6 +656,7 @@ export function triageDue(store: Store, now = Date.now(), spotCheckMs = 0) {
 
 /** Refresh decaying risk scores (which may open items) and add random spot checks. */
 export function triageTick(store: Store, now = Date.now(), spotCheckMs = 0) {
+  signalsTick(store, now);
   for (const s of store.sessions.values()) {
     if (s.risk && s.risk.score > 0 && now - s.risk.at >= RISK_REFRESH_MS) evaluateSession(store, s, now);
   }
@@ -699,6 +826,8 @@ export function installTriage(app: Express, store: Store, cfg: AppConfig, staffF
   // worker runs detectors only for sessions with in_exam, and stops when status is not OPEN.
   app.get("/api/v1/exams/:id/worker/state", handle((req, res) => {
     const { exam } = worker(req);
+    // The worker's heartbeat: a silent worker raises an exam-wide alarm (signals.ts, #118).
+    noteWorkerPoll(store, exam.id);
     const policy = mediaPolicy(store, exam.id);
     const sessions = exam.status !== "OPEN" ? [] : [...store.sessions.values()].filter((s) => s.examId === exam.id && !ended(s)).map((s) => ({
       session_id: s.id, lifecycle: s.observed, desired: s.desired, in_exam: inExam(s), placement_accepted_at: s.placementAcceptedAt ?? null,

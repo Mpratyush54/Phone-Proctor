@@ -23,6 +23,7 @@ import { accrueClock } from "./assessment.js";
 import { assertPrechecksPassed, checksSummary, noteBeaconPlayed } from "./prechecks.js";
 import type { Assessment, CandidateAccess, ExamAttempt } from "./assessment.js";
 import type { SessionAi, SessionRisk, TriageItem } from "./triage.js";
+import { aiWorkerStatus, noteIntegrityHint, notePhoneBack, noteServerSignal, type SignalState } from "./signals.js";
 import { emptyPrivacyState, type PrivacyState } from "./privacy-state.js";
 import type { SessionBaselines } from "./worker-baselines.js";
 import type { AnswerMarkRow, ResultMark, ResultRelease } from "./results.js";
@@ -256,6 +257,8 @@ export class Store {
     /** AI worker findings and the derived risk score (triage.ts). */
     ai?: SessionAi;
     risk?: SessionRisk;
+    /** Laptop hints, exam-page signals and server-observed loss as triage conditions (signals.ts). */
+    signals?: SignalState;
     /** Staff accepted the phone's current view; the AI worker re-baselines its placement reference. */
     placementAcceptedAt?: number;
   }>();
@@ -292,6 +295,8 @@ export class Store {
   redisDown = false;
   leases = new Map<string, { owner: string; until: number }>();
   presence = new Map<string, { online: boolean; ts: number }>();
+  /** In-memory signal clocks (signals.ts): AI worker polls and when watching began. Never checkpointed. */
+  liveSignals = { workerSeen: new Map<string, number>(), workerWatch: new Map<string, number>(), hintWatch: new Map<string, number>() };
   agentCapabilities = new Map<string, { allowed: string[]; observationMode: string; deviceId?: string }>();
   assessments = new Map<string, Assessment>();
   candidateAccess = new Map<string, CandidateAccess>();
@@ -1061,6 +1066,7 @@ export class Store {
     this.appendStream(session.examId, { op: "event", session_id: sessionId, seq });
     const kind = (payload as { event_type?: string }).event_type;
     if (kind === "BEACON_PLAYED") noteBeaconPlayed(this, sessionId);
+    if (kind === "INTEGRITY_HINT") noteIntegrityHint(this, sessionId, seq, payload);
     if (kind && ["FACE_ABSENT", "MULTIPLE_FACES", "OBSERVATION_UNAVAILABLE"].includes(kind)) {
       session.observationSignal = { kind, at: Date.now() };
       this.appendStream(session.examId, { op: "upsert", session_id: sessionId, patch: { observation_signal: session.observationSignal } });
@@ -1306,6 +1312,8 @@ export class Store {
       exam_id: examId,
       stream_seq: seq,
       readiness: this.readiness(examId),
+      /** Whether the AI checks are running (signals.ts): "down" is an exam-wide alarm. */
+      ai_worker: aiWorkerStatus(this, examId),
       sessions: page,
       next_cursor: cursor + page.length,
       total: sessions.length,
@@ -1704,6 +1712,8 @@ export class Store {
       patch.stream_signal = session.streamSignal = { kind: eventType, at, ...(typeof details?.stream === "string" ? { stream: details.stream } : {}) };
     }
     if (Object.keys(patch).length) this.appendStream(session.examId, { op: "upsert", session_id: sessionId, patch });
+    // Stream, phone and laptop loss become triage findings (signals.ts); AI_FLAG is a finding's own record.
+    if (eventType !== "AI_FLAG") noteServerSignal(this, sessionId, eventType, details, at);
     return event;
   }
 
@@ -1756,6 +1766,7 @@ export class Store {
       session.phoneLost = false;
       this.recordServerEvent(sessionId, "PHONE_RESTORED", { device_credential_id: deviceId }, now);
     }
+    notePhoneBack(this, sessionId, now);
   }
 
   /** Active exam sessions whose paired phone has stopped polling and is not yet flagged. */

@@ -40,6 +40,8 @@ RECONNECT_BASE_S = 1.0
 RECONNECT_CAP_S = 30.0
 # A connection that stayed up this long was healthy; the next outage backs off from scratch.
 HEALTHY_CONNECTION_S = 60.0
+# Unchanged integrity hints are re-sent this often, so the server can tell a quiet laptop from a silent one.
+INTEGRITY_KEEP_ALIVE_S = 60.0
 # Server is overloaded (for example its write queue is full): pause and retry on this socket.
 RETRYABLE_NACKS = {"UNAVAILABLE", "QUOTA", "RATE_LIMITED"}
 # The server already holds this sequence number with other content: resending cannot succeed.
@@ -273,6 +275,7 @@ class RemoteAgent:
         self.integrity_probe = integrity_probe or IntegrityProbe()
         self._integrity_last: dict | None = None
         self._integrity_next = 0.0
+        self._integrity_sent_at = 0.0
         self._integrity_task: asyncio.Task | None = None
         self._integrity_generation = 0
         self._integrity_active = False
@@ -358,16 +361,19 @@ class RemoteAgent:
             self._integrity_task = None
             if active and generation == self._integrity_generation:
                 changed = [field for field in hints if self._integrity_last is None or hints[field] != self._integrity_last.get(field)]
-                if changed:
+                # Unchanged hints are re-sent every minute: the server notes a stream that stops (#115).
+                keep_alive = self._integrity_last is not None and now - self._integrity_sent_at >= INTEGRITY_KEEP_ALIVE_S
+                if changed or keep_alive:
                     try:
                         self.runtime.wal.append("INTEGRITY_HINT", {"event_type": "INTEGRITY_HINT", "capability": "workspace",
-                                                                 "hints": hints, "changed": changed})
+                                                                 "hints": hints, "changed": changed, "observed_at": time.time()})
                     except Exception:
                         # An optional hint must not interrupt exam control when
                         # the local journal is temporarily unavailable/full.
                         log.warning("Integrity hint could not be journaled")
                     else:
                         self._integrity_last = hints
+                        self._integrity_sent_at = now
         if active and self._integrity_task is None and now >= self._integrity_next:
             self._integrity_next = now + 15.0
             self._integrity_task = asyncio.create_task(self._sample_integrity(self._integrity_generation))

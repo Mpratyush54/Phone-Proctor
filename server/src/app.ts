@@ -80,6 +80,8 @@ const OPENAPI = {
     "/api/v1/exams/{id}/worker/check-results": { post: { summary: "AI worker verdict on a pre-exam check" } },
     "/api/v1/exams/{id}/worker/baselines": { get: { summary: "AI worker reads a session's baselines after a restart (audited)" },
       put: { summary: "AI worker stores a baseline derived from pre-exam checks (encrypted at rest)" } },
+    "/api/v1/exams/{id}/queue": { get: { summary: "Invigilator triage queue, with each item's findings and the AI worker's status" } },
+    "/api/v1/candidate/signal": { post: { summary: "Exam-page signal (hidden, visible, fullscreen_left, fullscreen_entered, clipboard_blocked)" } },
     "/api/v1/exams/{id}/results": { get: { summary: "Results per candidate (results.mark)" } },
     "/api/v1/exams/{id}/results.csv": { get: { summary: "Export results as CSV (results.export)" } },
     "/api/v1/exams/{id}/results/{enrollmentId}": { get: { summary: "One candidate's answers and marks (results.mark)" } },

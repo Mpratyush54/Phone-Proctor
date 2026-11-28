@@ -57,6 +57,11 @@ stopped looking, so it cannot say more). Findings carry `detector.version` = wor
 model tag (e.g. `0.1.0+nanodet-int8`) and a few plain `details` (people count, direction and
 number of excursions, similarity). Weights and combination boosts: `server/src/triage.ts` (`RISK`).
 
+The worker may only report the types in `WORKER_FINDING_TYPES`. The control plane adds its own
+findings to the same queue (`server/src/signals.ts`): laptop integrity hints, exam-page signals,
+stream and device loss, and, when this worker stops polling `/worker/state` for over 30 s during
+a live exam, an exam-wide alarm. Polling `/worker/state` is the worker's heartbeat.
+
 **Pre-exam `id_face`.** During the window the worker embeds the candidate's face in each Tier 1
 frame (the ID card's printed photo, a face less than half the area of the largest one, is not
 counted as a second person). When the step is submitted it fetches the ID still once
