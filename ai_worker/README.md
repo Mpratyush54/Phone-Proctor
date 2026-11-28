@@ -9,6 +9,23 @@ environment in `__main__.py`). It reports findings with evidence pointers; a per
 * **Tier 1** (triggered and budgeted, `tier1.py`, #100): objects and people (`objects.py`),
   identity (`identity.py`), head pose (`headpose.py`).
 
+## The phone's two cameras (#115)
+
+The phone app publishes two camera tracks, and the worker treats them as two views:
+
+| Track | Stream label | Tier 0 checks |
+| --- | --- | --- |
+| `phone-back` (or an unnamed camera track from an older app) | `phone:camera`, the desk view | screen code, placement against the back camera's reference, pre-exam phone checks; Tier 1 objects |
+| `phone-front` | `phone:front`, the room view | face count: the camera looks away from the candidate, so a face in ≥ 2 of the last 4 samples of one run is `SECOND_PERSON` (detector `room_faces`, `details.view = room`); placement against the front camera's own reference. No screen code, no pre-exam checks |
+
+Most phones cannot stream both cameras at once: they show the front camera in glances of 3-5 s
+every 45-120 s and keep its track muted in between (and mute the back track during a glance).
+A muted track is not judged (the back camera's screen-code timer keeps running; 45 s covers a
+glance). `PHONE_VIEW_CHANGED` needs 10 s of observed change: gaps and mutes stop that clock
+without resetting it, and the first second after one is not judged. A `SECOND_PERSON` run ends at
+a mute or gap, and an open episode then ends at the last observation. Each camera's reference is
+stored separately (`camera: back|front`, see below).
+
 ## Tier 1: when it runs
 
 A session's camera tracks get Tier 1 only while at least one trigger holds:
@@ -55,7 +72,7 @@ against a generic 3D face; the per-session median and spread over the `gaze_cali
 that session and does not flag looking away.
 
 **Restarts and biometric data (#113, DPDP).** The baselines a session's checks produce (the
-enrolled template, the head-pose baseline and the phone placement reference, `baselines.py`) are
+enrolled template, the head-pose baseline and each phone camera's placement reference, `baselines.py`) are
 kept by the control plane, not by the worker: the worker PUTs each one to
 `/api/v1/exams/:id/worker/baselines` as soon as it derives it, and before joining the room (and for
 any session the state lists with baselines it lacks) GETs them back. So a restarted worker keeps

@@ -147,7 +147,7 @@ export class LiveKitDesk {
     for (const participant of this.room?.remoteParticipants.values() ?? []) {
       for (const publication of participant.trackPublications.values()) {
         rows.push({ publication, participant, row: {
-          sid: publication.trackSid, identity: participant.identity, source: publication.source,
+          sid: publication.trackSid, identity: participant.identity, source: publication.source, name: publication.trackName,
           video: publication.kind === lk.Track.Kind.Video, subscribed: publication.isSubscribed,
           joinedAt: participant.joinedAt?.getTime(),
         } });

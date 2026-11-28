@@ -220,8 +220,17 @@ function trackSource(raw: unknown): string {
 
 export type WebhookEvent = {
   event?: string; id?: string; createdAt?: string | number;
-  room?: { name?: string }; participant?: { identity?: string; sid?: string }; track?: { source?: string | number; sid?: string };
+  room?: { name?: string }; participant?: { identity?: string; sid?: string }; track?: { source?: string | number; sid?: string; name?: string };
 };
+
+/** The phone's room-view camera track (#115). Its other camera track (`phone-back`, or unnamed from older apps) is the desk view. */
+export const PHONE_FRONT_TRACK = "phone-front";
+/**
+ * Logical streams that are tracked but never reported lost or restored. The phone's room view is
+ * muted between short glances on most phones and absent on some; the desk view (`phone:camera`)
+ * alone says whether the phone's camera stream is lost.
+ */
+export const AUXILIARY_STREAMS = new Set(["phone:front"]);
 
 const SID = /^[A-Za-z0-9_-]{1,64}$/;
 const TRACKS_KEPT = 200;
@@ -238,10 +247,15 @@ export function staffWebhook(event: WebhookEvent) {
   return { identity, examId: room[1].toLowerCase(), joined: type === "participant_joined" };
 }
 
-/** Which logical streams (`kind:source`) have at least one live track. */
+/** A track's logical stream: `kind:source`, except the phone's room-view camera, which is `phone:front`. */
+export function streamOf(track: { kind: string; source: string; view?: string }) {
+  return track.view === "front" ? `${track.kind}:front` : `${track.kind}:${track.source}`;
+}
+
+/** Which logical streams have at least one live track. */
 function liveStreams(media: SessionMedia) {
   const live = new Set<string>();
-  for (const track of Object.values(media.tracks ?? {})) if (track.live) live.add(`${track.kind}:${track.source}`);
+  for (const track of Object.values(media.tracks ?? {})) if (track.live) live.add(streamOf(track));
   return live;
 }
 
@@ -253,6 +267,10 @@ function liveStreams(media: SessionMedia) {
  * the old device's late leave. Replays and stale events change nothing. Events without a track
  * SID fall back to one track per identity and source; events with the same timestamp apply in
  * arrival order.
+ *
+ * The phone publishes two camera tracks (#115): `phone-back`, the desk view (`phone:camera`), and
+ * `phone-front`, the room view (`phone:front`, auxiliary: never reported lost). A camera track
+ * without a name (older apps) is the desk view.
  */
 export function applyWebhook(store: Store, event: WebhookEvent, now = Date.now()) {
   const type = String(event.event || "");
@@ -292,12 +310,13 @@ export function applyWebhook(store: Store, event: WebhookEvent, now = Date.now()
     }
   } else {
     const source = trackSource(event.track?.source);
+    const front = kind === "phone" && source === "camera" && event.track?.name === PHONE_FRONT_TRACK ? { view: "front" as const } : {};
     const sid = typeof event.track?.sid === "string" && SID.test(event.track.sid) ? event.track.sid : undefined;
-    const key = sid ?? `${who}|${source}`;
+    const key = sid ?? `${who}|${source}${front.view ? "|front" : ""}`;
     const track = tracks[key];
     if (track && track.at > at) return stale("stale");
     if (type === "track_unpublished") {
-      tracks[key] = { ...(track ?? { identity: who, participant, kind, source, real: !!sid }), live: false, at, removedAt: at };
+      tracks[key] = { ...(track ?? { identity: who, participant, kind, source, real: !!sid, ...front }), live: false, at, removedAt: at };
     } else {
       if (device.revoked) return stale("revoked device");
       if (track?.live) return stale("already live");
@@ -305,7 +324,7 @@ export function applyWebhook(store: Store, event: WebhookEvent, now = Date.now()
       if (track?.removedAt !== undefined && (track.real || track.removedAt > at)) return stale("stale");
       const goneAt = left[leftKey];
       if (goneAt !== undefined && (participant !== undefined || goneAt > at)) return stale("participant left");
-      tracks[key] = { identity: who, participant, kind, source, live: true, at, real: !!sid };
+      tracks[key] = { identity: who, participant, kind, source, live: true, at, real: !!sid, ...front };
     }
   }
   if (eventId) {
@@ -330,7 +349,7 @@ export function applyWebhook(store: Store, event: WebhookEvent, now = Date.now()
     const row = media.streams[stream];
     if (was) {
       media.streams[stream] = { live: false, at };
-      if (!inExam) continue;
+      if (!inExam || AUXILIARY_STREAMS.has(stream)) continue;
       media.streams[stream].lostAt = at;
       store.recordServerEvent(session.id, "STREAM_LOST", { kind: streamKind, source: streamSource, stream,
         reason: type === "participant_left" ? "participant_left" : "track_unpublished" }, at);

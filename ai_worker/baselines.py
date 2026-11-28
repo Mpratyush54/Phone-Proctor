@@ -4,8 +4,10 @@ What the worker derives from a session's pre-exam checks and needs for the rest 
 
 * ``identity_template``   the enrolled SFace template (id_face selfie window), biometric data;
 * ``head_pose``           the head-pose baseline (gaze_calibration window);
-* ``placement_reference`` the phone camera's reference view (first in-exam frame, and again after
+* ``placement_reference`` a phone camera's reference view (first in-exam frame, and again after
                           an invigilator accepts a new placement), with the screen-code badge box.
+                          One per camera (#115): the back camera's desk view and the front camera's
+                          room view (``camera: "front"``, slot ``placement_reference:front``).
 
 The control plane is the source of truth (server/src/worker-baselines.ts): the worker PUTs a
 baseline once it has derived it and, after a restart or for a session it has not seen, GETs it
@@ -34,6 +36,8 @@ from ai_worker.headpose import Baseline
 log = logging.getLogger("ai_worker.baselines")
 
 KINDS = ("identity_template", "head_pose", "placement_reference")
+#: Where the control plane keeps each baseline: its kind, and a slot of its own for the front camera's reference.
+SLOTS = KINDS + ("placement_reference:front",)
 TEMPLATE_DIM = 128
 
 
@@ -45,6 +49,11 @@ class PlacementReference:
     frame_width: int
     #: The placement acceptance (control-plane time) this view was taken for; 0 = the initial view.
     accepted_at: int
+
+
+def slot_of(kind: str, camera: str | None = None) -> str:
+    """`placement_reference:front` for the front camera's reference, else the kind (the back camera is the default)."""
+    return f"{kind}:front" if kind == "placement_reference" and camera == "front" else kind
 
 
 # ---------------------------------------------------------------- encoding
@@ -127,13 +136,16 @@ class BaselineSync:
         self._lock = threading.Lock()
 
     def queue(self, session_id: str, kind: str, data: Any, detector_version: str = DETECTOR_VERSION,
-              accepted_at: int | None = None) -> None:
+              accepted_at: int | None = None, camera: str | None = None) -> None:
         body: dict[str, Any] = {"session_id": session_id, "kind": kind, "data": data, "detector_version": detector_version}
         if accepted_at is not None:
             body["accepted_at"] = int(accepted_at)
+        if camera == "front":
+            body["camera"] = "front"  # absent means the back camera, which control planes before #115 also accept
+        slot = slot_of(kind, camera)
         with self._lock:
-            self._pending[(session_id, kind)] = body  # a newer baseline of the same kind replaces a queued one
-            self._known.setdefault(session_id, set()).add(kind)
+            self._pending[(session_id, slot)] = body  # a newer baseline for the same slot replaces a queued one
+            self._known.setdefault(session_id, set()).add(slot)
 
     @property
     def pending(self) -> int:
@@ -148,13 +160,13 @@ class BaselineSync:
         for key, body in batch:
             try:
                 self.control.put_baseline(body)
-                self.counters[f"baseline.stored.{body['kind']}"] += 1
+                self.counters[f"baseline.stored.{key[1]}"] += 1
                 done = True
             except ExamClosed:
                 raise
             except ControlError as error:
                 done = error.status in (400, 404, 409)
-                self.counters[f"baseline.refused.{body['kind']}" if done else "baseline.store_failures"] += 1
+                self.counters[f"baseline.refused.{key[1]}" if done else "baseline.store_failures"] += 1
                 log.debug("baseline upload refused", extra={"status": error.status, "kind": body["kind"]})
             except Exception as error:  # network
                 done = False
@@ -166,7 +178,7 @@ class BaselineSync:
                         del self._pending[key]
 
     def missing(self, rows: Iterable[dict[str, Any]]) -> list[str]:
-        """Sessions for which the control plane lists baselines this worker does not hold."""
+        """Sessions for which the control plane lists baselines (slots) this worker does not hold."""
         out = []
         with self._lock:
             for row in rows:
@@ -174,25 +186,25 @@ class BaselineSync:
                 listed = row.get("baselines")
                 if not isinstance(session_id, str) or not isinstance(listed, list):
                     continue
-                if {k for k in listed if k in KINDS} - self._known.get(session_id, set()):
+                if {k for k in listed if k in SLOTS} - self._known.get(session_id, set()):
                     out.append(session_id)
         return out
 
     def fetch(self, session_id: str) -> list[dict[str, Any]]:
-        """A session's baselines from the control plane (blocking). Marks every listed kind as held,
+        """A session's baselines from the control plane (blocking). Marks every listed slot as held,
         including ones that do not decode, so a bad row is not fetched again on every poll."""
         result = self.control.get_baselines(session_id)
         rows = [row for row in (result.get("baselines") or []) if isinstance(row, dict) and row.get("kind") in KINDS]
         with self._lock:
             known = self._known.setdefault(session_id, set())
-            known.update(row["kind"] for row in rows)
-            known.update(k for k in (result.get("unreadable") or []) if k in KINDS)
+            known.update(slot_of(row["kind"], row.get("camera")) for row in rows)
+            known.update(k for k in (result.get("unreadable") or []) if k in SLOTS)
         self.counters["baseline.fetches"] += 1
         return rows
 
-    def held(self, session_id: str, kind: str) -> bool:
+    def held(self, session_id: str, slot: str) -> bool:
         with self._lock:
-            return kind in self._known.get(session_id, set())
+            return slot in self._known.get(session_id, set())
 
     def forget(self, keep: set[str]) -> None:
         """Sessions no longer listed (ended): drop their bookkeeping and queued uploads."""

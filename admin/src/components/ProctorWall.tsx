@@ -14,6 +14,8 @@ export type WallFeed = {
   message: string;
   badge?: string;
   tone?: "good" | "attention";
+  /** Overrides the column's label (the live phone desk view reads "Phone – desk view"). */
+  label?: string;
 };
 type Observation = { label: string; at: number };
 export type WallSeat = {
@@ -24,6 +26,8 @@ export type WallSeat = {
   screen: WallFeed;
   webcam: WallFeed;
   phone: WallFeed;
+  /** The phone's room view (front camera, #115), when it publishes one. */
+  phoneFront?: WallFeed;
   observations?: Observation[];
   details?: string;
   /** Server-side risk score (AI checks); flagged candidates sort to the front of the wall. */
@@ -47,14 +51,15 @@ function ChecksBadge({ summary }: { summary?: ChecksSummary }) {
     {shown.attention && <Icon name="alert" size={12}/>}Checks {shown.text}</span>;
 }
 
-function Feed({ label, feed }: { label: string; feed: WallFeed }) {
+function Feed({ label: column, feed }: { label: string; feed: WallFeed }) {
   const [failedImage, setFailedImage] = React.useState<string>();
   const image = feed.image !== failedImage ? feed.image : undefined;
+  const label = feed.label || column;
   return <div className="wall-feed">
-    <div className="wall-feed-header"><span>{label}</span>{feed.badge && <span className={`wall-feed-badge ${feed.tone ? `is-${feed.tone}` : ""}`}>{feed.badge}</span>}</div>
+    <div className="wall-feed-header"><span className="wall-feed-label" title={label}>{label}</span>{feed.badge && <span className={`wall-feed-badge ${feed.tone ? `is-${feed.tone}` : ""}`}>{feed.badge}</span>}</div>
     <div className="wall-feed-scene">
       {image ? <img src={image} loading="lazy" decoding="async" draggable={false} alt={`${label} preview`} onError={() => setFailedImage(image)}/>
-        : feed.preview || <div className="wall-feed-empty"><Icon name={label === "Screen" ? "exams" : label === "Phone" ? "lock" : "people"} size={17}/><span>{feed.image ? "Image unavailable" : feed.message}</span></div>}
+        : feed.preview || <div className="wall-feed-empty"><Icon name={column === "Screen" ? "exams" : column === "Phone" ? "lock" : "people"} size={17}/><span>{feed.image ? "Image unavailable" : feed.message}</span></div>}
     </div>
   </div>;
 }
@@ -108,7 +113,8 @@ export function ProctorWall({ seats: rosterSeats, actions, status, description, 
       return <li key={seat.id} className={`wall-seat ${expanded ? "is-focused" : ""} ${hasObservations ? "has-observation" : ""}`}>
         <article ref={(node) => { if (node) seatRefs.current.set(seat.id, node); else seatRefs.current.delete(seat.id); }} tabIndex={-1} aria-label={seat.name}>
           <header className="wall-seat-header"><span className="wall-seat-number">{String(index + 1).padStart(2, "0")}</span><h3 title={seat.name}>{seat.name}</h3><ChecksBadge summary={seat.checks}/>{seat.connection && seat.connection !== "online" && <span className="wall-seat-conn">{statusLabel(seat.connection)}</span>}</header>
-          <div className="wall-feeds"><Feed label="Screen" feed={seat.screen}/><Feed label="Webcam" feed={seat.webcam}/><Feed label="Phone" feed={seat.phone}/></div>
+          <div className={`wall-feeds ${seat.phoneFront ? "has-room-view" : ""}`}><Feed label="Screen" feed={seat.screen}/><Feed label="Webcam" feed={seat.webcam}/><Feed label="Phone" feed={seat.phone}/>
+            {seat.phoneFront && <Feed label="Phone" feed={seat.phoneFront}/>}</div>
           <footer className="wall-seat-footer"><span className="wall-seat-state">{hasObservations ? seat.observations!.map(({ label }) => <span key={label} className="wall-observation"><Icon name="alert" size={14}/> {label}</span>) : seat.state}</span>
             {expanded && seat.details && <Link className="wall-details" to={seat.details}>Open candidate</Link>}
             <button className="button-small" aria-expanded={expanded} onClick={() => expanded ? setFocused(undefined) : focusSeat(seat.id)} aria-label={`${expanded ? "Collapse" : "Enlarge"} ${seat.name}`}>{expanded ? "Collapse" : "Enlarge"}</button></footer>

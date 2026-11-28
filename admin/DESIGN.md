@@ -63,6 +63,7 @@ Raw server statuses never reach the screen: `statusLabel()` in `src/labels.ts` m
 | Lists | Loading, empty, no search results, loaded, failed with retry — via `Loading`, `EmptyState`, `ErrorNotice` in `components/ui.tsx`. |
 | Background refresh | `useResource().refresh()` is coalesced while a request is outstanding; the current request always clears loading. |
 | Connectivity | Offline is shown in the top bar and as a notice. The live desk shows Live / Reconnecting. |
+| Phone cameras | Two slots, on the wall tile and the candidate page: "Phone – desk view" (back camera, screen code) and "Phone – room view" (front camera, only when the phone publishes one). A muted room view reads "Room view: glances only", a neutral state, not an alert: most phones show it in short glances. Only a lost desk view is "Stream lost". |
 | Draft forms | Unsaved, saving, saved, conflict, validation failure. Leaving requires an explicit discard (`ConfirmDialog`, never `window.confirm`). |
 | Commands | Confirmation precedes session changes. Request status (Sent, Delivered to device, Confirmed by device, Rejected, Expired) is separate from what the laptop reports. |
 | Phone pairing | Single-use code with a five-minute countdown, a locally rendered QR code and copyable fallback fields. QR contract: `phoneproctor://pair?v=1&o=<urlencoded https origin>&s=<session uuid lowercase>&c=<pairing code>`. The origin is `VITE_PUBLIC_API_ORIGIN` or the page origin. |

@@ -359,6 +359,8 @@ test("PostgreSQL: baselines survive a control-plane restart (sealed inside the c
   };
   let { store, durable } = await open();
   const data = template(11);
+  const desk = { png_base64: await png(70), frame_width: 640, ignore_box: [500, 10, 630, 60] as [number, number, number, number] };
+  const roomView = { png_base64: await png(170), frame_width: 640, ignore_box: null };
   try {
     const { sessionId, examId } = await durable.run(async () => {
       const seeded = store.seedDev();
@@ -372,6 +374,9 @@ test("PostgreSQL: baselines survive a control-plane restart (sealed inside the c
       submit(store, session, "gaze_calibration");
       putBaseline(store, exam.id, { session_id: session.id, kind: "identity_template", data, detector_version: "identity@1" });
       putBaseline(store, exam.id, { session_id: session.id, kind: "head_pose", data: pose, detector_version: "pose@1" });
+      // #115: each phone camera keeps its own placement reference.
+      putBaseline(store, exam.id, { session_id: session.id, kind: "placement_reference", data: desk, accepted_at: 0, detector_version: "placement@1" });
+      putBaseline(store, exam.id, { session_id: session.id, kind: "placement_reference", camera: "front", data: roomView, accepted_at: 0, detector_version: "placement@1" });
       return { sessionId: session.id, examId: exam.id };
     });
     // The checkpoint row, once opened with the checkpoint key, still holds only the sealed form.
@@ -388,13 +393,14 @@ test("PostgreSQL: baselines survive a control-plane restart (sealed inside the c
     ({ store, durable } = await open());
     const restored = readBaselines(store, sessionId);
     assert.deepEqual(restored.unreadable, []);
-    assert.deepEqual(restored.baselines.map((b) => [b.kind, b.data]), [["identity_template", data], ["head_pose", pose]]);
+    assert.deepEqual(restored.baselines.map((b) => [b.kind, b.camera, b.data]),
+      [["identity_template", undefined, data], ["head_pose", undefined, pose], ["placement_reference", "back", desk], ["placement_reference", "front", roomView]]);
 
     // The session ends: the server tick deletes the baselines, and that survives another restart.
     await durable.run(() => {
       const session = store.sessions.get(sessionId)!;
       session.desired = "ENDED"; session.observed = "ENDED";
-      assert.equal(sweepBaselines(store), 2);
+      assert.equal(sweepBaselines(store), 4);
     });
     await durable.close();
     ({ store, durable } = await open());

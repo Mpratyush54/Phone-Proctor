@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   HIGH_CAP, SUBSCRIPTION_CAP, parseIdentity, planSubscriptions, reconnectDelay, slotFor, streamKey, tileHealth, tileKey,
   tokenRefreshDelay, tokenStale, type TileDemand, reconcileSubscriptions, mediaState, sameMediaState, type PublicationRow,
+  SLOT_LABELS, healthBadge, slotHealth,
 } from "./livekit-view.ts";
 
 const S = "11111111-1111-4111-8111-111111111111";
@@ -118,6 +119,45 @@ test("reconcile: one publication per tile (newest device wins) and the cap count
   assert.equal(layers.get("TR_new"), "low");
   assert.equal(layers.get("TR_other"), "low", "the cap of 2 is not consumed by the duplicate");
   assert.equal([...layers.values()].filter((l) => l !== "off").length, 2);
+});
+
+// ---------------------------------------------------------------- the phone's two cameras (#115)
+
+test("phone-back and phone-front fill separate, labelled slots; an unnamed phone camera is the desk view", () => {
+  assert.equal(slotFor("phone", "camera", "phone-back"), "phone");
+  assert.equal(slotFor("phone", "camera", "phone-front"), "phoneFront");
+  assert.equal(slotFor("phone", "camera"), "phone", "older apps publish one unnamed camera track");
+  assert.equal(slotFor("laptop", "camera", "phone-front"), "webcam", "only a phone has a room view");
+  assert.equal(streamKey("phoneFront"), "phone:front");
+  assert.equal(SLOT_LABELS.phone, "Phone – desk view");
+  assert.equal(SLOT_LABELS.phoneFront, "Phone – room view");
+});
+
+test("reconcile: both phone cameras are subscribed, each in its own tile; the opened candidate gets all four at the top layer", () => {
+  const rows: PublicationRow[] = [
+    { sid: "TR_screen", identity: `${S}:${D}:laptop`, source: "screen_share", video: true, subscribed: false },
+    { sid: "TR_cam", identity: `${S}:${D}:laptop`, source: "camera", video: true, subscribed: false },
+    { sid: "TR_back", identity: `${S}:${D2}:phone`, source: "camera", name: "phone-back", video: true, subscribed: false },
+    { sid: "TR_front", identity: `${S}:${D2}:phone`, source: "camera", name: "phone-front", video: true, subscribed: false },
+  ];
+  const { tiles, layers } = reconcileSubscriptions(rows, new Map([[S, 0]]), () => true, S);
+  assert.equal(tiles.get(tileKey(S, "phone")), "TR_back");
+  assert.equal(tiles.get(tileKey(S, "phoneFront")), "TR_front", "the front track no longer competes for the phone tile");
+  assert.deepEqual(["TR_screen", "TR_cam", "TR_back", "TR_front"].map((sid) => layers.get(sid)), ["high", "high", "high", "high"]);
+  const grid = reconcileSubscriptions(rows, new Map([[S, 0]]), () => true);
+  assert.equal(grid.layers.get("TR_front"), "low");
+});
+
+test("a muted room view reads 'glances only', not reconnecting; a muted desk view still reads reconnecting", () => {
+  const base = { room: "connected" as const, published: true, layer: "low" as const, hasTrack: true, muted: true };
+  assert.equal(tileHealth({ ...base, glances: true }), "glances");
+  assert.equal(tileHealth({ ...base, glances: true, muted: false }), "live", "during a glance the room view is live");
+  assert.equal(tileHealth(base), "reconnecting");
+  assert.equal(tileHealth({ ...base, glances: true, layer: "paused" }), "paused");
+  assert.equal(healthBadge.glances.message, "Room view: glances only");
+  assert.equal(healthBadge.glances.tone, undefined, "expected, not an alert");
+  assert.equal(slotHealth("phoneFront", { ...base }), "glances");
+  assert.equal(slotHealth("phone", { ...base }), "reconnecting");
 });
 
 test("mediaState reports only connected, forwarded, unmuted live tracks", () => {

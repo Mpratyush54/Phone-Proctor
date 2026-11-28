@@ -5,6 +5,8 @@ pinned SHA-256, and falls back to the Haar cascade bundled with OpenCV otherwise
 ``FacePresenceMonitor`` is the hysteresis state machine: FACE_ABSENT opens after at least 5
 of the last 8 samples saw no face, MULTIPLE_FACES after at least 3 of the last 5 saw two or
 more; each closes with its real end time once faces are back to normal.
+``RoomPeopleMonitor`` does the same for the phone's front camera (room view, #115), where any
+face is someone other than the candidate: SECOND_PERSON.
 """
 
 from __future__ import annotations
@@ -16,7 +18,7 @@ from collections import deque
 from pathlib import Path
 from typing import NamedTuple
 
-from ai_worker.findings import FACE_ABSENT, MULTIPLE_FACES, Episode, Evidence, Finding
+from ai_worker.findings import FACE_ABSENT, MULTIPLE_FACES, SECOND_PERSON, Episode, Evidence, Finding
 
 log = logging.getLogger("ai_worker.faces")
 
@@ -148,3 +150,70 @@ class FacePresenceMonitor:
                 out.append(episode.end(last, self._evidence(episode.started_at, last)))
         self.samples.clear()
         return out
+
+
+ROOM_DETECTOR = "room_faces"
+ROOM_WINDOW, ROOM_MIN = 4, 2
+#: No sample for longer than this ends a run (see ai_worker.placement.GAP_MS).
+ROOM_GAP_MS = 8_000
+
+
+class RoomPeopleMonitor:
+    """People in the phone's room view (front camera, `phone:front`, Tier 0, #115).
+
+    The phone stands behind or beside the candidate with its back camera on the laptop screen, so
+    its front camera looks away from the candidate, into the room: a face there is someone else.
+    SECOND_PERSON opens when at least 2 of the last 4 samples of one continuous run show a face,
+    and closes after 3 samples without one. Most phones show this camera only in glances of 3-5 s
+    every minute or two: a run ends at a mute or a gap, and an open episode then ends at the last
+    observation instead of spanning time nobody saw.
+    """
+
+    def __init__(self, session_id: str, track_sid: str = "", stream: str = "phone:front") -> None:
+        self.track_sid = track_sid
+        self.stream = stream
+        self.samples: deque[Sample] = deque(maxlen=ROOM_WINDOW)
+        self.episode = Episode(session_id, SECOND_PERSON, ROOM_DETECTOR)
+        self.clear = 0
+        self.last_at: int | None = None
+
+    def _evidence(self, start: int, end: int) -> list[Evidence]:
+        return [Evidence(self.track_sid, self.stream, start, end)] if self.track_sid else []
+
+    def observe(self, at: int, faces: int, score: float = 1.0) -> list[Finding]:
+        out: list[Finding] = []
+        if self.last_at is not None and at - self.last_at > ROOM_GAP_MS:
+            out += self.pause()
+        self.last_at = at
+        self.samples.append(Sample(at, faces, score))
+        hits = [s for s in self.samples if s.faces >= 1]
+        if not self.episode.open:
+            if len(hits) >= ROOM_MIN:
+                confidence = (len(hits) / len(self.samples)) * (sum(s.score for s in hits) / len(hits))
+                out.append(self.episode.start(hits[0].at, confidence, self._evidence(hits[0].at, at),
+                                              details={"faces": max(s.faces for s in hits), "view": "room"}))
+                self.clear = 0
+        elif faces >= 1:
+            self.clear = 0
+        else:
+            self.clear += 1
+            if self.clear >= CLEAR_RUN:
+                end = self.samples[-CLEAR_RUN].at
+                out.append(self.episode.end(end, self._evidence(self.episode.started_at, end)))
+                self.samples.clear()
+                self.clear = 0
+        return out
+
+    def pause(self, at: int | None = None) -> list[Finding]:
+        """The room view is muted or stopped: end the run (and any open episode at the last observation)."""
+        out = []
+        last = self.samples[-1].at if self.samples else at
+        if self.episode.open and last is not None:
+            out.append(self.episode.end(last, self._evidence(self.episode.started_at, last)))
+        self.samples.clear()
+        self.clear = 0
+        self.last_at = None
+        return out
+
+    def close(self, at: int | None = None) -> list[Finding]:
+        return self.pause(at)

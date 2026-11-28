@@ -165,17 +165,21 @@ class FakeControlPlane:
 
     def put_baseline(self, body):
         rows = self.stored.setdefault(body["session_id"], {})
+        # One slot per kind, and one placement reference per phone camera (#115).
+        slot = body["kind"] + (":front" if body.get("camera") == "front" else "")
         if body["kind"] == "placement_reference":
             if body["accepted_at"] != self.accepted_at:
                 raise ControlError(409, "STALE")
-            if rows.get("placement_reference", {}).get("accepted_at") == body["accepted_at"]:
+            if rows.get(slot, {}).get("accepted_at") == body["accepted_at"]:
                 raise ControlError(409, "CONFLICT")
-        rows[body["kind"]] = dict(body)
+        rows[slot] = dict(body)
         return {}
 
     def get_baselines(self, session_id):
         self.fetches += 1
-        return {"session_id": session_id, "baselines": list(self.stored.get(session_id, {}).values()), "unreadable": []}
+        rows = [{**row, "camera": row.get("camera", "back")} if row["kind"] == "placement_reference" else row
+                for row in self.stored.get(session_id, {}).values()]
+        return {"session_id": session_id, "baselines": rows, "unreadable": []}
 
     def post_findings(self, findings):
         return {"results": []}
@@ -253,7 +257,7 @@ def test_a_restarted_worker_recovers_template_pose_baseline_and_placement_refere
     assert control.fetches == 1
     assert np.allclose(b.tier1.templates.get(SESSION), template, atol=1e-6), "identity re-checks continue against the enrolled template"
     assert b.tier1.baselines[SESSION] == pytest.approx(pose), "looking-away keeps the calibration baseline"
-    assert b.placement_refs[SESSION].accepted_at == 0
+    assert b.placement_refs[(SESSION, "back")].accepted_at == 0
     assert b.counters["baseline.restored.placement_reference"] == 1
     asyncio.run(b.refresh_state())
     assert control.fetches == 1, "fetched once, not on every poll"
@@ -292,7 +296,7 @@ def test_an_accepted_new_placement_replaces_the_reference_and_is_stored(monkeypa
     # Worker C after another restart uses that newer reference.
     c = make_worker(control, monkeypatch, now)
     asyncio.run(c.refresh_state())
-    assert c.placement_refs[SESSION].accepted_at == T0 + 50_000
+    assert c.placement_refs[(SESSION, "back")].accepted_at == T0 + 50_000
     assert watch(c, phone_view(), textured(2), T0 + 90_000, SUSTAIN_MS // 1000 + 3) == []
 
 
@@ -303,9 +307,9 @@ def test_ended_sessions_and_closed_exams_leave_nothing_behind(monkeypatch):
     run_first_worker(control, monkeypatch, now)
     b = make_worker(b_control, monkeypatch, now)
     asyncio.run(b.refresh_state())
-    assert SESSION in b.placement_refs
+    assert (SESSION, "back") in b.placement_refs
     b.apply_state({"status": "OPEN", "server_time": now["t"], "sessions": []})
-    assert SESSION not in b.placement_refs and SESSION not in b.tier1.templates and not b.baselines.held(SESSION, "head_pose")
+    assert (SESSION, "back") not in b.placement_refs and SESSION not in b.tier1.templates and not b.baselines.held(SESSION, "head_pose")
     asyncio.run(b.refresh_state())
     b.apply_state({"status": "CLOSED", "sessions": []})
     assert b.placement_refs == {} and len(b.tier1.templates) == 0 and b.baselines.pending == 0
@@ -318,4 +322,4 @@ def test_tier1_off_still_restores_the_placement_reference(monkeypatch):
     monkeypatch.setattr("ai_worker.service.now_ms", lambda: now["t"])
     plain = AiWorker(WorkerConfig(api="http://cp", token="t", exam_id="e", tier1=False), control=control)
     asyncio.run(plain.refresh_state())
-    assert plain.tier1 is None and SESSION in plain.placement_refs
+    assert plain.tier1 is None and (SESSION, "back") in plain.placement_refs

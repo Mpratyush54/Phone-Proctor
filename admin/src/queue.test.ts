@@ -46,5 +46,7 @@ test("queue times and evidence read plainly", () => {
     { track_sid: "TR_a", stream: "phone:camera", from: 4000, to: 9000 },
     { track_sid: "TR_b", stream: "laptop:camera", from: 2000, to: 3000 },
   ], (ms) => String(ms / 1000));
-  assert.deepEqual(lines, ["Phone camera 1–9", "Webcam 2–3"]);
+  assert.deepEqual(lines, ["Phone – desk view 1–9", "Webcam 2–3"]);
+  // #115: the phone's room view is its own stream.
+  assert.deepEqual(describeEvidence([{ track_sid: "TR_f", stream: "phone:front", from: 1000, to: 2000 }], (ms) => String(ms / 1000)), ["Phone – room view 1–2"]);
 });
