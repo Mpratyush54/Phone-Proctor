@@ -12,7 +12,11 @@ lists an open or just-closed pre-exam check window for it (prechecks.py): those 
 feed check verdicts, never findings.
 
 Restarts (#113): the baselines a session's pre-exam checks produced (enrolled identity template,
-head-pose baseline, phone placement reference) are stored by the control plane (baselines.py).
+head-pose baseline, each phone camera's placement reference) are stored by the control plane (baselines.py).
+
+Phone cameras (#115): `phone-back` (or an unnamed camera track) is the desk view (PhoneView: screen
+code and placement, stream `phone:camera`); `phone-front` is the room view (RoomView: people and its
+own placement reference, stream `phone:front`). A muted track (glances) is not judged.
 The worker uploads each one when it derives it, and fetches what it lacks for the sessions the
 state lists, before it joins the room, so a restarted worker keeps checking against the same
 references instead of re-baselining on whatever the cameras show after the restart.
@@ -35,9 +39,9 @@ import numpy as np
 
 from ai_worker import DETECTOR_VERSION
 from ai_worker.baselines import (BaselineSync, PlacementReference, decode_pose, decode_reference, decode_template, encode_pose,
-                                 encode_reference, encode_template)
+                                 encode_reference, encode_template, slot_of)
 from ai_worker.control import ControlError, ControlPlane, ExamClosed, Outbox, WorkerConfig
-from ai_worker.faces import FaceCounter, FacePresenceMonitor
+from ai_worker.faces import FaceCounter, FacePresenceMonitor, RoomPeopleMonitor
 from ai_worker.findings import Finding, now_ms
 from ai_worker.placement import PlacementMonitor, ViewComparator
 from ai_worker.prechecks import CHECK_DETECTOR, CheckTracker, Observation, PanEstimator, evaluate
@@ -55,12 +59,23 @@ MAX_INTERVAL_S = 5.0
 MAX_RESTARTS = 5
 RESTART_BASE_S = 1.0
 RESTART_MAX_S = 30.0
+#: The phone's camera tracks (#115): the back camera's desk view and the front camera's room view.
+PHONE_BACK_TRACK, PHONE_FRONT_TRACK = "phone-back", "phone-front"
 
 
 def parse_identity(identity: str) -> tuple[str, str] | None:
     """`<session>:<device>:<kind>` -> (session id, kind); staff and workers -> None."""
     match = IDENTITY.match(identity or "")
     return (match.group(1).lower(), match.group(3).lower()) if match else None
+
+
+def camera_for(track_name: str | None) -> str:
+    """Which phone camera a camera track carries: `front` for `phone-front`, else `back` (also an unnamed track from older apps)."""
+    return "front" if track_name == PHONE_FRONT_TRACK else "back"
+
+
+def not_muted() -> bool:
+    return False
 
 
 class Pacer:
@@ -85,7 +100,7 @@ class Pacer:
 
 @dataclass
 class PhoneView:
-    """Everything the worker keeps for one session's phone camera."""
+    """Everything the worker keeps for one session's phone back camera (desk view: screen code and placement)."""
     session_id: str
     track_sid: str
     code: ScreenCodeMonitor
@@ -98,6 +113,24 @@ class PhoneView:
     faces: Any = None
     #: Tier 1 detectors for this track (None when Tier 1 is off).
     tier1: TrackTier1 | None = None
+    camera: str = "back"
+    #: True while the phone has muted this track (it shows its front camera for a moment).
+    muted: Callable[[], bool] = not_muted
+
+
+@dataclass
+class RoomView:
+    """Everything the worker keeps for one session's phone front camera (room view, #115): people
+    in the room and its own placement reference. It never sees the screen code."""
+    session_id: str
+    track_sid: str
+    people: RoomPeopleMonitor
+    placement: PlacementMonitor
+    counter: FaceCounter
+    comparator: ViewComparator = field(default_factory=ViewComparator)
+    camera: str = "front"
+    #: True between glances: most phones show this camera for 3-5 s every 45-120 s.
+    muted: Callable[[], bool] = not_muted
 
 
 @dataclass
@@ -151,8 +184,9 @@ class AiWorker:
         self._identity_cache: dict[tuple[str, str, int], Any] = {}
         #: Baselines kept by the control plane (baselines.py): upload queue and restore bookkeeping.
         self.baselines = BaselineSync(self.control, self.counters)
-        #: Phone placement reference per session (the latest acceptance), shared by every view of its phone track.
-        self.placement_refs: dict[str, PlacementReference] = {}
+        #: Phone placement reference per (session, camera) (the latest acceptance), shared by every view of
+        #: that camera's track: the back camera's desk view and the front camera's room view differ (#115).
+        self.placement_refs: dict[tuple[str, str], PlacementReference] = {}
         if config.tier1:
             self.tier1 = Tier1Runtime(
                 Tier1Config(fps_budget=config.tier1_fps, risk_threshold=config.tier1_risk, audit_rate=config.audit_rate,
@@ -346,11 +380,12 @@ class AiWorker:
                     self.tier1.baselines[session_id] = baseline
                     self.counters["baseline.restored.head_pose"] += 1
             elif kind == "placement_reference":
+                camera = "front" if row.get("camera") == "front" else "back"
                 reference = decode_reference(data, row.get("accepted_at"))
-                current = self.placement_refs.get(session_id)
+                current = self.placement_refs.get((session_id, camera))
                 if reference is not None and (current is None or reference.accepted_at > current.accepted_at):
-                    self.placement_refs[session_id] = reference
-                    self.counters["baseline.restored.placement_reference"] += 1
+                    self.placement_refs[(session_id, camera)] = reference
+                    self.counters[f"baseline.restored.{slot_of(kind, camera)}"] += 1
 
     async def flush_baselines(self) -> None:
         if self.exam_closed or not self.baselines.pending:
@@ -444,8 +479,8 @@ class AiWorker:
         self.prechecks.apply(sessions, state.get("server_time"), now_ms())
         listed_all = {row["session_id"] for row in sessions if isinstance(row.get("session_id"), str)}
         self.baselines.forget(listed_all)
-        for session_id in [s for s in self.placement_refs if s not in listed_all]:
-            del self.placement_refs[session_id]
+        for key in [k for k in self.placement_refs if k[0] not in listed_all]:
+            del self.placement_refs[key]
         if self.tier1 is not None:
             risks = {row["session_id"]: float(row["risk"]) for row in sessions
                      if isinstance(row.get("session_id"), str) and isinstance(row.get("risk"), (int, float))}
@@ -491,8 +526,19 @@ class AiWorker:
             self._start(publication.sid, session_id, "laptop:camera",
                         lambda work: self._video(work, track, lambda frame, at, tier0=True: self.laptop_frame(laptop, frame, at, tier0)),
                         lambda at: laptop.monitor.close(at) + (laptop.tier1.close(at) if laptop.tier1 else []), laptop.tier1)
+        elif kind == "phone" and source == rtc.TrackSource.SOURCE_CAMERA and camera_for(getattr(publication, "name", None)) == "front":
+            # The room view (#115): people and its own placement reference; no screen code, no pre-exam checks.
+            room = RoomView(session_id, publication.sid, RoomPeopleMonitor(session_id, publication.sid),
+                            PlacementMonitor(session_id, publication.sid, stream="phone:front"), FaceCounter(self.config.model_dir),
+                            muted=lambda: bool(getattr(publication, "muted", False)))
+            room.placement.baseline_at = self.placements.get(session_id, 0)
+            log.debug("watching phone room view", extra={"session_id": session_id})
+            self._start(publication.sid, session_id, "phone:front",
+                        lambda work: self._video(work, track, lambda frame, at, tier0=True: self.room_frame(room, frame, at, tier0)),
+                        lambda at: room.people.close(at) + room.placement.close(at))
         elif kind == "phone" and source == rtc.TrackSource.SOURCE_CAMERA:
-            view = PhoneView(session_id, publication.sid, ScreenCodeMonitor(session_id, publication.sid), PlacementMonitor(session_id, publication.sid))
+            view = PhoneView(session_id, publication.sid, ScreenCodeMonitor(session_id, publication.sid), PlacementMonitor(session_id, publication.sid),
+                             muted=lambda: bool(getattr(publication, "muted", False)))
             view.placement.baseline_at = self.placements.get(session_id, 0)
             view.tier1 = TrackTier1(self.tier1, session_id, publication.sid, "phone:camera") if self.tier1 is not None else None
             log.debug("watching phone camera", extra={"session_id": session_id})
@@ -590,19 +636,47 @@ class AiWorker:
                     self.counters["verifier_unavailable"] += 1
                     log.debug("screen code check failed", extra={"error": type(error).__name__})
         out += view.code.observe(at, code, check, unavailable=unavailable)
+        if view.muted():
+            # The phone is showing its front camera for a moment: this track's frames are not the desk view.
+            # The screen-code timer above keeps running (45 s covers a glance); placement waits.
+            view.placement.pause()
+            return out
         # The badge rotates its code by design: its area never counts as a placement change.
         if view.placement.needs_reference:
-            self.take_reference(view, frame)
+            self.take_reference(view, frame, view.reader.badge)
         else:
             changed, confidence = view.comparator.changed(frame, view.reader.badge)
             out += view.placement.observe(at, changed, confidence)
         return out
 
-    def take_reference(self, view: PhoneView, frame: np.ndarray) -> None:
-        """The phone view's reference: the stored one for the current placement acceptance (after a
-        restart or a phone reconnect), else this frame, which is then stored for the next worker."""
+    def room_frame(self, view: RoomView, frame: np.ndarray, at: int, tier0: bool = True) -> list[Finding]:
+        """One frame of the phone's room view (front camera, #115): people in the room, then its
+        placement. Only in the exam, and nothing while the phone has the camera muted between glances
+        (whatever frames still arrive then are not the room). A covered but unmuted camera is judged:
+        its view changed."""
+        if not tier0 or not self.authorized(view.session_id):
+            return []
+        if view.muted():
+            view.placement.pause()
+            return view.people.pause(at)
+        count, score = view.counter.count(frame)
+        out = view.people.observe(at, count, score)
+        accepted = self.placements.get(view.session_id, 0)
+        if accepted > view.placement.baseline_at:
+            out += view.placement.rebaseline(accepted)
+        if view.placement.needs_reference:
+            self.take_reference(view, frame)
+        else:
+            changed, confidence = view.comparator.changed(frame)
+            out += view.placement.observe(at, changed, confidence)
+        return out
+
+    def take_reference(self, view: PhoneView | RoomView, frame: np.ndarray, ignore=None) -> None:
+        """A phone camera's reference: the stored one for its camera and the current placement acceptance
+        (after a restart or a phone reconnect), else this frame, which is then stored for the next worker."""
         accepted = view.placement.baseline_at
-        stored = self.placement_refs.get(view.session_id)
+        key = (view.session_id, view.camera)
+        stored = self.placement_refs.get(key)
         if stored is not None and stored.accepted_at == accepted:
             try:
                 view.comparator.load_reference(stored.image, stored.ignore_box, stored.frame_width)
@@ -611,17 +685,17 @@ class AiWorker:
                 return
             except ValueError:
                 self.counters["placement.reference_unusable"] += 1
-        view.comparator.set_reference(frame, view.reader.badge)
+        view.comparator.set_reference(frame, ignore)
         view.placement.needs_reference = False
         exported = view.comparator.export_reference()
         if exported is None:
             return
         image, box, width = exported
         reference = PlacementReference(image, tuple(int(v) for v in box) if box is not None else None, width, accepted)
-        self.placement_refs[view.session_id] = reference
+        self.placement_refs[key] = reference
         try:
             self.baselines.queue(view.session_id, "placement_reference", encode_reference(reference),
-                                 f"phone_placement@{DETECTOR_VERSION}", accepted_at=accepted)
+                                 f"phone_placement@{DETECTOR_VERSION}", accepted_at=accepted, camera=view.camera)
         except ValueError:
             self.counters["placement.reference_unencodable"] += 1
 

@@ -36,7 +36,7 @@ def now_ms() -> int:
 class Evidence:
     """Where to look: the track and the time range (epoch ms) the finding is based on."""
     track_sid: str
-    stream: str  # laptop:camera | laptop:screen_share | laptop:microphone | phone:camera
+    stream: str  # laptop:camera | laptop:screen_share | laptop:microphone | phone:camera (desk view) | phone:front (room view)
     start: int
     end: int
 

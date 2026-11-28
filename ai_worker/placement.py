@@ -5,6 +5,13 @@ a grayscale, downscaled frame with a reference: ORB features and a RANSAC homogr
 the scene has texture (robust to lighting), structural similarity otherwise.
 ``PlacementMonitor`` flags PHONE_VIEW_CHANGED once the view has differed for 10 s, and takes
 a new reference after an invigilator accepts the new placement.
+
+The phone's two cameras (#115) each have a monitor and a reference: the back camera's desk view
+and the front camera's room view. The front camera is often muted between glances of a few
+seconds, and the back camera while a glance is shown: the 10 s count only observed time. A mute
+(``pause``) or a gap without frames stops the clock without resetting it, and the first second
+after one is not judged (the camera is still adjusting its exposure), so single odd frames a
+minute apart never add up to a "sustained" change.
 """
 
 from __future__ import annotations
@@ -13,6 +20,10 @@ from ai_worker.findings import PHONE_VIEW_CHANGED, Episode, Evidence, Finding
 
 DETECTOR = "phone_placement"
 SUSTAIN_MS = 10_000
+#: No frame for longer than this (the sampling interval backs off to at most 5 s) is a gap: the clock stops.
+GAP_MS = 8_000
+#: After a gap or a mute, frames within this time are not judged.
+SETTLE_MS = 1_000
 CLEAR_RUN = 3
 WIDTH = 160
 MIN_FEATURES = 40
@@ -172,13 +183,19 @@ def ssim(a, b) -> float:
 
 
 class PlacementMonitor:
-    """Sustained-change state machine for one session's phone camera."""
+    """Sustained-change state machine for one phone camera of a session."""
 
     def __init__(self, session_id: str, track_sid: str = "", stream: str = "phone:camera") -> None:
         self.track_sid = track_sid
         self.stream = stream
         self.episode = Episode(session_id, PHONE_VIEW_CHANGED, DETECTOR)
         self.changed_since: int | None = None
+        #: Observed time (ms) the view has differed since changed_since; gaps and mutes do not count.
+        self.changed_ms = 0
+        self.last_changed: int | None = None
+        self.last_at: int | None = None
+        self.resume = False
+        self.settle_until = 0
         self.peak = 0.0
         self.normal_run: list[int] = []
         self.needs_reference = True
@@ -187,15 +204,36 @@ class PlacementMonitor:
     def _evidence(self, start: int, end: int) -> list[Evidence]:
         return [Evidence(self.track_sid, self.stream, start, end)] if self.track_sid else []
 
+    def pause(self) -> None:
+        """The camera is muted (or shows no picture): stop the clock until frames come back."""
+        self.resume = True
+
+    def settled(self, at: int) -> bool:
+        """Account for a gap or mute before `at`; False while the frame at `at` should not be judged."""
+        gap = self.last_at is not None and at - self.last_at > GAP_MS
+        self.last_at = at
+        if self.resume or gap:
+            self.resume = False
+            self.last_changed = None  # the time in between is not observed
+            self.settle_until = at + SETTLE_MS
+            return False
+        return at >= self.settle_until
+
     def observe(self, at: int, changed: bool, confidence: float = 0.8) -> list[Finding]:
         out: list[Finding] = []
+        if not self.settled(at):
+            return out
         if changed:
             self.normal_run.clear()
             if self.changed_since is None:
                 self.changed_since = at
+                self.changed_ms = 0
                 self.peak = 0.0
+            elif self.last_changed is not None:
+                self.changed_ms += at - self.last_changed
+            self.last_changed = at
             self.peak = max(self.peak, confidence)
-            if not self.episode.open and at - self.changed_since >= SUSTAIN_MS:
+            if not self.episode.open and self.changed_ms >= SUSTAIN_MS:
                 out.append(self.episode.start(self.changed_since, self.peak, self._evidence(self.changed_since, at)))
         else:
             self.normal_run.append(at)
