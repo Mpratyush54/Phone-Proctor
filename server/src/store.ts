@@ -128,7 +128,7 @@ interface Indexes {
   staffSweepAt?: number;
 }
 
-const LIFECYCLE_TYPES = new Set(["EXAM_START", "START", "EXAM_PAUSE", "PAUSE", "EXAM_RESUME", "RESUME", "EXAM_END", "END", "KICK"]);
+export const LIFECYCLE_TYPES = new Set(["EXAM_START", "START", "EXAM_PAUSE", "PAUSE", "EXAM_RESUME", "RESUME", "EXAM_END", "END", "KICK"]);
 const commandListeners = new WeakMap<Store, Set<(sessionId: string) => void>>();
 
 /** Subscribe to newly queued commands. Delivery must still read committed state. */

@@ -63,6 +63,8 @@ test("#135 a leave that lasts through a pause counts its live time before and af
   assert.equal(leftEpisodes(s).length, 0, "nothing opens while paused");
   s.desired = "IN_EXAM";
   tick(store, t0 + 5 * 60_000);
+  // The page, active again, says it is still hidden (#137 F2: its first report after the resume), then comes back.
+  noteExamWindowSignal(store, s.id, "state", t0 + 5 * 60_000, { state: { visible: false } });
   noteExamWindowSignal(store, s.id, "visible", t0 + 5 * 60_000 + 2_000);
   const w = s.signals!.window!;
   assert.equal(w.total?.awayMs, 3_000, "1 s before the pause and 2 s after it");
@@ -99,7 +101,10 @@ test("#135 a leave still going on after the resume opens after a fresh grace per
   tick(store, resumed);
   tick(store, resumed + SIGNAL_TIMING.windowGraceMs - 1_000);
   assert.equal(leftEpisodes(s).length, 0, "the pause does not count toward the grace period");
-  tick(store, resumed + SIGNAL_TIMING.windowGraceMs);
+  // No report from the page since the resume (#137 F2): it gets resumeReportMs more to say where it stands.
+  tick(store, resumed + SIGNAL_TIMING.windowGraceMs + SIGNAL_TIMING.resumeReportMs - 1_000);
+  assert.equal(leftEpisodes(s).length, 0, "the page may not have been able to report yet");
+  tick(store, resumed + SIGNAL_TIMING.windowGraceMs + SIGNAL_TIMING.resumeReportMs);
   const started = leftEpisodes(s).filter((e) => e.details?.reason !== "brief");
   assert.equal(started.length, 1);
   assert.equal(started[0].startedAt, resumed, "dated from the resume, when the live clock restarted");

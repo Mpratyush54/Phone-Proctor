@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { FOCUS_GRACE_MS, watchWindowFocus, type ExamPageSignal } from "./window-focus";
+import { FOCUS_GRACE_MS, RETURN_MERGE_MS, watchWindowFocus, type ExamPageSignal } from "./window-focus";
 
 function harness(focused = true) {
   const listeners = new Map<string, () => void>();
@@ -35,6 +35,7 @@ test("#133 focus lost to another window is reported after the grace period, and 
   h.advance(1);
   assert.deepEqual(h.sent, ["focus_lost"]);
   h.fire("focus");
+  h.advance(RETURN_MERGE_MS); // reported once focus stayed back (#137 F4)
   assert.deepEqual(h.sent, ["focus_lost", "focus_returned"]);
 });
 

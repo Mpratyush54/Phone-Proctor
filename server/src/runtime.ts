@@ -3,7 +3,7 @@ import express from "express";
 import { loadConfig } from "./config.js";
 import { createApp, createAttemptGuard } from "./app.js";
 import { Store } from "./store.js";
-import { DurableStore } from "./db/checkpoint.js";
+import { DurableStore, type Lane, type RunOptions } from "./db/checkpoint.js";
 import { closePool } from "./db/pool.js";
 import { startGateway } from "./gateway.js";
 import { startWorker } from "./worker.js";
@@ -42,7 +42,7 @@ export async function startRuntime(options: RuntimeOptions = {}) {
   const durable = new DurableStore(store, cfg.DATABASE_URL, keyring, { onFatal });
   /** True while a STANDBY instance waits for the active one to release the database. */
   let waiting = standby;
-  const mutate = <T>(work: () => T | Promise<T>) => durable.run(work);
+  const mutate = <T>(work: () => T | Promise<T>, lane?: Lane, options?: RunOptions) => durable.run(work, lane, options);
   const inspect = <T>(work: () => T) => durable.read(work);
   // Failed-attempt limits run before write-queue admission so refused or limited requests never take a slot.
   const attemptGuard = createAttemptGuard(store);

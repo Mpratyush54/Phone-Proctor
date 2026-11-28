@@ -6,7 +6,7 @@ import { candidateMessage, CONNECTION_LOST, CONNECTION_LOST_NOTHING_SAVED } from
 import { pausedMessage, receiptMessage, supervisionMessage, type ReceiptReason } from "../candidate-copy";
 import { plural, shortDigest, shortReference } from "../labels";
 import { classifySaveFailure, clearDraft, loadDraft, saveLabel, saveRetryDelay, savedNote, storeDraft } from "../autosave";
-import { watchWindowFocus, type ExamPageSignal, type SignalExtra } from "../window-focus";
+import { reportPageAway, watchWindowFocus, type ExamPageSignal, type SignalExtra } from "../window-focus";
 import "./candidate.css";
 
 type View = {
@@ -172,9 +172,6 @@ export function Candidate() {
   }, [view?.state, view?.restrictClipboard]);
   React.useEffect(() => {
     if (view?.state !== "active") return;
-    // Returning is reported too, so a brief glance away ends within the server's grace period.
-    const hidden = () => report(document.hidden ? "hidden" : "visible", { occurred_at: Date.now() });
-    const fullscreen = () => report(document.fullscreenElement ? "fullscreen_entered" : "fullscreen_left", { occurred_at: Date.now() });
     // Active again (the exam started or resumed): nothing listened while it was not, so say where the page
     // stands now. The server ends a leave reported before the pause, or starts one (#135).
     report("state", { state: { visible: !document.hidden, focused: document.hasFocus(), fullscreen: !!document.fullscreenElement } });
@@ -182,6 +179,11 @@ export function Candidate() {
     // reported after a short grace so the page's own pickers and dialogs do not count; shorter switches are
     // sent in batches and count once they add up (#136).
     const focus = watchWindowFocus(window, report);
+    // Returning is reported too, so a brief glance away ends within the server's grace period. Going away
+    // sends the brief glances still waiting first (#137).
+    const away = reportPageAway(focus, report);
+    const hidden = () => away.visibility(document.hidden, Date.now());
+    const fullscreen = () => away.fullscreen(!!document.fullscreenElement, Date.now());
     document.addEventListener("visibilitychange", hidden);
     document.addEventListener("fullscreenchange", fullscreen);
     return () => {
