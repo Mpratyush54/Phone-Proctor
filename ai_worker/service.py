@@ -42,6 +42,7 @@ from ai_worker.findings import Finding, now_ms
 from ai_worker.placement import PlacementMonitor, ViewComparator
 from ai_worker.prechecks import CHECK_DETECTOR, CheckTracker, Observation, PanEstimator, evaluate
 from ai_worker.screen_code import Check, QrReader, ScreenCodeMonitor
+from ai_worker.stills import StillSink
 from ai_worker.tier1 import Tier1Config, Tier1Runtime, TrackTier1
 from ai_worker.vad import SpeechMonitor
 
@@ -132,7 +133,10 @@ class AiWorker:
         self.config = config
         self.control = control or ControlPlane(config)
         self._rtc = rtc_module
-        self.outbox = Outbox(self.control.post_findings, limit=config.outbox_limit)
+        self.counters: Counter[str] = Counter(samples=0, findings=0)
+        #: Flag stills (#107): the triggering frame of each raised finding, sent once the finding is accepted.
+        self.stills = StillSink(getattr(self.control, "post_still", None), self.counters)
+        self.outbox = Outbox(self.control.post_findings, limit=config.outbox_limit, on_result=self.stills.accepted)
         self.placements: dict[str, int] = {}
         self.tasks: dict[str, TrackWork] = {}
         self.cleanups: set[asyncio.Task] = set()
@@ -141,7 +145,6 @@ class AiWorker:
         self.exam_closed = False
         self.halt: asyncio.Event | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
-        self.counters: Counter[str] = Counter(samples=0, findings=0)
         #: Pre-exam check windows and their observations (prechecks.py).
         self.prechecks = CheckTracker()
         #: Some session is still before its exam: poll the state more often.
@@ -189,6 +192,7 @@ class AiWorker:
             self.tier1.clear()  # biometric templates are deleted at exam close
         self.baselines.clear()
         self.placement_refs.clear()
+        self.stills.close()
         log.info("exam closed: worker stopping")
         if self.halt is not None and self._loop is not None:
             self._loop.call_soon_threadsafe(self.halt.set)
@@ -210,6 +214,7 @@ class AiWorker:
         drained = asyncio.Event()
         relay = asyncio.create_task(self._relay(stop, self.halt))
         outbox = asyncio.create_task(self.outbox.run(drained))
+        stills = asyncio.create_task(self.stills.run(drained))
         poller = asyncio.create_task(self._poll_state(self.halt))
         try:
             # Know who is in the exam (and that it is open) before watching anyone.
@@ -229,6 +234,11 @@ class AiWorker:
                 await asyncio.wait_for(outbox, timeout=5.0)
             except asyncio.TimeoutError:
                 log.warning("outbox not drained at shutdown", extra={"pending": len(self.outbox)})
+            try:
+                await asyncio.wait_for(stills, timeout=5.0)
+            except asyncio.TimeoutError:
+                log.warning("stills not sent at shutdown", extra={"pending": len(self.stills)})
+            self.stills.clear()
             if not self.exam_closed and self.baselines.pending:
                 # Baselines derived just before a stop must reach the control plane, or the next worker lacks them.
                 try:
@@ -691,11 +701,22 @@ class AiWorker:
         """Run `process` in a thread under the track's lock. If this task is cancelled meanwhile,
         the cleanup waits for the thread and keeps its result (no episode is lost or double-closed)."""
         async with work.lock:
-            future = asyncio.ensure_future(asyncio.to_thread(process, *args))
+            future = asyncio.ensure_future(asyncio.to_thread(self._frame, work, process, *args))
             work.inflight = future
             findings = await asyncio.shield(future)
             work.inflight = None
             self.emit(findings)
+
+    def _frame(self, work: TrackWork, process: Callable[..., list[Finding]], *args: Any) -> list[Finding]:
+        """Process one frame in a worker thread; keep the frame as a still for each finding it raised (stills.py)."""
+        findings = process(*args)
+        if findings and args and isinstance(args[0], np.ndarray):
+            try:
+                self.stills.capture(findings, args[0], work.kind, work.key)
+            except Exception as error:  # a still must never cost a finding
+                self.counters["stills.capture_failures"] += 1
+                log.debug("still capture failed", extra={"error": type(error).__name__})
+        return findings
 
     def _tier1_due(self, work: TrackWork, started: float, last: float) -> bool:
         """A triggered Tier 1 track samples at its fair share of the Tier 1 budget, between Tier 0 samples."""
