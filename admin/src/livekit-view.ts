@@ -5,11 +5,17 @@
  * rules are unit-tested in Node (livekit-view.test.ts).
  */
 
-export type Slot = "screen" | "webcam" | "phone";
+/** `phone` is the phone's back camera (desk view, `phone-back`), `phoneFront` its front camera (room view, `phone-front`, #115). */
+export type Slot = "screen" | "webcam" | "phone" | "phoneFront";
 /** high: the opened candidate (top simulcast layer); low: grid tile (lowest layer, low fps);
  *  paused: subscribed but not forwarded (scrolled away, resumes instantly); off: unsubscribed. */
 export type Layer = "high" | "low" | "paused" | "off";
-export type Health = "live" | "reconnecting" | "lost" | "waiting" | "paused";
+/** glances: the room view is muted between the short looks most phones take with their front camera. */
+export type Health = "live" | "reconnecting" | "lost" | "waiting" | "paused" | "glances";
+
+/** The phone app's camera track names (#115). A phone camera track without a name (older apps) is the desk view. */
+export const PHONE_FRONT_TRACK = "phone-front";
+export const SLOT_LABELS: Record<Slot, string> = { screen: "Screen", webcam: "Webcam", phone: "Phone – desk view", phoneFront: "Phone – room view" };
 export type RoomState = "connecting" | "connected" | "reconnecting" | "disconnected";
 
 /** Concurrent video subscriptions per console (100 tiles), of which at most 4 at the top layer. */
@@ -31,15 +37,15 @@ export function parseIdentity(identity: string): { sessionId: string; kind: "lap
   return match ? { sessionId: match[1].toLowerCase(), kind: match[3].toLowerCase() as "laptop" | "phone" } : undefined;
 }
 
-/** Which wall tile a published video track fills. Audio and unexpected sources have no tile. */
-export function slotFor(kind: "laptop" | "phone", source: string): Slot | undefined {
-  if (kind === "phone") return source === "camera" ? "phone" : undefined;
+/** Which wall tile a published video track fills (the phone's two cameras by track name). Audio and unexpected sources have no tile. */
+export function slotFor(kind: "laptop" | "phone", source: string, name?: string): Slot | undefined {
+  if (kind === "phone") return source === "camera" ? name === PHONE_FRONT_TRACK ? "phoneFront" : "phone" : undefined;
   return source === "camera" ? "webcam" : source === "screen_share" ? "screen" : undefined;
 }
 
-/** The server's stream key for a tile (STREAM_LOST/RESTORED `details.stream`). */
+/** The server's stream key for a tile (STREAM_LOST/RESTORED `details.stream`; the room view is never reported lost). */
 export function streamKey(slot: Slot) {
-  return slot === "screen" ? "laptop:screen_share" : slot === "webcam" ? "laptop:camera" : "phone:camera";
+  return slot === "screen" ? "laptop:screen_share" : slot === "webcam" ? "laptop:camera" : slot === "phoneFront" ? "phone:front" : "phone:camera";
 }
 
 export const tileKey = (sessionId: string, slot: Slot) => `${sessionId}:${slot}`;
@@ -81,15 +87,21 @@ export function planSubscriptions(tiles: TileDemand[], maxSubscribed = SUBSCRIPT
 /**
  * Stream health shown on a tile. A published track wins over an older STREAM_LOST signal
  * (the publisher came back); an unpublished track whose stream the server reported lost
- * reads "lost" rather than "waiting".
+ * reads "lost" rather than "waiting". A muted track normally reads "reconnecting"; with `glances`
+ * (the phone's room view, muted between short looks by design) it reads "glances".
  */
-export function tileHealth(input: { room: RoomState; published: boolean; layer: Layer; hasTrack: boolean; muted?: boolean; lostSignal?: boolean }): Health {
+export function tileHealth(input: { room: RoomState; published: boolean; layer: Layer; hasTrack: boolean; muted?: boolean; lostSignal?: boolean; glances?: boolean }): Health {
   if (input.room === "reconnecting" || input.room === "connecting") return "reconnecting";
   if (input.room === "disconnected") return "lost";
   if (!input.published) return input.lostSignal ? "lost" : "waiting";
   if (input.layer === "paused" || input.layer === "off") return "paused";
-  if (input.muted) return "reconnecting";
+  if (input.muted) return input.glances ? "glances" : "reconnecting";
   return input.hasTrack ? "live" : "waiting";
+}
+
+/** tileHealth for one slot: only the room view mutes by design. */
+export function slotHealth(slot: Slot, input: Omit<Parameters<typeof tileHealth>[0], "glances">): Health {
+  return tileHealth({ ...input, glances: slot === "phoneFront" });
 }
 
 export const healthBadge: Record<Health, { badge?: string; tone?: "good" | "attention"; message: string }> = {
@@ -98,6 +110,7 @@ export const healthBadge: Record<Health, { badge?: string; tone?: "good" | "atte
   lost: { badge: "Stream lost", tone: "attention", message: "Stream lost" },
   waiting: { message: "Waiting for stream" },
   paused: { badge: "Paused", message: "Paused while off screen" },
+  glances: { badge: "Glances only", message: "Room view: glances only" },
 };
 
 /** Milliseconds until the subscribe token should be renewed (lead before expiry, never sooner than `minMs`). */
@@ -125,6 +138,8 @@ export type PublicationRow = {
   sid: string;
   identity: string;
   source: string;
+  /** Track name: tells the phone's two cameras apart (`phone-back`, `phone-front`). */
+  name?: string;
   video: boolean;
   subscribed: boolean;
   /** Participant join time (ms); the newest device wins a contested tile. */
@@ -152,7 +167,7 @@ export function reconcileSubscriptions(rows: PublicationRow[], roster: Map<strin
     if (!row.video) continue;
     const who = parseIdentity(row.identity);
     if (!who || !roster.has(who.sessionId)) continue;
-    const slot = slotFor(who.kind, row.source);
+    const slot = slotFor(who.kind, row.source, row.name);
     if (!slot) continue;
     const key = tileKey(who.sessionId, slot);
     const current = chosen.get(key);

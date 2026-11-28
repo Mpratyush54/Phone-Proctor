@@ -7,7 +7,7 @@ import { ErrorNotice, Icon } from "./ui";
 import { statusLabel } from "../labels";
 import { LiveTile, useLiveKitDesk, type LiveKitDesk } from "./LiveKitView";
 import { coveredSessions, mediaHeader, newlyReceiving, receivingNow, type MediaReport } from "../live-desk-media";
-import { healthBadge, streamKey, tileHealth, tileKey, type Slot } from "../livekit-view";
+import { SLOT_LABELS, healthBadge, slotHealth, streamKey, tileKey, type Slot } from "../livekit-view";
 
 export const LIVE_ROOM_LIMIT = 100;
 /** Live desk read cadence while push is down; the lease heartbeat while it is live; the minimum spacing of pushed wake-ups. */
@@ -21,7 +21,8 @@ const observationLabels: Record<string, string> = {
 };
 const connectionLabels: Record<string, string> = { DISCONNECTED: "Laptop disconnected", RECONNECTED: "Laptop reconnected after an interruption" };
 const phoneLabels: Record<string, string> = { PHONE_LOST: "Phone stopped responding", PHONE_RESTORED: "Phone responding again", PHONE_UNPAIRED: "Candidate unpaired their phone" };
-const streamNames: Record<string, string> = { "laptop:camera": "Webcam", "laptop:screen_share": "Screen", "laptop:microphone": "Microphone", "phone:camera": "Phone camera" };
+const streamNames: Record<string, string> = { "laptop:camera": "Webcam", "laptop:screen_share": "Screen", "laptop:microphone": "Microphone",
+  "phone:camera": SLOT_LABELS.phone, "phone:front": SLOT_LABELS.phoneFront };
 export function streamLabel(signal: { kind: string; stream?: string }) {
   const name = streamNames[signal.stream || ""] || "A live";
   return signal.kind === "STREAM_LOST" ? `${name} stream stopped` : signal.kind === "STREAM_RESTORED" ? `${name} stream restored` : undefined;
@@ -46,14 +47,16 @@ function phoneSnapshot(feed: Phone | undefined, now?: number): WallFeed {
   return { message: feed ? messages[feed.state] : "Waiting for snapshot" };
 }
 
-/** A wall tile filled from LiveKit, with its stream health as the badge. */
-function liveFeed(desk: LiveKitDesk, row: Candidate, slot: Slot, label: string): WallFeed {
+/** A wall tile filled from LiveKit, with its stream health as the badge. The phone's room view
+ *  reads "Room view: glances only" while muted between glances (#115). */
+function liveFeed(desk: LiveKitDesk, row: Candidate, slot: Slot): WallFeed {
   const tile = desk.tile(row.session_id, slot);
+  const label = SLOT_LABELS[slot];
   const signal = row.stream_signal as { kind: string; stream?: string } | undefined;
-  const health = tileHealth({ room: desk.state, published: tile.published, layer: tile.layer, hasTrack: !!tile.track, muted: tile.muted,
+  const health = slotHealth(slot, { room: desk.state, published: tile.published, layer: tile.layer, hasTrack: !!tile.track, muted: tile.muted,
     lostSignal: signal?.kind === "STREAM_LOST" && signal.stream === streamKey(slot) });
   const shown = healthBadge[health];
-  return { message: shown.message, badge: shown.badge, tone: shown.tone,
+  return { label, message: shown.message, badge: shown.badge, tone: shown.tone,
     preview: <LiveTile desk={desk} tileId={tileKey(row.session_id, slot)} track={health === "live" ? tile.track : undefined} label={label} message={shown.message}/> };
 }
 
@@ -195,10 +198,11 @@ export function ProctorDesk({ examId, sessions, canWatch, onCoverage, mediaTrans
     return {
       id: row.session_id, name: String(row.display_name || "Candidate"), connection: String(row.connectivity || "unknown"),
       state: statusLabel(row.lifecycle || "waiting"),
-      screen: !isActive ? placeholder : desk ? liveFeed(desk, row, "screen", "Screen") : frame(item?.screen),
-      webcam: !isActive ? placeholder : desk ? liveFeed(desk, row, "webcam", "Webcam") : frame(item?.camera),
-      // A phone that publishes over LiveKit is shown live; otherwise its latest snapshot.
-      phone: !isActive ? placeholder : desk && desk.tile(row.session_id, "phone").published ? liveFeed(desk, row, "phone", "Phone") : phoneSnapshot(phone, serverTime),
+      screen: !isActive ? placeholder : desk ? liveFeed(desk, row, "screen") : frame(item?.screen),
+      webcam: !isActive ? placeholder : desk ? liveFeed(desk, row, "webcam") : frame(item?.camera),
+      // A phone that publishes over LiveKit is shown live (desk view, and its room view in a slot of its own); otherwise its latest snapshot.
+      phone: !isActive ? placeholder : desk && desk.tile(row.session_id, "phone").published ? liveFeed(desk, row, "phone") : phoneSnapshot(phone, serverTime),
+      phoneFront: isActive && desk && desk.tile(row.session_id, "phoneFront").published ? liveFeed(desk, row, "phoneFront") : undefined,
       observations,
       details: `/sessions/${row.session_id}`,
       risk: Number(row.risk || 0),

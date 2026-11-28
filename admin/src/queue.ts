@@ -67,9 +67,10 @@ export function ago(at: number, now: number): string {
   return `${hours} h${minutes % 60 ? ` ${minutes % 60} min` : ""} ago`;
 }
 
-const STREAM_NAMES: Record<string, string> = { "laptop:camera": "Webcam", "laptop:screen_share": "Screen", "laptop:microphone": "Microphone", "phone:camera": "Phone camera" };
+const STREAM_NAMES: Record<string, string> = { "laptop:camera": "Webcam", "laptop:screen_share": "Screen", "laptop:microphone": "Microphone",
+  "phone:camera": "Phone – desk view", "phone:front": "Phone – room view" };
 
-/** Evidence pointers as plain text: "Phone camera 10:02:03–10:02:15". Duplicate streams are merged. */
+/** Evidence pointers as plain text: "Phone – desk view 10:02:03–10:02:15". Duplicate streams are merged. */
 export function describeEvidence(evidence: QueueEvidence[], format: (ms: number) => string = (ms) => new Date(ms).toLocaleTimeString()): string[] {
   const byStream = new Map<string, { from: number; to: number }>();
   for (const e of evidence) {
