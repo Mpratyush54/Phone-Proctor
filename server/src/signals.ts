@@ -66,6 +66,13 @@ export const SIGNAL_TIMING = {
   windowFrequentCount: 5,
   windowFrequentWindowMs: 5 * 60_000,
   windowAwayCumulativeMs: 30_000,
+  /**
+   * Whole-exam totals (#133): more than this many leaves, or more than `examAwayTotalMs` away, over
+   * the whole exam opens EXAM_WINDOW_LEFT with `reason: cumulative` (leaves spread out enough to stay
+   * under the 5-minute rule, e.g. 4.9 s every 81 s, still reach staff).
+   */
+  examLeaveTotal: 10,
+  examAwayTotalMs: 60_000,
   /** A loss or leave shorter than its grace period is an instant in the timeline with this confidence (little risk on its own). */
   briefConfidence: 0.2,
 } as const;
@@ -92,6 +99,8 @@ const SPECS: Record<string, Spec> = {
   // #128: repeated short losses and leaves (each under its grace period), and consent withdrawn mid-exam.
   STREAM_INTERMITTENT: { type: "STREAM_LOST", source: "server", detector: "media-webhook", openAfterMs: 0, closeAfterMs: 0, confidence: 0.9 },
   EXAM_WINDOW_FREQUENT: { type: "EXAM_WINDOW_LEFT", source: "exam_page", detector: "exam-page", openAfterMs: 0, closeAfterMs: 0, confidence: 0.9 },
+  // #133: whole-exam totals; once crossed it stays open until the candidate's exam ends.
+  EXAM_WINDOW_CUMULATIVE: { type: "EXAM_WINDOW_LEFT", source: "exam_page", detector: "exam-page", openAfterMs: 0, closeAfterMs: 0, confidence: 0.9 },
   // Granted again and withdrawn again within 2 minutes stays one episode (no flood of findings).
   CONSENT_WITHDRAWN: { type: "CONSENT_WITHDRAWN", source: "server", detector: "consent", openAfterMs: 0, closeAfterMs: 2 * 60_000, confidence: 1 },
 };
@@ -105,7 +114,8 @@ export type SignalState = {
   conditions: Record<string, Condition>;
   hints?: { lastAt: number; lastSeq: number; last: Record<string, unknown>; conflict?: { fields: string[]; at: number } };
   /** `leaves`: recent periods away from the exam page (#128), for the frequency and cumulative rule. */
-  window?: { hidden?: number; fullscreen?: number; leaves?: Span[] };
+  /** `focus`: the exam window lost focus (another window in front, #133). `total`: whole-exam leaves and time away (closed leaves). */
+  window?: { hidden?: number; fullscreen?: number; focus?: number; leaves?: Span[]; total?: { leaves: number; awayMs: number; first: number } };
   /** Recent losses per watched stream (#128), for the intermittent rule. */
   streams?: Record<string, Span[]>;
   clipboard?: { episodeId: string; firstAt: number; lastAt: number; count: number };
@@ -226,6 +236,17 @@ function frequentFacts(spans: readonly Span[] | undefined, now: number): Facts |
   const away = covered(recent, now - T.windowFrequentWindowMs, now);
   if (recent.length < T.windowFrequentCount && !(recent.length >= 3 && away > T.windowAwayCumulativeMs)) return undefined;
   return { since: recent[0].from, details: { reason: "frequent", leaves: recent.length, away_s: Math.round(away / 1000) } };
+}
+
+type WindowState = NonNullable<SignalState["window"]>;
+/** Whether the whole exam's leaves add up (#133): the facts for its episode, or undefined. An ongoing leave counts until now. */
+function cumulativeFacts(w: WindowState | undefined, now: number): Facts | undefined {
+  const total = w?.total;
+  if (!total) return undefined;
+  const open = w.leaves?.at(-1);
+  const away = total.awayMs + (open && open.to === undefined ? Math.max(0, now - open.from) : 0);
+  if (total.leaves <= T.examLeaveTotal && away <= T.examAwayTotalMs) return undefined;
+  return { since: total.first, details: { reason: "cumulative", leaves: total.leaves, away_s: Math.round(away / 1000) } };
 }
 
 /**
@@ -374,8 +395,13 @@ export function noteIntegrityHint(store: Store, sessionId: string, seq: number, 
 
 // ---------------------------------------------------------------- exam page
 
-export type ExamWindowSignal = "hidden" | "visible" | "fullscreen_left" | "fullscreen_entered" | "clipboard_blocked";
-export const EXAM_WINDOW_SIGNALS: readonly ExamWindowSignal[] = ["hidden", "visible", "fullscreen_left", "fullscreen_entered", "clipboard_blocked"];
+/**
+ * `focus_lost` / `focus_returned` (#133): the exam window lost keyboard focus to another window
+ * (an always-on-top window over the full-screen page hides nothing and leaves full screen alone).
+ * The page reports them after its own short grace (admin Candidate.tsx); here they count like `hidden`.
+ */
+export type ExamWindowSignal = "hidden" | "visible" | "fullscreen_left" | "fullscreen_entered" | "focus_lost" | "focus_returned" | "clipboard_blocked";
+export const EXAM_WINDOW_SIGNALS: readonly ExamWindowSignal[] = ["hidden", "visible", "fullscreen_left", "fullscreen_entered", "focus_lost", "focus_returned", "clipboard_blocked"];
 
 /** One signal from the candidate's exam page. */
 export function noteExamWindowSignal(store: Store, sessionId: string, kind: ExamWindowSignal, now = Date.now()) {
@@ -394,23 +420,33 @@ export function noteExamWindowSignal(store: Store, sessionId: string, kind: Exam
     return;
   }
   const w = st.window ??= {};
-  const wasAway = w.hidden !== undefined || w.fullscreen !== undefined;
+  const wasAway = w.hidden !== undefined || w.fullscreen !== undefined || w.focus !== undefined;
   if (kind === "hidden") w.hidden ??= now;
   if (kind === "visible") delete w.hidden;
   if (kind === "fullscreen_left") w.fullscreen ??= now;
   if (kind === "fullscreen_entered") delete w.fullscreen;
-  const how = [...(w.hidden !== undefined ? ["hidden"] : []), ...(w.fullscreen !== undefined ? ["fullscreen_left"] : [])];
+  if (kind === "focus_lost") w.focus ??= now;
+  if (kind === "focus_returned") delete w.focus;
+  const how = [...(w.hidden !== undefined ? ["hidden"] : []), ...(w.fullscreen !== undefined ? ["fullscreen_left"] : []),
+    ...(w.focus !== undefined ? ["focus_lost"] : [])];
   // Every period away is kept for the frequency and cumulative rule (#128), not only those past the grace period.
   const leaves = w.leaves ??= [];
   if (how.length) {
-    if (!wasAway && live(store, s)) leaves.push({ from: now });
-    hold(store, s, "EXAM_WINDOW_LEFT", Math.min(w.hidden ?? Infinity, w.fullscreen ?? Infinity), { how }, now);
+    if (!wasAway && live(store, s)) {
+      leaves.push({ from: now });
+      const total = w.total ??= { leaves: 0, awayMs: 0, first: now };
+      total.leaves += 1;
+    }
+    hold(store, s, "EXAM_WINDOW_LEFT", Math.min(w.hidden ?? Infinity, w.fullscreen ?? Infinity, w.focus ?? Infinity), { how }, now);
   } else if (wasAway) {
     const open = leaves.at(-1);
-    if (open && open.to === undefined) open.to = Math.max(open.from, now);
+    if (open && open.to === undefined) {
+      open.to = Math.max(open.from, now);
+      if (w.total) w.total.awayMs += open.to - open.from;
+    }
     const c = st.conditions.EXAM_WINDOW_LEFT;
     // Not once the frequent episode is open: it covers them, and instants must not crowd older findings out.
-    if (c && !c.episodeId && now - c.since < T.windowGraceMs && !st.conditions.EXAM_WINDOW_FREQUENT) {
+    if (c && !c.episodeId && now - c.since < T.windowGraceMs && !st.conditions.EXAM_WINDOW_FREQUENT && !st.conditions.EXAM_WINDOW_CUMULATIVE) {
       // Back within the grace period: no episode, but an instant in the timeline (#128).
       instant(store, s, "EXAM_WINDOW_LEFT", "exam_page", "exam-page", c.since, { ...c.details, reason: "brief" }, now, T.briefConfidence, now);
     }
@@ -420,6 +456,9 @@ export function noteExamWindowSignal(store: Store, sessionId: string, kind: Exam
   const facts = frequentFacts(leaves, now);
   if (facts) hold(store, s, "EXAM_WINDOW_FREQUENT", facts.since, facts.details, now);
   else release(store, s, "EXAM_WINDOW_FREQUENT", now);
+  // Whole-exam totals (#133): never released (the totals only grow); the details follow each leave.
+  const total = cumulativeFacts(w, now);
+  if (total) hold(store, s, "EXAM_WINDOW_CUMULATIVE", total.since, total.details, now);
 }
 
 // ---------------------------------------------------------------- server-observed loss
@@ -736,6 +775,9 @@ function sessionWork(store: Store, s: SessionRow, now: number, apply: boolean) {
     if (follow(store, s, `STREAM_INTERMITTENT:${stream}`, facts && { since: facts.since, details: { stream, ...facts.details } }, now, apply)) due = true;
   }
   if (s.signals?.window?.leaves && follow(store, s, "EXAM_WINDOW_FREQUENT", frequentFacts(s.signals.window.leaves, now), now, apply)) due = true;
+  // An ongoing leave pushes the whole-exam total over on the clock (#133); once open it stays open.
+  const total = cumulativeFacts(s.signals?.window, now);
+  if (total && follow(store, s, "EXAM_WINDOW_CUMULATIVE", total, now, apply)) due = true;
   return due;
 }
 

@@ -404,6 +404,11 @@ function adoptOrphanEgress(store: Store, raw: unknown, info: EgressInfo, now: nu
 
 /** Plaintext egress output older than this, and belonging to no clip job, is deleted by the sweep. */
 export const EGRESS_ORPHAN_AGE_MS = 15 * 60_000;
+/**
+ * A file egress writes for a clip: the clip id (a UUID; StartTrackEgress gets `<prefix>/<clip id>`),
+ * an optional suffix LiveKit may add, and a media container extension.
+ */
+export const EGRESS_OUTPUT_NAME = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:[_-][A-Za-z0-9_-]{1,64})?\.(?:mp4|webm|ogg|ivf|mkv)$/i;
 /** How often the worker sweeps the egress output directory. */
 export const EGRESS_SWEEP_MS = 5 * 60_000;
 
@@ -416,6 +421,8 @@ export const EGRESS_SWEEP_MS = 5 * 60_000;
 export async function sweepEgressOutput(jobIds: ReadonlySet<string>, outputDir: string, now = Date.now(), minAgeMs = EGRESS_ORPHAN_AGE_MS) {
   let deleted = 0;
   for (const name of await readdir(outputDir).catch(() => [] as string[])) {
+    // Only what egress writes (#132): never stored evidence (`<uuid>.bin`) or its temporaries, whatever the config.
+    if (!EGRESS_OUTPUT_NAME.test(name)) continue;
     const owner = CLIP_ID.exec(name)?.[1]?.toLowerCase();
     if (owner && jobIds.has(owner)) continue;
     const file = path.join(outputDir, name);

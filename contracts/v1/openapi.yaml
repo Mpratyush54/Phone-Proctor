@@ -1192,9 +1192,12 @@ paths:
       summary: Exam-page signal from the candidate's browser
       description: |
         Candidate cookie, desktop proof and `X-Candidate-CSRF`. Leaving the page (`hidden`,
-        `fullscreen_left`) for more than 5 s and blocked copy/paste attempts become
-        EXAM_WINDOW_LEFT and CLIPBOARD_ATTEMPT findings; `visible` and `fullscreen_entered`
-        end a period away and are not counted.
+        `fullscreen_left`, or `focus_lost`: another window has keyboard focus, sent by the
+        page after a 1.5 s grace) for more than 5 s and blocked copy/paste attempts become
+        EXAM_WINDOW_LEFT and CLIPBOARD_ATTEMPT findings; `visible`, `fullscreen_entered` and
+        `focus_returned` end a period away and are not counted. Short leaves add up: often
+        within 5 minutes (`reason: frequent`), or more than 10 leaves or more than 60 s away
+        over the whole exam (`reason: cumulative`), also raise EXAM_WINDOW_LEFT.
       operationId: candidateSignal
       security:
         - candidateCookie: []
@@ -1208,7 +1211,7 @@ paths:
               type: object
               required: [kind]
               properties:
-                kind: { type: string, enum: [hidden, visible, fullscreen_left, fullscreen_entered, clipboard_blocked] }
+                kind: { type: string, enum: [hidden, visible, fullscreen_left, fullscreen_entered, focus_lost, focus_returned, clipboard_blocked] }
       responses:
         "204":
           description: Recorded
@@ -1898,14 +1901,48 @@ paths:
     post:
       tags: [Findings]
       summary: AI worker findings, one or a batch of up to 50 (one result per finding)
+      description: |
+        A single finding (the finding object itself) is answered as a whole: 400 when it is
+        malformed, an error status when it is refused. A batch (`{"findings": [...]}`) fails as
+        a whole only when the envelope is wrong (not 1–50 items): each finding is validated and
+        checked on its own (#134), and the 200 answer has one row per finding in request order.
+        `status` is `accepted`, `duplicate` (already stored; settled) or `rejected` with `code`
+        (`VALIDATION` for a malformed finding, which carries `finding_id` only when it was a
+        string) and `retryable` (false: the same finding fails again; drop it). Details string
+        values match `^[a-z0-9_.: -]{1,32}$` (':' allowed for stream names such as
+        `laptop:screen_share`); keys match `^[a-z_]{1,32}$`, at most 8.
       operationId: workerFindings
       security:
         - workerCredential: []
       parameters:
         - $ref: "#/components/parameters/Id"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  description: One finding (see server/src/triage.ts findingSchema).
+                  required: [finding_id, episode_id, session_id, type, phase, confidence, started_at, detector]
+                - type: object
+                  required: [findings]
+                  additionalProperties: false
+                  properties:
+                    findings: { type: array, minItems: 1, maxItems: 50, items: { type: object } }
       responses:
         "200":
-          description: OK
+          description: |
+            For a single finding, its result row (without `index`); for a batch, `results`.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/WorkerFindingResult"
+                  - type: object
+                    required: [results]
+                    properties:
+                      results: { type: array, items: { $ref: "#/components/schemas/WorkerFindingResult" } }
         default:
           $ref: "#/components/responses/Error"
   /api/v1/exams/{id}/worker/check-results:
@@ -2568,6 +2605,21 @@ components:
           schema:
             $ref: "#/components/schemas/ApiError"
   schemas:
+    WorkerFindingResult:
+      type: object
+      required: [status]
+      additionalProperties: true
+      properties:
+        index: { type: integer, minimum: 0, description: "Position in the batch (batches only)." }
+        finding_id: { type: string, description: "Absent only for a malformed finding without a string finding_id." }
+        status: { type: string, enum: [accepted, duplicate, rejected] }
+        duplicate: { type: boolean }
+        code: { type: string, description: "Rejected only: VALIDATION, EXAM_CLOSED, NOT_FOUND, CONFLICT, SESSION_NOT_IN_EXAM, ..." }
+        error: { type: string }
+        retryable: { type: boolean, description: "Rejected only. False: sending the same finding again cannot succeed." }
+        risk: { type: number }
+        placement_accepted_at: { type: [integer, "null"] }
+        queue_item_id: { type: string }
     ApiError:
       type: object
       required: [code]
