@@ -268,6 +268,12 @@ export class Store {
     signals?: SignalState;
     /** Staff accepted the phone's current view; the AI worker re-baselines its placement reference. */
     placementAcceptedAt?: number;
+    /**
+     * #127: the gateway moved this running session from IN_EXAM to DEGRADED because the laptop
+     * reconnected. While set, a clean reconnect (the same device credential, the journal replayed
+     * through `walThrough`, the agent healthy) resumes it without an invigilator (autoResume()).
+     */
+    autoResume?: { deviceId: string; since: number; walThrough?: number };
   }>();
   /** LiveKit grants issued, keyed by `${room}|${identity}` (media.ts, media-revoke.ts). */
   mediaGrants = new Map<string, MediaGrantRow>();
@@ -574,6 +580,68 @@ export class Store {
 
   pendingCommands(sessionId: string) {
     return this.sessionCommands(sessionId).filter((c) => c.status === "accepted" || c.status === "dispatched");
+  }
+
+  /**
+   * #127: a laptop reconnected to a running exam. The reconnect still records the interruption
+   * (IN_EXAM -> DEGRADED, the exam clock holds as `device_interrupted`), but the session may come
+   * back without an invigilator if the reconnect turns out to be clean (noteResumeReport).
+   * A session already DEGRADED for another reason is left for staff.
+   */
+  noteReconnect(sessionId: string, deviceId: string, at = Date.now()) {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    if (session.observed === "IN_EXAM") {
+      session.observed = "DEGRADED";
+      session.autoResume = { deviceId, since: at };
+    } else if (session.autoResume) {
+      // Dropped again before it resumed: the same laptop keeps its claim (the agent reports again).
+      if (session.autoResume.deviceId === deviceId && session.observed === "DEGRADED") delete session.autoResume.walThrough;
+      else delete session.autoResume;
+    }
+  }
+
+  /**
+   * #127: the laptop's status after a reconnect. `resume_ready` means the agent's only problem is
+   * the lost connection (camera, display and exam window are fine); `wal_through` is the highest
+   * journal sequence it holds, which must be acknowledged before the session resumes. Any other
+   * report (older agent, a real problem) cancels the automatic resume for this outage.
+   */
+  noteResumeReport(sessionId: string, deviceId: string, ready: unknown, walThrough: unknown, at = Date.now()) {
+    const session = this.sessions.get(sessionId);
+    const claim = session?.autoResume;
+    if (!session || !claim) return;
+    if (ready !== true || claim.deviceId !== deviceId || typeof walThrough !== "number" || !Number.isSafeInteger(walThrough) || walThrough < 0) {
+      delete session.autoResume;
+      return;
+    }
+    claim.walThrough = walThrough;
+    this.autoResume(sessionId, at);
+  }
+
+  /**
+   * #127: resume a cleanly reconnected session (store.noteReconnect / noteResumeReport), the
+   * same EXAM_RESUME an invigilator sends for recovery, queued by the server. Called again as the
+   * journal replay is acknowledged (ingestEvent). The DEGRADED stretch stays on record: the
+   * LAPTOP_DEGRADED signal opens after 30 s as before, and the time waits for staff approval like
+   * any unconfirmed interruption.
+   */
+  autoResume(sessionId: string, at = Date.now()) {
+    const session = this.sessions.get(sessionId);
+    const claim = session?.autoResume;
+    if (!session || !claim || claim.walThrough === undefined) return;
+    if ((this.cursors.get(sessionId) || 0) < claim.walThrough) return;
+    if (session.desired !== "IN_EXAM" || session.observed !== "DEGRADED") { delete session.autoResume; return; }
+    if (session.connectivity !== "online" || this.agentCapabilities.get(sessionId)?.deviceId !== claim.deviceId || !this.assessmentReady(sessionId)) return;
+    const attempt = this.examAttempts.get(session.enrollmentId);
+    if (!attempt || attempt.sessionId !== sessionId || attempt.receipt) return;
+    if (this.pendingCommands(sessionId).some((c) => LIFECYCLE_TYPES.has(c.type))) return;
+    delete session.autoResume;
+    const expected = session.controlGen;
+    this.enqueueControl(session, "EXAM_RESUME", `auto-resume:${sessionId}:${session.connGen}:${expected}`,
+      { expected_control_generation: expected, source: "auto_resume" }, true);
+    this.recordServerEvent(sessionId, "LAPTOP_AUTO_RESUMED", { degraded_ms: Math.max(0, at - claim.since), connection_generation: session.connGen,
+      wal_through: claim.walThrough }, at);
   }
 
   markDispatched(commandId: string) {
@@ -1114,6 +1182,8 @@ export class Store {
       this.appendStream(session.examId, { op: "upsert", session_id: sessionId, patch: { observation_signal: session.observationSignal } });
     }
     this.persist(() => upsertEvent({ ...event, ackedThrough: this.cursors.get(sessionId) || 0 }));
+    // #127: the replay after a clean reconnect may now be complete.
+    if (session.autoResume?.walThrough !== undefined) this.autoResume(sessionId);
     return { duplicate: false, acked_through: this.cursors.get(sessionId) || 0 };
   }
 
@@ -1244,7 +1314,7 @@ export class Store {
     if (type === "RESUME" || type === "EXAM_RESUME") session.desired = "IN_EXAM";
     if (type === "EXAM_END" || type === "END") session.desired = "ENDED";
     if (type === "KICK") session.desired = "BLOCKED";
-    if (lifecycleCommand) { session.controlGen += 1; this.syncExamClock(sessionId); }
+    if (lifecycleCommand) { session.controlGen += 1; delete session.autoResume; this.syncExamClock(sessionId); }
     const id = uuid();
     const cmd = { id, sessionId, type, idempotencyKey, status: "accepted", orgId: session.orgId, createdAt: Date.now(), body, controlGen: session.controlGen, expectedObserved: session.desired };
     const index = this.commandIndex();
@@ -1257,7 +1327,7 @@ export class Store {
       try { listener(sessionId); } catch { /* delivery hints must never fail a command */ }
     }
     this.appendStream(session.examId, { op: "upsert", session_id: sessionId, patch: { last_command: type, desired: session.desired } });
-    this.audit.push({ orgId: session.orgId, actorId, action: "command:" + type, payload: { sessionId, id, source: actorId ? "staff" : "assessment" } });
+    this.audit.push({ orgId: session.orgId, actorId, action: "command:" + type, payload: { sessionId, id, source: actorId ? "staff" : (body as { source?: unknown } | undefined)?.source === "auto_resume" ? "auto_resume" : "assessment" } });
     this.persist(async () => {
       await upsertSession(session);
       await upsertCommand({ ...cmd, body });

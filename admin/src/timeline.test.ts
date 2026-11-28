@@ -39,3 +39,10 @@ test("#125 server event durations use the console's duration format", () => {
   const [ended] = buildTimeline([{ id: 2, at: 1, event_type: "AI_FLAG", details: { type: "FACE_ABSENT", phase: "end", duration_ms: 45_000, source: "worker" } }]);
   assert.equal(ended.text, "Face not visible: ended after 45 s.");
 });
+
+test("#127 an automatic resume after a clean reconnect reads as a sentence with the interruption", () => {
+  const [row] = buildTimeline([{ id: 1, at: 1, event_type: "LAPTOP_AUTO_RESUMED", details: { degraded_ms: 4_000, wal_through: 12 } }]);
+  assert.equal(row.title, "Exam resumed automatically");
+  assert.match(row.text, /without an invigilator/);
+  assert.doesNotMatch(row.text, /wal|12|_ms|\{/);
+});

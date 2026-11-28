@@ -426,7 +426,8 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
                 if (!agents.has(p.session_id) && agents.size >= cfg.GATEWAY_MAX_CONNECTIONS) { ws.close(4429, "capacity"); return; }
                 const session = store.sessions.get(p.session_id)!;
                 store.agentCapabilities.delete(session.id);
-                if (session.observed === "IN_EXAM") session.observed = "DEGRADED";
+                // IN_EXAM -> DEGRADED: the interruption is recorded; a clean reconnect resumes by itself (#127).
+                store.noteReconnect(session.id, p.device_credential_id);
                 session.connGen += 1;
                 session.connectivity = "online";
                 store.presence.set(session.id, { online: true, ts: Date.now() });
@@ -464,6 +465,9 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
                 session.observed = state;
                 store.syncExamClock(session.id);
                 store.agentCapabilities.set(session.id, { allowed, observationMode: p.observation_mode, deviceId: auth.deviceId });
+                // #127: after a reconnect, a healthy agent whose journal is replayed resumes without an invigilator.
+                if (state === "DEGRADED") store.noteResumeReport(session.id, auth.deviceId, p.resume_ready, p.wal_through);
+                else delete session.autoResume;
                 store.appendStream(session.examId, { op: "upsert", session_id: session.id, patch: { lifecycle: state, desktop_ready: store.assessmentReady(session.id) } });
                 outgoing.push({ v: 1, type: "agent-status-ok", payload: { observed_lifecycle_state: state } });
               } else if (msg.type === "event") {

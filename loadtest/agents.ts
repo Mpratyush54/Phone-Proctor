@@ -4,7 +4,7 @@
  *
  *   npx tsx agents.ts --fixture fixture.json [--offset 0 --count N] [--duration 600] [--ramp 60]
  *     [--event-every 10] [--answer-every 20] [--poll-every 5.25] [--consoles 3] [--submit 1]
- *     [--auto-resume 1] [--out out/agents-0] [--label run1]
+ *     [--auto-resume 1] [--invigilator-after 30] [--out out/agents-0] [--label run1]
  *
  * Per candidate (timings follow the shipped clients, agent/remote.py and admin/src/pages/Candidate.tsx):
  *   gateway  hello -> resume -> agent-status READY (desktop-v1) -> heartbeat every 5 s, events
@@ -15,7 +15,8 @@
  *            to move to the next question about once a minute -> autosave PATCH
  *            every --answer-every s -> submit at the end;
  *   staff    one EXAM_START per candidate once it is ready (spread by --ramp); after a reconnect
- *            leaves a candidate DEGRADED, an EXAM_RESUME as an invigilator would (--auto-resume).
+ *            leaves a candidate DEGRADED and the server has not resumed it by itself (#127) within
+ *            --invigilator-after s (default 30), an EXAM_RESUME as an invigilator would (--auto-resume).
  * Consent for every device is recorded at provisioning (provision.ts, #123).
  * Consoles: staff /console sockets subscribed to exam.deltas, exam.queue and livedesk.
  *
@@ -41,6 +42,7 @@ const pollEvery = Number(a["poll-every"] || 5.25);
 const consoleCount = Number(a.consoles ?? 2);
 const submit = a.submit !== "0";
 const autoResume = a["auto-resume"] !== "0";
+const invigilatorAfterS = Number(a["invigilator-after"] ?? 30);
 const outPrefix = a.out || "out/agents";
 const label = a.label || "";
 const mic = !!fixture.policy?.microphone;
@@ -194,7 +196,12 @@ class Candidate {
         if (replayed) bump("wal.replayed", replayed);
         const status = this.observed === "IN_EXAM" || this.observed === "DEGRADED" ? "DEGRADED" : this.observed === "PAUSED" ? "PAUSED" : "READY";
         if (this.observed === "ENDED") { this.submitted = true; break; }
-        this.sendStatus(ws, status);
+        // #127: like the shipped agent, a laptop that was running the exam when its connection
+        // dropped reports resume_ready with its journal head; the server resumes it by itself once
+        // the replay above is acknowledged.
+        const clean = status === "DEGRADED" && (this.inExam || this.resumeClaim);
+        this.resumeClaim = clean;
+        this.sendStatus(ws, status, clean ? { resume_ready: true, wal_through: this.seq } : {});
         if (status === "DEGRADED") { this.inExam = false; this.degradedAt ||= Date.now(); }
         break;
       }
@@ -202,7 +209,11 @@ class Candidate {
         this.statusPending = undefined;
         this.observed = msg.payload.observed_lifecycle_state;
         if (this.observed === "READY") void this.requestStart();
-        if (this.observed === "DEGRADED" && autoResume) void this.requestResume();
+        // An invigilator steps in only if the server did not resume it within --invigilator-after s.
+        if (this.observed === "DEGRADED" && autoResume) {
+          const gen = this.connects;
+          this.timers.push(setTimeout(() => { if (this.connects === gen && this.observed === "DEGRADED") { bump("resume.invigilator"); void this.requestResume(); } }, invigilatorAfterS * 1000));
+        }
         break;
       case "heartbeat-ok": {
         const rtt = Date.now() - this.hbSent; H.heartbeat.add(rtt); total.heartbeat.add(rtt); break;
@@ -220,7 +231,7 @@ class Candidate {
         // (agent/remote.py, retryable nack with a status pending); here it is re-sent after 2 s.
         if (this.statusPending && msg.payload.code === "UNAVAILABLE") {
           const pending = this.statusPending;
-          this.timers.push(setTimeout(() => { if (this.ws === ws && this.statusPending === pending) this.sendStatus(ws, pending); }, 2000));
+          this.timers.push(setTimeout(() => { if (this.ws === ws && this.statusPending === pending) this.sendStatus(ws, pending, this.statusExtra); }, 2000));
         }
         if (msg.payload.code === "RATE_LIMITED") bump("nack.rate_limited");
         break;
@@ -230,6 +241,7 @@ class Candidate {
           : ["EXAM_PAUSE", "PAUSE"].includes(p.type) ? "PAUSED" : ["EXAM_END", "END", "KICK"].includes(p.type) ? "ENDED" : this.observed;
         ws.send(JSON.stringify({ v: 1, type: "command-result", payload: { command_id: p.command_id, ok: true, observed_lifecycle_state: next, displayed_at: Date.now() } }));
         bump("command." + p.type);
+        if (["EXAM_START", "START", "EXAM_RESUME", "RESUME", "EXAM_PAUSE", "PAUSE", "EXAM_END", "END", "KICK"].includes(p.type)) this.resumeClaim = false;
         if (next === "IN_EXAM") {
           const since = this.degradedAt || this.startedAskAt;
           if (since) {
@@ -251,10 +263,13 @@ class Candidate {
   }
 
   statusPending?: string;
-  sendStatus(ws: WebSocket, status: string) {
+  resumeClaim = false;
+  statusExtra: Record<string, unknown> = {};
+  sendStatus(ws: WebSocket, status: string, extra: Record<string, unknown> = {}) {
     this.statusPending = status;
+    this.statusExtra = extra;
     ws.send(JSON.stringify({ v: 1, type: "agent-status", payload: { observed_lifecycle_state: status,
-      allowed_capabilities: mic ? ["camera", "screen", "microphone"] : ["camera", "screen"], observation_mode: "desktop-v1" } }));
+      allowed_capabilities: mic ? ["camera", "screen", "microphone"] : ["camera", "screen"], observation_mode: "desktop-v1", ...extra } }));
   }
 
   startedAskAt = 0;

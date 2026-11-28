@@ -47,6 +47,7 @@ RETRYABLE_NACKS = {"UNAVAILABLE", "QUOTA", "RATE_LIMITED"}
 # The server already holds this sequence number with other content: resending cannot succeed.
 # The event is quarantined locally (kept as evidence) and later events continue.
 BATCH_TERMINAL_NACKS = {"EVENT_CONFLICT", "HASH_MISMATCH"}
+LIFECYCLE_COMMANDS = {"EXAM_START", "START", "EXAM_PAUSE", "PAUSE", "EXAM_RESUME", "RESUME", "EXAM_END", "END", "KICK"}
 
 
 def reconnect_delay(failures: int, *, base: float = RECONNECT_BASE_S, cap: float = RECONNECT_CAP_S,
@@ -328,6 +329,10 @@ class RemoteAgent:
                                   if integrity_consent is None else integrity_consent is True)
         self._integrity_last: dict | None = None
         self._integrity_next = 0.0
+        # #127: this process saw its connection drop while the exam was running and healthy. The next
+        # DEGRADED status tells the server it may resume the candidate itself once the journal is
+        # replayed. Never set after a restart (a new process), cleared by any controller command.
+        self._resume_after_reconnect = False
         self._integrity_sent_at = 0.0
         self._integrity_task: asyncio.Task | None = None
         self._integrity_generation = 0
@@ -452,8 +457,18 @@ class RemoteAgent:
         state = supervisor.observed_lifecycle_state.value
         if supervisor.desired_lifecycle_state is LifecycleState.IN_EXAM and not supervisor.may_start_ai():
             state = "BLOCKED" if state == "BLOCKED" else "DEGRADED"
-        return {"v": 1, "type": "agent-status", "payload": {"observed_lifecycle_state": state,
-                "allowed_capabilities": allowed, "observation_mode": "desktop-v1" if self.desktop else "camera-face-presence"}}
+        payload: dict[str, Any] = {"observed_lifecycle_state": state, "allowed_capabilities": allowed,
+                                   "observation_mode": "desktop-v1" if self.desktop else "camera-face-presence"}
+        if (state == "DEGRADED" and self._resume_after_reconnect and "camera" in allowed and not supervisor.camera_retry
+                and supervisor.desired_lifecycle_state is LifecycleState.IN_EXAM):
+            # Only the connection was lost: the server may resume once it holds the whole journal.
+            payload["resume_ready"] = True
+            payload["wal_through"] = self.runtime.wal.highest_seq()
+        return {"v": 1, "type": "agent-status", "payload": payload}
+
+    def reconnect_resolved(self) -> None:
+        """A controller command decided the session's state: the reconnect claim is over."""
+        self._resume_after_reconnect = False
 
     def media_active(self) -> bool:
         supervisor = self.runtime.supervisor
@@ -621,6 +636,12 @@ class RemoteAgent:
                     if self.connected and self.workspace and self.runtime.supervisor.desired_lifecycle_state is not LifecycleState.ENDED:
                         self.workspace.interrupt()
                         self.workspace_updated()
+                    if self.connected:
+                        supervisor = self.runtime.supervisor
+                        self._resume_after_reconnect = (supervisor.desired_lifecycle_state is LifecycleState.IN_EXAM
+                                                        and supervisor.may_start_ai()) or (
+                            self._resume_after_reconnect and supervisor.desired_lifecycle_state is LifecycleState.IN_EXAM
+                            and supervisor.observed_lifecycle_state is LifecycleState.DEGRADED)
                     self.connected = False
                     await self.stop_media()
                     await self.stop_beacon()
@@ -852,6 +873,8 @@ class RemoteAgent:
                     if type(command.get("control_generation")) is not int:
                         raise PermissionError("Controller command is missing its control generation")
                     result = await asyncio.to_thread(self.runtime.supervisor.handle_command, command)
+                    if command.get("type") in LIFECYCLE_COMMANDS:
+                        self.reconnect_resolved()
                 except DuplicateCommand as duplicate:
                     result = duplicate.prior
                 observed = result.get("state", result.get("observed", self.runtime.supervisor.observed_lifecycle_state.value))
