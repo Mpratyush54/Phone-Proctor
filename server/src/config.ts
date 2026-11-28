@@ -1,3 +1,4 @@
+import path from "node:path";
 import { z } from "zod";
 import { KEY_ENV, KEY_PURPOSES } from "./keyring.js";
 
@@ -76,6 +77,22 @@ const schema = z.object({
   RETENTION_JOB_ENABLED: z.enum(["true", "false"]).default("true"),
   /** Grace period before an evidence file with no database row is treated as orphaned and deleted. */
   RETENTION_ORPHAN_GRACE_MINUTES: z.coerce.number().int().min(10).max(10080).default(60),
+  /**
+   * Evidence clips (#107, clips.ts): record LiveKit Track Egress clips when a queue alert opens and
+   * during recorded pre-exam checks. Needs live media, EVIDENCE_DIR, a LiveKit egress service and
+   * EGRESS_OUTPUT_DIR. Off by default: without it the console shows stills only.
+   */
+  CLIPS_ENABLED: z.enum(["true", "false"]).default("false"),
+  /** Absolute directory where the egress service's files appear for the control plane (a shared volume). */
+  EGRESS_OUTPUT_DIR: z.string().optional(),
+  /** The same directory as the egress service sees it (the file path sent with each egress request). */
+  EGRESS_FILE_PREFIX: z.string().default("/out"),
+  /** Length of a flag clip, from the flag onward (egress cannot record the past). */
+  CLIP_SECONDS: z.coerce.number().int().min(5).max(120).default(30),
+  /** Longest recording of one pre-exam check. */
+  CHECK_CLIP_MAX_SECONDS: z.coerce.number().int().min(30).max(600).default(180),
+  /** Flag clips (one per recorded track) a session may start per hour; later flags keep their stills only. */
+  CLIPS_PER_SESSION_HOUR: z.coerce.number().int().min(1).max(500).default(30),
   GATEWAY_MAX_CONNECTIONS: z.coerce.number().int().min(1).max(10000).default(256),
   COMMAND_POLL_MS: z.coerce.number().int().min(10).max(60000).default(500),
 });
@@ -162,6 +179,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const trustProxy = parseTrustProxy(cfg.TRUST_PROXY);
   checkDedicatedKeys(cfg, production);
   checkMediaConfig(cfg, production);
+  if (cfg.CLIPS_ENABLED === "true") {
+    if (!cfg.EGRESS_OUTPUT_DIR?.trim() || !path.isAbsolute(cfg.EGRESS_OUTPUT_DIR.trim())) throw new Error("refusing to start: CLIPS_ENABLED=true needs an absolute EGRESS_OUTPUT_DIR");
+    if (!mediaEnabled(cfg)) throw new Error("refusing to start: CLIPS_ENABLED=true needs LIVEKIT_URL, LIVEKIT_API_KEY and LIVEKIT_API_SECRET");
+  }
   if (cfg.WORKER_SERVICE_TOKEN?.trim()) {
     const token = cfg.WORKER_SERVICE_TOKEN.trim();
     if (token.length < 32 || KNOWN_DEFAULT_SECRETS.has(token.toLowerCase())) throw new Error("refusing to start: WORKER_SERVICE_TOKEN must be at least 32 random characters");

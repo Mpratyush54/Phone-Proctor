@@ -7,6 +7,7 @@ import { plural } from "../labels";
 import { needsRefresh, usePush } from "../push";
 import { ACTION_LABELS, actionsFor, ago, canClaim, describeEvidence, describeFinding, severityChip, type ActionSpec, type QueueItem, type QueueList } from "../queue";
 import { AiChecksAlarm } from "../components/AiChecksAlarm";
+import { ClipList, StillStrip } from "../components/EvidenceMedia";
 import "./queue.css";
 
 const POLL_MS = 4000;
@@ -83,6 +84,8 @@ export function Queue() {
                   {item.note ? ` · “${item.note}”` : ""}
                   {evidence.length ? ` · Evidence: ${evidence.join(", ")}` : ""}
                 </small>
+                <StillStrip stills={item.stills ?? []} fallbackFlag={item.types[0]}/>
+                <ClipList clips={item.clips ?? []}/>
               </div>
               {view === "open" && <div className="queue-claim">
                 {item.claimed_by_me ? <span className="muted">You are handling this</span>

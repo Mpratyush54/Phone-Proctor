@@ -192,6 +192,10 @@ class ControlPlane:
         """A session's stored baselines, for a worker that (re)joins the exam."""
         return self._call("GET", f"/worker/baselines?session_id={session_id}")
 
+    def post_still(self, body: dict[str, Any]) -> dict[str, Any]:
+        """The frame that triggered an accepted finding (stills.py): a JPEG of at most 300 KB. Never logged."""
+        return self._call("POST", "/worker/stills", body)
+
     def post_findings(self, findings: list[Finding]) -> dict[str, Any]:
         return self._call("POST", "/worker/findings", {"findings": [f.to_json() for f in findings]})
 

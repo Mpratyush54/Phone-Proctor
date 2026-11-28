@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "contrast": "node scripts/contrast.mjs",
-    "test": "node --import tsx --test src/stream.test.ts src/roster.test.ts src/candidate-status.test.ts src/bulk.test.ts src/labels.test.ts src/paper-editor.test.ts src/staff-console.test.ts src/queue.test.ts src/livekit-view.test.ts src/live-desk-media.test.ts src/privacy.test.ts src/checks.test.ts src/push.test.ts src/results.test.ts src/console-ui.test.ts"
+    "test": "node --import tsx --test src/stream.test.ts src/roster.test.ts src/candidate-status.test.ts src/bulk.test.ts src/labels.test.ts src/paper-editor.test.ts src/staff-console.test.ts src/queue.test.ts src/livekit-view.test.ts src/live-desk-media.test.ts src/privacy.test.ts src/checks.test.ts src/push.test.ts src/results.test.ts src/console-ui.test.ts src/evidence.test.ts"
   },
   "dependencies": {
     "@fontsource-variable/inter": "5.3.0",

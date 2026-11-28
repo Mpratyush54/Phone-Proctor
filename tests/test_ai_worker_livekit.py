@@ -33,7 +33,10 @@ def stack(tmp_path):
     node = shutil.which("node")
     if not node:
         pytest.skip("node is required for the control-plane harness")
-    env = {**os.environ, "LIVEKIT_URL": f"ws://127.0.0.1:{LK_PORT}", "LIVEKIT_API_KEY": KEY, "LIVEKIT_API_SECRET": SECRET, "LOG_LEVEL": "warn"}
+    # Flag stills (#107) are stored encrypted in a private evidence directory.
+    evidence = tmp_path / "evidence"
+    env = {**os.environ, "LIVEKIT_URL": f"ws://127.0.0.1:{LK_PORT}", "LIVEKIT_API_KEY": KEY, "LIVEKIT_API_SECRET": SECRET, "LOG_LEVEL": "warn",
+           "EVIDENCE_DIR": str(evidence)}
     harness = subprocess.Popen([node, "--import", "tsx", "tools/ai-worker-harness.ts"], cwd=ROOT / "server", env=env,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     media = None
@@ -165,6 +168,21 @@ def test_worker_flags_absent_face_and_wrong_screen_code_into_the_queue(stack):
     assert "SCREEN_CODE_MISMATCH" in item["types"]
     assert "FACE_ABSENT" in item["types"], "the overlapping absence folds into the same item"
     assert any(ev["stream"] == "phone:camera" and ev["track_sid"].startswith("TR_") for ev in item["evidence"])
+
+    # #107: the frames that raised the flags are on the item, stored encrypted, shown through the audited thumbnail route.
+    print("stills:", json.dumps(item["stills"]), "worker still counters:", {k: v for k, v in worker.counters.items() if k.startswith("stills")})
+    assert item["stills"], "the triggering frames are attached to the queue item"
+    streams = {still["stream"] for still in item["stills"]}
+    assert "phone:camera" in streams, "the wrong screen code's frame"
+    still = next(s for s in item["stills"] if s["stream"] == "phone:camera")
+    assert still["type"] == "SCREEN_CODE_MISMATCH"
+    image = requests.get(api + still["url"], headers=staff, timeout=5)
+    assert image.status_code == 200 and image.headers["content-type"] == "image/jpeg"
+    import cv2
+    decoded = cv2.imdecode(np.frombuffer(image.content, np.uint8), cv2.IMREAD_GRAYSCALE)
+    assert decoded is not None and max(decoded.shape) <= 640
+    sealed = list((stack_dir := log_path.parent / "evidence").glob("*.bin"))
+    assert sealed and all(b"JFIF" not in path.read_bytes()[:64] for path in sealed), f"encrypted at rest in {stack_dir}"
 
 
 def _server_events(api, info, staff):

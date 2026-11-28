@@ -490,7 +490,9 @@ def test_microphone_consent_prompt_explains_who_hears_it_and_relays_the_answer(q
     box = window.microphone_box
     assert box is not None and box.isVisible()
     text = box.informativeText()
-    assert "invigilators assigned to this exam" in text and "nothing is recorded" in text and "flags" in text
+    # v2 (#107): sound is recorded only in a clip that starts at a speech flag, never before it.
+    assert "invigilators assigned to this exam" in text and "sound is not recorded" in text and "starts at the flag" in text
+    assert "Nothing before the flag is recorded" in text
     allow = next(button for button in box.buttons() if button.text() == "Allow microphone")
     allow.click()
     application.processEvents()

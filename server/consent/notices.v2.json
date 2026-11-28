@@ -1,0 +1,57 @@
+{
+  "version": "v2",
+  "default_locale": "en",
+  "description": "Consent notices shown to candidates. The device sends the notice id and the SHA-256 (hex) of the exact UTF-8 text it displayed; the server stores both. A changed text needs a new notice id and a new file version: earlier files stay in place, unchanged, so records made under them can still be verified (server/src/consent.ts). v2 (#107) states what is recorded: flag stills, clips from the flag onward and video of the recorded pre-exam checks, with the retention periods. Institutions may add translations under `translations` (same id, a new locale).",
+  "notices": [
+    {
+      "id": "laptop.camera.v2",
+      "device": "laptop",
+      "capabilities": [
+        "camera"
+      ],
+      "text": {
+        "en": "I agree to camera analysis and live camera viewing while the exam is active. What is recorded: when an automatic check flags a moment, the camera frame that raised the flag is kept as a still photo, and the camera is recorded in a short clip (usually 30 seconds, at most 2 minutes) that starts at the flag. Nothing before the flag is recorded. The ID card and face check before the exam is recorded on video. Evidence of an exam with a flag that was not cleared is kept for one year after the exam closes; other evidence is deleted about 90 days after the exam closes. These are the default periods: your institution may set others, and may keep evidence longer for an appeal or a legal reason."
+      }
+    },
+    {
+      "id": "laptop.screen.v1",
+      "device": "laptop",
+      "capabilities": [
+        "screen"
+      ],
+      "text": {
+        "en": "I agree to share the whole display with authorized invigilators while the exam is active."
+      }
+    },
+    {
+      "id": "laptop.microphone.v2",
+      "device": "laptop",
+      "capabilities": [
+        "microphone"
+      ],
+      "text": {
+        "en": "This exam uses your microphone\n\nYour exam asks to hear the room through this laptop's microphone while the exam is running.\n\nWho hears it: only the invigilators assigned to this exam, live, while they watch your exam.\nWhat is kept: sound is not recorded, except when the system flags speech: then the microphone is recorded in a short clip (usually 30 seconds, at most 2 minutes) that starts at the flag. Nothing before the flag is recorded. Evidence of an exam with a flag that was not cleared is kept for one year after the exam closes; other evidence is deleted about 90 days after the exam closes. These are the default periods: your institution may set others, and may keep evidence longer for an appeal or a legal reason.\nWhen it stops: as soon as your exam ends, is paused or you close this app."
+      }
+    },
+    {
+      "id": "phone.snapshot.v1",
+      "device": "phone",
+      "capabilities": [
+        "snapshot"
+      ],
+      "text": {
+        "en": "This phone will take still photos of your desk and screen while your exam is running and send them to your institution's exam service. Invigilators assigned to your exam can see them. Photos linked to a flag are kept for review for up to one year after the exam closes; other photos are deleted about 90 days after the exam closes, unless your institution must keep them longer for an appeal or a legal reason."
+      }
+    },
+    {
+      "id": "phone.live_video.v2",
+      "device": "phone",
+      "capabilities": [
+        "live_video"
+      ],
+      "text": {
+        "en": "This phone will stream live video of your desk to the invigilators assigned to your exam while it is running. Live video is watched as it happens. It is recorded only while you do the room scan, desk check, ear check and phone placement before the exam, and in a short clip (usually 30 seconds, at most 2 minutes) that starts when an automatic check flags a moment; nothing before the flag is recorded. The camera frame that raised a flag is also kept as a still photo. Evidence of an exam with a flag that was not cleared is kept for one year after the exam closes; other evidence is deleted about 90 days after the exam closes. These are the default periods: your institution may set others, and may keep evidence longer for an appeal or a legal reason."
+      }
+    }
+  ]
+}

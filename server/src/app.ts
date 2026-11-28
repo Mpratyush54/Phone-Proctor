@@ -7,7 +7,9 @@ import { ApiError, Store, type StaffContext } from "./store.js";
 import { isLoopbackHost, mediaEnabled, type AppConfig } from "./config.js";
 import { createLogger, requestId } from "./log.js";
 import { OidcLogin } from "./oidc.js";
-import { installPhoneEvidence } from "./evidence.js";
+import { evidenceServices, installPhoneEvidence } from "./evidence.js";
+import { installStills } from "./stills.js";
+import { installClips } from "./clips.js";
 import { finalizeForExamClose, installAssessments } from "./assessment.js";
 import { installResults } from "./results.js";
 import { installDesktop, managedFingerprint, readDesktop, requireDesktop, safeEqual } from "./desktop.js";
@@ -80,6 +82,9 @@ const OPENAPI = {
     "/api/v1/exams/{id}/worker-credentials": { get: { summary: "Live AI worker credentials (exam.end or platform.ops, recent step-up)" } },
     "/api/v1/exams/{id}/worker-credentials/revoke": { post: { summary: "Revoke a worker credential chain, or all of the exam's (audited)" } },
     "/api/v1/exams/{id}/worker/check-results": { post: { summary: "AI worker verdict on a pre-exam check" } },
+    "/api/v1/exams/{id}/worker/stills": { post: { summary: "AI worker sends the frame that triggered a finding (JPEG ≤ 300 KB, stored encrypted, rate-limited per session)" } },
+    "/api/v1/media/{id}/clip": { get: { summary: "Play an evidence clip (Range supported; live-view staff while the exam is open, media.read after; audited)" } },
+    "/api/v1/sessions/{id}/evidence": { get: { summary: "Flag stills, flag clips and recorded pre-exam checks of one session" } },
     "/api/v1/exams/{id}/worker/baselines": { get: { summary: "AI worker reads a session's baselines after a restart (audited)" },
       put: { summary: "AI worker stores a baseline derived from pre-exam checks (encrypted at rest)" } },
     "/api/v1/exams/{id}/queue": { get: { summary: "Invigilator triage queue, with each item's findings and the AI worker's status" } },
@@ -397,6 +402,8 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   installPrivacy(app, store, cfg, staffFrom, { mutate, inspect: opts.inspect });
   installPrechecks(app, store, cfg, staffFrom);
   installWorkerBaselines(app, store);
+  installStills(app, store, cfg);
+  installClips(app, store, cfg, staffFrom, () => evidenceServices(cfg, store));
 
   // All remaining API routes default to staff authentication.
   app.use("/api", (req, _res, next) => {

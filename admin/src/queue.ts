@@ -1,4 +1,5 @@
 /** Invigilator queue: wording and rules shared by the Queue page (server: server/src/triage.ts). */
+import type { EvidenceClip, EvidenceStill } from "./evidence";
 
 export type QueueEvidence = { track_sid: string; stream: string; from: number; to: number };
 export type FindingDetailValue = string | number | boolean | string[];
@@ -13,6 +14,10 @@ export type QueueItem = {
   reason: string; types: string[]; findings?: QueueFinding[]; evidence: QueueEvidence[]; risk: number; status: "open" | "resolved"; escalated: boolean;
   created_at: number; updated_at: number; claimed_by: string | null; claimed_by_me: boolean; claim_until: number | null;
   lifecycle?: string; resolved_by?: string; resolved_at?: number; action?: QueueAction; note?: string;
+  /** The frames that raised the item's flags (#107). Older servers omit them. */
+  stills?: EvidenceStill[];
+  /** Clips recorded from the flag onward (#107). */
+  clips?: EvidenceClip[];
 };
 /** Whether the AI checks are running for the exam (server: signals.ts aiWorkerStatus). */
 export type AiWorkerStatus = { state: "idle" | "ok" | "down"; last_seen_at: number | null; silent_s?: number };

@@ -10,6 +10,8 @@ import { parseBody } from "./validation.js";
 import { workerChecks } from "./prechecks.js";
 import { baselineKinds } from "./worker-baselines.js";
 import { aiWorkerStatus, noteWorkerPoll, signalsDue, signalsTick } from "./signals.js";
+import { itemStills } from "./stills.js";
+import { clipsForItem, clipView } from "./clips.js";
 
 /**
  * Server-side AI findings, risk score and the invigilator triage queue (#99, #102).
@@ -193,6 +195,8 @@ export type Episode = {
   id: string; type: FindingType; confidence: number; startedAt: number; endedAt?: number;
   evidence: Evidence[]; detector: string; detectorVersion: string; receivedAt: number;
   details?: FindingDetails; source?: FindingSource;
+  /** Flag stills (evidence asset ids) the worker sent for this episode (stills.ts, #107). */
+  stills?: string[];
 };
 export type SessionAi = { episodes: Episode[]; seen: string[] };
 export type SessionRisk = { score: number; level?: TriageLevel; at: number };
@@ -205,6 +209,8 @@ export type TriageItem = {
   claimedBy?: string; claimUntil?: number; resolvedBy?: string; resolvedAt?: number; action?: TriageAction; note?: string;
   /** For `system` items: what the alarm is about, when it began and when it cleared. */
   alarm?: { kind: "worker_silent"; since: number; recoveredAt?: number };
+  /** Flag stills linked while the item was open (stills.ts). Clips are listed from store.clips (clips.ts). */
+  stills?: string[];
 };
 
 const LEVEL_RANK: Record<TriageLevel, number> = { high: 3, medium: 2, low: 1 };
@@ -508,6 +514,7 @@ export function listQueue(store: Store, ctx: StaffContext, examId: string, statu
     return {
       id: item.id, session_id: item.sessionId || null, display_name: item.kind === "system" ? "All candidates" : enrollment?.displayName ?? "Candidate", kind: item.kind,
       severity: item.severity, reason: item.reason, types: item.types, findings, evidence: item.evidence, risk: session?.risk?.score ?? 0,
+      stills: itemStills(store, item), clips: clipsForItem(store, item.id).map(clipView),
       status: item.status, escalated: !!item.escalated, created_at: item.createdAt, updated_at: item.updatedAt,
       claimed_by: claimed ? item.claimedBy : null, claimed_by_me: claimed && item.claimedBy === ctx.userId,
       claim_until: claimed ? item.claimUntil : null,
