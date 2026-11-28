@@ -451,7 +451,8 @@ export class Store {
 
   /** Commands for one session in creation order. */
   sessionCommands(sessionId: string): CommandRow[] {
-    return this.commandIndex().bySession.get(sessionId) || [];
+    // Resolved through the map: callers change these rows, and a write job must see that it read them (db/tracking.ts).
+    return (this.commandIndex().bySession.get(sessionId) || []).map((row) => this.commands.get(row.id) ?? row);
   }
 
   private refreshIndex() {
