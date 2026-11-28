@@ -8,6 +8,11 @@ environment in `__main__.py`). It reports findings with evidence pointers; a per
   verdicts (`prechecks.py`), and a frame watchdog (`stall.py`): `STREAM_STALLED` when the
   phone's back camera, the laptop camera or the screen share is muted or sends no frame for
   15 s during the exam (the missing time also feeds face absence and the missing screen code).
+  A desk view that is required (state `phone_camera`) but not in the room at all for 20 s (never
+  published, only `phone-front`, or unsubscribed) is `STREAM_STALLED` with `reason: missing`
+  (`desk_view.py`, #124). A desk view that was live and then unpublished is the server's
+  `STREAM_LOST` (queued high at once); while state says `desk_view_lost` the worker stays quiet,
+  so one loss is reported once.
 * **Tier 1** (triggered and budgeted, `tier1.py`, #100): objects and people (`objects.py`),
   identity (`identity.py`), head pose (`headpose.py`).
 

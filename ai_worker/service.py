@@ -42,6 +42,7 @@ from ai_worker import DETECTOR_VERSION
 from ai_worker.baselines import (BaselineSync, PlacementReference, decode_pose, decode_reference, decode_template, encode_pose,
                                  encode_reference, encode_template, slot_of)
 from ai_worker.control import ControlError, ControlPlane, ExamClosed, Outbox, WorkerConfig
+from ai_worker.desk_view import DeskViewWatch
 from ai_worker.faces import FaceCounter, FacePresenceMonitor, RoomPeopleMonitor
 from ai_worker.findings import Finding, now_ms
 from ai_worker.placement import PlacementMonitor, ViewComparator
@@ -199,6 +200,11 @@ class AiWorker:
         #: Phone placement reference per (session, camera) (the latest acceptance), shared by every view of
         #: that camera's track: the back camera's desk view and the front camera's room view differ (#115).
         self.placement_refs: dict[tuple[str, str], PlacementReference] = {}
+        #: Expected desk view missing from the room (desk_view.py, #124): the exam requires the phone
+        #: camera (state `phone_camera`), sessions whose loss the server reports itself, and one watch per session.
+        self.phone_camera_required = False
+        self.desk_view_lost: set[str] = set()
+        self.desk_views: dict[str, DeskViewWatch] = {}
         if config.tier1:
             self.tier1 = Tier1Runtime(
                 Tier1Config(fps_budget=config.tier1_fps, risk_threshold=config.tier1_risk, audit_rate=config.audit_rate,
@@ -274,6 +280,10 @@ class AiWorker:
             relay.cancel()
             if self.cleanups:
                 await asyncio.wait(set(self.cleanups), timeout=10.0)
+            closing = now_ms()
+            for watch in self.desk_views.values():
+                self.emit(watch.close(closing))
+            self.desk_views.clear()
             drained.set()
             try:
                 await asyncio.wait_for(outbox, timeout=5.0)
@@ -519,6 +529,9 @@ class AiWorker:
             listed = {row["session_id"] for row in sessions if isinstance(row.get("session_id"), str)}
             self.tier1.update(risks, current, listed)
         self.pre_exam = any(row.get("in_exam") is False for row in sessions)
+        self.phone_camera_required = state.get("phone_camera") is True
+        self.desk_view_lost = {row["session_id"] for row in sessions
+                               if isinstance(row.get("session_id"), str) and row.get("desk_view_lost") is True}
         left = self.in_exam - current
         self.in_exam = current
         for work in list(self.tasks.values()):
@@ -795,6 +808,23 @@ class AiWorker:
                 if findings:
                     self.counters[f"stalled.{work.kind}"] += sum(1 for f in findings if f.type == "STREAM_STALLED" and f.phase == "start")
                 self.emit(findings)
+        self.emit(self.desk_view_tick(at))
+
+    def desk_view_tick(self, at: int) -> list[Finding]:
+        """Expected desk view missing (desk_view.py): for each session in the exam, or with an episode
+        still open, whether a desk-view (`phone:camera`) track is subscribed right now."""
+        present = {work.session_id for work in self.tasks.values() if work.kind == "phone:camera" and not work.retired}
+        out: list[Finding] = []
+        for session_id in self.in_exam | set(self.desk_views):
+            watch = self.desk_views.setdefault(session_id, DeskViewWatch(session_id))
+            expected = self.phone_camera_required and self.authorized(session_id)
+            found = watch.tick(at, expected, session_id in present, session_id in self.desk_view_lost)
+            if found:
+                self.counters["stalled.desk_view_missing"] += sum(1 for f in found if f.phase == "start")
+            out += found
+            if not expected and not watch.missing:
+                del self.desk_views[session_id]
+        return out
 
     async def _drain(self, work: TrackWork, track) -> None:
         """Consume a track's frames only to feed the watchdog."""
