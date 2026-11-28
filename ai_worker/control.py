@@ -162,10 +162,14 @@ class ControlPlane:
     def check_code(self, session_id: str, code: str, observed_at: int) -> dict[str, Any]:
         return self._call("POST", "/worker/screen-code-check", {"session_id": session_id, "code": code, "observed_at": observed_at}, timeout=5.0)
 
-    def post_check_result(self, session_id: str, step: str, verdict: str, reasons: list[str], detector_version: str) -> dict[str, Any]:
-        """Verdict on a submitted pre-exam check step (docs/prechecks-contract.md)."""
+    def post_check_result(self, session_id: str, step: str, verdict: str, reasons: list[str], detector_version: str, *,
+                          attempt: int, started_at: int) -> dict[str, Any]:
+        """Verdict on a submitted pre-exam check step (docs/prechecks-contract.md). ``attempt`` and
+        ``started_at`` (server time, as listed in /worker/state) bind it to one window: the control
+        plane answers 409 STALE_VERDICT when the step has moved on to another attempt."""
         return self._call("POST", "/worker/check-results", {"session_id": session_id, "step": step, "verdict": verdict,
-                                                            "reasons": reasons, "detector_version": detector_version})
+                                                            "reasons": reasons, "detector_version": detector_version,
+                                                            "attempt": attempt, "started_at": started_at})
 
     def check_still(self, session_id: str, step: str) -> bytes | None:
         """The still a device attached to a submitted check (JPEG), or None when there is none.

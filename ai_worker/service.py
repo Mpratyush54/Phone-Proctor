@@ -289,8 +289,9 @@ class AiWorker:
         await self.post_checks()
 
     async def post_checks(self) -> None:
-        """Evaluate submitted check windows and post their verdicts. Refusals that retrying
-        cannot fix (already decided, redone, unknown) are dropped; other failures retry."""
+        """Evaluate submitted check windows and post their verdicts, each bound to its attempt and
+        window start. Refusals that retrying cannot fix (already decided, redone, a stale attempt,
+        unknown) are dropped; other failures retry."""
         if self.tier1 is not None:
             for window in self.prechecks.calibrations_due(now_ms()):
                 assert window.ended_at is not None
@@ -301,7 +302,8 @@ class AiWorker:
             if window.step == "id_face" and self.tier1 is not None:
                 verdict, reasons = await self._identity_verdict(window, verdict, reasons)
             try:
-                await asyncio.to_thread(self.control.post_check_result, window.session_id, window.step, verdict, reasons, CHECK_DETECTOR)
+                await asyncio.to_thread(self.control.post_check_result, window.session_id, window.step, verdict, reasons, CHECK_DETECTOR,
+                                        attempt=window.attempt, started_at=window.server_started_at)
                 self.counters[f"check.{window.step}.{verdict}"] += 1
                 self.prechecks.mark_posted(window)
             except ExamClosed:

@@ -139,6 +139,7 @@ class FakeControl:
     def __init__(self, valid_code="ABC234"):
         self.valid_code = valid_code
         self.verdicts = []
+        self.bound = []
         self.refuse = None
 
     def post_findings(self, findings):
@@ -147,10 +148,11 @@ class FakeControl:
     def check_code(self, session_id, code, at):
         return {"valid": code == self.valid_code, "stale": False}
 
-    def post_check_result(self, session_id, step, verdict, reasons, detector_version):
+    def post_check_result(self, session_id, step, verdict, reasons, detector_version, *, attempt, started_at):
         if self.refuse:
             raise ControlError(self.refuse, "CONFLICT")
         self.verdicts.append((session_id, step, verdict, reasons, detector_version))
+        self.bound.append((attempt, started_at))
         return {"state": "passed"}
 
 
@@ -219,6 +221,66 @@ def test_insufficient_scan_fails_and_refused_verdicts_are_not_retried(monkeypatc
     asyncio.run(worker.post_checks())
     [(_, _, verdict, reasons, _)] = control.verdicts
     assert verdict == "fail" and "coverage_low" in reasons
+
+
+def test_control_plane_sends_attempt_and_started_at_with_a_verdict():
+    from ai_worker.control import ControlPlane
+
+    class Reply:
+        def __init__(self, status, body):
+            self.status_code, self._body = status, body
+
+        def json(self):
+            return self._body
+
+    class Http:
+        headers: dict = {}
+        sent: list = []
+
+        def request(self, method, url, json=None, timeout=None, headers=None):
+            if url.endswith("/worker/credential"):
+                return Reply(201, {"credential": "c", "expires_in_s": 1800})
+            self.sent.append((url, json))
+            return Reply(200, {"state": "passed"})
+
+    http = Http()
+    control = ControlPlane(WorkerConfig(api="http://cp", token="boot", exam_id="e"), session=http)
+    control.post_check_result(SESSION, "room_scan", "pass", ["coverage_deg:330"], "prechecks@1", attempt=2, started_at=T0)
+    [(url, body)] = http.sent
+    assert url.endswith("/worker/check-results")
+    assert body["attempt"] == 2 and body["started_at"] == T0
+
+
+def test_verdicts_name_the_attempt_and_the_server_window_start(monkeypatch):
+    """#114: the control plane refuses (409) a verdict for another attempt; the worker sends the
+    attempt and the window start exactly as the server reported it (server clock, not local)."""
+    control = FakeControl()
+    worker = AiWorker(WorkerConfig(api="http://cp", token="t", exam_id="e"), control=control)
+    view = PhoneView(SESSION, "TR_phone", ScreenCodeMonitor(SESSION), PlacementMonitor(SESSION))
+    view.faces = FakeCounter(0)
+    offset = 7_321  # the server clock runs ahead of the worker's
+    server_start = T0 + offset
+    now = {"t": T0}
+    monkeypatch.setattr("ai_worker.service.now_ms", lambda: now["t"])
+    state = {"status": "OPEN", "server_time": T0 + offset, "sessions": [{"session_id": SESSION, "in_exam": False,
+             "checks": [{"step": "room_scan", "state": "in_progress", "attempt": 2, "started_at": server_start, "ended_at": None}]}]}
+    worker.apply_state(state)
+    for i, frame in enumerate(pan_frames(90)):
+        worker.phone_frame(view, frame, T0 + 100 + i * 250)
+    now["t"] = T0 + 20_000
+    state["server_time"] = now["t"] + offset
+    state["sessions"][0]["checks"][0].update(state="submitted", ended_at=server_start + 10_000)
+    worker.apply_state(state)
+    asyncio.run(worker.post_checks())
+    assert control.bound == [(2, server_start)]
+    # A stale-attempt refusal is final: the verdict is not retried against the next attempt.
+    state["sessions"][0]["checks"][0].update(attempt=3, started_at=server_start + 30_000, ended_at=server_start + 40_000)
+    now["t"] = T0 + 60_000
+    state["server_time"] = now["t"] + offset
+    worker.apply_state(state)
+    control.refuse = 409
+    asyncio.run(worker.post_checks())
+    assert worker.prechecks.due(now["t"]) == []
 
 
 def test_placement_uses_the_screen_code_and_a_face_in_one_frame(monkeypatch):

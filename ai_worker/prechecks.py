@@ -180,6 +180,8 @@ class Window:
     state: str
     started_at: int  # local (worker) clock
     ended_at: int | None  # local clock, once submitted
+    #: The window start exactly as the server listed it (server clock): sent back with the verdict.
+    server_started_at: int = 0
 
     @property
     def key(self) -> tuple[str, str, int]:
@@ -206,7 +208,8 @@ class CheckTracker:
                     continue
                 ended = check.get("ended_at")
                 window = Window(session_id, step, int(check.get("attempt") or 1), str(check.get("state")),
-                                int(started - offset), int(ended - offset) if isinstance(ended, (int, float)) else None)
+                                int(started - offset), int(ended - offset) if isinstance(ended, (int, float)) else None,
+                                int(started))
                 windows[window.key] = window
         with self._lock:
             self.windows = windows
