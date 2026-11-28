@@ -77,7 +77,8 @@ def test_short_freezes_and_unauthorized_time_do_not_count():
     out = []
     for i in range(FROZEN_MS // 1000 - 2):
         out += monitor.observe(T0 + i * 1000, still, True)
-    out += monitor.observe(T0 + 30_000, live(still, 9), True)
+    # The scene changes before FROZEN_MS (a gap between samples is unchanged time since #133, so no gap here).
+    out += monitor.observe(T0 + (FROZEN_MS // 1000 - 2) * 1000, scene(9), True)
     for i in range(FROZEN_MS // 1000 + 5):
         out += monitor.observe(T0 + 40_000 + i * 1000, still, False)
     assert out == []

@@ -50,7 +50,7 @@ from ai_worker.prechecks import CHECK_DETECTOR, CheckTracker, Observation, PanEs
 from ai_worker.screen_code import Check, QrReader, ScreenCodeMonitor, cache_fresh
 from ai_worker.shard import shard_of
 from ai_worker.stills import StillSink
-from ai_worker.stall import CONTENT_WATCHED, REPUBLISH_KEEP_MS, TICK_S, WATCHED, ContentMonitor, SilenceMonitor, StallMonitor
+from ai_worker.stall import CONTENT_WATCHED, FACE_GAP_MS, REPUBLISH_KEEP_MS, TICK_S, WATCHED, ContentMonitor, SilenceMonitor, StallMonitor
 from ai_worker.tier1 import Tier1Config, Tier1Runtime, TrackTier1
 from ai_worker.vad import SpeechMonitor, VoiceSampler
 
@@ -968,9 +968,15 @@ class AiWorker:
                     work.stall.attach(work.key)  # back after a detector restart
                 findings = work.stall.tick(at, authorized, muted)
                 # Missing time is fed to the track's detectors; on the laptop camera a mute of any length
-                # counts as no face (#128), so repeated short mutes still add up to FACE_ABSENT.
-                if authorized and work.on_stall is not None and (work.stall.stalled or (muted and work.kind == "laptop:camera")):
+                # (#128) and any gap between frames over FACE_GAP_MS (#133) count as no face, so repeated
+                # short mutes or a face every few seconds still add up to FACE_ABSENT.
+                laptop_gap = work.kind == "laptop:camera" and (muted or work.stall.gap(at) > FACE_GAP_MS)
+                if authorized and work.on_stall is not None and (work.stall.stalled or laptop_gap):
                     findings = findings + work.on_stall(at)
+                if not authorized and work.content is not None:
+                    # Out of the exam (paused, ended): the content check starts over (#133), so a pause is
+                    # never counted as frozen time; within the exam a gap between samples is.
+                    findings = findings + work.content.close(at)
                 if findings:
                     self.counters[f"stalled.{work.kind}"] += sum(1 for f in findings if f.type == "STREAM_STALLED" and f.phase == "start")
                 self.emit(findings)
@@ -1095,9 +1101,15 @@ class AiWorker:
         """Run `process` in a thread under the track's lock. If this task is cancelled meanwhile,
         the cleanup waits for the thread and keeps its result (no episode is lost or double-closed)."""
         async with work.lock:
+            started = now_ms()
             future = asyncio.ensure_future(asyncio.to_thread(self._frame, work, process, *args))
             work.inflight = future
-            findings = await asyncio.shield(future)
+            try:
+                findings = await asyncio.shield(future)
+            finally:
+                if work.stall is not None:
+                    # Frames that arrived meanwhile were not read: not the candidate's low frame rate (#133).
+                    work.stall.busy(started, now_ms())
             work.inflight = None
             self.emit(findings)
 
@@ -1160,6 +1172,9 @@ class AiWorker:
                 await self._process(work, process, bgr, now_ms(), tier0)
                 if tier0:
                     pacer.done(started, time.monotonic() - started)
+                    if pacer.interval > 1.5 * pacer.base:
+                        # Sampling backed off (CPU budget): a quality signal, not a reason to drop the checks (#134).
+                        self.counters["samples_backed_off"] += 1
         finally:
             try:
                 await stream.aclose()
@@ -1178,9 +1193,11 @@ class AiWorker:
         sampler = VoiceSampler(AUDIO_RATE)
         try:
             async for event in stream:
-                if work.stall is not None:
-                    work.stall.frame(now_ms())
                 frame = event.frame
+                if work.stall is not None:
+                    # Counted in milliseconds of audio (#133): the rate check does not depend on the frame size.
+                    count = getattr(frame, "samples_per_channel", 0)
+                    work.stall.frame(now_ms(), count * 1000 / (getattr(frame, "sample_rate", 0) or AUDIO_RATE) if count else 10.0)
                 samples = np.frombuffer(frame.data, dtype=np.int16)
                 at = now_ms() - int(frame.samples_per_channel * 1000 / frame.sample_rate)
                 self.voice_check_sample(work.session_id, sampler, at, samples)

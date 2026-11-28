@@ -24,7 +24,7 @@ from ai_worker.identity import (RECHECK_MAX_S, RECHECK_MIN_S, IdentityMonitor, c
 from ai_worker.objects import ObjectMonitor
 from ai_worker.screen_code import ScreenCodeMonitor
 from ai_worker.service import AiWorker
-from ai_worker.stall import MUTE_GRACE_MS, STALL_MS, StallMonitor
+from ai_worker.stall import MUTE_GRACE_MS, STALL_MS, StallMonitor, stall_limit
 from ai_worker.tier1 import Tier1Config, Tier1Runtime, Tier1Scheduler, TrackTier1
 from ai_worker.vad import MAX_EPISODE_MS, SpeechMonitor, VoiceActivity
 
@@ -495,7 +495,9 @@ def test_the_id_face_window_flags_a_smaller_face_without_a_card_but_not_a_held_c
 
 
 def test_a_track_without_frames_or_muted_opens_stream_stalled_and_ends_when_frames_return():
-    monitor = StallMonitor(S, "TR_cam", "laptop:camera")
+    # The phone's desk camera: the 15 s arrival limit and the 12 s mute grace (glances); see #133 for the others.
+    monitor = StallMonitor(S, "TR_cam", "phone:camera")
+    assert stall_limit("phone:camera") == STALL_MS
     assert monitor.tick(T0 - 1_000, authorized=True, muted=False) == []  # the session entered the exam
     monitor.frame(T0)
     assert monitor.tick(T0 + STALL_MS - 1, authorized=True, muted=False) == [] and not monitor.stalled
@@ -503,9 +505,10 @@ def test_a_track_without_frames_or_muted_opens_stream_stalled_and_ends_when_fram
     assert (start.type, start.phase, start.started_at) == (STREAM_STALLED, "start", T0) and start.details == {"reason": "no_frames"}
     assert monitor.tick(T0 + STALL_MS + 1_000, authorized=True, muted=False) == [], "the old frame does not end it"
     assert monitor.stalled
-    monitor.frame(T0 + 60_000)
+    for ms in range(60_000, 60_600, 100):  # frames flow again (10 fps)
+        monitor.frame(T0 + ms)
     [end] = monitor.tick(T0 + 60_500, authorized=True, muted=False)
-    assert end.phase == "end" and end.ended_at == T0 + 60_000 and not monitor.stalled
+    assert end.phase == "end" and end.ended_at == T0 + 60_500 and not monitor.stalled
     assert monitor.tick(T0 + 61_000, authorized=True, muted=True) == [], "a short mute is a glance (#126)"
     [muted] = monitor.tick(T0 + 61_000 + MUTE_GRACE_MS, authorized=True, muted=True)
     assert muted.details == {"reason": "muted"} and muted.started_at == T0 + 61_000

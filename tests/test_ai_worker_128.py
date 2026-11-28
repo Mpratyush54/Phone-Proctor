@@ -24,7 +24,7 @@ from ai_worker.control import WorkerConfig
 from ai_worker.desk_view import MISSING_MS
 from ai_worker.findings import FACE_ABSENT, STREAM_STALLED
 from ai_worker.service import AiWorker
-from ai_worker.stall import (DARK_MS, FROZEN_MS, LAPTOP_MUTE_GRACE_MS, MUTE_GRACE_MS, REPUBLISH_KEEP_MS, SILENT_MS, WATCHED, ContentMonitor,
+from ai_worker.stall import (DARK_MS, FROZEN_MS, GAP_RESET_MS, LAPTOP_MUTE_GRACE_MS, MUTE_GRACE_MS, REPUBLISH_KEEP_MS, SILENT_MS, WATCHED, ContentMonitor,
                              SilenceMonitor, StallMonitor, mute_grace)
 
 S = "11111111-1111-1111-1111-111111111111"
@@ -211,11 +211,11 @@ def test_j_the_microphone_is_watched():
 def test_a_livekit_muted_microphone_stalls_after_2_s():
     monitor = StallMonitor(S, "TR_mic", "laptop:microphone")
     monitor.tick(T0, True, False)
-    monitor.frame(T0)
+    monitor.frame(T0, 10)
     out = []
     for sec in range(1, 5):
         out += monitor.tick(T0 + sec * 1000, True, True)
-    assert kinds(out) == [(STREAM_STALLED, "start", "muted")]
+    assert kinds(out) == [(STREAM_STALLED, "start", "muted")], "while muted, the mute grace decides (#133)"
 
 
 def test_digital_silence_on_the_microphone_is_a_stall_but_a_quiet_room_is_not():
@@ -434,6 +434,6 @@ def test_frozen_time_does_not_carry_over_a_gap():
     out = []
     for i in range(FROZEN_MS // 1000 - 3):
         out += monitor.observe(T0 + i * 1000, still, True)
-    for i in range(5):
-        out += monitor.observe(T0 + 60_000 + i * 1000, still, True)
-    assert out == [], "17 s + 5 s across a gap is not 20 s frozen"
+    for i in range(5):  # a gap over GAP_RESET_MS (shorter gaps are unchanged time since #133)
+        out += monitor.observe(T0 + (FROZEN_MS // 1000 - 4) * 1000 + GAP_RESET_MS + 1_000 + i * 1000, still, True)
+    assert out == [], "17 s + 5 s across a long gap is not 20 s frozen"

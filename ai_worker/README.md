@@ -8,9 +8,11 @@ environment in `__main__.py`). It reports findings with evidence pointers; a per
   verdicts (`prechecks.py`), and a frame watchdog (`stall.py`): `STREAM_STALLED` when a watched
   stream is muted beyond its grace period (12 s on the phone's back camera, where glances mute it;
   2 s on the laptop camera, screen share and microphone, #128), is muted more than 30 % of the
-  last 2 minutes over repeated short mutes (`muted_often`), or sends nothing for 15 s during the
-  exam (the missing time, and on the laptop camera any muted time, also feeds face absence and the
-  missing screen code). The watchdog belongs to the session and stream, so a republish (new track
+  last 2 minutes over repeated short mutes (`muted_often`), sends nothing for its arrival limit
+  during the exam (`no_frames`: 3 s on the laptop camera, 2 s on the microphone, 15 s on the desk
+  camera and screen share), or trickles in far below its usual rate (`low_rate`, #133: a frame every
+  few seconds). The missing time feeds the missing screen code; on the laptop camera any mute and any
+  gap over 2 s counts as no face. The watchdog belongs to the session and stream, so a republish (new track
   SID) keeps its history. A laptop microphone sending only digital silence (OS mute, hardware
   switch) for 60 s is `silent`; a quiet room's noise floor is not.
   A required stream (desk view: state `phone_camera`; laptop camera, screen share, microphone:
@@ -21,8 +23,10 @@ environment in `__main__.py`). It reports findings with evidence pointers; a per
   A separate content check raises `STREAM_STALLED` with reason `dark` after 10 s of dark frames on
   the laptop camera or the phone's back camera (#121), and on the laptop camera only `frozen` when
   the picture stays static for 20 s against both the previous sample and one from 5-10 s before
-  (noise-robust: synthetic noise or a brightness blip on a still is still static) and `looped`
-  when it repeats at a fixed period (#128). The desk view is never "frozen": a static desk at a
+  (noise-robust: synthetic noise or a brightness blip on a still is still static; a gap between
+  samples under 60 s counts as unchanged time, #133) and `looped` when the candidate's central area
+  repeats at a fixed period, also through noise, JPEG, VP8 or a shift of a pixel or two (#128, #133,
+  #134). The desk view is never "frozen": a static desk at a
   low bitrate cannot be told from a still, and its rotating screen code covers a replay.
   Black frames from a camera privacy toggle also raise `FACE_ABSENT` / `SCREEN_CODE_MISSING`.
   Sessions whose laptop reports itself DEGRADED stay in the exam for the worker (`in_exam`).
