@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { EmptyState, Icon } from "./ui";
 import { plural, statusLabel } from "../labels";
 import { flaggedFirst } from "../queue";
+import { joinedLabel } from "../desk-status";
 import { tileChecks, type ChecksSummary } from "../checks";
 import "./checks.css";
 import "./proctor-desk.css";
@@ -31,6 +32,14 @@ export type WallSeat = {
   checks?: ChecksSummary;
 };
 
+function WallEmpty({ rosterCount, setupLink }: { rosterCount?: number; setupLink?: string }) {
+  const action = setupLink ? <Link className="button" to={setupLink}>Go to Exam setup</Link> : undefined;
+  if (rosterCount === 0) return <EmptyState large icon="people" title="No candidates on the roster" description="Import candidates and issue each one a laptop token in Exam setup." action={action}/>;
+  if (rosterCount) return <EmptyState large icon="people" title="No one has joined yet"
+    description={`${plural(rosterCount, "candidate is", "candidates are")} on the roster. Each appears here after connecting from the installed app with a laptop token from Exam setup.`} action={action}/>;
+  return <EmptyState large title="No candidates yet" description="Candidates appear here as they join this exam on their laptops."/>;
+}
+
 function ChecksBadge({ summary }: { summary?: ChecksSummary }) {
   const shown = tileChecks(summary);
   if (!shown) return null;
@@ -50,7 +59,8 @@ function Feed({ label, feed }: { label: string; feed: WallFeed }) {
   </div>;
 }
 
-export function ProctorWall({ seats: rosterSeats, actions, status, description, referenceTime, onFocusChange }: { seats: WallSeat[]; actions?: React.ReactNode; status: string; description: string; referenceTime?: number; onFocusChange?: (id?: string) => void }) {
+export function ProctorWall({ seats: rosterSeats, actions, status, description, referenceTime, onFocusChange, rosterCount, setupLink }: { seats: WallSeat[]; actions?: React.ReactNode; status: string; description: string; referenceTime?: number; onFocusChange?: (id?: string) => void;
+  /** Candidates on the exam's roster, so the count reads "2 of 3 joined". */ rosterCount?: number; setupLink?: string }) {
   const seats = React.useMemo(() => flaggedFirst(rosterSeats), [rosterSeats]);
   const [focused, setFocused] = React.useState<string>();
   // The live view subscribes the opened candidate at the top simulcast layer.
@@ -74,7 +84,7 @@ export function ProctorWall({ seats: rosterSeats, actions, status, description, 
 
   return <section className="proctor-wall" aria-label="Candidate observation wall">
     <header className="wall-toolbar">
-      <div><div className="wall-title"><h2>Candidates</h2><span className="wall-count">{seats.length}</span></div><p>{description}</p></div>
+      <div><div className="wall-title"><h2>Candidates</h2><span className="wall-count">{rosterCount == null ? seats.length : joinedLabel(seats.length, rosterCount)}</span></div><p>{description}</p></div>
       <div className="wall-tools"><span role="status" className="wall-status">{status}</span>
         <button onClick={() => setShowAlerts(!showAlerts)} aria-expanded={showAlerts} aria-controls="wall-review-alerts"><Icon name="alert" size={16}/> Alerts <span className="wall-count">{alerts.length}</span></button>{actions}
       </div>
@@ -104,6 +114,6 @@ export function ProctorWall({ seats: rosterSeats, actions, status, description, 
             <button className="button-small" aria-expanded={expanded} onClick={() => expanded ? setFocused(undefined) : focusSeat(seat.id)} aria-label={`${expanded ? "Collapse" : "Enlarge"} ${seat.name}`}>{expanded ? "Collapse" : "Enlarge"}</button></footer>
         </article>
       </li>;
-    })}</ol> : <EmptyState large title="No candidates yet" description="Candidates appear here as they join this exam on their laptops."/>}
+    })}</ol> : <WallEmpty rosterCount={rosterCount} setupLink={setupLink}/>}
   </section>;
 }
