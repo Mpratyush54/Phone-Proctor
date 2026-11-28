@@ -128,7 +128,9 @@ test("PostgreSQL: answer revisions and the audit log are hash-chained, tamper-ev
     assert.equal(store.auditInbox.length, 1);
     assert.equal(durable.auditPending, true);
     await assert.rejects(durable.run(() => { throw new Error("rolled back"); }));
-    assert.equal(store.auditInbox.length, 1, "a rolled-back transaction returns read audit rows to the inbox");
+    // Group commit (#117): the failed write is undone on its own savepoint; the read audit rows
+    // that joined its batch are not lost with it but committed by that same batch.
+    assert.equal(store.auditInbox.length, 0, "read audit rows are not returned to the inbox by an isolated failure");
     await durable.run(() => undefined);
     assert.equal(store.auditInbox.length, 0);
     assert.equal((await admin.query("SELECT count(*)::int AS n FROM audit_action WHERE payload->>'asset_id' = 'inbox'")).rows[0].n, 1);

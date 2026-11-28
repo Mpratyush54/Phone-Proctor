@@ -31,6 +31,7 @@ const streamNames: Record<string, string> = { "laptop:camera": "Webcam", "laptop
   "phone:camera": SLOT_LABELS.phone, "phone:front": SLOT_LABELS.phoneFront };
 const clockReasons: Record<string, string> = {
   paused_by_staff: "paused by staff", device_offline: "laptop offline", device_interrupted: "laptop interrupted", server_unavailable: "exam service unavailable",
+  supervision_lost: "live supervision lost",
 };
 function describeServerEvent(event: ServerEvent) {
   const d = event.details || {};

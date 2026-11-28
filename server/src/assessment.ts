@@ -11,6 +11,7 @@ import { releasedResult } from "./results.js";
 import { EXAM_WINDOW_SIGNALS, noteExamWindowSignal, type ExamWindowSignal } from "./signals.js";
 import { checkPassedSince, requireRescan, rescanSteps, waiveRecheck } from "./prechecks.js";
 import { raiseReviewItem } from "./triage.js";
+import { supervisionLapsedAt } from "./supervision.js";
 
 const questionSchema = z.discriminatedUnion("type", [
   z.object({
@@ -80,7 +81,7 @@ export type ExamAttempt = {
   reached?: number;
 };
 export type GateReason = "phone_lost" | "rescan_required";
-export type ClockStopReason = "paused_by_staff" | "device_offline" | "device_interrupted" | "server_unavailable" | GateReason;
+export type ClockStopReason = "paused_by_staff" | "device_offline" | "device_interrupted" | "server_unavailable" | "supervision_lost" | GateReason;
 
 /** Saves received this long after the deadline (server time) still count. */
 export const ANSWER_GRACE_MS = 5_000;
@@ -153,7 +154,7 @@ const isEnded = (s: SessionRow | undefined) => s?.desired === "ENDED" || s?.obse
 const isBlocked = (s: SessionRow | undefined) => s?.desired === "BLOCKED" || s?.observed === "BLOCKED";
 const inExamNow = (s: SessionRow | undefined) => s?.desired === "IN_EXAM" && s?.observed === "IN_EXAM";
 
-function interruption(store: Store, attempt: ExamAttempt): ClockStopReason | undefined {
+function interruption(store: Store, attempt: ExamAttempt, now = Date.now()): ClockStopReason | undefined {
   const session = store.sessions.get(attempt.sessionId);
   if (!session || isEnded(session) || isBlocked(session)) return undefined;
   if (session.desired === "PAUSED" || session.observed === "PAUSED") return "paused_by_staff";
@@ -161,10 +162,16 @@ function interruption(store: Store, attempt: ExamAttempt): ClockStopReason | und
   if (attempt.gates?.rescan_required !== undefined) return "rescan_required";
   if (session.connectivity !== "online") return "device_offline";
   if (session.observed === "DEGRADED") return "device_interrupted";
+  // Live coverage gone for longer than the grace period (supervision.ts): stop the clock, credit the time.
+  if (supervisionLapsedAt(store, session.id, attempt.startedAt, now) !== undefined) return "supervision_lost";
   return undefined;
 }
 
-/** Credit a closed hold without asking anyone: everything but a device outage the server did not confirm. */
+/**
+ * Credit a closed hold without asking anyone: everything but a device outage the server did not
+ * confirm. That includes `supervision_lost` (#117): missing live coverage is a server-side
+ * condition the candidate cannot cause, so its time comes back automatically (up to the cap).
+ */
 const automaticCredit = (hold: NonNullable<ExamAttempt["hold"]>) => hold.reason !== "device_offline" || hold.confirmed === true;
 
 function roomLeft(store: Store, attempt: ExamAttempt) {
@@ -301,12 +308,12 @@ export function accrueClock(store: Store, attempt: ExamAttempt, now = Date.now()
     }
   }
   applyGates(store, attempt, now);
-  let reason = interruption(store, attempt);
+  let reason = interruption(store, attempt, now);
   let closed: ClockStopReason | undefined;
   if (attempt.hold && attempt.hold.reason !== reason) {
     closed = attempt.hold.reason;
     closeHold(store, attempt, now);
-    reason = interruption(store, attempt);
+    reason = interruption(store, attempt, now);
   }
   if (reason && !attempt.hold) {
     // A device still offline when the server comes back is part of the server's own outage.
@@ -369,8 +376,7 @@ export function clockDue(store: Store, attempt: ExamAttempt, now = Date.now()) {
   if (!seenAttempts.has(attempt)) return true;
   const gates = gateChanges(store, attempt);
   if (gates.set.length || gates.clear.length) return true;
-  void now;
-  return (attempt.hold?.reason) !== interruption(store, attempt);
+  return (attempt.hold?.reason) !== interruption(store, attempt, now);
 }
 
 /** True when settling this attempt now would change anything (worker tickDue). Must not mutate. */
@@ -517,7 +523,9 @@ function viewAttempt(store: Store, enrollmentId: string, requested: number | und
   const live = ended ? "ended"
     : session?.desired === "BLOCKED" || session?.observed === "BLOCKED" ? "blocked"
     : staffPaused || (attempt && !attempt.receipt && gate) ? "paused"
-    : readyToOpen && !covered(session.id) ? "awaiting_supervision"
+    // Coverage gates the start. A started attempt keeps going through a coverage gap until the
+    // supervision grace runs out; then the clock stops (supervision_lost) until coverage returns.
+    : readyToOpen && (attempt ? supervisionLapsedAt(store, session.id, attempt.startedAt, now) !== undefined : !covered(session.id)) ? "awaiting_supervision"
     : readyToOpen && attempt ? "active"
     : session?.desired === "IN_EXAM" ? "reconnecting"
     : session?.connectivity === "online" ? "waiting" : "setup";
@@ -549,7 +557,7 @@ function viewAttempt(store: Store, enrollmentId: string, requested: number | und
     payload: {
       state, title: exam.title, instructions: paper.instructions, durationMinutes: paper.durationMinutes,
       sessionId: session?.id, serverTime: now, deadline, version: attempt?.version,
-      clockStopped: !!attempt && !attempt.receipt && (!!attempt.hold || !!interruption(store, attempt)),
+      clockStopped: !!attempt && !attempt.receipt && (!!attempt.hold || !!interruption(store, attempt, now)),
       creditedMinutes: attempt ? Math.floor(((attempt.creditedMs || 0) + (deadline! - attempt.deadline)) / 60_000) : 0,
       // The truth about time back (#118): at most this much in total, and offline time only when confirmed or approved.
       clockCapMinutes: Math.round(extensionCapMs(store, exam.id) / 60_000),

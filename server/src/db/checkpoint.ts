@@ -1,4 +1,6 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { setTimeout as delay } from "node:timers/promises";
 import { asKeyring, type Keyring } from "../keyring.js";
 import pg from "pg";
 import type { Request, RequestHandler } from "express";
@@ -32,20 +34,45 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NIL_UUID = "00000000-0000-0000-0000-000000000000";
 type State = Record<string, unknown>;
 
-export function captureStore(store: Store): State {
+/** Checkpointed top-level state: everything enumerable except process-local fields; Maps and Sets as arrays. */
+function checkpointed(store: Store): State {
   const state: State = {};
   for (const [key, value] of Object.entries(store)) {
     if (EXCLUDED.has(key)) continue;
     state[key] = value instanceof Map ? { map: [...value] }
       : value instanceof Set ? { set: [...value] } : value;
   }
-  // Detach nested rows so rollback cannot retain mutated object references.
-  return structuredClone(state);
+  return state;
 }
 
-export function restoreStore(store: Store, state: State): void {
+export function captureStore(store: Store): State {
+  // Detach nested rows so rollback cannot retain mutated object references.
+  return structuredClone(checkpointed(store));
+}
+
+/**
+ * The checkpoint body as JSON, produced once per transaction. The same string is the
+ * in-memory rollback point (the checkpoint already round-trips through JSON on restart)
+ * and, sealed, the durable checkpoint.
+ */
+export function serializeStore(store: Store): string {
+  return JSON.stringify(checkpointed(store));
+}
+
+/** Restore from a serialized checkpoint body (fresh objects: nothing to clone). */
+export function restoreSerialized(store: Store, body: string): void {
+  restoreStore(store, JSON.parse(body) as State, { owned: true });
+}
+
+/**
+ * `owned`: the caller hands over `state` (freshly parsed), so its values are used as they are
+ * instead of being cloned again.
+ */
+export function restoreStore(store: Store, state: State, options: { owned?: boolean } = {}): void {
   const target = store as unknown as State;
-  for (const key of Object.keys(captureStore(store))) {
+  // List the checkpointed keys without copying any state.
+  for (const key of Object.keys(store)) {
+    if (EXCLUDED.has(key)) continue;
     if (!(key in state)) {
       // Additive migration from checkpoints written before agent prechecks existed.
       if (ADDITIVE_MAPS.has(key)) continue;
@@ -55,24 +82,34 @@ export function restoreStore(store: Store, state: State): void {
     const value = state[key] as { map?: Array<[unknown, unknown]>; set?: unknown[] };
     if (current instanceof Map) {
       if (!Array.isArray(value?.map)) throw new Error(`invalid checkpoint map: ${key}`);
-      target[key] = new Map(value.map);
+      target[key] = new Map(options.owned ? value.map : structuredClone(value.map));
     } else if (current instanceof Set) {
       if (!Array.isArray(value?.set)) throw new Error(`invalid checkpoint set: ${key}`);
-      target[key] = new Set(value.set);
+      target[key] = new Set(options.owned ? value.set : structuredClone(value.set));
     } else {
-      target[key] = structuredClone(value);
+      target[key] = options.owned ? value : structuredClone(value);
     }
   }
   store.afterRestore();
 }
 
+/** Process-local state that is not checkpointed but is put back when a write rolls back. */
+function ephemeralOf(store: Store) {
+  return structuredClone({ presence: store.presence, liveViewers: store.liveViewers, healthSnap: store.healthSnap, redisDown: store.redisDown });
+}
+
 /** Seal with the current checkpoint key: `v2.<key id>.<iv>.<tag>.<data>`. */
 export function sealState(state: State, keys: Keyring | string): string {
+  return sealSerialized(JSON.stringify(state), keys);
+}
+
+/** Seal an already serialized checkpoint body. */
+export function sealSerialized(body: string, keys: Keyring | string): string {
   const { id, key } = asKeyring(keys).current("checkpoint");
   const iv = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", key, iv);
   cipher.setAAD(Buffer.from("checkpoint:" + id));
-  const data = Buffer.concat([cipher.update(JSON.stringify(state), "utf8"), cipher.final()]);
+  const data = Buffer.concat([cipher.update(body, "utf8"), cipher.final()]);
   return ["v2", id, iv.toString("base64"), cipher.getAuthTag().toString("base64"), data.toString("base64")].join(".");
 }
 
@@ -106,58 +143,160 @@ export function openState(encoded: string, keys: Keyring | string): State {
   throw failure ?? new Error("legacy checkpoint could not be opened");
 }
 
-/** Single-instance coordinator. Refuses a second writer instead of splitting state. */
+/** What a caller of DurableStore.run can ask of the write queue. */
+export interface RunOptions {
+  /** Shed the job (503, `OVERLOADED`) instead of running it once it has waited this long in the queue. */
+  maxWaitMs?: number;
+  /** Checked just before the job runs: true skips it (the caller went away). */
+  cancelled?: () => boolean;
+}
+
+export interface DurableOptions {
+  /**
+   * Group commit: when the queue is idle, wait this long for more writes before opening the
+   * transaction. Under load the next batch starts as soon as the previous one commits.
+   */
+  groupCommitMs?: number;
+  /** Most jobs in one transaction. */
+  maxBatch?: number;
+  /** After losing PostgreSQL or the advisory lock, keep trying to reconnect for this long, then give up. */
+  reconnectMs?: number;
+  /** STANDBY: how often to retry the advisory lock while another instance owns the database. */
+  standbyPollMs?: number;
+  /** How often an idle owner checks that its connection is alive and still holds the lock. */
+  watchdogMs?: number;
+  /**
+   * Called when the durable store cannot recover (reconnect failed within `reconnectMs`, another
+   * instance took the lock, or the checkpoint changed underneath). The default exits the process
+   * non-zero so a supervisor restarts it from the durable checkpoint.
+   */
+  onFatal?: (error: Error) => void;
+  /** Connection factory (tests substitute a fake client). */
+  client?: () => pg.Client;
+}
+
+/** Shed queued HTTP writes that waited longer than this before they start (overload, not a hang). */
+export const QUEUE_MAX_WAIT_MS = 7_000;
+const GROUP_COMMIT_MS = Number(process.env.CHECKPOINT_GROUP_COMMIT_MS ?? 100);
+const MAX_BATCH = 32;
+const RECONNECT_MS = Number(process.env.DATABASE_RECONNECT_MS ?? 30_000);
+const ADVISORY_LOCK = "SELECT pg_try_advisory_lock(190749, 1) AS acquired";
+
+type Job = {
+  operation: () => unknown;
+  /** Runs a callback in the caller's async context (as the old promise-chain queue did). */
+  context: <R>(callback: () => R) => R;
+  lane: Lane;
+  queuedAt: number;
+  options: RunOptions;
+  resolve: (value: unknown) => void;
+  reject: (error: unknown) => void;
+};
+
+const overloaded = () => Object.assign(new Error("control-plane write waited too long in the queue"), { code: "OVERLOADED", retryAfterS: 2 });
+const cancelledError = () => Object.assign(new Error("request was cancelled before it ran"), { code: "CANCELLED" });
+const lostError = () => Object.assign(new Error("Database ownership lost; restart required"), { code: "UNAVAILABLE" });
+
+/**
+ * Single-writer coordinator. Exactly one instance owns the database (session advisory lock);
+ * a second instance either refuses to start or, in STANDBY, waits for the lock and takes over.
+ *
+ * Writes are group committed: queued jobs run one after another inside one PostgreSQL
+ * transaction and one checkpoint write. Each job runs under its own SAVEPOINT with its own
+ * in-memory rollback point, so a job that fails is undone (database rows, memory and files)
+ * without touching the other jobs of its batch; each caller gets its own result or error.
+ */
 export class DurableStore {
   private client: pg.Client;
-  private chain: Promise<unknown> = Promise.resolve();
   private unavailable = false;
   private owned = false;
+  private closing = false;
+  private recovering?: Promise<void>;
   private queued = 0;
   private publicQueued = 0;
   private credentialQueued = 0;
   private writing = false;
+  private queue: Job[] = [];
+  private timer?: NodeJS.Timeout;
+  private batch?: Promise<void>;
+  private watchdog?: NodeJS.Timeout;
+  /** Serialized state as last committed: the rollback point of the next batch and the checkpoint body. */
+  private committed = "";
+  /** `updated_at` of the last checkpoint this instance committed (detects a foreign writer after a reconnect). */
+  private committedStamp: string | undefined;
   /** Contexts of write transactions that are still open (normally at most one). */
   private active = new WeakSet<object>();
   private readers: Array<() => void> = [];
   private secret: Keyring;
-  constructor(private store: Store, private databaseUrl: string, secret: Keyring | string) {
+  private options: Required<Omit<DurableOptions, "client">>;
+  private makeClient?: () => pg.Client;
+  /** Counters for tests and the benchmark. */
+  readonly stats = { batches: 0, jobs: 0, captures: 0, shed: 0, cancelled: 0, reconnects: 0 };
+  constructor(private store: Store, private databaseUrl: string, secret: Keyring | string, options: DurableOptions = {}) {
     this.secret = asKeyring(secret);
-    this.client = new pg.Client({ connectionString: databaseUrl, connectionTimeoutMillis: 5000,
-      statement_timeout: 15_000, query_timeout: 20_000 });
-    this.client.on("error", () => { this.unavailable = true; });
-    this.client.on("end", () => { this.unavailable = true; this.owned = false; });
+    this.options = {
+      groupCommitMs: options.groupCommitMs ?? GROUP_COMMIT_MS,
+      maxBatch: options.maxBatch ?? MAX_BATCH,
+      reconnectMs: options.reconnectMs ?? RECONNECT_MS,
+      standbyPollMs: options.standbyPollMs ?? 1000,
+      watchdogMs: options.watchdogMs ?? 5000,
+      onFatal: options.onFatal ?? ((error) => {
+        console.error("Control plane stopping: durable store unavailable:", error.message);
+        process.exit(1);
+      }),
+    };
+    this.makeClient = options.client;
+    this.client = this.connection();
     // Read-path audit rows (thumbnail views) wait for the next transaction instead of
     // racing whichever transaction happens to be open.
     store.deferReadAudit = true;
   }
 
-  async initialize(): Promise<void> {
+  private connection(): pg.Client {
+    const client = this.makeClient?.() ?? new pg.Client({ connectionString: this.databaseUrl, connectionTimeoutMillis: 5000,
+      statement_timeout: 15_000, query_timeout: 20_000, keepAlive: true, keepAliveInitialDelayMillis: 10_000 });
+    client.on("error", () => { if (client === this.client) this.lost(); });
+    client.on("end", () => { if (client === this.client) this.lost(); });
+    return client;
+  }
+
+  /**
+   * Take ownership and load the checkpoint. A second instance is refused unless `standby` is
+   * set: then it retries the advisory lock every `standbyPollMs` until the owner goes away.
+   */
+  async initialize(options: { standby?: boolean; signal?: AbortSignal } = {}): Promise<void> {
     try {
-    await this.client.connect();
-    const lock = await this.client.query("SELECT pg_try_advisory_lock(190749, 1) AS acquired");
-    if (!lock.rows[0].acquired) {
-      throw new Error("Another control-plane instance owns this database. Run one unified server.");
-    }
-    this.owned = true;
-    await runMigrations(this.databaseUrl, true);
-    await this.client.query(`CREATE TABLE IF NOT EXISTS control_checkpoint (
-      id INTEGER PRIMARY KEY CHECK (id = 1), body TEXT NOT NULL,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
-    const saved = await this.client.query(`SELECT body, (extract(epoch from alive_at) * 1000)::float8 AS alive
-      FROM control_checkpoint WHERE id = 1`);
-    if (saved.rows.length) restoreStore(this.store, openState(saved.rows[0].body, this.secret));
-    const alive = saved.rows[0]?.alive;
-    this.store.serverAliveAt = typeof alive === "number" && Number.isFinite(alive) ? Math.round(alive) : undefined;
-    // A restarted process has no connected devices or viewers.
-    this.store.presence.clear();
-    this.store.liveViewers.clear();
-    for (const session of this.store.sessions.values()) session.connectivity = "offline";
-    // Credit the outage now, measured from the last durable heartbeat; this also
-    // re-seals a legacy checkpoint with the current key.
-    await this.run(() => {
-      const now = Date.now();
-      for (const attempt of this.store.examAttempts.values()) if (!attempt.receipt) accrueClock(this.store, attempt, now);
-    });
+      if (options.standby) await this.waitForLock(options.signal);
+      else {
+        await this.client.connect();
+        const lock = await this.client.query(ADVISORY_LOCK);
+        if (!lock.rows[0].acquired) {
+          throw new Error("Another control-plane instance owns this database. Run one unified server, or start this one in STANDBY.");
+        }
+      }
+      this.owned = true;
+      await runMigrations(this.databaseUrl, true);
+      await this.client.query(`CREATE TABLE IF NOT EXISTS control_checkpoint (
+        id INTEGER PRIMARY KEY CHECK (id = 1), body TEXT NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
+      const saved = await this.client.query(`SELECT body, (extract(epoch from alive_at) * 1000)::float8 AS alive, updated_at::text AS stamp
+        FROM control_checkpoint WHERE id = 1`);
+      if (saved.rows.length) restoreStore(this.store, openState(saved.rows[0].body, this.secret), { owned: true });
+      this.committedStamp = saved.rows[0]?.stamp;
+      const alive = saved.rows[0]?.alive;
+      this.store.serverAliveAt = typeof alive === "number" && Number.isFinite(alive) ? Math.round(alive) : undefined;
+      // A restarted process has no connected devices or viewers.
+      this.store.presence.clear();
+      this.store.liveViewers.clear();
+      for (const session of this.store.sessions.values()) session.connectivity = "offline";
+      this.committed = this.capture();
+      // Credit the outage now, measured from the last durable heartbeat; this also
+      // re-seals a legacy checkpoint with the current key.
+      await this.run(() => {
+        const now = Date.now();
+        for (const attempt of this.store.examAttempts.values()) if (!attempt.receipt) accrueClock(this.store, attempt, now);
+      });
+      this.startWatchdog();
     } catch (error) {
       this.unavailable = true;
       this.owned = false;
@@ -166,7 +305,30 @@ export class DurableStore {
     }
   }
 
+  /** STANDBY: hold a connection and retry the advisory lock until it is ours. */
+  private async waitForLock(signal?: AbortSignal): Promise<void> {
+    for (;;) {
+      if (signal?.aborted || this.closing) throw new Error("standby stopped before it took over");
+      try {
+        if (!this.connected) {
+          this.client = this.connection();
+          await this.client.connect();
+          this.connected = true;
+        }
+        const lock = await this.client.query(ADVISORY_LOCK);
+        if (lock.rows[0].acquired) return;
+      } catch {
+        this.connected = false;
+        await this.client.end().catch(() => undefined);
+      }
+      await delay(this.options.standbyPollMs);
+    }
+  }
+  private connected = false;
+
   get available(): boolean { return this.owned && !this.unavailable; }
+  /** True while a lost connection is being re-established. */
+  get reconnecting(): boolean { return !!this.recovering; }
 
   /** True when audit rows are waiting to be copied into audit_action. */
   get auditPending(): boolean {
@@ -179,7 +341,13 @@ export class DurableStore {
     await this.client.query("UPDATE control_checkpoint SET alive_at = to_timestamp($1::double precision / 1000) WHERE id = 1", [at]);
   }
 
-  run<T>(operation: () => T | Promise<T>, lane: Lane = "normal"): Promise<T> {
+  /** Serialize the checkpointed state once; the string is both rollback point and checkpoint body. */
+  private capture(): string {
+    this.stats.captures += 1;
+    return serializeStore(this.store);
+  }
+
+  run<T>(operation: () => T | Promise<T>, lane: Lane = "normal", options: RunOptions = {}): Promise<T> {
     // A write issued from inside the running write would queue behind itself forever.
     // (Callbacks scheduled from a finished transaction inherit its context; those may queue normally.)
     const current = mutationContext.getStore();
@@ -192,65 +360,214 @@ export class DurableStore {
     this.queued += 1;
     if (lane === "public") this.publicQueued += 1;
     if (lane === "credential") this.credentialQueued += 1;
-    const job = this.chain.then(async () => {
-      if (!this.available) throw new Error("Database ownership lost; restart required");
-      this.writing = true;
-      let entered: object | undefined;
-      try {
-        return await this.transaction(() => {
-          entered = mutationContext.getStore();
-          if (entered) this.active.add(entered);
-          return operation();
-        });
-      } finally {
-        if (entered) this.active.delete(entered);
-        this.writing = false;
-        // Readers waiting for a consistent view run before the next write starts.
-        for (const reader of this.readers.splice(0)) reader();
-      }
+    return new Promise<T>((resolve, reject) => {
+      // The job runs in the caller's async context, as it did when writes were a promise chain.
+      this.queue.push({ operation, context: AsyncLocalStorage.snapshot(), lane, queuedAt: Date.now(), options,
+        resolve: resolve as (value: unknown) => void, reject });
+      this.schedule();
     });
-    this.chain = job.catch(() => undefined).finally(() => {
-      this.queued -= 1;
-      if (lane === "public") this.publicQueued -= 1;
-      if (lane === "credential") this.credentialQueued -= 1;
-    });
-    return job;
   }
 
-  private async transaction<T>(operation: () => T | Promise<T>): Promise<T> {
-    const before = captureStore(this.store);
-    const rollback: Array<() => Promise<void>> = [];
+  private settle(job: Job) {
+    this.queued -= 1;
+    if (job.lane === "public") this.publicQueued -= 1;
+    if (job.lane === "credential") this.credentialQueued -= 1;
+  }
+
+  private schedule(immediate = false) {
+    if (this.batch || this.timer || !this.queue.length) return;
+    const start = () => {
+      this.timer = undefined;
+      if (this.batch || !this.queue.length) return;
+      const jobs = this.queue.splice(0, this.options.maxBatch);
+      this.batch = this.runBatch(jobs).finally(() => {
+        this.batch = undefined;
+        // Writes that queued during this batch already waited: start the next one at once.
+        this.schedule(true);
+      });
+    };
+    this.timer = setTimeout(start, immediate ? 0 : this.options.groupCommitMs);
+  }
+
+  /** A job that should not run: waited too long, or its caller went away. */
+  private skip(job: Job): Error | undefined {
+    if (job.options.cancelled?.()) { this.stats.cancelled += 1; return cancelledError(); }
+    if (job.options.maxWaitMs !== undefined && Date.now() - job.queuedAt > job.options.maxWaitMs) { this.stats.shed += 1; return overloaded(); }
+    return undefined;
+  }
+
+  private async runBatch(jobs: Job[]): Promise<void> {
+    const store = this.store;
+    const done: Array<{ job: Job; result: unknown; undo: Array<() => Promise<void>> }> = [];
+    const settled = new Set<Job>();
+    const fail = (job: Job, error: unknown) => { if (settled.has(job)) return; settled.add(job); this.settle(job); job.reject(error); };
+    const runnable: Job[] = [];
+    for (const job of jobs) {
+      const skipped = this.skip(job);
+      if (skipped) fail(job, skipped);
+      else if (!this.available) fail(job, lostError());
+      else runnable.push(job);
+    }
+    if (!runnable.length) return;
+    this.writing = true;
+    this.stats.batches += 1;
+    this.committed ||= this.capture();
+    const start = this.committed;
+    const startEphemeral = ephemeralOf(store);
     // Read-path audit rows join this transaction; they go back to the inbox on rollback.
-    const inbox = this.store.auditInbox.splice(0);
-    this.store.audit.push(...inbox);
+    const inbox = store.auditInbox.splice(0);
+    let rollbackPoint = start;
     let committing = false;
-    const ephemeral = structuredClone({ presence: this.store.presence, liveViewers: this.store.liveViewers,
-      healthSnap: this.store.healthSnap, redisDown: this.store.redisDown });
     try {
       await this.client.query("BEGIN");
-      const result = await mutationContext.run({ client: this.client, pending: [], rollback }, async () => {
-        const result = await operation();
-        await drainMutationWrites();
-        await this.flushAudit();
-        await this.client.query(`INSERT INTO control_checkpoint (id, body, alive_at) VALUES (1, $1, to_timestamp($2::double precision / 1000))
-          ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body, updated_at = now(), alive_at = EXCLUDED.alive_at`,
-        [sealState(captureStore(this.store), this.secret), Date.now()]);
-        return result;
-      });
+      for (let index = 0; index < runnable.length; index++) {
+        const job = runnable[index];
+        // A job that waited behind its batch can still be shed or skipped before it starts.
+        const skipped = this.skip(job);
+        if (skipped) { fail(job, skipped); continue; }
+        const ephemeral = ephemeralOf(store);
+        const undo: Array<() => Promise<void>> = [];
+        let entered: object | undefined;
+        await this.client.query("SAVEPOINT pp_job");
+        try {
+          const result = await job.context(() => mutationContext.run({ client: this.client, pending: [], rollback: undo }, async () => {
+            entered = mutationContext.getStore();
+            if (entered) this.active.add(entered);
+            const value = await job.operation();
+            await drainMutationWrites();
+            return value;
+          }));
+          await this.client.query("RELEASE SAVEPOINT pp_job");
+          done.push({ job, result, undo });
+          this.stats.jobs += 1;
+          // The state after this job is the rollback point of the next one (the last job's
+          // state is captured once more after the audit flush, as the checkpoint body).
+          if (index < runnable.length - 1) rollbackPoint = this.capture();
+        } catch (error) {
+          // Undo only this job: its savepoint, its files and its in-memory changes.
+          const undone = await this.client.query("ROLLBACK TO SAVEPOINT pp_job").then(() => true, () => false);
+          restoreSerialized(store, rollbackPoint);
+          Object.assign(store, ephemeral);
+          if (!undone) throw error;
+          await Promise.allSettled(undo.map((step) => step()));
+          fail(job, error);
+        } finally {
+          if (entered) this.active.delete(entered);
+        }
+      }
+      if (!done.length && !inbox.length) {
+        await this.client.query("ROLLBACK");
+        return;
+      }
+      store.audit.push(...inbox);
+      await this.flushAudit();
+      const body = this.capture();
+      const saved = await this.client.query(`INSERT INTO control_checkpoint (id, body, alive_at) VALUES (1, $1, to_timestamp($2::double precision / 1000))
+        ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body, updated_at = now(), alive_at = EXCLUDED.alive_at
+        RETURNING updated_at::text AS stamp`, [sealSerialized(body, this.secret), Date.now()]);
       committing = true;
       await this.client.query("COMMIT");
-      return result;
+      this.committed = body;
+      this.committedStamp = saved.rows[0]?.stamp;
+      for (const { job, result } of done) { settled.add(job); this.settle(job); job.resolve(result); }
     } catch (error) {
       const rolledBack = await this.client.query("ROLLBACK").then(() => true, () => false);
-      if (!rolledBack || committing) this.unavailable = true;
       // A lost COMMIT response can mean PostgreSQL committed. Keep the files
       // for reconciliation instead of deleting potentially referenced evidence.
-      if (rolledBack && !committing) await Promise.allSettled(rollback.map((undo) => undo()));
-      restoreStore(this.store, before);
-      Object.assign(this.store, ephemeral);
-      this.store.auditInbox.unshift(...inbox);
-      throw error;
+      if (rolledBack && !committing) await Promise.allSettled(done.flatMap(({ undo }) => undo.map((step) => step())));
+      restoreSerialized(store, start);
+      Object.assign(store, startEphemeral);
+      store.auditInbox.unshift(...inbox);
+      // Every job of the batch not yet answered fails with it: nothing of this batch was committed.
+      for (const job of runnable) fail(job, error);
+      if (!rolledBack || committing) this.lost();
+    } finally {
+      this.writing = false;
+      // Readers waiting for a consistent view run before the next write starts.
+      for (const reader of this.readers.splice(0)) reader();
     }
+  }
+
+  /** The connection or the advisory lock was lost: refuse writes, then reconnect or stop. */
+  private lost(): void {
+    if (this.closing || !this.owned) return;
+    this.unavailable = true;
+    this.recovering ??= this.recover().finally(() => { this.recovering = undefined; });
+  }
+
+  /**
+   * Reconnect and re-take the advisory lock within `reconnectMs`. Resume only when the durable
+   * checkpoint is still the one this instance committed last: if anything else wrote it (a
+   * standby took over meanwhile) or a COMMIT outcome is unknown, memory may differ from the
+   * database and the process must restart from the checkpoint instead.
+   */
+  private async recover(): Promise<void> {
+    if (this.options.reconnectMs <= 0) return this.fatal(new Error("PostgreSQL connection lost (reconnect disabled)"));
+    const deadline = Date.now() + this.options.reconnectMs;
+    const previousPid = (this.client as pg.Client & { processID?: number }).processID;
+    // Let a batch that was running on the dead connection fail and roll back first.
+    await this.batch?.catch(() => undefined);
+    await this.client.end().catch(() => undefined);
+    let wait = 250;
+    let failure: Error = new Error("PostgreSQL connection lost");
+    while (!this.closing) {
+      const client = this.connection();
+      try {
+        await client.connect();
+        const lock = await client.query(ADVISORY_LOCK);
+        if (!lock.rows[0].acquired) {
+          // Our own terminated backend may still be exiting with the lock; anyone else took over.
+          const holder = await client.query(`SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND classid = 190749
+            AND objid = 1 AND objsubid = 2 AND granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`);
+          const pid = holder.rows[0]?.pid;
+          if (pid !== undefined && pid !== previousPid) {
+            await client.end().catch(() => undefined);
+            return this.fatal(new Error("another control-plane instance took over the database"));
+          }
+          throw new Error("the previous connection still holds the advisory lock");
+        }
+        const row = await client.query("SELECT updated_at::text AS stamp FROM control_checkpoint WHERE id = 1");
+        if (row.rows[0]?.stamp !== this.committedStamp) {
+          await client.end().catch(() => undefined);
+          return this.fatal(new Error("the durable checkpoint changed while disconnected"));
+        }
+        if (this.closing) { await client.end().catch(() => undefined); return; }
+        this.client = client;
+        this.unavailable = false;
+        this.stats.reconnects += 1;
+        this.schedule(true);
+        return;
+      } catch (error) {
+        failure = error instanceof Error ? error : new Error(String(error));
+        await client.end().catch(() => undefined);
+      }
+      if (Date.now() + wait > deadline) break;
+      await delay(wait);
+      wait = Math.min(wait * 2, 2000);
+    }
+    if (!this.closing) this.fatal(new Error(`PostgreSQL unavailable for ${this.options.reconnectMs} ms: ${failure.message}`));
+  }
+
+  private fatal(error: Error) {
+    this.unavailable = true;
+    this.owned = false;
+    // Queued writes can never commit on this instance.
+    for (const job of this.queue.splice(0)) { this.settle(job); job.reject(lostError()); }
+    this.options.onFatal(error);
+  }
+
+  /** An idle owner notices a dead connection or a lost lock without waiting for the next write. */
+  private startWatchdog() {
+    if (!this.options.watchdogMs) return;
+    this.watchdog = setInterval(() => {
+      if (!this.available || this.writing || this.batch) return;
+      const client = this.client;
+      client.query(`SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND classid = 190749 AND objid = 1
+        AND objsubid = 2 AND pid = pg_backend_pid() AND granted) AS held`)
+        .then((result) => { if (!result.rows[0]?.held && client === this.client) this.lost(); })
+        .catch(() => { if (client === this.client) this.lost(); });
+    }, this.options.watchdogMs);
+    this.watchdog.unref();
   }
 
   /**
@@ -325,9 +642,17 @@ export class DurableStore {
     return checkpointMiddleware(this, admit);
   }
 
+  /** Finish queued writes, then release the database (and the advisory lock) for a standby. */
   async close(): Promise<void> {
-    await this.chain;
-    await this.client.end();
+    while (this.batch || this.queue.length) {
+      if (!this.batch) this.schedule(true);
+      await (this.batch ?? delay(5)).catch(() => undefined);
+    }
+    this.closing = true;
+    if (this.timer) clearTimeout(this.timer);
+    if (this.watchdog) clearInterval(this.watchdog);
+    await this.recovering?.catch(() => undefined);
+    await this.client.end().catch(() => undefined);
   }
 }
 
@@ -382,8 +707,9 @@ export function isCheckpointedRequest(method: string, rawPath: string): boolean 
  * serialized checkpoint transaction.
  */
 export function checkpointMiddleware(gate: Pick<DurableStore, "run" | "read">, admit?: Admit,
-  options: { timeoutMs?: number } = {}): RequestHandler {
-  const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
+  settings: { timeoutMs?: number; queueWaitMs?: number } = {}): RequestHandler {
+  const timeoutMs = settings.timeoutMs ?? REQUEST_TIMEOUT_MS;
+  const queueWaitMs = settings.queueWaitMs ?? QUEUE_MAX_WAIT_MS;
   return (req, res, next) => {
     const key = routeKey(req.path);
     if (!key.startsWith("/api/")) return next();
@@ -401,6 +727,10 @@ export function checkpointMiddleware(gate: Pick<DurableStore, "run" | "read">, a
     }
     const originalEnd = res.end.bind(res);
     let args: unknown[] = [];
+    // A caller that disconnects while queued is skipped instead of running a full transaction.
+    let gone = false;
+    res.once("close", () => { if (!res.writableFinished) gone = true; });
+    const options: RunOptions = { maxWaitMs: queueWaitMs, cancelled: () => gone || req.aborted || !!req.socket?.destroyed };
     void gate.run(() => new Promise<void>((resolve, reject) => {
       let cancelled = req.aborted;
       // Disconnecting a caller must not detach an in-flight async handler from
@@ -421,16 +751,21 @@ export function checkpointMiddleware(gate: Pick<DurableStore, "run" | "read">, a
         return res;
       }) as typeof res.end;
       next();
-    }), admission.lane).then(() => {
+    }), admission.lane, options).then(() => {
       res.end = originalEnd;
       (originalEnd as (...endArgs: unknown[]) => unknown)(...args);
-    }).catch(() => {
+    }).catch((error: { code?: string; retryAfterS?: number }) => {
       res.end = originalEnd;
       if (res.destroyed) return;
       if (res.headersSent) { res.destroy(); return; }
       res.removeHeader("set-cookie");
       res.removeHeader("content-length");
       res.removeHeader("location");
+      if (error?.code === "OVERLOADED") {
+        res.setHeader("Retry-After", String(error.retryAfterS ?? 2));
+        res.status(503).json({ code: "OVERLOADED", error: "The service is busy and did not save this change. Retry in a moment." });
+        return;
+      }
       res.status(503).json({ code: "UNAVAILABLE", error: "Changes could not be saved. Retry when the service is available." });
     });
   };

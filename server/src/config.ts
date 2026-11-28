@@ -93,6 +93,11 @@ const schema = z.object({
   CHECK_CLIP_MAX_SECONDS: z.coerce.number().int().min(30).max(600).default(180),
   /** Flag clips (one per recorded track) a session may start per hour; later flags keep their stills only. */
   CLIPS_PER_SESSION_HOUR: z.coerce.number().int().min(1).max(500).default(30),
+  /**
+   * "true": hot standby. The instance waits for the database advisory lock (held by the active
+   * instance), retrying every second, then loads the checkpoint and serves. See docs/runbooks/high-availability.md.
+   */
+  CONTROL_PLANE_STANDBY: z.enum(["true", "false"]).default("false"),
   GATEWAY_MAX_CONNECTIONS: z.coerce.number().int().min(1).max(10000).default(256),
   COMMAND_POLL_MS: z.coerce.number().int().min(10).max(60000).default(500),
 });

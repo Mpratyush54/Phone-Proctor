@@ -28,6 +28,9 @@ export interface WorkerOptions {
   egress?: EgressService;
 }
 
+/** A tick still waiting in the write queue after this long counts as stalled for readiness. */
+export const TICK_STALL_MS = 60_000;
+
 /** How often the durable liveness heartbeat is written. */
 export const ALIVE_INTERVAL_MS = 5_000;
 
@@ -60,7 +63,15 @@ export function startWorker(store = globalStore, opts?: WorkerOptions) {
   const spotCheckMs = cfg.TRIAGE_SPOT_CHECK_MINUTES * 60_000;
   const clips = clipSettings(cfg);
   let lastSuccessfulTick = 0;
-  const isReady = () => (opts?.available?.() ?? !cfg.production) && Date.now() - lastSuccessfulTick < 5000;
+  let failed = false;
+  let workingSince = 0;
+  /**
+   * Ready while ticks complete, or while the current tick is still waiting its turn in the write
+   * queue (bounded by TICK_STALL_MS): a busy queue is load, not a broken worker, and must not make
+   * a load balancer pull a healthy instance. A tick that failed keeps it unready until one succeeds.
+   */
+  const isReady = () => (opts?.available?.() ?? !cfg.production) && !failed &&
+    (Date.now() - lastSuccessfulTick < 5000 || (working && Date.now() - workingSince < TICK_STALL_MS));
   const server = http.createServer((req, res) => {
     if (req.url === "/health/live") {
       res.setHeader("content-type", "application/json");
@@ -108,6 +119,7 @@ export function startWorker(store = globalStore, opts?: WorkerOptions) {
   const timer = setInterval(() => {
     if (working) return;
     working = true;
+    workingSince = Date.now();
     // Idle ticks are reads: only a tick with due work enters the checkpoint queue.
     const inspect = opts?.inspect || (async <T>(work: () => T) => work());
     Promise.resolve().then(() => inspect(() => tickDue(store, Date.now(), spotCheckMs, clips) || opts?.pending?.() === true))
@@ -115,11 +127,16 @@ export function startWorker(store = globalStore, opts?: WorkerOptions) {
       .then(async () => {
         const now = Date.now();
         lastSuccessfulTick = now;
+        failed = false;
         // In-process liveness: a later clock check never mistakes healthy time for an outage.
         store.serverAliveAt = now;
         if (opts?.alive && now - aliveAt >= ALIVE_INTERVAL_MS) { aliveAt = now; await opts.alive(now); }
       })
-      .catch((error) => { lastSuccessfulTick = 0; log.error({ error }, "worker mutation failed"); })
+      .catch((error) => {
+        // A full write queue is overload: the tick simply runs again next second.
+        if (!/queue is full/.test(String((error as Error)?.message))) { failed = true; lastSuccessfulTick = 0; }
+        log.error({ error }, "worker mutation failed");
+      })
       .finally(() => { working = false; });
   }, 1000);
   timer.unref?.();
