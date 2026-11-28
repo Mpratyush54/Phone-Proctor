@@ -8,6 +8,7 @@ import { recordGrant } from "./media-revoke.js";
 import { ApiError, type StaffContext, type Store } from "./store.js";
 import { parseBody } from "./validation.js";
 import { workerChecks } from "./prechecks.js";
+import { baselineKinds } from "./worker-baselines.js";
 
 /**
  * Server-side AI findings, risk score and the invigilator triage queue (#99, #102).
@@ -704,6 +705,8 @@ export function installTriage(app: Express, store: Store, cfg: AppConfig, staffF
       risk: s.risk?.score ?? 0,
       /** Pre-exam checks the worker verifies, with their evidence windows (server times). */
       checks: workerChecks(s),
+      /** Baselines the control plane holds for the session (GET /worker/baselines): a restarted worker fetches them. */
+      baselines: baselineKinds(store, s.id),
     }));
     res.json({ exam_id: exam.id, status: exam.status, server_time: Date.now(), screen_code_window_ms: SCREEN_CODE_WINDOW_MS,
       phone_camera: policy.camera && policy.phoneEvidence, microphone: policy.microphone, sessions });

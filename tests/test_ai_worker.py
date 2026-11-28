@@ -10,6 +10,9 @@ import pytest
 
 cv2 = pytest.importorskip("cv2")
 
+from collections import Counter
+
+from ai_worker.baselines import BaselineSync
 from ai_worker.control import ControlError, Outbox
 from ai_worker.faces import FaceCounter, FacePresenceMonitor, find_model
 from ai_worker.findings import Finding
@@ -169,6 +172,9 @@ def test_phone_sample_reads_qr_checks_with_the_server_and_flags_a_wrong_code():
     worker = AiWorker.__new__(AiWorker)
     worker.control = control
     worker.placements = {}
+    worker.placement_refs = {}
+    worker.counters = Counter()
+    worker.baselines = BaselineSync(control, worker.counters)
     view = PhoneView(SESSION, "TR_phone", ScreenCodeMonitor(SESSION, "TR_phone"), PlacementMonitor(SESSION, "TR_phone"))
     good, bad = qr_scene("PPSC1:ABC234"), qr_scene("PPSC1:WXYZ23")
     out = []

@@ -317,7 +317,7 @@ test("candidate export: JSON timeline, consent, answers, flags, evidence hashes;
     assert.equal(plain.status, 200);
     assert.equal(plain.headers.get("content-type"), "application/zip");
     const files = readZip(Buffer.from(await plain.arrayBuffer()));
-    assert.deepEqual([...files.keys()].sort(), ["answers.json", "candidate.json", "consent.json", "evidence.json", "flags.json", "manifest.json", "sessions.json"]);
+    assert.deepEqual([...files.keys()].sort(), ["answers.json", "candidate.json", "consent.json", "evidence.json", "flags.json", "manifest.json", "sessions.json", "worker_baselines.json"]);
     const evidence = JSON.parse(files.get("evidence.json")!.toString());
     assert.equal(evidence[0].asset_id, asset);
     assert.equal(evidence[0].sha256, createHash("sha256").update("not really a jpeg").digest("hex"));

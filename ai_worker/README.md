@@ -54,11 +54,17 @@ against a generic 3D face; the per-session median and spread over the `gaze_cali
 (nine dots on the screen) is the baseline. A worker that missed the window has no baseline for
 that session and does not flag looking away.
 
-**Biometric data (DPDP).** The selfie embedding (the enrolled template) lives only in the
-worker's memory, keyed by session. It is never logged, written to disk or sent to the control
-plane, and it is deleted when the session leaves `/worker/state` (exam ended), when the exam
-closes and when the worker stops. A restarted worker has no template and skips re-checks for
-sessions enrolled before the restart. See `docs/privacy.md`.
+**Restarts and biometric data (#113, DPDP).** The baselines a session's checks produce (the
+enrolled template, the head-pose baseline and the phone placement reference, `baselines.py`) are
+kept by the control plane, not by the worker: the worker PUTs each one to
+`/api/v1/exams/:id/worker/baselines` as soon as it derives it, and before joining the room (and for
+any session the state lists with baselines it lacks) GETs them back. So a restarted worker keeps
+re-checking identity and looking-away against the same references, and compares the phone with
+the view accepted before the restart instead of re-baselining on whatever the camera shows now (a
+phone reconnect also reuses the stored reference). The control plane encrypts them at rest with
+`WORKER_BASELINE_KEY` and deletes them when the session ends or the exam closes. In the worker they
+live in memory only (never logged or written to disk) and are dropped when the session leaves
+`/worker/state`, when the exam closes and when the worker stops. See `docs/privacy.md`.
 
 ## Models
 

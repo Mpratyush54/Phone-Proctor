@@ -180,6 +180,14 @@ class ControlPlane:
             raise self._error(response)
         return response.content
 
+    def put_baseline(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Store a baseline derived from a session's pre-exam checks (baselines.py). Never logged."""
+        return self._call("PUT", "/worker/baselines", body)
+
+    def get_baselines(self, session_id: str) -> dict[str, Any]:
+        """A session's stored baselines, for a worker that (re)joins the exam."""
+        return self._call("GET", f"/worker/baselines?session_id={session_id}")
+
     def post_findings(self, findings: list[Finding]) -> dict[str, Any]:
         return self._call("POST", "/worker/findings", {"findings": [f.to_json() for f in findings]})
 

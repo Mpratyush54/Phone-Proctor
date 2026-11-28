@@ -6,6 +6,7 @@ import { managedFingerprint } from "./desktop.js";
 import { evidenceServices, validateStill } from "./evidence.js";
 import { ApiError, type StaffContext, type Store } from "./store.js";
 import { workerCredentialFor } from "./triage.js";
+import { dropBaselines } from "./worker-baselines.js";
 import { CHECK_STEPS, parseBody, type CheckStep } from "./validation.js";
 
 /**
@@ -335,6 +336,9 @@ export function redoCheck(store: Store, ctx: StaffContext, session: SessionRow, 
   if (record.attempt >= MAX_ATTEMPTS) throw new ApiError("ATTEMPTS_EXHAUSTED", `After ${MAX_ATTEMPTS} attempts this step can only be approved.`, 409);
   const next: CheckRecord = { state: "pending", attempt: record.attempt + 1, message: reason, decidedVia: "staff", decidedBy: ctx.userId, decidedAt: now, updatedAt: now };
   save(store, session, step, next, "CHECK_REDO", { by: ctx.userId, previous_attempt: record.attempt }, now);
+  // The worker's baseline from the redone attempt no longer describes the candidate.
+  if (step === "id_face") dropBaselines(store, session.id, ["identity_template"]);
+  if (step === "gaze_calibration") dropBaselines(store, session.id, ["head_pose"]);
   store.audit.push({ orgId: session.orgId, actorId: ctx.userId, action: "checks.redo",
     payload: { session_id: session.id, step, attempt: next.attempt, previous: record.state, reason } });
   return next;

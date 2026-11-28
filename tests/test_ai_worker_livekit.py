@@ -359,3 +359,97 @@ def test_worker_runs_tier1_on_a_randomly_audited_session(stack):
     flags = [e["details"]["type"] for e in _server_events(api, info, staff) if e["event_type"] == "AI_FLAG"]
     assert not {"SECOND_PERSON", "PHONE_ON_DESK", "BOOK_OR_PAPER", "IDENTITY_MISMATCH", "LOOKING_AWAY_PATTERN"} & set(flags), flags
     assert len(worker.tier1.templates) == 0, "templates dropped when the worker stops"
+
+
+def _desk_with_badge(seed: int, code: str) -> np.ndarray:
+    """A textured phone view (desk and screen) with the screen-code badge in the top-left corner."""
+    import cv2
+    rng = np.random.default_rng(seed)
+    scene = cv2.resize(rng.integers(0, 255, (60, 80), dtype=np.uint8), (640, 480), interpolation=cv2.INTER_NEAREST)
+    for _ in range(25):
+        cv2.circle(scene, (int(rng.integers(40, 600)), int(rng.integers(40, 440))), int(rng.integers(10, 50)), int(rng.integers(0, 255)), -1)
+    qr = cv2.QRCodeEncoder.create().encode("PPSC1:" + code)
+    qr = cv2.resize(qr, None, fx=5, fy=5, interpolation=cv2.INTER_NEAREST)
+    qr = cv2.copyMakeBorder(qr, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=255)
+    scene[10:10 + qr.shape[0], 10:10 + qr.shape[1]] = qr
+    return cv2.cvtColor(scene, cv2.COLOR_GRAY2RGBA)
+
+
+def test_restarted_worker_keeps_the_stored_placement_reference_and_flags_a_phone_moved_meanwhile(stack):
+    """#113: worker A takes the phone's reference view in the exam and stores it on the control
+    plane, then stops. The phone is moved while no worker runs. Worker B, with fresh state,
+    fetches the stored reference before joining and flags PHONE_VIEW_CHANGED; without it, B would
+    have taken the moved view as its reference and never flagged."""
+    import requests
+    from livekit import rtc
+    from agent.live_publisher import fetch_media_token
+    from ai_worker.control import WorkerConfig
+    from ai_worker.service import AiWorker
+    info, log_path = stack
+    api = info["api"]
+    staff = {"cookie": info["staff"]["cookie"]}
+    view = {"seed": 1}
+    current = {"code": None, "at": 0.0}
+
+    async def phone_frame():
+        if time.monotonic() - current["at"] > 1:
+            current["code"] = (await asyncio.to_thread(lambda: requests.get(f"{api}/harness/screen-code", timeout=5).json()))["code"]
+            current["at"] = time.monotonic()
+        return _desk_with_badge(view["seed"], current["code"])
+
+    async def publish(stop):
+        grant = await asyncio.to_thread(lambda: fetch_media_token(api, info["phone"], kind="phone"))
+        room = rtc.Room()
+        await room.connect(grant["url"], grant["token"], rtc.RoomOptions(auto_subscribe=False))
+        source = rtc.VideoSource(640, 480)
+        track = rtc.LocalVideoTrack.create_video_track("camera", source)
+        await room.local_participant.publish_track(track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_CAMERA))
+        while not stop.is_set():
+            source.capture_frame(rtc.VideoFrame(640, 480, rtc.VideoBufferType.RGBA, (await phone_frame()).tobytes()))
+            await asyncio.sleep(1 / 5)
+        await room.disconnect()
+
+    def config():
+        return WorkerConfig(api=api, token=info["worker_token"], exam_id=info["exam_id"], sample_fps=1.0, state_poll_s=1.0, tier1=False)
+
+    def moved_flags():
+        return [e for e in _server_events(api, info, staff)
+                if e["event_type"] == "AI_FLAG" and e["details"]["type"] == "PHONE_VIEW_CHANGED" and e["details"]["phase"] == "start"]
+
+    async def scenario():
+        published = asyncio.Event()
+        publisher = asyncio.create_task(publish(published))
+        stop_a = asyncio.Event()
+        a = AiWorker(config())
+        task_a = asyncio.create_task(a.run(stop_a))
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and not a.counters["baseline.stored.placement_reference"]:
+            await asyncio.sleep(0.25)
+        stop_a.set()
+        await asyncio.wait_for(task_a, 15)
+        view["seed"] = 2  # the phone is moved while no worker watches
+        await asyncio.sleep(2)
+        stop_b = asyncio.Event()
+        b = AiWorker(config())
+        task_b = asyncio.create_task(b.run(stop_b))
+        deadline = time.monotonic() + 40
+        while time.monotonic() < deadline and not await asyncio.to_thread(moved_flags):
+            await asyncio.sleep(0.5)
+        stop_b.set()
+        await asyncio.wait_for(task_b, 15)
+        published.set()
+        await publisher
+        return a, b
+
+    try:
+        a, b = asyncio.run(scenario())
+    finally:
+        print("--- livekit-server log tail ---")
+        print("\n".join(log_path.read_text(errors="replace").splitlines()[-10:]))
+    print("worker A:", {k: v for k, v in a.counters.items() if "baseline" in k or "placement" in k})
+    print("worker B:", {k: v for k, v in b.counters.items() if "baseline" in k or "placement" in k})
+    assert a.counters["baseline.stored.placement_reference"] == 1, dict(a.counters)
+    assert b.counters["baseline.restored.placement_reference"] == 1
+    assert b.counters["placement.reference_reused"] >= 1, "B compared with the stored view, not its first frame"
+    assert moved_flags(), "the phone moved during the restart is flagged"
+    assert len(b.placement_refs) == 0, "references dropped when the worker stops"

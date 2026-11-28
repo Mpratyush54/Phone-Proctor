@@ -11,6 +11,12 @@ and a closed exam stops the worker. Before the exam, a track is sampled only whi
 lists an open or just-closed pre-exam check window for it (prechecks.py): those observations
 feed check verdicts, never findings.
 
+Restarts (#113): the baselines a session's pre-exam checks produced (enrolled identity template,
+head-pose baseline, phone placement reference) are stored by the control plane (baselines.py).
+The worker uploads each one when it derives it, and fetches what it lacks for the sessions the
+state lists, before it joins the room, so a restarted worker keeps checking against the same
+references instead of re-baselining on whatever the cameras show after the restart.
+
 Logging: aggregate counters at INFO; session ids appear only at DEBUG.
 """
 
@@ -27,6 +33,9 @@ from typing import Any, Awaitable, Callable
 
 import numpy as np
 
+from ai_worker import DETECTOR_VERSION
+from ai_worker.baselines import (BaselineSync, PlacementReference, decode_pose, decode_reference, decode_template, encode_pose,
+                                 encode_reference, encode_template)
 from ai_worker.control import ControlError, ControlPlane, ExamClosed, Outbox, WorkerConfig
 from ai_worker.faces import FaceCounter, FacePresenceMonitor
 from ai_worker.findings import Finding, now_ms
@@ -140,6 +149,10 @@ class AiWorker:
         #: Tier 1: triggered, budgeted detectors (tier1.py). None when switched off.
         self.tier1: Tier1Runtime | None = None
         self._identity_cache: dict[tuple[str, str, int], Any] = {}
+        #: Baselines kept by the control plane (baselines.py): upload queue and restore bookkeeping.
+        self.baselines = BaselineSync(self.control, self.counters)
+        #: Phone placement reference per session (the latest acceptance), shared by every view of its phone track.
+        self.placement_refs: dict[str, PlacementReference] = {}
         if config.tier1:
             self.tier1 = Tier1Runtime(
                 Tier1Config(fps_budget=config.tier1_fps, risk_threshold=config.tier1_risk, audit_rate=config.audit_rate,
@@ -174,6 +187,8 @@ class AiWorker:
         self.exam_closed = True
         if self.tier1 is not None:
             self.tier1.clear()  # biometric templates are deleted at exam close
+        self.baselines.clear()
+        self.placement_refs.clear()
         log.info("exam closed: worker stopping")
         if self.halt is not None and self._loop is not None:
             self._loop.call_soon_threadsafe(self.halt.set)
@@ -214,8 +229,16 @@ class AiWorker:
                 await asyncio.wait_for(outbox, timeout=5.0)
             except asyncio.TimeoutError:
                 log.warning("outbox not drained at shutdown", extra={"pending": len(self.outbox)})
+            if not self.exam_closed and self.baselines.pending:
+                # Baselines derived just before a stop must reach the control plane, or the next worker lacks them.
+                try:
+                    await asyncio.wait_for(asyncio.to_thread(self.baselines.flush), timeout=5.0)
+                except Exception as error:
+                    log.warning("baselines not stored at shutdown", extra={"error": type(error).__name__})
             if self.tier1 is not None:
                 self.tier1.clear()
+            self.baselines.clear()
+            self.placement_refs.clear()
             log.info("stopped", extra=self.stats())
 
     @staticmethod
@@ -286,7 +309,56 @@ class AiWorker:
             log.debug("state poll failed", extra={"error": type(error).__name__})
             return
         self.apply_state(state)
+        await self.restore_baselines(state)
         await self.post_checks()
+        await self.flush_baselines()
+
+    async def restore_baselines(self, state: dict[str, Any]) -> None:
+        """Fetch the baselines the control plane holds for listed sessions that this worker lacks
+        (after a restart: every session that already did its checks)."""
+        if self.exam_closed:
+            return
+        rows = [row for row in state.get("sessions", []) if isinstance(row, dict)]
+        for session_id in self.baselines.missing(rows):
+            try:
+                found = await asyncio.to_thread(self.baselines.fetch, session_id)
+            except ExamClosed:
+                self._close_exam()
+                return
+            except Exception as error:
+                self.counters["baseline.fetch_failures"] += 1
+                log.debug("baseline fetch failed", extra={"error": type(error).__name__})
+                continue
+            self.apply_baselines(session_id, found)
+
+    def apply_baselines(self, session_id: str, rows: list[dict[str, Any]]) -> None:
+        """Use restored baselines. A baseline this worker derived itself is never replaced."""
+        for row in rows:
+            kind, data = row.get("kind"), row.get("data")
+            if kind == "identity_template" and self.tier1 is not None:
+                template = decode_template(data)
+                if template is not None and session_id not in self.tier1.templates:
+                    self.tier1.templates.enroll(session_id, template)
+                    self.counters["baseline.restored.identity_template"] += 1
+            elif kind == "head_pose" and self.tier1 is not None:
+                baseline = decode_pose(data)
+                if baseline is not None and session_id not in self.tier1.baselines:
+                    self.tier1.baselines[session_id] = baseline
+                    self.counters["baseline.restored.head_pose"] += 1
+            elif kind == "placement_reference":
+                reference = decode_reference(data, row.get("accepted_at"))
+                current = self.placement_refs.get(session_id)
+                if reference is not None and (current is None or reference.accepted_at > current.accepted_at):
+                    self.placement_refs[session_id] = reference
+                    self.counters["baseline.restored.placement_reference"] += 1
+
+    async def flush_baselines(self) -> None:
+        if self.exam_closed or not self.baselines.pending:
+            return
+        try:
+            await asyncio.to_thread(self.baselines.flush)
+        except ExamClosed:
+            self._close_exam()
 
     async def post_checks(self) -> None:
         """Evaluate submitted check windows and post their verdicts. Refusals that retrying
@@ -294,7 +366,9 @@ class AiWorker:
         if self.tier1 is not None:
             for window in self.prechecks.calibrations_due(now_ms()):
                 assert window.ended_at is not None
-                self.tier1.calibrate(window.session_id, window.started_at, window.ended_at)
+                baseline = self.tier1.calibrate(window.session_id, window.started_at, window.ended_at)
+                if baseline is not None:
+                    self.baselines.queue(window.session_id, "head_pose", encode_pose(baseline), f"head_pose@{DETECTOR_VERSION}")
                 self.prechecks.mark_posted(window)
         for window, observations in self.prechecks.due(now_ms()):
             verdict, reasons = evaluate(window.step, observations)
@@ -329,8 +403,12 @@ class AiWorker:
             except Exception as error:
                 self.counters["check_still_failures"] += 1
                 log.debug("check still unavailable", extra={"error": type(error).__name__})
+            before = self.tier1.templates.get(window.session_id)
             try:
                 cached = await asyncio.to_thread(self.tier1.id_face, window.session_id, window.started_at, window.ended_at, still)
+                enrolled = self.tier1.templates.get(window.session_id)
+                if enrolled is not None and enrolled is not before:
+                    self.baselines.queue(window.session_id, "identity_template", encode_template(enrolled), f"identity@{DETECTOR_VERSION}")
             except Exception as error:  # a broken model must not block the verdict
                 self.counters["identity_failures"] += 1
                 log.warning("identity check failed", extra={"error": type(error).__name__})
@@ -362,6 +440,10 @@ class AiWorker:
                 current.add(session_id)
         sessions = [row for row in state.get("sessions", []) if isinstance(row, dict)]
         self.prechecks.apply(sessions, state.get("server_time"), now_ms())
+        listed_all = {row["session_id"] for row in sessions if isinstance(row.get("session_id"), str)}
+        self.baselines.forget(listed_all)
+        for session_id in [s for s in self.placement_refs if s not in listed_all]:
+            del self.placement_refs[session_id]
         if self.tier1 is not None:
             risks = {row["session_id"]: float(row["risk"]) for row in sessions
                      if isinstance(row.get("session_id"), str) and isinstance(row.get("risk"), (int, float))}
@@ -508,12 +590,38 @@ class AiWorker:
         out += view.code.observe(at, code, check, unavailable=unavailable)
         # The badge rotates its code by design: its area never counts as a placement change.
         if view.placement.needs_reference:
-            view.comparator.set_reference(frame, view.reader.badge)
-            view.placement.needs_reference = False
+            self.take_reference(view, frame)
         else:
             changed, confidence = view.comparator.changed(frame, view.reader.badge)
             out += view.placement.observe(at, changed, confidence)
         return out
+
+    def take_reference(self, view: PhoneView, frame: np.ndarray) -> None:
+        """The phone view's reference: the stored one for the current placement acceptance (after a
+        restart or a phone reconnect), else this frame, which is then stored for the next worker."""
+        accepted = view.placement.baseline_at
+        stored = self.placement_refs.get(view.session_id)
+        if stored is not None and stored.accepted_at == accepted:
+            try:
+                view.comparator.load_reference(stored.image, stored.ignore_box, stored.frame_width)
+                view.placement.needs_reference = False
+                self.counters["placement.reference_reused"] += 1
+                return
+            except ValueError:
+                self.counters["placement.reference_unusable"] += 1
+        view.comparator.set_reference(frame, view.reader.badge)
+        view.placement.needs_reference = False
+        exported = view.comparator.export_reference()
+        if exported is None:
+            return
+        image, box, width = exported
+        reference = PlacementReference(image, tuple(int(v) for v in box) if box is not None else None, width, accepted)
+        self.placement_refs[view.session_id] = reference
+        try:
+            self.baselines.queue(view.session_id, "placement_reference", encode_reference(reference),
+                                 f"phone_placement@{DETECTOR_VERSION}", accepted_at=accepted)
+        except ValueError:
+            self.counters["placement.reference_unencodable"] += 1
 
     def _start(self, key: str, session_id: str, kind: str, run: Callable[[TrackWork], Awaitable[None]],
                closer: Callable[[int], list[Finding]], tier1: TrackTier1 | None = None) -> TrackWork:

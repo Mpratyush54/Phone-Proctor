@@ -23,6 +23,7 @@ import { assertPrechecksPassed, checksSummary, noteBeaconPlayed } from "./preche
 import type { Assessment, CandidateAccess, ExamAttempt } from "./assessment.js";
 import type { SessionAi, SessionRisk, TriageItem } from "./triage.js";
 import { emptyPrivacyState, type PrivacyState } from "./privacy-state.js";
+import type { SessionBaselines } from "./worker-baselines.js";
 import type { AnswerMarkRow, ResultMark, ResultRelease } from "./results.js";
 
 export type Role = "invigilator" | "lead_invigilator" | "exam_admin" | "reviewer" | "platform_ops";
@@ -299,6 +300,8 @@ export class Store {
   legalHold = new Set<string>();
   /** Retention policies, retention runs and pending erasure confirmations (retention.ts, privacy.ts). */
   privacy: PrivacyState = emptyPrivacyState();
+  /** AI worker baselines per session, sealed with the worker-baseline key (worker-baselines.ts). Never on the session row. */
+  workerBaselines = new Map<string, SessionBaselines>();
   pairingTokens = new Map<string, { sessionId: string; hash: string; expires: number; redeemed?: boolean; canRegisterAgent: false }>();
   staffAssignments: { examId: string; userId: string; role: string }[] = [];
   shadows: { sessionId: string; seq: number; scores: unknown }[] = [];

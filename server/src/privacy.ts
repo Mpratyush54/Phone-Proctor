@@ -10,6 +10,7 @@ import type { ErasureToken } from "./privacy-state.js";
 import { ApiError, guardianRef, type StaffContext, type Store } from "./store.js";
 import { parseBody } from "./validation.js";
 import { buildZip } from "./zip.js";
+import { dropBaselines, exportBaselines } from "./worker-baselines.js";
 
 /**
  * Privacy routes (#104): retention settings and preview, consent records from devices, guardian
@@ -66,6 +67,7 @@ function erasureSummary(store: Store, enrollment: Enrollment) {
     triage_items: [...store.triageItems.values()].filter((t) => ids.has(t.sessionId)).length,
     findings: [...store.findings.values()].filter((f) => ids.has(f.sessionId)).length,
     consent_records: consentsFor(store, enrollment.id).length,
+    worker_baselines: sessions.reduce((sum, s) => sum + Object.keys(store.workerBaselines.get(s.id) ?? {}).length, 0),
     answers: store.examAttempts.has(enrollment.id) ? 1 : 0,
     kept: ["anonymous roster tombstone (ids only)", "access log entries (ids, no personal data)"],
   };
@@ -90,7 +92,9 @@ export async function eraseCandidate(store: Store, ctx: StaffContext, enrollment
   store.windows = store.windows.filter((row) => !ids.has(row.sessionId));
   for (const [id, command] of store.commands) if (ids.has(command.sessionId)) store.commands.delete(id);
   for (const [id, pairing] of store.pairingTokens) if (ids.has(pairing.sessionId)) store.pairingTokens.delete(id);
+  let baselines = 0;
   for (const session of sessions) {
+    baselines += dropBaselines(store, session.id);
     store.cameraFlags.delete(session.id);
     store.agentCapabilities.delete(session.id);
     for (const key of ["timeline", "ai", "risk", "beacon", "media", "observationSignal", "connectionSignal", "phoneSignal", "streamSignal", "placementAcceptedAt", "phoneSeenAt"] as const) {
@@ -119,9 +123,9 @@ export async function eraseCandidate(store: Store, ctx: StaffContext, enrollment
   store.audit.push({ orgId: enrollment.orgId, actorId: ctx.userId, action: "candidate.erased", payload: {
     enrollment_id: enrollment.id, exam_id: enrollment.examId, session_ids: [...ids], reason: token.reason,
     ...(token.requestRefSha256 ? { request_ref_sha256: token.requestRefSha256 } : {}),
-    counts: { evidence_files: files.length, triage_items: triage, findings: findingIds.size, consent_records: consents, ...durable },
+    counts: { evidence_files: files.length, triage_items: triage, findings: findingIds.size, consent_records: consents, worker_baselines: baselines, ...durable },
     asset_ids: files } });
-  return { files, counts: { evidence_files: files.length, triage_items: triage, findings: findingIds.size, consent_records: consents, ...durable } };
+  return { files, counts: { evidence_files: files.length, triage_items: triage, findings: findingIds.size, consent_records: consents, worker_baselines: baselines, ...durable } };
 }
 
 /** The candidate's data as a ZIP of JSON files, plus evidence images only when asked. */
@@ -169,6 +173,8 @@ export async function buildCandidateExport(store: Store, enrollment: Enrollment,
       created_at: new Date(t.createdAt).toISOString(), resolved_at: t.resolvedAt ? new Date(t.resolvedAt).toISOString() : null })),
     ai_findings: durableAi ?? sessions.flatMap((s) => (s.ai?.episodes ?? []).map((e) => ({ session_id: s.id, ...e }))),
   });
+  // AI worker baselines held for the candidate (face template, head-pose, phone placement reference).
+  json("worker_baselines.json", exportBaselines(store, ids));
   const assets = [...store.media.values()].filter((m) => ids.has(m.sessionId));
   const included: string[] = [];
   if (includeImages && storage) {

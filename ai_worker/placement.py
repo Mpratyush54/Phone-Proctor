@@ -41,6 +41,7 @@ class ViewComparator:
         self.reference = None
         self._ref_features = None
         self._ref_box: Box | None = None
+        self._ref_width = 0
         self._scale = 1.0
 
     def _prepare(self, frame):
@@ -59,8 +60,29 @@ class ViewComparator:
         return slice(max(0, y0 - 2), min(h, y1 + 3)), slice(max(0, x0 - 2), min(w, x1 + 3))
 
     def set_reference(self, frame, ignore: Box | None = None) -> None:
+        self._ref_width = int(frame.shape[1])
+        self._install(self._prepare(frame), ignore)
+
+    def export_reference(self) -> tuple | None:
+        """(prepared grayscale reference, ignored box in frame pixels, source frame width), or None.
+        This small image is what a restarted worker needs to keep comparing against the same view."""
+        if self.reference is None:
+            return None
+        return self.reference.copy(), self._ref_box, self._ref_width
+
+    def load_reference(self, image, ignore: Box | None, frame_width: int) -> None:
+        """Use a reference exported earlier (possibly by another worker process)."""
         import numpy as np
-        self.reference = self._prepare(frame)
+        image = np.ascontiguousarray(image, dtype=np.uint8)
+        if image.ndim != 2 or image.shape[1] != WIDTH or frame_width <= 0:
+            raise ValueError("not a placement reference")
+        self._ref_width = int(frame_width)
+        self._scale = WIDTH / max(frame_width, 1)
+        self._install(image, ignore)
+
+    def _install(self, reference, ignore: Box | None) -> None:
+        import numpy as np
+        self.reference = reference
         self._ref_box = ignore
         mask = np.full(self.reference.shape, 255, np.uint8)
         region = self._small(ignore, mask.shape)

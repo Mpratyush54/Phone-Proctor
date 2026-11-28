@@ -31,12 +31,19 @@ Under India's Digital Personal Data Protection Act, 2023 (DPDP Act):
 
 Face template (identity check, #100): the AI worker turns the check-in selfie into a face embedding
 (a list of 128 numbers) to compare it with the ID card photo and, during the exam, with the live
-webcam face every 10-20 minutes. The embedding is biometric data: it exists only in the AI
-worker's memory, keyed by session; it is never written to disk or logs, never sent to the control
-plane or stored in the database, and it is deleted when the candidate's exam ends, when the exam
-closes and when the worker stops. The control plane keeps only the result (a similarity number and
-a short one-way hash of the ID-photo embedding) as reasons on the check, and IDENTITY_MISMATCH
-findings. Voice templates are not collected.
+webcam face every 10-20 minutes. The embedding is biometric data. So that a restarted AI worker
+does not lose it (#113), the control plane keeps it, together with two other references the worker
+derives from the checks: the head-pose baseline from the gaze calibration (a few angles) and the
+phone placement reference (a small 160-pixel-wide grayscale picture of the phone camera's accepted
+view). These *worker baselines* are encrypted at rest with their own key (`WORKER_BASELINE_KEY`,
+AES-256-GCM, bound to the session), so the database checkpoint key alone does not open them. Only
+the AI worker of that exam can read them back (exam-scoped credential, every read in the access
+log); they are never shown in the console, never logged, and never written to the worker's disk.
+They are deleted as soon as the candidate's session ends or the exam closes (server tick, with the
+retention job as a safety net), when a check is redone, and when the candidate's data is erased.
+The candidate data export lists them (`worker_baselines.json`). The check itself keeps only the
+result (a similarity number and a short one-way hash of the ID-photo embedding) as reasons, and
+IDENTITY_MISMATCH findings. Voice templates are not collected.
 
 ## Where it is stored
 
@@ -87,7 +94,7 @@ Periods count from when the exam closes. Evidence of an exam that is still open 
 | Evidence of a flagged candidate (stills, clips, AI findings, queue items) | 365 days | 30-1095 days per organisation; per exam with the policy's `retention_days`, clamped to the organisation's per-exam bounds (default 30-730) |
 | Check evidence of a cleared (never flagged) candidate | 90 days | 7-365 days, never longer than the flagged period |
 | Live views | Never stored | No |
-| Face template (identity check) | AI worker memory only; deleted when the candidate's exam ends or the exam closes | No |
+| AI worker baselines: face template, head-pose and phone placement references | Encrypted on the control plane while the session is active; deleted when the candidate's session ends or the exam closes, on redo of the check, and on erasure | No |
 | Voice templates | Not collected | No |
 | Access log | 7 years | 365-3650 days, never shorter than the longest evidence period |
 | Answers, receipt, consent records, roster | Until the candidate's data is erased | Erase per candidate (below) |
