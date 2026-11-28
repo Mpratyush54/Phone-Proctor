@@ -320,11 +320,14 @@ const ongoingLeave = (f: QueueFinding) => f.type === "EXAM_WINDOW_LEFT" && f.end
  * One ongoing leave is one line (#139): a whole-exam total reached by that single leave (`leaves` under
  * two) is not listed again beside it; the leave's line says it went over the limit. Only the leave the
  * total began with (#140: its `first_at` is that leave's start): a stale total never marks a later leave.
+ * #141 J9-3: a leave paused under its grace starts its episode at the resume; it carries its first live
+ * start as `left_at`, and that is what the total's `first_at` names.
  */
+const leaveStart = (f: QueueFinding) => typeof f.details?.left_at === "number" ? f.details.left_at : f.started_at;
 function mergeSingleLeaveTotal<T extends QueueFinding & { repeats: number }>(lines: T[]): Array<T & { overExamTotal?: boolean }> {
   const total = lines.find((f) => f.type === "EXAM_WINDOW_LEFT" && f.ended_at == null && singleLongLeave(f.details ?? {}));
   const first = total?.details?.first_at;
-  const leave = typeof first === "number" ? lines.find((f) => ongoingLeave(f) && f.started_at === first) : undefined;
+  const leave = typeof first === "number" ? lines.find((f) => ongoingLeave(f) && leaveStart(f) === first) : undefined;
   if (!total || !leave) return lines;
   return lines.filter((f) => f !== total).map((f) => f === leave ? { ...f, overExamTotal: true } : f);
 }

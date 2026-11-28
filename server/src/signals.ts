@@ -137,8 +137,13 @@ type Span = { from: number; to?: number; resumed?: boolean };
  * `silent`: the page was not away when it stopped being active, and has not reported since it became
  * active again (#139 G4): a leave may have begun while it was not listening. Not counted as a leave
  * (nor its time) unless its episode opens or the page reports it is away.
+ * #141 J9-1: an `unreported` span counts (its time, and toward the frequent and whole-exam rules) only once
+ * confirmed: the page reports it is away, its episode opens on the clock, or, for a leave whose episode
+ * went on through the pause, `confirmAt` passes (its grace plus resumeReportMs) with no report.
+ * `stoppedAt`: when the leave's clock stopped at the pause (a first report that it is back ends the episode
+ * there). `first`: the leave's first live start, before the pause (`left_at` on its episode, J9-3).
  */
-type LeaveSpan = Span & { unreported?: boolean; silent?: boolean };
+type LeaveSpan = Span & { unreported?: boolean; silent?: boolean; confirmAt?: number; stoppedAt?: number; first?: number };
 export type SignalState = {
   conditions: Record<string, Condition>;
   hints?: { lastAt: number; lastSeq: number; last: Record<string, unknown>; conflict?: { fields: string[]; at: number } };
@@ -148,8 +153,9 @@ export type SignalState = {
    * `paused`: the page stopped being active (#135; #139: also when it was not away), so its live clock stopped.
    * `lastAt`: the latest page signal's time (#136). `silent`: since when the page, active again, owes its first report (#139 G4).
    */
+  /** `stopped`: the leave whose clock stopped at the pause (#141): when, and its first live start; for the resume. */
   window?: { hidden?: number; fullscreen?: number; focus?: number; leaves?: LeaveSpan[]; total?: { leaves: number; awayMs: number; first: number };
-    paused?: boolean; lastAt?: number; silent?: number };
+    paused?: boolean; lastAt?: number; silent?: number; stopped?: { at?: number; first: number } };
   /** Recent losses per watched stream (#128), for the intermittent rule. */
   streams?: Record<string, Span[]>;
   clipboard?: { episodeId: string; firstAt: number; lastAt: number; count: number };
@@ -217,8 +223,9 @@ function settle(store: Store, s: SessionRow, key: string, now: number, clock = t
     if (!live(store, s)) { delete st.conditions[key]; return; }
     c.episodeId = `sig-${key.replace(/[^A-Za-z0-9_-]/g, "_")}-${c.since}-${randomUUID().slice(0, 8)}`;
     report(store, s, key, c, "start", now);
-    // A silent span now counted (#140 R8-2): the frequent and whole-exam flags follow the new count.
-    if (key === "EXAM_WINDOW_LEFT" && countUnreported(s)) followLeaveRules(store, s, st.window!, now);
+    // A silent span now counted (#140 R8-2), or a resumed span confirmed (#141 J9-1): the frequent and
+    // whole-exam flags follow the new count.
+    if (key === "EXAM_WINDOW_LEFT" && confirmUnreported(s)) followLeaveRules(store, s, st.window!, now);
   }
   if (c.episodeId && c.clearedAt !== undefined && now - c.clearedAt >= spec.closeAfterMs) {
     delete st.conditions[key];
@@ -307,8 +314,8 @@ function intermittentFacts(spans: readonly Span[] | undefined, now: number): Fac
  */
 function frequentFacts(spans: readonly LeaveSpan[] | undefined, now: number): Facts | undefined {
   if (!spans?.length) return undefined;
-  // A silent span is not a leave until the page or the clock says so (#139 G4).
-  const recent = spans.filter((span) => !span.silent && span.from <= now && (span.to ?? Infinity) > now - T.windowFrequentWindowMs);
+  // A silent or unconfirmed resumed span is not a leave until the page or the clock says so (#139 G4, #141 J9-1).
+  const recent = spans.filter((span) => !span.silent && !span.unreported && span.from <= now && (span.to ?? Infinity) > now - T.windowFrequentWindowMs);
   const away = covered(recent, now - T.windowFrequentWindowMs, now);
   // A leave's clock restarted after a pause is the same leave (#135).
   const count = recent.filter((span) => !span.resumed).length;
@@ -325,7 +332,7 @@ function cumulativeFacts(w: WindowState | undefined, now: number): Facts | undef
   const total = w?.total;
   if (!total) return undefined;
   const open = w.leaves?.at(-1);
-  const away = total.awayMs + (open && open.to === undefined && !open.silent ? Math.max(0, now - open.from) : 0);
+  const away = total.awayMs + (open && open.to === undefined && !open.silent && !open.unreported ? Math.max(0, now - open.from) : 0);
   if (total.leaves <= T.examLeaveTotal && away <= T.examAwayTotalMs) return undefined;
   return { since: now, details: { reason: "cumulative", leaves: total.leaves, away_s: Math.round(away / 1000), first_at: total.first } };
 }
@@ -570,12 +577,20 @@ const openLeave = (w: WindowRow | undefined) => { const last = w?.leaves?.at(-1)
  */
 function pauseLeave(s: SessionRow, w: WindowRow, now: number) {
   const open = openLeave(w);
-  if (open) {
+  if (open?.silent) {
     // Still silent with nothing opened (#139 G4): not a leave; the next resume asks again.
-    open.to = open.silent ? open.from : Math.max(open.from, now);
-    if (w.total && !open.silent) w.total.awayMs += open.to - open.from;
-    if (open.silent) delete w.silent;
-  }
+    open.to = open.from;
+    delete w.silent;
+    delete w.stopped;
+  } else if (open?.unreported) {
+    // Restarted on resume and not confirmed (#141 J9-1): no time away; the leave stopped where it stopped before.
+    open.to = open.from;
+    w.stopped = { ...(open.stoppedAt !== undefined ? { at: open.stoppedAt } : {}), first: open.first ?? open.from };
+  } else if (open) {
+    open.to = Math.max(open.from, now);
+    if (w.total) w.total.awayMs += open.to - open.from;
+    w.stopped = { at: open.to, first: open.first ?? open.from };
+  } else delete w.stopped;
   w.paused = true;
   const c = s.signals?.conditions.EXAM_WINDOW_LEFT;
   if (c && !c.episodeId) delete s.signals!.conditions.EXAM_WINDOW_LEFT;
@@ -595,6 +610,40 @@ function countUnreported(s: SessionRow) {
   total.first = Math.min(total.first, open.from);
   total.leaves += 1;
   return true;
+}
+
+/**
+ * The open resumed span is confirmed (#141 J9-1): a silent one becomes a counted leave, and its time from
+ * the resume counts. True when something changed.
+ */
+function confirmUnreported(s: SessionRow) {
+  const counted = countUnreported(s);
+  const open = openLeave(s.signals?.window);
+  if (!open?.unreported) return counted;
+  delete open.unreported;
+  delete open.confirmAt;
+  return true;
+}
+
+/**
+ * A leave whose episode went on through the pause, unreported since the resume (#141 J9-1): confirmed on
+ * the clock once its grace plus resumeReportMs has passed. With `apply` false only says whether it is due.
+ */
+function confirmDue(store: Store, s: SessionRow, now: number, apply = true) {
+  const w = s.signals?.window;
+  const open = openLeave(w);
+  if (!w || !open?.unreported || !pageActive(store, s, now)) return false;
+  // A span from before #141 has no confirmAt: its episode carried through the pause, so the same deadline.
+  const at = open.confirmAt ?? (s.signals?.conditions.EXAM_WINDOW_LEFT?.episodeId ? open.from + T.windowGraceMs + T.resumeReportMs : undefined);
+  if (at === undefined || now < at) return false;
+  if (apply && confirmUnreported(s)) followLeaveRules(store, s, w, now);
+  return true;
+}
+
+/** A leave's details (#141 J9-3): how it was left, and its first live start when its episode began later (a pause under its grace). */
+function leaveDetails(w: WindowRow, how: string[], since: number): FindingDetails {
+  const first = openLeave(w)?.first;
+  return { how, ...(first !== undefined && first < since ? { left_at: first } : {}) };
 }
 
 /**
@@ -618,11 +667,17 @@ function resumeLeave(store: Store, s: SessionRow, w: WindowRow, now: number) {
     if (closing.episodeId) report(store, s, "EXAM_WINDOW_LEFT", closing, "end", now);
   }
   if (silent) w.silent = now;
-  (w.leaves ??= []).push({ from: now, resumed: true, unreported: true, ...(silent ? { silent: true } : {}) });
+  const stopped = silent ? undefined : w.stopped;
+  delete w.stopped;
+  const span: LeaveSpan = { from: now, resumed: true, unreported: true, ...(silent ? { silent: true } : {}),
+    ...(stopped ? { first: stopped.first, ...(stopped.at !== undefined ? { stoppedAt: stopped.at } : {}) } : {}) };
+  (w.leaves ??= []).push(span);
   const fresh = !st.conditions.EXAM_WINDOW_LEFT;
-  hold(store, s, "EXAM_WINDOW_LEFT", now, { how: howAway(w) }, now);
+  hold(store, s, "EXAM_WINDOW_LEFT", now, leaveDetails(w, howAway(w), st.conditions.EXAM_WINDOW_LEFT?.since ?? now), now);
   const c = st.conditions.EXAM_WINDOW_LEFT;
   if (fresh && c && !c.episodeId) c.waitMs = T.resumeReportMs;
+  // Its episode went on through the pause (#141 J9-1): confirmed when a fresh one would have opened.
+  else if (c?.episodeId) span.confirmAt = now + T.windowGraceMs + T.resumeReportMs;
 }
 
 /**
@@ -633,7 +688,7 @@ function leaveClockDue(store: Store, s: SessionRow, now: number) {
   const w = s.signals?.window;
   if (!w) return false;
   if (!pageActive(store, s, now)) return !!openLeave(w) || !w.paused;
-  return !!w.paused;
+  return !!w.paused || confirmDue(store, s, now, false);
 }
 
 function followLeaveClock(store: Store, s: SessionRow, now: number) {
@@ -641,6 +696,7 @@ function followLeaveClock(store: Store, s: SessionRow, now: number) {
   if (!w) return;
   if (!pageActive(store, s, now)) { if (openLeave(w) || !w.paused) pauseLeave(s, w, now); return; }
   if (w.paused) resumeLeave(store, s, w, now);
+  else confirmDue(store, s, now);
 }
 
 /** The server waits for the page to say where it stands (#139 G4): the candidate view asks it to report. */
@@ -758,6 +814,10 @@ export function noteExamWindowSignal(store: Store, sessionId: string, kind: Exam
   const w = st.window ??= {};
   // The live clock first (#135): a pause the tick has not seen yet stops it here, a resume restarts it.
   followLeaveClock(store, s, now);
+  // Then what the clock owes by now (#141 J9-2): a leave due to open opens before the report is applied,
+  // so a lagging tick gives the same result as a timely one.
+  const due = st.conditions.EXAM_WINDOW_LEFT;
+  if (due && settleDue(store, s, "EXAM_WINDOW_LEFT", due, now)) settle(store, s, "EXAM_WINDOW_LEFT", now);
   if (kind === "focus_brief") { noteBriefLeaves(store, s, w, extra, now); return; }
   const at = signalTime(now, extra, w.lastAt);
   w.lastAt = at;
@@ -798,15 +858,17 @@ export function noteExamWindowSignal(store: Store, sessionId: string, kind: Exam
     if (st.conditions.EXAM_WINDOW_LEFT) delete st.conditions.EXAM_WINDOW_LEFT.waitMs;
     if (isLive || st.conditions.EXAM_WINDOW_LEFT) {
       const since = st.conditions.EXAM_WINDOW_LEFT?.since ?? Math.min(w.hidden ?? Infinity, w.fullscreen ?? Infinity, w.focus ?? Infinity);
-      hold(store, s, "EXAM_WINDOW_LEFT", since, { how }, now);
+      hold(store, s, "EXAM_WINDOW_LEFT", since, leaveDetails(w, how, since), now);
     }
   } else if (wasAway) {
     delete w.paused;
     const open = openLeave(w);
     const c = st.conditions.EXAM_WINDOW_LEFT;
     // The page's first report after a resume says it is back (#137 F2): it may have been back long before
-    // it could say so, so the restarted leave adds no time away (unless it already opened without a report).
-    const backBeforeReport = !!open?.unreported && !c?.episodeId;
+    // it could say so, so the restarted leave adds no time away (unless it was confirmed first: its episode
+    // opened without a report, or one carried through the pause waited past its grace plus resumeReportMs, #141).
+    const backBeforeReport = !!open?.unreported;
+    const stoppedAt = open?.stoppedAt;
     if (open) {
       open.to = backBeforeReport ? open.from : Math.max(open.from, at);
       delete open.unreported;
@@ -818,7 +880,12 @@ export function noteExamWindowSignal(store: Store, sessionId: string, kind: Exam
       // Back within the grace period: no episode, but an instant in the timeline (#128).
       instant(store, s, "EXAM_WINDOW_LEFT", "exam_page", "exam-page", c.since, { ...c.details, reason: "brief" }, now, T.briefConfidence, at);
     }
-    release(store, s, "EXAM_WINDOW_LEFT", at);
+    if (backBeforeReport && c && !c.episodeId) delete st.conditions.EXAM_WINDOW_LEFT; // not a leave after all
+    else if (backBeforeReport && c?.episodeId) {
+      // An episode carried through the pause ends where its clock stopped (#141 J9-1), not at the report.
+      release(store, s, "EXAM_WINDOW_LEFT", Math.min(at, stoppedAt ?? at));
+      settle(store, s, "EXAM_WINDOW_LEFT", at);
+    } else release(store, s, "EXAM_WINDOW_LEFT", at);
   }
   followLeaveRules(store, s, w, now);
 }
