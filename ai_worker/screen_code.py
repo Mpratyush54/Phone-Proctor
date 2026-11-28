@@ -131,6 +131,10 @@ class ScreenCodeMonitor:
             out.append(self.missing.start(reference, 0.9, self._evidence(reference, at)))
         return out
 
+    def stalled(self, at: int) -> list[Finding]:
+        """The phone track delivers no frames (stall.py): time passes with no code seen."""
+        return self.observe(at, None, None)
+
     def rebaseline(self, at: int) -> None:
         """Placement accepted by staff: give the reader a fresh 45 s."""
         self.live_since = at

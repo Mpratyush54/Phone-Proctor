@@ -34,6 +34,7 @@ export const FINDING_LABELS: Record<string, string> = {
   MULTI_MONITOR: "Laptop reports more than one display", VIRTUAL_CAMERA: "Laptop reports a virtual camera", VM: "Laptop reports a virtual machine",
   EXAM_WINDOW_LEFT: "Exam page not in view", CLIPBOARD_ATTEMPT: "Copy or paste attempt (blocked)",
   HINTS_INCONSISTENT: "Laptop checks reported conflicting values", HINTS_UNAVAILABLE: "Laptop checks not reporting",
+  STREAM_STALLED: "A camera or screen share stopped sending video",
 };
 
 const LOOK_DIRECTIONS: Record<string, string> = { left: "to their left", right: "to their right", down: "down" };

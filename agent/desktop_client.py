@@ -27,6 +27,7 @@ from PySide6.QtNetwork import QSsl, QSslCertificate, QSslKey
 from agent.beacon import default_sink, fetch_beacon_schedule
 from agent.bootstrap import build_runtime, parse_args
 from agent.credential_store import CredentialStore
+from agent.integrity import set_qt_screen_count
 from agent.live_publisher import fetch_media_token
 from agent.prechecks import ChecksClient, PrechecksPanel
 from agent.remote import RemoteAgent, WorkspacePresence, enroll, load_credentials, validate_endpoints, websocket_connector
@@ -659,7 +660,10 @@ class DesktopWindow(QMainWindow):
             self.exam_page.triggerAction(QWebEnginePage.WebAction.Reload)
 
     def refresh_display_count(self, _screen=None):
-        if len(QApplication.screens()) == 1:
+        count = len(QApplication.screens())
+        # The integrity probe runs off the GUI thread: it reads this cached count, never Qt.
+        set_qt_screen_count(count)
+        if count == 1:
             self.single_display.set()
         else:
             self.single_display.clear()

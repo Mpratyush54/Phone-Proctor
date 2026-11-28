@@ -24,6 +24,7 @@ reported in the state.
 
 from __future__ import annotations
 
+import math
 import threading
 from collections import deque
 from dataclasses import dataclass, field
@@ -172,6 +173,10 @@ def evaluate(step: str, observations: list[Observation]) -> tuple[str, list[str]
     return "review", ["unsupported_step"]
 
 
+def _number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
 @dataclass
 class Window:
     session_id: str
@@ -197,19 +202,23 @@ class CheckTracker:
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
     def apply(self, sessions: list[dict[str, Any]], server_time: int | None, local_now: int) -> None:
-        """Replace the known windows with the state's (converting server to local time)."""
-        offset = (server_time - local_now) if isinstance(server_time, (int, float)) else 0
+        """Replace the known windows with the state's (converting server to local time).
+        Malformed checks are skipped one by one: they never stop the rest of the state applying."""
+        offset = (server_time - local_now) if _number(server_time) else 0
         windows: dict[tuple[str, str, int], Window] = {}
         for row in sessions:
             session_id = row.get("session_id") if isinstance(row, dict) else None
-            for check in (row.get("checks") or []) if isinstance(session_id, str) else []:
-                step, started = check.get("step"), check.get("started_at")
-                if step not in STEP_STREAM or not isinstance(started, (int, float)):
+            checks = row.get("checks") if isinstance(session_id, str) else None
+            for check in checks if isinstance(checks, list) else []:
+                if not isinstance(check, dict):
                     continue
-                ended = check.get("ended_at")
-                window = Window(session_id, step, int(check.get("attempt") or 1), str(check.get("state")),
-                                int(started - offset), int(ended - offset) if isinstance(ended, (int, float)) else None,
-                                int(started))
+                step, started, ended, attempt = check.get("step"), check.get("started_at"), check.get("ended_at"), check.get("attempt", 1)
+                if (not isinstance(step, str) or step not in STEP_STREAM or not _number(started)
+                        or (ended is not None and not _number(ended))
+                        or (attempt is not None and (type(attempt) is not int or attempt < 1))):
+                    continue
+                window = Window(session_id, step, attempt or 1, str(check.get("state")),
+                                int(started - offset), int(ended - offset) if ended is not None else None, int(started))
                 windows[window.key] = window
         with self._lock:
             self.windows = windows

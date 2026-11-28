@@ -5,16 +5,24 @@
 
 Pre-exam ``id_face``: the laptop app sends a still of the ID card held up to the webcam, and the
 evidence window holds the live selfie. ``id_face_verdict`` compares the face printed on the card
-(the smaller face in the still; a single small face also counts) with the candidate's face in the
-window frames (cosine similarity, median over frames). ``pass`` needs SFace's recommended cosine
+(the smaller face in the still, captured at the photo moment; a single small face also counts) with
+the candidate's face in the window frames (cosine similarity, median over frames). ``pass`` needs SFace's recommended cosine
 threshold (0.363) plus a margin; anything else is ``review``. It never answers ``fail``: a person
 decides. Reasons carry only the similarity and a short hash of the ID embedding.
 
 During the exam: the mean selfie embedding is the session's enrolled template. It lives only in
 this worker's memory, keyed by session, is never logged or sent to the control plane, and is
 dropped when the session's exam ends (DPDP: biometric templates are deleted at exam close). The
-``IdentityMonitor`` re-checks the live webcam face at random 10-20 minute intervals and reports
-IDENTITY_MISMATCH after 3 consecutive re-checks below the threshold; a later match ends it.
+``IdentityMonitor`` re-checks the live webcam face: first soon after the exam starts (30-90 s),
+then at random 10-20 minute intervals; after a miss within 30-60 s, so a stand-in is flagged in
+minutes, not after three long intervals. A face reappearing (0 -> some faces) or a change in the
+number of faces brings the next check forward to a few seconds later (at most once a minute).
+It reports IDENTITY_MISMATCH after 3 consecutive re-checks below the threshold; a later match
+ends it.
+
+During the id_face window's live frames, a smaller face counts as the card's printed photo only
+if it lies inside or next to a card-shaped region of the frame (``card_regions``); otherwise it is
+another person (a background face must not be excused as "the ID card").
 """
 
 from __future__ import annotations
@@ -40,7 +48,18 @@ ID_FACE_AREA_RATIO = 0.5
 #: A single face in the still counts as the card's photo only if it is this small (height / frame height).
 ID_FACE_MAX_HEIGHT = 0.3
 RECHECK_MIN_S, RECHECK_MAX_S = 600.0, 1200.0
+#: The first re-check, soon after the exam starts.
+FIRST_CHECK_S = (30.0, 90.0)
+#: After a miss, the next re-check.
+MISS_RECHECK_S = (30.0, 60.0)
+#: A reappearing face or a new face count triggers a check this long after (the face settles) ...
+TRIGGER_DELAY_MS = 2_000
+#: ... at most this often.
+TRIGGER_GAP_MS = 60_000
 MISMATCH_RUN = 3
+#: A card region: its area relative to the face it carries, and its aspect ratio (ID-1 is 1.586).
+CARD_AREA_RATIO = (2.0, 30.0)
+CARD_ASPECT = (1.2, 2.0)
 TEMPLATE_FRAMES = 10
 
 
@@ -65,17 +84,59 @@ def face_area(row: Sequence[float]) -> float:
     return float(row[2]) * float(row[3])
 
 
-def split_id_faces(faces: Sequence[Sequence[float]], frame_height: int) -> tuple[list, list]:
+def card_regions(frame: np.ndarray) -> list[tuple[int, int, int, int]]:
+    """Card-shaped regions (x0, y0, x1, y1): convex quadrilaterals that fill their bounding box,
+    with a card-like aspect ratio. Cheap (edges and contours); used only in id_face windows."""
+    import cv2
+    gray = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    height, width = gray.shape[:2]
+    edges = cv2.dilate(cv2.Canny(cv2.GaussianBlur(gray, (5, 5), 0), 50, 150), np.ones((3, 3), np.uint8))
+    contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    boxes = []
+    for contour in contours:
+        area = cv2.contourArea(contour)
+        if not 0.003 * width * height <= area <= 0.4 * width * height:
+            continue
+        approx = cv2.approxPolyDP(contour, 0.04 * cv2.arcLength(contour, True), True)
+        if len(approx) != 4 or not cv2.isContourConvex(approx):
+            continue
+        x, y, w, h = cv2.boundingRect(approx)
+        if not CARD_ASPECT[0] <= max(w, h) / max(1, min(w, h)) <= CARD_ASPECT[1] or area < 0.8 * w * h:
+            continue
+        boxes.append((int(x), int(y), int(x + w), int(y + h)))
+    return boxes
+
+
+def _on_card(face: Sequence[float], boxes: Sequence[tuple[int, int, int, int]]) -> bool:
+    """The face lies inside or next to (within one face width of) a card region that could carry it."""
+    x, y, w, h = (float(v) for v in face[:4])
+    cx, cy = x + w / 2, y + h / 2
+    for x0, y0, x1, y1 in boxes:
+        ratio = (x1 - x0) * (y1 - y0) / max(w * h, 1.0)
+        if not CARD_AREA_RATIO[0] <= ratio <= CARD_AREA_RATIO[1]:
+            continue
+        if x0 - w <= cx <= x1 + w and y0 - h <= cy <= y1 + h:
+            return True
+    return False
+
+
+def split_id_faces(faces: Sequence[Sequence[float]], frame_height: int,
+                   card_boxes: Sequence[tuple[int, int, int, int]] | None = None) -> tuple[list, list]:
     """(card-photo faces, live faces) among a frame's YuNet rows: faces much smaller than the
-    largest one are printed photos; a lone face is a photo only when it is small."""
+    largest one are printed photos; a lone face is a photo only when it is small.
+
+    `card_boxes` (live frames): a smaller face is a photo only if it is also inside or next to one
+    of these card regions. None: the still captured at the photo moment, where size alone decides."""
     if not faces:
         return [], []
     rows = sorted(faces, key=face_area, reverse=True)
     if len(rows) == 1:
         small = float(rows[0][3]) <= ID_FACE_MAX_HEIGHT * frame_height
-        return (list(rows), []) if small else ([], list(rows))
+        photo = small and (card_boxes is None or _on_card(rows[0], card_boxes))
+        return (list(rows), []) if photo else ([], list(rows))
     largest = face_area(rows[0])
-    photos = [r for r in rows[1:] if face_area(r) <= ID_FACE_AREA_RATIO * largest]
+    photos = [r for r in rows[1:] if face_area(r) <= ID_FACE_AREA_RATIO * largest
+              and (card_boxes is None or _on_card(r, card_boxes))]
     live = [r for r in rows if not any(r is p for p in photos)]
     return photos, live
 
@@ -167,14 +228,28 @@ class IdentityMonitor:
         self.next_at: int | None = None
         self.misses: list[Recheck] = []
         self.checks = 0
+        self.last_faces: int | None = None
+        self.last_trigger: int | None = None
 
-    def schedule(self, now: int) -> None:
-        self.next_at = now + int(self.rng.uniform(RECHECK_MIN_S, RECHECK_MAX_S) * 1000)
+    def schedule(self, now: int, span: tuple[float, float] = (RECHECK_MIN_S, RECHECK_MAX_S)) -> None:
+        self.next_at = now + int(self.rng.uniform(*span) * 1000)
 
     def due(self, now: int) -> bool:
         if self.next_at is None:
-            self.schedule(now)
+            self.schedule(now, FIRST_CHECK_S)
         return now >= (self.next_at or 0)
+
+    def faces_seen(self, at: int, count: int) -> None:
+        """Tier 0 face count on the webcam. A face reappearing or a different number of faces
+        brings the next check forward (rate limited)."""
+        previous, self.last_faces = self.last_faces, count
+        if previous is None or count == previous or count <= 0:
+            return
+        if self.last_trigger is not None and at - self.last_trigger < TRIGGER_GAP_MS:
+            return
+        self.last_trigger = at
+        soon = at + TRIGGER_DELAY_MS
+        self.next_at = soon if self.next_at is None else min(self.next_at, soon)
 
     def observe(self, at: int, similarity: float | None) -> list[Finding]:
         """Result of one re-check. No face: try again soon (one minute), nothing counted."""
@@ -182,9 +257,9 @@ class IdentityMonitor:
             self.next_at = at + 60_000
             return []
         self.checks += 1
-        self.schedule(at)
         out: list[Finding] = []
         if similarity < self.threshold:
+            self.schedule(at, MISS_RECHECK_S)
             self.misses.append(Recheck(at, similarity))
             if len(self.misses) >= MISMATCH_RUN and not self.episode.open:
                 first = self.misses[0].at
@@ -193,6 +268,7 @@ class IdentityMonitor:
                 out.append(self.episode.start(first, confidence, self._evidence(first, at),
                                               details={"rechecks": len(self.misses), "similarity": round(worst, 3)}))
         else:
+            self.schedule(at)
             if self.episode.open:
                 out.append(self.episode.end(at, self._evidence(self.episode.started_at, at),
                                             details={"similarity": round(similarity, 3)}))

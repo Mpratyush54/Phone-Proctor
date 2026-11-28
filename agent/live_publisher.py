@@ -29,6 +29,8 @@ SOURCE_MICROPHONE = "microphone"
 CAPABILITY = {SOURCE_CAMERA: "camera", SOURCE_SCREEN: "screen", SOURCE_MICROPHONE: "microphone"}
 # Consecutive missing frames before a source counts as unavailable.
 MISSED_FRAMES = 12
+# A published microphone that yields no audio for this long (device gone, failed to open) is reported.
+MIC_SILENCE_S = 5.0
 # Top simulcast layer per video source (#94): the console's opened candidate subscribes to it,
 # grid tiles to the lowest layer. The Python SDK (livekit 1.2.x) accepts only the top layer's
 # encoding plus ``simulcast=True``; libwebrtc derives the lower layers from the source size
@@ -239,8 +241,13 @@ class LiveKitPublisher:
                 if name == SOURCE_MICROPHONE:
                     chunk = await asyncio.to_thread(self.microphone)
                     if chunk and live(name):
+                        due[name] = loop.time()
+                        self._reported.discard(name)
                         samples = len(chunk) // 2
                         await source.capture_frame(rtc.AudioFrame(chunk[:samples * 2], 48_000, 1, samples))
+                    elif not chunk and live(name) and loop.time() - due[name] >= MIC_SILENCE_S:
+                        # due[] holds the time of the last audio for the microphone.
+                        self._unavailable(name, "no_audio")
                     continue
                 if loop.time() < due[name]:
                     continue

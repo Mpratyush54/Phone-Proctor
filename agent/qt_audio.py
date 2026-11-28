@@ -19,6 +19,9 @@ from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
 from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QAudioSource, QMediaDevices
 
 MIC_RATE = 48_000
+#: A failed microphone open is retried after 1, 2, 4 ... seconds, at most this far apart.
+MIC_RETRY_BASE_S = 1.0
+MIC_RETRY_CAP_S = 30.0
 FRAME_SAMPLES = MIC_RATE // 100  # 10 ms frames for the WebRTC audio source
 
 
@@ -148,7 +151,10 @@ class MicrophoneCapture(QObject):
         self._io = None
         self._format: QAudioFormat | None = None
         self._last_read = 0.0
+        # The last open failed (no device, busy, denied); the next attempt waits until _retry_at.
         self.failed = False
+        self._failures = 0
+        self._retry_at = 0.0
         self._start_requested.connect(self._start, Qt.ConnectionType.QueuedConnection)
         self._stop_requested.connect(self.stop, Qt.ConnectionType.QueuedConnection)
         self._idle = QTimer(self)
@@ -165,8 +171,11 @@ class MicrophoneCapture(QObject):
 
     def read(self) -> bytes | None:
         self._last_read = self.clock()
-        if not self.running and not self.failed:
-            self._start_requested.emit()
+        if not self.running:
+            if not self.failed or self._last_read >= self._retry_at:
+                # Pending until _start runs (or fails again) on the GUI thread.
+                self._retry_at = float("inf")
+                self._start_requested.emit()
             return None
         with self._lock:
             if self._buffered < FRAME_SAMPLES:
@@ -186,19 +195,27 @@ class MicrophoneCapture(QObject):
             return
         device = self.device_factory()
         if device is None or device.isNull():
-            self.failed = True
+            self._failed()
             return
         wanted = _format(MIC_RATE, 1)
         fmt = wanted if device.isFormatSupported(wanted) else device.preferredFormat()
         self._source = QAudioSource(device, fmt, self)
         self._io = self._source.start()
         if self._io is None:
-            self.failed = True
             self._source = None
+            self._failed()
             return
+        self.failed = False
+        self._failures = 0
         self._format = fmt
         self._io.readyRead.connect(self._drain)
         self._idle.start()
+
+    def _failed(self) -> None:
+        """Not sticky: the next read after the backoff tries again (device plugged in, freed by another app)."""
+        self.failed = True
+        self._failures += 1
+        self._retry_at = self.clock() + min(MIC_RETRY_CAP_S, MIC_RETRY_BASE_S * 2 ** (self._failures - 1))
 
     @Slot()
     def _drain(self) -> None:

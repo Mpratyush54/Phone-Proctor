@@ -12,7 +12,10 @@ nine dots of the pre-exam ``gaze_calibration`` step (they look at their screen).
 
 ``LookingAwayMonitor`` flags a pattern, never a glance: an excursion is a run of samples beyond
 mean + K x std (std floored at MIN_STD_DEG) towards one direction (left, right or down) lasting at
-least EXCURSION_MIN_MS; LOOKING_AWAY_PATTERN is reported once at least PATTERN_MIN excursions
+least EXCURSION_MIN_MS. A turn far enough that the detector loses the face still counts: when the
+face is lost after a sustained turn (at least two samples beyond, SUSTAINED_TURN_MS apart) and
+comes back within LOST_MAX_MS, the excursion lasted until it came back (longer losses are face
+absence, a Tier 0 finding). LOOKING_AWAY_PATTERN is reported once at least PATTERN_MIN excursions
 towards the same direction fall within PATTERN_WINDOW_MS. The excursions used are then consumed,
 so the next report needs a fresh pattern. Without a baseline nothing is flagged.
 """
@@ -46,8 +49,16 @@ MIN_BASELINE_SAMPLES = 5
 EXCURSION_MIN_MS = 1_500
 PATTERN_MIN = 4
 PATTERN_WINDOW_MS = 120_000
-#: Samples further apart than this break an excursion (its length is unknown).
+#: Samples further apart than this break an excursion (its length is unknown). This is the floor:
+#: with many triggered sessions Tier 1 samples a track less often, and the monitor's limit follows
+#: the actual sampling interval (``max_gap_ms_for``).
 MAX_GAP_MS = 3_000
+#: The limit is this many sampling intervals (one skipped sample is tolerated).
+GAP_INTERVALS = 2.5
+#: A turn this long (first to last sample beyond) before the face is lost counts as sustained.
+SUSTAINED_TURN_MS = 500
+#: A face lost for longer than this ends the excursion uncounted (that is face absence).
+LOST_MAX_MS = 10_000
 
 
 class Pose(NamedTuple):
@@ -132,10 +143,24 @@ class LookingAwayMonitor:
         self.excursions: dict[str, deque[Excursion]] = {d: deque() for d in ("left", "right", "down")}
         #: The excursion in progress: (direction, first sample beyond, last sample beyond).
         self.current: tuple[str, int, int] | None = None
+        #: The face was lost during the current excursion at this time (after a sustained turn).
+        self.lost_since: int | None = None
         self.last_at = 0
+        #: Samples further apart break an excursion; set from the track's sampling interval.
+        self.max_gap_ms = MAX_GAP_MS
+
+    @staticmethod
+    def max_gap_ms_for(interval_s: float) -> int:
+        """The gap limit for a track sampled every `interval_s` seconds."""
+        return max(MAX_GAP_MS, int(GAP_INTERVALS * interval_s * 1000))
+
+    def _drop(self) -> None:
+        self.current = None
+        self.lost_since = None
 
     def observe(self, at: int, pose: Pose | None) -> list[Finding]:
-        """One sample (None: no face, which ends any excursion without counting it)."""
+        """One sample (None: no face). A lost face ends an excursion uncounted unless the turn was
+        sustained first; then the excursion lasts until the face comes back (within LOST_MAX_MS)."""
         out: list[Finding] = []
         gap = at - self.last_at if self.last_at else 0
         self.last_at = at
@@ -144,14 +169,23 @@ class LookingAwayMonitor:
         direction = self.baseline.direction(pose) if pose is not None else None
         if self.current is not None:
             current_dir, start, last = self.current
-            if gap > MAX_GAP_MS or pose is None:
-                self.current = None  # unknown length: not counted
+            lost_too_long = self.lost_since is not None and at - self.lost_since > LOST_MAX_MS
+            if gap > self.max_gap_ms or lost_too_long:
+                self._drop()  # unknown length, or face absence rather than a glance: not counted
+            elif pose is None:
+                if self.lost_since is None:
+                    if last - start < SUSTAINED_TURN_MS:
+                        self._drop()  # a single sample beyond, then nothing: not counted
+                        return out
+                    self.lost_since = at  # turned far enough that the face was lost
+                return out
             elif direction == current_dir:
                 self.current = (current_dir, start, at)
+                self.lost_since = None
                 return out
             else:
                 # Back (or turned elsewhere): the excursion lasted until this sample.
-                self.current = None
+                self._drop()
                 if at - start >= EXCURSION_MIN_MS:
                     out += self._add(Excursion(current_dir, start, at))
         if direction is not None and self.current is None:
@@ -175,7 +209,7 @@ class LookingAwayMonitor:
                                      details={"direction": excursion.direction, "excursions": count, "total_ms": int(total)})]
 
     def close(self, at: int | None = None) -> list[Finding]:
-        self.current = None
+        self._drop()
         for rows in self.excursions.values():
             rows.clear()
         return []

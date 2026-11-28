@@ -27,7 +27,9 @@ import { clipsForItem, clipView } from "./clips.js";
 /** Findings the AI worker may report (POST /worker/findings). */
 export const WORKER_FINDING_TYPES = ["FACE_ABSENT", "MULTIPLE_FACES", "SCREEN_CODE_MISSING", "SCREEN_CODE_MISMATCH", "PHONE_VIEW_CHANGED", "SPEECH_DETECTED",
   // Tier 1 (#100): triggered, budgeted detectors (ai_worker/tier1.py).
-  "SECOND_PERSON", "PHONE_ON_DESK", "BOOK_OR_PAPER", "IDENTITY_MISMATCH", "LOOKING_AWAY_PATTERN"] as const;
+  "SECOND_PERSON", "PHONE_ON_DESK", "BOOK_OR_PAPER", "IDENTITY_MISMATCH", "LOOKING_AWAY_PATTERN",
+  // Media health (#119): a watched track (phone back camera, laptop camera, screen share) muted or frozen.
+  "STREAM_STALLED"] as const;
 /**
  * Findings the control plane derives itself (signals.ts): laptop integrity hints and exam-page
  * signals, which the candidate's own device reports (#115), and stream and device loss the
@@ -71,6 +73,7 @@ export type TriageLevel = "high" | "medium" | "low";
  * | CLIPBOARD_ATTEMPT     | 1        | no             | blocked copy/paste attempts, grouped per 2 min  |
  * | HINTS_INCONSISTENT    | 1.5      | no             | laptop hints contradict themselves              |
  * | HINTS_UNAVAILABLE     | 1        | no             | laptop hints missing, stopped or all unknown    |
+ * | STREAM_STALLED        | 2        | no             | a watched camera or screen share muted or frozen |
  *
  * Laptop and exam-page findings are reported by the candidate's own device, so they are review
  * signals: confidence is below 1, none queues at once on its own, and a missing or contradictory
@@ -127,6 +130,7 @@ export const RISK = {
     CLIPBOARD_ATTEMPT: { weight: 1, immediate: false },
     HINTS_INCONSISTENT: { weight: 1.5, immediate: false },
     HINTS_UNAVAILABLE: { weight: 1, immediate: false },
+    STREAM_STALLED: { weight: 2, immediate: false },
   } satisfies Record<FindingType, { weight: number; immediate: boolean }>,
   /** An episode of this type open (or lasting) at least this long queues a medium item on its own. */
   queueAfterMs: { SPEECH_DETECTED: 2 * 60_000 } as Partial<Record<FindingType, number>>,
@@ -175,6 +179,7 @@ export const FINDING_LABELS: Record<FindingType, string> = {
   CLIPBOARD_ATTEMPT: "Copy or paste attempt (blocked)",
   HINTS_INCONSISTENT: "Laptop checks reported conflicting values",
   HINTS_UNAVAILABLE: "Laptop checks not reporting",
+  STREAM_STALLED: "A camera or screen share stopped sending video",
 };
 
 export const CLAIM_TTL_MS = 3 * 60_000;

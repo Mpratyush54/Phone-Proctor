@@ -26,6 +26,8 @@ PHONE_ON_DESK = "PHONE_ON_DESK"
 BOOK_OR_PAPER = "BOOK_OR_PAPER"
 IDENTITY_MISMATCH = "IDENTITY_MISMATCH"
 LOOKING_AWAY_PATTERN = "LOOKING_AWAY_PATTERN"
+# Media health: a watched track stopped delivering frames or was muted (stall.py).
+STREAM_STALLED = "STREAM_STALLED"
 
 
 def now_ms() -> int:
