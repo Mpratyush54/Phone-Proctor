@@ -26,7 +26,10 @@ import type { Store } from "./store.js";
  * participant_joined webhook (which LiveKit may have dropped too).
  */
 
-/** How many rooms one pass lists at most (the next pass continues with the rest). */
+/**
+ * How many rooms one pass lists at most. Rooms listed least recently go first (#135), so with N open
+ * exams every room is listed within ceil(N / RECONCILE_ROOMS_PER_PASS) passes.
+ */
 export const RECONCILE_ROOMS_PER_PASS = 20;
 /** Clock allowance between this server and LiveKit, both directions (whole-second webhook dates). */
 export const RECONCILE_SKEW_MS = 1000;
@@ -45,6 +48,26 @@ export function reconcileTargets(store: Store): string[] {
     exams.add(session.examId);
   }
   return [...exams];
+}
+
+/**
+ * When each exam's room was last picked for a listing, as a pass number (#135). Scheduling only:
+ * kept in this process, outside the durable state (a restart starts the rotation again).
+ */
+const rotation = new WeakMap<Store, { pass: number; listed: Map<string, number> }>();
+
+/** This pass's rooms: least recently listed first (never listed before all others), at most `limit`. */
+export function nextReconcileTargets(store: Store, limit = RECONCILE_ROOMS_PER_PASS): string[] {
+  let state = rotation.get(store);
+  if (!state) rotation.set(store, state = { pass: 0, listed: new Map() });
+  const targets = reconcileTargets(store);
+  const open = new Set(targets);
+  for (const examId of state.listed.keys()) if (!open.has(examId)) state.listed.delete(examId);
+  const chosen = targets.map((examId, index) => ({ examId, index, last: state!.listed.get(examId) ?? -1 }))
+    .sort((a, b) => a.last - b.last || a.index - b.index).slice(0, limit).map((row) => row.examId);
+  state.pass += 1;
+  for (const examId of chosen) state.listed.set(examId, state.pass);
+  return chosen;
 }
 
 export type ReconcileResult = { published: number; unpublished: number; left: number };
@@ -139,7 +162,7 @@ export function participantsDue(store: Store, examId: string, participants: List
 export async function processMediaReconcile(store: Store, service: RoomService,
   mutate: <T>(work: () => T | Promise<T>) => Promise<T> = async (work) => work(), now = () => Date.now()) {
   if (!service.listParticipants) return { rooms: 0, repaired: 0, failed: 0, evicted: 0 };
-  const targets = reconcileTargets(store).slice(0, RECONCILE_ROOMS_PER_PASS);
+  const targets = nextReconcileTargets(store);
   const listings = await Promise.all(targets.map(async (examId) => {
     const listedAt = now();
     const listed = await service.listParticipants!(roomName(examId));
