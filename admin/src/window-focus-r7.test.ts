@@ -110,7 +110,7 @@ test("r7 one ongoing leave is listed once, not as a focus leave and a whole-exam
   const now = 1_000_000;
   const findings: QueueFinding[] = [
     { type: "EXAM_WINDOW_LEFT", source: "exam_page", started_at: now - 90_000, ended_at: null, details: { how: ["focus_lost"] } },
-    { type: "EXAM_WINDOW_LEFT", source: "exam_page", started_at: now - 25_000, ended_at: null, details: { reason: "cumulative", leaves: 1, away_s: 65 } },
+    { type: "EXAM_WINDOW_LEFT", source: "exam_page", started_at: now - 25_000, ended_at: null, details: { reason: "cumulative", leaves: 1, away_s: 65, first_at: now - 90_000 } },
   ];
   const lines = collapseFindings(findings, now);
   assert.equal(lines.length, 1, JSON.stringify(lines));

@@ -112,10 +112,11 @@ which is why short leaves also add up (see "Leaving the exam page").
 | --- | --- |
 | Another window takes the focus | Reported by the page after 1.5 s; shorter switches are sent in batches and counted, also when the batch arrives after the page went away or the exam was paused (only a switch that runs into that time is dropped). A return is reported once focus has stayed back 1 s, so a flickering window is one leave |
 | Unfocused-time budget on the page | More than 5 s unfocused within 60 s is reported at once, however short each switch |
-| A leave becomes a flag | Page hidden, out of full screen or without focus for more than 5 s. Time the page is not active never counts: paused by staff, held by a phone or re-scan gate, or the laptop not (yet) back in the exam. A leave that went on through a pause opens only once the page, active again, says it is still away, or 10 s after its 5 s grace without a report |
+| A leave becomes a flag | Page hidden, out of full screen or without focus for more than 5 s. Time the page is not active never counts: paused by staff, held by a phone or re-scan gate, waiting for live supervision, or the laptop not (yet) back in the exam. A leave that went on through a pause opens only once the page, active again, says it is still away, or 10 s after its 5 s grace without a report |
+| No report after a resume | A page that was not away when it stopped being active must say where it stands once it is active again (it was not listening meanwhile, so a leave may have begun). Without any report, a leave "did not report back after the exam resumed" opens 15 s after the resume (the 5 s grace plus 10 s), dated from the resume, and counts as a leave and as time away like any other. A leave that ended within 10 s before the pause keeps its own wording and end; the wait after the resume is a separate leave. A report that the page is back, made before then, ends the wait with no time away |
 | Leaving often | 5 leaves within 5 minutes, or more than 30 s away over at least 3 leaves within 5 minutes |
 | Whole exam | More than 10 leaves, or more than 60 s away in total, over the whole exam |
-| Dating | A leave is dated from the moment the page lost the focus (the page's own clock, at most 30 s back; batched brief switches up to 2 minutes back, which can only add leaves, never shorten one) |
+| Dating | A leave is dated from the moment the page lost the focus (the page's own clock, at most 30 s back; batched brief switches up to 2 minutes back, which can only add leaves, never shorten one). A "leaving often" or whole-exam flag is dated when its threshold was crossed, so its counts read "by then"; the first leave behind it is a detail ("the first at 10:42") |
 
 ### Streams and devices
 
@@ -125,6 +126,8 @@ which is why short leaves also add up (see "Leaving the exam page").
 | No frames | Webcam 3 s, microphone 2 s, phone desk view and screen share 15 s |
 | Too few frames ("low rate") | Within about 10 s: fewer than 8 webcam frames, 5 desk-view frames, 3 screen-share frames, or 2.5 s of sound |
 | Muted | Laptop camera, screen share or microphone muted for 2 s; phone desk camera for 12 s |
+| Muted often | Muted for more than 30 % of the last 2 minutes, over at least 2 mutes, however short each mute was |
+| Silent microphone | The laptop microphone sends only digital silence (a muted input or a hardware mute switch) for 60 s |
 | Frozen, dark | Unchanged for 20 s; dark for 10 s |
 | Laptop offline | Flagged after 30 s |
 | Laptop checks silent | No integrity report for 3 minutes while online (2 minutes after the exam starts) |
