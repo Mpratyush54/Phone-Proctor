@@ -29,12 +29,13 @@ import { initials, roleLabel } from "./labels";
 import { ExamsContext, isOpen, loadAllExams, type Exam } from "./exams";
 import "./styles.css";
 import { UnsavedGuard, UnsavedProvider } from "./unsaved";
+import { examCrumb, isExamsSection, isLiveDeskSection } from "./navigation";
 
 type NavItem = { path: string; label: string; icon: string; permission?: string; match?: (path: string) => boolean };
 const navigation: NavItem[] = [
   { path: "/home", label: "Home", icon: "home" },
-  { path: "/exams", label: "Exams", icon: "exams", permission: "exam.read", match: (p) => p === "/exams" || /^\/exams\/[^/]+\/(setup|assessment|results)$/.test(p) },
-  { path: "/live", label: "Live desk", icon: "live", permission: "exam.read", match: (p) => p === "/live" || /^\/exams\/[^/]+$/.test(p) || p.startsWith("/sessions/") },
+  { path: "/exams", label: "Exams", icon: "exams", permission: "exam.read", match: isExamsSection },
+  { path: "/live", label: "Live desk", icon: "live", permission: "exam.read", match: isLiveDeskSection },
   { path: "/review", label: "Review", icon: "review", permission: "review.annotate" },
   { path: "/appeals", label: "Appeals", icon: "appeals", permission: "review.annotate" },
   { path: "/platform", label: "Platform health", icon: "health", permission: "platform.ops" },
@@ -132,6 +133,7 @@ function Shell() {
 
   if (location.pathname === "/login") return <><UnsavedGuard/><Login/></>;
   const showTitle = pageTitle && pageTitle !== active?.label;
+  const examLink = examCrumb(location.pathname, exams.data || []);
   return <ExamsContext.Provider value={{ exams: exams.data || [], reload: exams.refresh }}><ShellContext.Provider value={shell}>
     <UnsavedGuard/><a className="skip-link" href="#main-content">Skip to content</a>
     <div className="workspace">
@@ -179,7 +181,8 @@ function Shell() {
           <nav aria-label="Breadcrumb" style={{ minWidth: 0, flex: 1 }}><ol className="breadcrumb">
             <li><Link to="/home">{workspaceName}</Link></li>
             {active && (showTitle ? <li><Link to={active.path}>{active.label}</Link></li> : <li><span aria-current="page"><Icon name={active.icon} size={16}/>{active.label}</span></li>)}
-            {showTitle && <li><span aria-current="page" title={pageTitle!}>{pageTitle}</span></li>}
+            {examLink && <li className="crumb-exam"><Link to={examLink.to} title={examLink.label}>{examLink.label}</Link></li>}
+            {showTitle && <li><span aria-current="page" className="crumb-page" title={pageTitle!}>{pageTitle}</span></li>}
           </ol></nav>
           <div className="topbar-actions">
             {!online && <span className="connection-label" role="status"><span/>Offline</span>}

@@ -1,5 +1,6 @@
 import React from "react";
 import { createPortal } from "react-dom";
+import { Link } from "react-router-dom";
 import { errorMessage } from "../api/client";
 import { statusLabel, statusTone } from "../labels";
 import { RefreshGate } from "../refresh-gate";
@@ -26,6 +27,10 @@ export function Icon({ name, size = 18 }: { name: string; size?: number }) {
     help: <><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17v.2"/></>,
     calendar: <><rect x="4" y="5" width="16" height="15" rx="2"/><path d="M8 3v4M16 3v4M4 10h16"/></>,
     phone: <><rect x="7" y="3" width="10" height="18" rx="2"/><path d="M11 18h2"/></>,
+    database: <><ellipse cx="12" cy="6" rx="7" ry="3"/><path d="M5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3"/></>,
+    box: <><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9Z"/><path d="m4 7.5 8 4.5 8-4.5M12 12v9"/></>,
+    broadcast: <><circle cx="12" cy="12" r="2"/><path d="M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7M5.6 5.6a9 9 0 0 0 0 12.8M18.4 5.6a9 9 0 0 1 0 12.8"/></>,
+    clock: <><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></>,
     menu: <path d="M4 6h16M4 12h16M4 18h16"/>, close: <path d="m6 6 12 12M18 6 6 18"/>,
   };
   return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{paths[name] || paths.exams}</svg>;
@@ -45,9 +50,44 @@ export function TopbarActions({ children }: { children: React.ReactNode }) {
   return shell?.actions ? createPortal(children, shell.actions) : <div className="heading-actions">{children}</div>;
 }
 
-export function PageHeader({ eyebrow, title, description, actions }: { eyebrow?: string; title: string; description?: string; actions?: React.ReactNode }) {
-  usePageTitle(title);
+/** `crumb` replaces the last breadcrumb when the heading repeats what an earlier crumb already shows. */
+export function PageHeader({ eyebrow, title, description, actions, crumb }: { eyebrow?: string; title: string; description?: string; actions?: React.ReactNode; crumb?: string }) {
+  usePageTitle(crumb ?? title);
   return <><div className="page-heading"><div>{eyebrow && <p className="eyebrow">{eyebrow}</p>}<h1>{title}</h1>{description && <p className="page-description">{description}</p>}</div></div>{actions && <TopbarActions>{actions}</TopbarActions>}</>;
+}
+
+/** A "More" button with a menu of page links, for page actions that don't fit the top bar. */
+export function MoreMenu({ label = "More", items }: { label?: string; items: { label: string; to: string }[] }) {
+  const [open, setOpen] = React.useState(false);
+  const ref = React.useRef<HTMLDivElement>(null);
+  React.useEffect(() => {
+    if (!open) return;
+    ref.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+    const close = (event: MouseEvent | KeyboardEvent) => {
+      if (event instanceof KeyboardEvent) {
+        if (event.key === "Escape") { setOpen(false); ref.current?.querySelector<HTMLButtonElement>(":scope > button")?.focus(); }
+        return;
+      }
+      if (!ref.current?.contains(event.target as Node)) setOpen(false);
+    };
+    window.addEventListener("mousedown", close); window.addEventListener("keydown", close);
+    return () => { window.removeEventListener("mousedown", close); window.removeEventListener("keydown", close); };
+  }, [open]);
+  function onKeyDown(event: React.KeyboardEvent) {
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const links = [...(ref.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [])];
+    const at = links.indexOf(document.activeElement as HTMLElement);
+    const next = event.key === "Home" ? 0 : event.key === "End" ? links.length - 1 : (at + (event.key === "ArrowDown" ? 1 : -1) + links.length) % links.length;
+    links[next]?.focus();
+  }
+  if (!items.length) return null;
+  return <div className="more-menu" ref={ref}>
+    <button aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>{label}<Icon name="chevron" size={15}/></button>
+    {open && <div className="menu" role="menu" aria-label={label} onKeyDown={onKeyDown}>
+      {items.map((item) => <Link key={item.to} role="menuitem" to={item.to} onClick={() => setOpen(false)}>{item.label}</Link>)}
+    </div>}
+  </div>;
 }
 
 export function EmptyState({ icon, title, description, action, large = false }: { icon?: string; title: string; description: string; action?: React.ReactNode; large?: boolean }) {

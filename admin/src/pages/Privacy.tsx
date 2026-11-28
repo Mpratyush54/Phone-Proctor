@@ -4,7 +4,7 @@ import { needsStepUp, verifyIdentity } from "../step-up";
 import { ConfirmDialog, ErrorNotice, Icon, Loading, PageHeader, useResource } from "../components/ui";
 import { loadAllExams, type Exam } from "../exams";
 import "../components/exam-tools.css";
-import { daysLabel, erasureExpired, erasureRequest, RETENTION_FIELDS, retentionProblems, runSummary,
+import { daysLabel, erasureExpired, erasureRequest, lastRunLine, PRIVACY_GUIDE_URL, RETENTION_FIELDS, retentionProblems,
   type ErasureReason, type RetentionPolicy, type RetentionView } from "../privacy";
 
 type Enrollment = { id: string; studentExternalId: string; displayName: string; minor?: boolean; guardianConsentRef?: string; erasedAt?: number };
@@ -47,8 +47,8 @@ function RetentionSettings({ view, onSaved }: { view: RetentionView; onSaved: ()
     <div className="panel-heading"><div><h2>Retention</h2><p>How long evidence and the access log are kept. Periods count from when the exam closes. {view.customized ? `Changed ${when(view.updated_at)}.` : "Platform defaults."}</p></div></div>
     <form className="panel-body form-stack" onSubmit={(e) => void save(e)} noValidate>
       {RETENTION_FIELDS.map(({ key, label, help }) => <label key={key}>{label}
-        <input type="number" inputMode="numeric" min={view.bounds[key][0]} max={view.bounds[key][1]} value={Number.isFinite(draft[key]) ? draft[key] : ""}
-          aria-invalid={!!problems[key]} aria-describedby={`${key}-help`} onChange={(e) => setDraft({ ...draft, [key]: e.target.value === "" ? NaN : Number(e.target.value) })}/>
+        <span className="input-suffix"><input type="number" inputMode="numeric" min={view.bounds[key][0]} max={view.bounds[key][1]} value={Number.isFinite(draft[key]) ? draft[key] : ""}
+          aria-invalid={!!problems[key]} aria-describedby={`${key}-unit ${key}-help`} onChange={(e) => setDraft({ ...draft, [key]: e.target.value === "" ? NaN : Number(e.target.value) })}/><span id={`${key}-unit`}>days</span></span>
         <span className="field-help" id={`${key}-help`}>{problems[key] || `${help} Default ${daysLabel(view.defaults[key])}.`}</span></label>)}
       <ul className="dialog-list">
         <li>Live views are watched as they happen and never stored.</li>
@@ -74,11 +74,10 @@ function RetentionRunPanel({ view }: { view: RetentionView }) {
   const run = view.last_run;
   const totals = preview?.totals;
   return <section className="panel">
-    <div className="panel-heading"><div><h2>Retention job</h2><p>{view.job_enabled ? "Runs at most once an hour and records each deletion batch in the access log." : "Automatic deletion is turned off on this server (RETENTION_JOB_ENABLED=false)."}</p></div>
+    <div className="panel-heading"><div><h2>Retention job</h2><p>{view.job_enabled ? "Runs at most once an hour and records each deletion batch in the access log." : "Automatic deletion is turned off on this server. Ask your platform operator to turn it on."}</p></div>
       <button disabled={loading} onClick={() => void load()}><Icon name="search" size={16}/>{loading ? "Checking…" : "Preview deletions"}</button></div>
     <div className="panel-body form-stack">
-      <p><strong>Last run:</strong> {run ? when(run.started_at) : "never"}</p>
-      <p className="muted">{runSummary(run)}</p>
+      <p>{lastRunLine(run, when)}</p>
       <ErrorNotice error={error}/>
       {totals && preview && <p role="status">
         If the job ran now it would delete the evidence of {totals.sessions} {totals.sessions === 1 ? "session" : "sessions"} ({totals.media_assets} files, {totals.triage_items} queue items).
@@ -215,6 +214,6 @@ export function Privacy() {
       <DataRequests/>
       <AccessLog/>
     </>}
-    <p className="workspace-footnote">Roles, what each device collects and the breach runbook are described in the privacy guide for institutions (docs/privacy.md).</p>
+    <p className="workspace-footnote">Roles, what each device collects and the breach runbook are described in the <a className="text-link" href={PRIVACY_GUIDE_URL} target="_blank" rel="noopener noreferrer">privacy guide for institutions</a>.</p>
   </main>;
 }

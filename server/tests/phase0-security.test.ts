@@ -275,6 +275,34 @@ test("desktop proofs expire when idle and stop working once the session is ended
   } finally { await running.close(); }
 });
 
+test("/candidate in a browser explains how to open the installed app instead of a bare 403", async () => {
+  const f = fixture();
+  const running = await serve(loadConfig({ NODE_ENV: "test" } as NodeJS.ProcessEnv), f.store);
+  try {
+    const browser = await call(running.port, "GET", "/candidate", { accept: "text/html,application/xhtml+xml,*/*;q=0.8" });
+    assert.equal(browser.status, 403);
+    assert.match(browser.json, /<title>Open the Phone-Proctor app<\/title>/);
+    assert.match(browser.json, /laptop token/);
+    assert.doesNotMatch(browser.json, /<script/i, "the page runs no script");
+    const client = await call(running.port, "GET", "/candidate");
+    assert.equal(client.status, 403);
+    assert.match(client.json, /^Open your exam in the installed Phone-Proctor app/);
+  } finally { await running.close(); }
+});
+
+test("exam detail says whether a question paper exists, without any paper content", async () => {
+  const f = fixture();
+  const running = await serve(loadConfig({ NODE_ENV: "test" } as NodeJS.ProcessEnv), f.store);
+  const detail = () => call(running.port, "GET", `/api/v1/exams/${f.exam.id}`, { cookie: `pp_session=${f.staff.raw}` });
+  try {
+    assert.equal((await detail()).json.has_question_paper, false);
+    f.store.assessments.set(f.exam.id, { durationMinutes: 5, instructions: "", restrictClipboard: false, version: 1, questions: [{ type: "written", prompt: "Secret prompt" }] });
+    const body = await detail();
+    assert.equal(body.json.has_question_paper, true);
+    assert.doesNotMatch(JSON.stringify(body.json), /Secret prompt/);
+  } finally { await running.close(); }
+});
+
 test("errors do not reveal permission names or other organizations' resources", async () => {
   const f = fixture();
   const org = f.store.createOrg("Other", "other");

@@ -46,6 +46,10 @@ button.role-chip-remove:hover:not(:disabled) { background: var(--surface-active)
 .dialog-list li + li { margin-top: var(--space-1); }
 .dialog-check { flex-direction: row; align-items: flex-start; gap: var(--space-2); margin-top: var(--space-4); font-weight: var(--weight-regular); }
 .dialog-check input { margin-top: 3px; }
+/* A number field with its unit after it ("365 days"). */
+.input-suffix { display: flex; align-items: center; gap: var(--space-2); max-width: 220px; font-weight: var(--weight-regular); }
+.input-suffix > input { flex: 1; min-width: 0; }
+.input-suffix > span { color: var(--text-muted); font-size: var(--text-sm); }
 .confirm-dialog .notice { margin-top: var(--space-4); }
 
 /* ---------- Question paper ---------- */

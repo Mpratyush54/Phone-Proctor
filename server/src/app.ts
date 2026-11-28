@@ -11,6 +11,7 @@ import { installPhoneEvidence } from "./evidence.js";
 import { finalizeForExamClose, installAssessments } from "./assessment.js";
 import { installResults } from "./results.js";
 import { installDesktop, managedFingerprint, readDesktop, requireDesktop, safeEqual } from "./desktop.js";
+import { CANDIDATE_APP_PAGE } from "./candidate-page.js";
 import { AttemptLimiter } from "./rate-limit.js";
 import { installLiveDesk, LiveDesk } from "./live-desk.js";
 import { installMedia } from "./media.js";
@@ -491,6 +492,8 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     store.assertExamScope(ctx, exam.id);
     res.json({ ...exam, policy: [...store.policies.values()].find((p) => p.examId === exam.id),
       start_requires_live_viewing: cfg.production && store.assessments.has(exam.id),
+      // Lets Exam setup warn before opening an exam without a question paper (#120); no paper content.
+      has_question_paper: store.assessments.has(exam.id),
       media_transport: store.capturePolicy(exam.id).livekit ? "livekit" : "preview", media_available: mediaEnabled(cfg) });
   });
 
@@ -946,7 +949,9 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   app.get("/candidate", (req, res, next) => {
     try { requireDesktop(store, req, cfg); }
     catch {
-      res.status(403).type("text").send("Open your exam in the installed Phone-Proctor app. Ask your invigilator for the desktop installer and your enrollment details.");
+      // A browser gets a page explaining where to go instead (#120); other clients keep the short text.
+      if (req.accepts(["text", "html"]) === "html") res.status(403).type("html").send(CANDIDATE_APP_PAGE);
+      else res.status(403).type("text").send("Open your exam in the installed Phone-Proctor app. Ask your invigilator for the app and your laptop token.");
       return;
     }
     res.sendFile(path.join(adminDir, "index.html"), (error) => { if (error) next(error); });

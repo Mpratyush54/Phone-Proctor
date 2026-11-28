@@ -56,8 +56,8 @@ export function Exams() {
       {exams.loading ? <Loading label="Loading exams…"/> : !exams.error && (items.length ? <div className="table-scroll"><table>
         <thead><tr><th>Exam</th><th>Code</th><th>Status</th><th>Policy</th><th><span className="sr-only">Actions</span></th></tr></thead>
         <tbody>{items.map((e) => <tr key={e.id}>
-          <td><Link className="record-title" to={e.status.toUpperCase() === "OPEN" ? `/exams/${e.id}` : `/exams/${e.id}/setup`}><SquareIcon seed={e.id} label={e.title}/>{e.title}</Link></td>
-          <td className="mono">{e.code}</td><td><Status value={e.status}/></td><td className="muted">Version {e.version}</td>
+          <td><Link className="record-title" to={e.status.toUpperCase() === "OPEN" ? `/exams/${e.id}` : `/exams/${e.id}/setup`}><SquareIcon seed={e.id} label={e.title}/><span className="record-title-text" title={e.title}>{e.title}</span></Link></td>
+          <td className="mono nowrap">{e.code}</td><td className="nowrap"><Status value={e.status}/></td><td className="muted nowrap">Version {e.version}</td>
           <td><span style={{ display: "inline-flex", alignItems: "center", gap: "var(--space-2)" }}>{auth.can("results.mark") && e.status.toUpperCase() !== "DRAFT" && <Link className="button-small button" to={`/exams/${e.id}/results`}>Results</Link>}<Link className="icon-link" aria-label={`Open ${e.title}`} to={`/exams/${e.id}`}><Icon name="arrow" size={16}/></Link></span></td>
         </tr>)}</tbody></table></div>
         : <EmptyState large title={all.length ? "No matching exams" : "No exams yet"} description={all.length ? "Try a different search or filter." : "Create an exam, add your candidates and review the observation policy before you begin."}

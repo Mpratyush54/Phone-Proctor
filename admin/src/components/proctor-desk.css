@@ -40,6 +40,9 @@
   box-shadow: var(--shadow-popover);
 }
 .wall-popup { max-width: min(460px, 100%); padding: var(--space-2) var(--space-3); border-color: var(--warning-border); }
+/* The latest-alert toast takes its own row above the grid, so it never covers a candidate tile (#120). */
+.wall-alert-area:has(.wall-popup) { height: auto; padding-top: var(--space-2); }
+.wall-alert-area .wall-popup { position: relative; top: auto; right: auto; width: fit-content; margin-inline-start: auto; }
 .wall-popup > div { flex: 1; min-width: 0; }
 .wall-popup strong, .wall-alert-list strong { font-size: var(--text-sm); font-weight: var(--weight-semibold); overflow-wrap: anywhere; }
 .wall-popup p, .wall-alert-list p { color: var(--text-muted); font-size: var(--text-sm); }

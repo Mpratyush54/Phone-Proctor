@@ -57,7 +57,7 @@ function liveFeed(desk: LiveKitDesk, row: Candidate, slot: Slot, label: string):
     preview: <LiveTile desk={desk} tileId={tileKey(row.session_id, slot)} track={health === "live" ? tile.track : undefined} label={label} message={shown.message}/> };
 }
 
-export function ProctorDesk({ examId, sessions, canWatch, onCoverage, mediaTransport }: { examId: string; sessions: Candidate[]; canWatch: boolean; onCoverage?: (sessionIds: string[]) => void; mediaTransport?: string }) {
+export function ProctorDesk({ examId, sessions, canWatch, onCoverage, mediaTransport, rosterCount, setupLink }: { examId: string; sessions: Candidate[]; canWatch: boolean; onCoverage?: (sessionIds: string[]) => void; mediaTransport?: string; rosterCount?: number; setupLink?: string }) {
   const [watching, setWatching] = React.useState(false);
   const [focused, setFocused] = React.useState<string>();
   // LiveKit falls back to JPEG previews for this viewing after repeated connection failures.
@@ -209,7 +209,7 @@ export function ProctorDesk({ examId, sessions, canWatch, onCoverage, mediaTrans
     {sorted.length > LIVE_ROOM_LIMIT && <div className="notice notice-warning" role="status"><Icon name="alert"/><span>Live previews cover the first {LIVE_ROOM_LIMIT} candidates in roster order.</span></div>}
     {mediaTransport === "livekit" && fallback && watching && <div className="notice notice-warning" role="status"><Icon name="alert"/><span>The live video server is unreachable. Showing still previews instead.</span></div>}
     <ProctorWall seats={seats} status={canWatch ? desk && desk.state !== "connected" && watching ? "Connecting live video…" : status : "Invigilator access required"} referenceTime={serverTime}
-      onFocusChange={setFocused}
+      onFocusChange={setFocused} rosterCount={rosterCount} setupLink={setupLink}
       description={livekit ? "Live screen, webcam and phone video for each candidate." : "Screen, webcam and the latest phone snapshot for each candidate."}
       actions={canWatch && !!ids && <button className={watching ? "button-danger-quiet" : "button-primary"} onClick={() => setWatching(!watching)}>{watching ? "Stop live viewing" : "Start live viewing"}</button>}/>
   </>;
