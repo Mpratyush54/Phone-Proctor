@@ -9,9 +9,17 @@ import { withOrg } from "./persist.js";
  */
 
 /**
- * The append-only triggers (audit_action, answer_revision, ai_finding, consent_record) refuse
- * UPDATE and DELETE unless `app.retention_job` is '1' in the current transaction. Only these
- * functions set it, and they clear it again before returning.
+ * The append-only triggers (audit_action, answer_revision, answer_mark, result_release,
+ * result_withdrawal, ai_finding, consent_record) refuse UPDATE and DELETE unless
+ * `app.retention_job` is '1' in the current transaction. Only these functions set it, and they
+ * clear it again before returning.
+ *
+ * Erasure and append-only history (#112, #123). The append-only rule protects the history from
+ * edits by the application; it does not override a candidate's right to erasure. Erasure deletes
+ * the candidate's rows from these tables under privileged(), the same path the retention job uses,
+ * and the hash-chained access log keeps one `candidate.erased` entry with the counts, so the
+ * deletion itself is tamper-evident. The answer_revision rows of one attempt form their own chain
+ * and are deleted as a whole; no other candidate's chain refers to them.
  */
 async function privileged<T>(c: PoolClient, work: () => Promise<T>): Promise<T> {
   await c.query("SELECT set_config('app.retention_job', '1', true)");
@@ -35,13 +43,20 @@ export async function insertConsentRecord(row: { id: string; orgId: string; enro
   });
 }
 
-/** Retention: AI findings and triage queue rows of expired sessions. */
+/**
+ * Retention: the durable evidence rows of expired sessions: AI findings, triage queue items, the
+ * event log (laptop events and integrity hints, #123) and the pre-exam check attempts with their notes.
+ */
 export async function deleteSessionEvidenceRows(orgId: string, sessionIds: string[]) {
-  if (!sessionIds.length) return { aiFindings: 0, triageItems: 0 };
+  if (!sessionIds.length) return { aiFindings: 0, triageItems: 0, events: 0, prechecks: 0 };
   return withOrg(orgId, (c) => privileged(c, async () => {
-    const ai = await c.query("DELETE FROM ai_finding WHERE org_id = $1 AND session_id = ANY($2::uuid[])", [orgId, sessionIds]);
-    const triage = await c.query("DELETE FROM triage_item WHERE org_id = $1 AND session_id = ANY($2::uuid[])", [orgId, sessionIds]);
-    return { aiFindings: ai.rowCount ?? 0, triageItems: triage.rowCount ?? 0 };
+    const count = async (sql: string) => (await c.query(sql, [orgId, sessionIds])).rowCount ?? 0;
+    const aiFindings = await count("DELETE FROM ai_finding WHERE org_id = $1 AND session_id = ANY($2::uuid[])");
+    const triageItems = await count("DELETE FROM triage_item WHERE org_id = $1 AND session_id = ANY($2::uuid[])");
+    const events = await count("DELETE FROM event WHERE org_id = $1 AND session_id = ANY($2::uuid[])");
+    const prechecks = await count("DELETE FROM precheck_step WHERE org_id = $1 AND session_id = ANY($2::uuid[])")
+      + await count("DELETE FROM precheck_result WHERE session_id = ANY($2::uuid[]) AND session_id IN (SELECT id FROM session WHERE org_id = $1)");
+    return { aiFindings, triageItems, events, prechecks };
   }));
 }
 
@@ -102,6 +117,10 @@ export async function eraseCandidateRows(orgId: string, enrollmentId: string, se
       // Legacy table (004) without org_id: scoped through the organisation's own sessions.
       precheck_results: await count(`DELETE FROM precheck_result WHERE session_id = ANY($2::uuid[])
         AND session_id IN (SELECT id FROM session WHERE org_id = $1)`, [orgId, sessions]),
+      // Grading (016, 020): marking history with markers' comments, releases, withdrawals with reasons (#123).
+      answer_marks: await count("DELETE FROM answer_mark WHERE org_id = $1 AND enrollment_id = $2", [orgId, enrollmentId]),
+      result_releases: await count("DELETE FROM result_release WHERE org_id = $1 AND enrollment_id = $2", [orgId, enrollmentId]),
+      result_withdrawals: await count("DELETE FROM result_withdrawal WHERE org_id = $1 AND enrollment_id = $2", [orgId, enrollmentId]),
       commands: 0,
     };
     await c.query("DELETE FROM command_delivery WHERE command_id IN (SELECT id FROM command WHERE org_id = $1 AND session_id = ANY($2::uuid[]))", [orgId, sessions]);
@@ -124,6 +143,24 @@ export async function listPrecheckRows(orgId: string, sessionIds: string[]) {
   return withOrg(orgId, async (c) => (await c.query(`SELECT session_id, step, attempt, state, started_at, ended_at, still_asset_id, reasons,
       decided_via, decided_at, detector_version, message, notes, staff_note
     FROM precheck_step WHERE org_id = $1 AND session_id = ANY($2::uuid[]) ORDER BY session_id, step, attempt`, [orgId, sessionIds])).rows);
+}
+
+/** The full marking history of one enrollment, every version (export). */
+export async function listMarkRows(orgId: string, enrollmentId: string) {
+  return withOrg(orgId, async (c) => (await c.query(`SELECT question_index, version, points, comment, marker_id, marked_at FROM answer_mark
+    WHERE org_id = $1 AND enrollment_id = $2 ORDER BY question_index, version`, [orgId, enrollmentId])).rows);
+}
+
+/** Every release of one enrollment's result (export). */
+export async function listReleaseRows(orgId: string, enrollmentId: string) {
+  return withOrg(orgId, async (c) => (await c.query(`SELECT points, total, released_by, released_at FROM result_release
+    WHERE org_id = $1 AND enrollment_id = $2 ORDER BY released_at, id`, [orgId, enrollmentId])).rows);
+}
+
+/** Every withdrawn (reopened) release of one enrollment, with its reason (export). */
+export async function listWithdrawalRows(orgId: string, enrollmentId: string) {
+  return withOrg(orgId, async (c) => (await c.query(`SELECT released_at, points, total, reason, withdrawn_by, withdrawn_at FROM result_withdrawal
+    WHERE org_id = $1 AND enrollment_id = $2 ORDER BY withdrawn_at, id`, [orgId, enrollmentId])).rows);
 }
 
 /** Durable consent records of one enrollment (export). */
