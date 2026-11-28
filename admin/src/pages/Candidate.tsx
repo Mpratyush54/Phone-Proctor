@@ -4,6 +4,7 @@ import { ScreenCodeBadge } from "../components/ScreenCode";
 import { CandidateStatusReads, shouldFlushDraft, watchReleasedResult, type DraftTarget } from "../candidate-status";
 import { candidateMessage, CONNECTION_LOST } from "../candidate-errors";
 import { plural, shortDigest, shortReference } from "../labels";
+import { classifySaveFailure, clearDraft, loadDraft, saveLabel, saveRetryDelay, savedNote, storeDraft } from "../autosave";
 import "./candidate.css";
 
 type View = {
@@ -17,12 +18,14 @@ type View = {
   clockStopped?: boolean; creditedMinutes?: number;
   warnings?: { id: string; at: number; message: string }[];
 };
+/** States in which answers exist but cannot be edited right now: their copy says whether everything is saved. */
+const SAVED_NOTE_STATES = new Set(["paused", "awaiting_supervision", "reconnecting"]);
 const guidance: Record<string, [string, string]> = {
   setup: ["Connect the exam app", "Keep the installed Phone-Proctor app open and allow the camera and screen permissions it asks for."],
   waiting: ["Waiting for your invigilator", "Keep this page and the Phone-Proctor app open. Your exam appears here as soon as your invigilator starts it."],
-  paused: ["Your exam is paused", "Your answers are saved and the clock is stopped. Your invigilator will resume your exam."],
-  awaiting_supervision: ["Waiting for your invigilator", "Your answers are saved, but the clock keeps running. Let your invigilator know you are waiting."],
-  reconnecting: ["Reconnecting your laptop", "Keep the Phone-Proctor app open. Your answers are saved, and any time lost while disconnected is added back. Your invigilator will let you continue."],
+  paused: ["Your exam is paused", "The clock is stopped. Your invigilator will resume your exam."],
+  awaiting_supervision: ["Waiting for your invigilator", "Live supervision was interrupted. The clock is stopped while you wait and the time is added back. Keep this page and the Phone-Proctor app open."],
+  reconnecting: ["Reconnecting your laptop", "Keep the Phone-Proctor app open. Any time lost while disconnected is added back. Your invigilator will let you continue."],
   blocked: ["Your exam can't start yet", "The laptop camera isn't available or camera consent is missing. Ask your invigilator for help."],
   ended: ["Your exam has ended", "There were no answers to submit. Ask your invigilator if you think this is wrong."],
   closing: ["Submitting your answers", "Time is up. Keep this page open — your receipt appears in a moment."],
@@ -68,6 +71,11 @@ export function Candidate() {
   const statusReads = React.useRef(new CandidateStatusReads());
   /** Question and version the pending draft belongs to; survives responses (like `closing`) that omit the question. */
   const draftTarget = React.useRef<DraftTarget>();
+  /** Autosave retries after transient failures (0: none pending); `conflict` while the candidate must choose. */
+  const [retry, setRetry] = React.useState(0);
+  const [conflict, setConflict] = React.useState(false);
+  const restored = React.useRef(false);
+  const storage = React.useMemo(() => { try { return window.localStorage; } catch { return undefined; } }, []);
 
   function receive(next: View) {
     if (next.csrf) current.current.csrf = next.csrf;
@@ -100,6 +108,24 @@ export function Candidate() {
     const clock = window.setInterval(() => setNow(Date.now()), 1000);
     return () => { statusReads.current.invalidate(); clearInterval(interval); clearInterval(clock); };
   }, []);
+
+  // A draft typed before a reload (or a crash) is restored for the same attempt and saved again.
+  React.useEffect(() => {
+    if (restored.current || !view?.sessionId || view.state !== "active" || view.receipt) return;
+    restored.current = true;
+    const kept = loadDraft(storage, view.sessionId);
+    if (!kept || kept.number >= view.total) return;
+    void (async () => {
+      if (kept.number !== current.current.number) {
+        const next = await request<View>("assessment?number=" + kept.number);
+        current.current.number = kept.number;
+        receive(next);
+      }
+      draftTarget.current = { number: kept.number, version: kept.version };
+      setDraft(kept.value);
+    })().catch(() => undefined);
+  }, [view?.sessionId, view?.state]);
+  React.useEffect(() => { if (view?.receipt) clearDraft(storage, view.sessionId); }, [view?.receipt, view?.sessionId]);
 
   // After submission the regular status poll stops; check for a released result with backoff instead (#113).
   const receiptId = view?.receipt?.id;
@@ -188,11 +214,39 @@ export function Candidate() {
       setDraft(undefined);
     });
   }
+  /**
+   * Autosave: 800 ms after the last change, then with backoff after transient failures (network,
+   * 5xx, a busy queue). A version conflict shows the conflict choice; a pause keeps the draft
+   * until editing resumes. Only access or validation problems stop and ask the candidate.
+   */
+  async function autosave() {
+    if (pending.current || draft === undefined) return;
+    pending.current = true;
+    statusReads.current.invalidate();
+    setBusy(true);
+    let outcome: ReturnType<typeof classifySaveFailure> | undefined;
+    try {
+      await save();
+      setRetry(0);
+      setConflict(false);
+    } catch (err) {
+      outcome = classifySaveFailure(err instanceof CandidateError ? { status: err.status, code: err.code, message: err.message, network: err.network } : { status: 0, network: true });
+      if (outcome === "retry") {
+        setRetry((count) => count + 1);
+        if (!(err instanceof CandidateError) || err.network) setConnectionLost(true);
+      } else if (outcome === "stop") setError(describe(err));
+    } finally { pending.current = false; setBusy(false); }
+    // Refresh the view so the conflict choice (newer version) or the paused state is shown.
+    if (outcome === "conflict") { setConflict(true); setRetry(0); await load(); }
+    if (outcome === "paused") { setRetry(0); await load(); }
+  }
   React.useEffect(() => {
-    if (draft === undefined || busy || connectionLost || error || !view?.question || view.state !== "active") return;
-    const timer = window.setTimeout(() => { void act(async () => { await save(); }); }, 800);
+    if (draft === undefined || busy || error || !view?.question || view.state !== "active") return;
+    // Waiting for the candidate to choose between this draft and a newer saved answer.
+    if (draftTarget.current && draftTarget.current.number === view.question.number && draftTarget.current.version !== view.version) return;
+    const timer = window.setTimeout(() => { void autosave(); }, retry ? saveRetryDelay(retry - 1) : 800);
     return () => clearTimeout(timer);
-  }, [draft, busy, connectionLost, error, view?.state, view?.question?.number]);
+  }, [draft, busy, error, view?.state, view?.question?.number, view?.version, retry]);
 
   async function save(): Promise<View | undefined> {
     if (draft === undefined) return view;
@@ -201,6 +255,9 @@ export function Candidate() {
     receive(next);
     setDraft(undefined);
     draftTarget.current = undefined;
+    clearDraft(storage, next.sessionId ?? view?.sessionId);
+    setRetry(0);
+    setConflict(false);
     return next;
   }
   function changeQuestion(number: number) {
@@ -222,19 +279,23 @@ export function Candidate() {
   // While the clock is stopped, show the time left at the last server update instead of counting down.
   const clockNow = view?.clockStopped ? view.serverTime - current.current.offset : now;
   const remaining = view?.deadline === undefined ? undefined : Math.max(0, Math.ceil((view.deadline - clockNow - current.current.offset) / 1000));
-  // A draft waiting on autosave when time runs out is sent at once; the server accepts it for a few seconds.
+  // A draft waiting on autosave when time runs out is sent at once, even while retrying after a lost
+  // connection (the retry backoff is skipped); the server accepts it for a few seconds.
   React.useEffect(() => {
-    if (!shouldFlushDraft({ hasDraft: draft !== undefined, busy, connectionLost, error: !!error, receipt: !!view?.receipt, state: view?.state, remaining })) return;
-    void act(async () => { await save(); });
-  }, [draft, busy, connectionLost, error, view?.state, view?.receipt, remaining === 0]);
+    if (!shouldFlushDraft({ hasDraft: draft !== undefined, busy, connectionLost: false, error: !!error, receipt: !!view?.receipt, state: view?.state, remaining })) return;
+    void autosave();
+  }, [draft, busy, error, view?.state, view?.receipt, remaining === 0]);
   const warnings = (view?.warnings || []).filter((w) => !dismissed.includes(w.id));
   const time = remaining === undefined ? "" : `${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, "0")}`;
   const q = view?.question;
-  const writable = view?.state === "active" && !connectionLost && remaining !== 0;
+  // Typing continues while the connection is down: the draft is kept on this laptop and autosave retries.
+  const writable = view?.state === "active" && remaining !== 0;
   const message = view && guidance[view.state];
   function editAnswer(value: string) {
     if (draft === undefined) draftTarget.current = { number: current.current.number, version: view?.version };
     setDraft(value);
+    // Kept on this laptop until the server confirms it, so a reload or crash does not lose it.
+    storeDraft(storage, view?.sessionId, { number: draftTarget.current!.number, version: draftTarget.current!.version, value });
   }
   return <div className="candidate-shell">
     <header className="candidate-header"><span><span className="brand-mark"><Icon name="shield" size={16}/></span><b>Phone-Proctor</b></span>{view && time && !view.receipt && <span className="candidate-clock" aria-hidden="true">{view.clockStopped ? `Paused at ${time}` : time}</span>}</header>
@@ -254,7 +315,7 @@ export function Candidate() {
           <span role="timer" aria-label="Time remaining"><strong>{view.clockStopped ? `Clock paused at ${time}` : `${time} left`}</strong></span>
           {writable && <span className="candidate-observation"><Icon name="shield" size={14}/> Your laptop is being observed</span>}
           {!!view.creditedMinutes && <span>{plural(view.creditedMinutes, "minute")} added back for interruptions</span>}</div>}
-        {connectionLost && !view.receipt && <div className="notice notice-warning" role="status"><span>{CONNECTION_LOST}</span><button onClick={() => void load()}>Reconnect now</button></div>}
+        {connectionLost && !view.receipt && <div className="notice notice-warning" role="status"><span>{draft !== undefined ? "Connection lost — your last change isn't saved yet; retrying…" : CONNECTION_LOST}</span><button onClick={() => void load()}>Reconnect now</button></div>}
         {view.receipt ? <section className="candidate-card candidate-done"><span className="candidate-done-icon"><Icon name="check" size={22}/></span><h2>Your exam has been submitted</h2>
           <p>{view.completed.length} of {plural(view.total, "answer")} saved. {view.receipt.reason === "time_limit" ? "Time ran out, so your saved answers were submitted for you." : view.receipt.reason === "session_ended" ? "Your invigilator ended the exam, so your saved answers were submitted." : "Your answers are now locked."}</p>
           <p className="candidate-reference">Reference <code title={view.receipt.id}>{shortReference(view.receipt.id)}</code> · {new Date(view.receipt.at).toLocaleString()}</p>
@@ -263,7 +324,7 @@ export function Candidate() {
             : resultAccess === "closed" ? <p className="field-help" role="status">This page has stopped checking for your result. Your exam organiser will tell you how to see it.</p>
             : <p className="field-help" role="status">If you keep this page open, your result appears here once it is released.</p>}
           <p className="field-help">You can close this page.</p></section>
-          : message ? <section className="candidate-card"><h2>{message[0]}</h2><p>{message[1]}</p>
+          : message ? <section className="candidate-card"><h2>{message[0]}</h2><p>{SAVED_NOTE_STATES.has(view.state) ? `${savedNote(draft !== undefined)} ${message[1]}` : message[1]}</p>
             <p>Time allowed: {plural(view.durationMinutes, "minute")}. During the exam, this page lets your invigilator know if it is hidden or leaves full screen.</p>
             {view.sessionId && <p className="candidate-reference">Reference for your invigilator: <code title={view.sessionId}>{shortReference(view.sessionId)}</code></p>}
             <button onClick={() => void load()}>Check again</button></section>
@@ -274,9 +335,12 @@ export function Candidate() {
               {q.type === "choice" ? <fieldset className="candidate-options"><legend className="candidate-sr">Choose one answer</legend>
                 {q.options?.map((option) => <label key={option.id}><input type="radio" name="choice" disabled={busy} checked={(draft ?? q.answer) === option.id} onChange={() => editAnswer(option.id)}/><span data-assessment-copy>{option.text}</span></label>)}</fieldset>
                 : <label>Your answer<textarea value={draft ?? q.answer} disabled={busy} maxLength={8000} rows={7} onChange={(event) => editAnswer(event.target.value)}/></label>}
-              <div className="candidate-question-head"><span role="status" className="candidate-save-state">{busy ? "Saving…" : draft !== undefined ? "Not saved yet" : q.answer ? <><Icon name="check" size={14}/> Saved</> : "Not answered"}</span>
+              <div className="candidate-question-head"><span role="status" className="candidate-save-state">{(() => {
+                const label = saveLabel({ saving: busy && draft !== undefined, hasDraft: draft !== undefined, retrying: retry > 0, conflict, answered: !!q.answer });
+                return label === "Saved" ? <><Icon name="check" size={14}/> Saved</> : label;
+              })()}</span>
               {q.answer && q.type === "choice" && <button disabled={busy} onClick={() => editAnswer("")}>Clear answer</button>}</div>
-              {draft !== undefined && draftTarget.current?.number === q.number && draftTarget.current.version !== view.version && <div className="notice notice-warning" role="alert"><span>A newer answer to this question was saved from another window.</span><button onClick={() => { setError(""); setDraft(undefined); draftTarget.current = undefined; }}>Use saved answer</button><button onClick={() => { draftTarget.current = { number: q.number, version: view.version }; setError(""); }}>Keep this answer</button></div>}
+              {draft !== undefined && draftTarget.current?.number === q.number && draftTarget.current.version !== view.version && <div className="notice notice-warning" role="alert"><span>A newer answer to this question was saved from another window.</span><button onClick={() => { setError(""); setDraft(undefined); draftTarget.current = undefined; setConflict(false); clearDraft(storage, view.sessionId); }}>Use saved answer</button><button onClick={() => { draftTarget.current = { number: q.number, version: view.version }; setError(""); setConflict(false); storeDraft(storage, view.sessionId, { number: q.number, version: view.version, value: draft }); }}>Keep this answer</button></div>}
               <div className="candidate-buttons"><button disabled={busy || q.number === 0} onClick={() => changeQuestion(q.number - 1)}>Previous</button>
                 <button disabled={busy || draft === undefined} onClick={() => void act(async () => { await save(); })}>Save answer</button>
                 <button className="button-primary" disabled={busy || q.number + 1 >= view.total} onClick={() => changeQuestion(q.number + 1)}>Next question</button></div>
