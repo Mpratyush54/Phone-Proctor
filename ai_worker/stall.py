@@ -383,7 +383,7 @@ class SilenceMonitor:
 # multiple of its period than at another. So a one-axis loop is also found, under the usual LOOP_RATIO, at a lag that
 # matches at most LOOP_DIP of the best shorter lag at which the motion recurs too, held at that one lag for
 # LOOP_DIP_CONFIRM_MS. A person rocking as regularly as a metronome, with little sway, matches like a replay through half
-# a pixel of wobble; a replay of a short clip (a rhythm or two long), or one through a pixel or more of wobble, is
+# a pixel of wobble; a re-filmed replay is caught only for some clip lengths at half a pixel of wobble and is generally missed at three quarters of a pixel or more (see docs/detection-limits.md); such a replay is
 # not told apart from them (no finding: honest candidates first).
 #
 # Rolling light bands (#139): a light flickering at 100/120 Hz against the camera's frame rate rolls bands across the
