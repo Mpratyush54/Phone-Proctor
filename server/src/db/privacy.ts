@@ -49,21 +49,39 @@ export async function deleteSessionEvidenceRows(orgId: string, sessionIds: strin
  * Retention of the access log: delete the organisation's oldest chained entries created before
  * `days` ago (a contiguous prefix of the chain, at most `limit` rows) and unchained legacy rows
  * of the same age. Returns the boundary the next audit entry must anchor (see verifyAuditChain).
+ *
+ * Entries that refer to a session under legal hold (or to its enrollment) are evidence too: the
+ * chained prefix stops just before the oldest of them, so the chain stays contiguous and verifiable,
+ * and legacy rows referring to them are kept.
  */
-export async function pruneAuditRows(orgId: string, days: number, limit = 50_000) {
+export async function pruneAuditRows(orgId: string, days: number, limit = 50_000,
+  held: { sessionIds: string[]; enrollmentIds: string[] } = { sessionIds: [], enrollmentIds: [] }) {
   return withOrg(orgId, (c) => privileged(c, async () => {
     const window = await c.query(`SELECT min(chain_seq) AS first, max(chain_seq) AS last FROM audit_action
       WHERE org_id = $1 AND chain_seq IS NOT NULL AND created_at < now() - make_interval(days => $2)`, [orgId, days]);
     const first = window.rows[0]?.first, last = window.rows[0]?.last;
+    // $3: held session ids, $4: their enrollment ids (as text, matching the JSON payload values).
+    const refersToHeld = `(payload->>'session_id' = ANY($3::text[]) OR payload->>'sessionId' = ANY($3::text[])
+      OR payload->'session_ids' ?| $3::text[] OR payload->>'enrollment_id' = ANY($4::text[]))`;
+    const heldParams = [held.sessionIds, held.enrollmentIds];
+    const anyHeld = held.sessionIds.length > 0 || held.enrollmentIds.length > 0;
     let through: number | undefined, anchor: string | undefined, chained = 0;
     if (first !== null && first !== undefined) {
       through = Math.min(Number(last), Number(first) + limit - 1);
+      if (anyHeld) {
+        const oldestHeld = (await c.query(`SELECT min(chain_seq) AS seq FROM audit_action
+          WHERE org_id = $1 AND chain_seq IS NOT NULL AND chain_seq <= $2 AND ${refersToHeld}`, [orgId, through, ...heldParams])).rows[0]?.seq;
+        if (oldestHeld !== null && oldestHeld !== undefined) through = Number(oldestHeld) - 1;
+      }
+    }
+    if (through !== undefined && through >= Number(first)) {
       const boundary = await c.query("SELECT entry_hash FROM audit_action WHERE org_id = $1 AND chain_seq = $2", [orgId, through]);
       anchor = boundary.rows[0]?.entry_hash;
       chained = (await c.query("DELETE FROM audit_action WHERE org_id = $1 AND chain_seq IS NOT NULL AND chain_seq <= $2", [orgId, through])).rowCount ?? 0;
-    }
+    } else through = undefined; // nothing chained to prune (or the oldest due entry is held)
     const legacy = (await c.query(`DELETE FROM audit_action WHERE org_id = $1 AND chain_seq IS NULL
-      AND created_at < now() - make_interval(days => $2)`, [orgId, days])).rowCount ?? 0;
+      AND created_at < now() - make_interval(days => $2) AND NOT COALESCE(${anyHeld ? refersToHeld : "false"}, false)`,
+    anyHeld ? [orgId, days, ...heldParams] : [orgId, days])).rowCount ?? 0;
     return { chained, legacy, through, anchor };
   }));
 }
