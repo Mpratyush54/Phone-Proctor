@@ -71,6 +71,10 @@ loop like a recording ("looped"), and one that stays dark for 10 s. Known misses
   as "changing" and avoid the frozen check;
 - a recording with a long or uneven loop, or one that is edited to avoid exact repeats, can avoid
   the loop check;
+- in a very dark, very noisy picture the frozen check does not judge at all, because an honest
+  person sitting still and a still photo look the same there. A dim still photo with heavy added
+  noise can therefore avoid the frozen check; face detection, the identity re-checks and the
+  sampling-quality details remain;
 - a candidate who sits very still for a long time can be flagged frozen. Steady side-to-side rocking
   is not flagged looped, but steady rhythmic movement can occasionally be flagged looped; reviewers
   should check the clip. Neither is misconduct, and both must be reviewed by a person.
