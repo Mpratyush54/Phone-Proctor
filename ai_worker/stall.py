@@ -342,6 +342,10 @@ class SilenceMonitor:
 # sits) is also judged on its own (#136): a still photo of a face with a small animated patch in a corner (a
 # ticking clock, a GIF) changes too much of the whole thumbnail to be static, but its centre is; a still centre
 # for FROZEN_MS is "frozen" with `region: centre`. An honest person's centre is never static for more than 2 s.
+# In a dark room (#138) a person's small movements can stay below the sensor noise from sample to sample: a picture
+# with too little contrast for its noise (FROZEN_MIN_CONTRAST, FROZEN_MIN_SNR) is not judged frozen at all (a dim
+# still through that much noise looks the same; the dark check and the quality signals cover it), and below
+# FROZEN_MIN_CONTRAST the change floor shrinks with the contrast. A dim still with little noise is still frozen.
 #
 # Looped (#128, #133, #134): the central area of each sample's blurred thumbnail (LOOP_REGION, where the
 # candidate sits), reduced to LOOP_SIZE without its brightness, is kept for LOOP_HISTORY_MS and compared
@@ -361,10 +365,15 @@ class SilenceMonitor:
 #
 # Rocking (#136): a person rocking steadily from side to side (each cycle within a few percent of the last, e.g.
 # stimming) is one periodic motion, and their poses recur at its period about as closely as a replay through a
-# 1-2 px shift (0.09-0.16 of the usual change). The candidate's position is followed by phase correlation of the
-# central area (axis_ratio()); when it moves along one axis only (LOOP_AXIS_RATIO), a loop needs a near-exact
-# match (LOOP_RATIO_ONE_AXIS): a replay of a one-axis clip through noise, JPEG or VP8 is still found, a replay of
-# one through random shifts is not, nor is a person rocking (their sway, breathing and blinks do not repeat).
+# 1-2 px shift (0.09-0.16 of the usual change). So is a person leaning forward and back (#138), which is mostly a
+# change of scale. axis_ratio() asks whether one component carries the candidate's motion: the second principal
+# component of their poses (the central area blurred wide, pose()) over the loop history as a share of the first.
+# Under the wide blur any single motion, a shift, a change of scale or both in step, keeps the poses near one line
+# (rocking 0.06-0.16, leaning 0.11-0.20); a replayed clip of a person moving in more ways than one does not
+# (0.30-0.85; poses far from the usual one, such as black or shifted frames spliced in, are left out). When one
+# component carries it (LOOP_AXIS_RATIO), a loop needs a near-exact match (LOOP_RATIO_ONE_AXIS): a replay of a
+# one-axis clip through noise, JPEG or VP8 is still found, a replay of one through random shifts is not, nor is a
+# person rocking or leaning (their sway, breathing and blinks do not repeat).
 #
 # Frozen and looped run only on the laptop webcam (FROZEN_WATCHED), which faces the candidate. The
 # phone's desk view is a legitimately static scene, and at a low bitrate (VP8 at 120-200 kbps under
@@ -419,6 +428,14 @@ CHANGE_LEVEL_K = 4.0
 NOISE_CAP = 6.0
 #: A comparison is static when fewer than this share of pixels changed.
 STATIC_FRACTION = 0.003
+#: The frozen check does not judge a picture whose blurred thumbnail spreads by less than FROZEN_MIN_CONTRAST grey
+#: levels (standard deviation) and by less than FROZEN_MIN_SNR x the noise level of its difference from the previous
+#: sample (#138). A lit webcam picture spreads by about 20; an honest person in a dark room (x0.35-0.4, sensor noise
+#: of sigma 6-8) by 7-8 at 3.6-5.8 x the noise, where their small movements stay below it. A dim still with less noise
+#: (x0.35 with sigma 2 or less, about 14 x) or a still of fine texture (random pixels with sigma 3, about 9.6 x) is
+#: still judged, and frozen.
+FROZEN_MIN_CONTRAST = 12.0
+FROZEN_MIN_SNR = 8.0
 #: More than this between two samples: start over (#133). Shorter gaps are unchanged time: a camera that
 #: sends one frame every 5-14 s, or a worker whose sampling backed off to MAX_INTERVAL_S (5 s, service.py),
 #: must not reset the check at every sample. Leaving the exam starts over at once (service.watch_tick).
@@ -464,12 +481,18 @@ LOOP_MATCH_SHARE = 0.9
 LOOP_CONFIRM_MS = 30_000
 #: Samples in a row without the loop before it counts as gone.
 LOOP_MISSES = 2
-#: One-axis motion (#136): the candidate's position (phase correlation of the central area against an anchor,
-#: re-anchored every LOOP_ANCHOR_MS) over the loop history spreads along its minor axis by less than this share
-#: of its major axis. Steady rocking from side to side (0.03-0.13, breathing across it) is one periodic motion
-#: whose poses recur closely at the period; a replayed clip of a person moves along both axes (0.18-0.6).
-LOOP_AXIS_RATIO = 0.15
-LOOP_ANCHOR_MS = 30_000
+#: One-axis motion (#136, #138): the candidate's poses (pose()) over the loop history spread along their second
+#: principal component by less than this share of the first. Steady rocking from side to side or leaning in and
+#: out is one periodic motion whose poses recur closely at the period; a replayed clip of a person moves in more
+#: ways than one.
+LOOP_AXIS_RATIO = 0.25
+#: The pose: the central area reduced to POSE_SIZE (width, height) and blurred by POSE_BLUR (in its pixels).
+POSE_SIZE = (16, 24)
+POSE_BLUR = 4.0
+#: Poses further from the median pose than this many times the 75th percentile of that distance are left out of the
+#: axis ratio (a frame of something else spliced into a replay; a percentile, not the median, so the far end of a
+#: steady rocking, as common as its middle, stays in).
+POSE_OUTLIER = 3.0
 #: A loop of one-axis motion is found only on a near-exact match (#136): a replay through noise, JPEG or VP8
 #: (0.01-0.04), never a person rocking steadily, whose sway, breathing and blinks do not repeat (0.09 and up).
 LOOP_RATIO_ONE_AXIS = 0.06
@@ -494,16 +517,35 @@ def smooth(thumb):
     return cv2.GaussianBlur(thumb, (0, 0), BLUR_SIGMA)
 
 
+def _difference(a, b) -> tuple[np.ndarray, float]:
+    """|a - b| without any global brightness change, and its noise level (from the median absolute difference)."""
+    d = a - b
+    magnitude = np.abs(d - float(np.median(d)))
+    return magnitude, 1.4826 * float(np.median(magnitude))
+
+
+def noise_level(a, b) -> float:
+    """The noise level of the difference between two blurred thumbnails (grey levels)."""
+    return _difference(a, b)[1]
+
+
 def changed_fraction(a, b) -> float:
     """Share of pixels that changed between two blurred thumbnails, beyond the noise and any global brightness change."""
-    d = a - b
-    d = d - float(np.median(d))
-    magnitude = np.abs(d)
-    noise = 1.4826 * float(np.median(magnitude))
+    magnitude, noise = _difference(a, b)
+    # Below FROZEN_MIN_CONTRAST the floor shrinks with the contrast (#138): in a dark picture a person's small
+    # movements change it by less than CHANGE_LEVEL_MIN, even where there is little noise.
+    floor = CHANGE_LEVEL_MIN * min(1.0, float(a.std()) / FROZEN_MIN_CONTRAST)
     if noise > NOISE_CAP:
         return 1.0  # most of the picture changed (no camera is that noisy after the blur)
-    level = max(CHANGE_LEVEL_MIN, CHANGE_LEVEL_K * noise)
+    level = max(floor, CHANGE_LEVEL_K * noise)
     return float((magnitude > level).mean())
+
+
+def low_contrast(a, b) -> bool:
+    """Whether blurred thumbnail `a` has too little contrast for the frozen check, given the noise of its difference from
+    an earlier one `b` (#138): spread below FROZEN_MIN_CONTRAST and below FROZEN_MIN_SNR x the noise."""
+    contrast = float(a.std())
+    return contrast < FROZEN_MIN_CONTRAST and contrast < FROZEN_MIN_SNR * noise_level(a, b)
 
 
 def static(a, b) -> bool:
@@ -535,15 +577,13 @@ def block_distance(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return d.mean(axis=(-3, -1)).reshape(d.shape[:-4] + (rows * columns,))
 
 
-_HANNING: dict[tuple[int, int], np.ndarray] = {}
-
-
-def _hanning(shape: tuple[int, int]) -> np.ndarray:
-    """The window phase correlation uses (one per area size)."""
+def pose(middle) -> np.ndarray:
+    """The candidate's pose (#138): the central area reduced to POSE_SIZE and blurred wide, without its brightness. The
+    wide blur keeps any one motion (a shift, a change of scale, or both in step) close to a straight line through
+    these vectors, so one motion is one principal component, whatever its kind."""
     import cv2
-    if shape not in _HANNING:
-        _HANNING[shape] = cv2.createHanningWindow((shape[1], shape[0]), cv2.CV_32F)
-    return _HANNING[shape]
+    small = cv2.GaussianBlur(cv2.resize(middle, POSE_SIZE, interpolation=cv2.INTER_AREA).astype(np.float32), (0, 0), POSE_BLUR)
+    return (small - float(small.mean())).ravel().astype(np.float32)
 
 
 class ContentMonitor:
@@ -580,10 +620,8 @@ class ContentMonitor:
         self.unchanged_since: int | None = None
         #: Since when the central area alone has been static (#136: a still face with an animated corner).
         self.centre_since: int | None = None
-        #: The candidate's position over the loop history (#136): [(at, x, y)] in thumbnail pixels, by phase
-        #: correlation of the central area against an anchor sample (anchor: at, central area, its position).
-        self.positions: list[tuple[int, float, float]] = []
-        self.anchor: tuple[int, np.ndarray, tuple[float, float]] | None = None
+        #: The candidate's pose over the loop history (#136, #138): [(at, pose(central area))].
+        self.poses: list[tuple[int, np.ndarray]] = []
         self.dark_since: int | None = None
         #: Since when a loop has been found (a sample or two without it are tolerated), and the misses in a row.
         self.loop_since: int | None = None
@@ -596,29 +634,20 @@ class ContentMonitor:
                 return ref
         return None
 
-    def _position(self, at: int, area: np.ndarray) -> None:
-        """Where the candidate is (#136): the shift of the central area against the anchor, plus the anchor's own."""
-        import cv2
-        area = np.ascontiguousarray(area, np.float32)
-        if self.anchor is None or self.anchor[1].shape != area.shape:
-            x = y = 0.0
-            self.anchor = (at, area, (x, y))
-        else:
-            (dx, dy), _ = cv2.phaseCorrelate(self.anchor[1], area, _hanning(area.shape))
-            x, y = self.anchor[2][0] + dx, self.anchor[2][1] + dy
-            if at - self.anchor[0] >= LOOP_ANCHOR_MS:
-                self.anchor = (at, area, (x, y))
-        self.positions.append((at, x, y))
-        self.positions = [p for p in self.positions if at - p[0] <= LOOP_HISTORY_MS]
-
     def axis_ratio(self) -> float:
-        """Spread of the candidate's position along its minor axis, as a share of the major axis, over the loop
-        history (#136): near 0 for motion along one axis (rocking from side to side), 1 while unknown."""
-        if len(self.positions) < LOOP_MIN_SAMPLES:
+        """How far the candidate's motion over the loop history strays from one component (#136, #138): the second
+        principal component of their poses as a share of the first. Near 0 when one thing moves them (rocking from
+        side to side, leaning in and out, or both in step), 1 while unknown. Samples far from the usual pose (a
+        frame or two of something else spliced into a replay) are left out."""
+        if len(self.poses) < LOOP_MIN_SAMPLES:
             return 1.0
-        xy = np.array([(x, y) for _, x, y in self.positions], np.float64)
-        minor, major = np.linalg.eigvalsh(np.cov(xy.T))
-        return float(np.sqrt(max(minor, 0.0) / major)) if major > 1e-9 else 1.0
+        poses = np.stack([p for _, p in self.poses]).astype(np.float64)
+        distance = np.sqrt(((poses - np.median(poses, axis=0)) ** 2).mean(axis=1))
+        poses = poses[distance <= POSE_OUTLIER * float(np.quantile(distance, 0.75)) + 1e-6]
+        if len(poses) < LOOP_MIN_SAMPLES:
+            return 1.0
+        spread = np.linalg.svd(poses - poses.mean(axis=0), compute_uv=False)
+        return float(spread[1] / spread[0]) if spread[0] > 1e-6 else 1.0
 
     def _loop_lags(self, at: int, need_motion: bool = True) -> list[int]:
         """Lags (ms) at which the last LOOP_WINDOW_MS repeats what came before, while the person moves.
@@ -698,6 +727,10 @@ class ContentMonitor:
                     comparisons.append(static(blurred, earlier))
                     # The central area alone (#136): an animated patch elsewhere must not hide a still face.
                     central.append(static(middle, centre(earlier)))
+            if comparisons and low_contrast(blurred, self.previous if self.previous is not None else reference.astype(np.float32)):
+                # Too little contrast for the noise (#138, a dark room): a person's small movements drown in it, so
+                # "nothing changed" means nothing. Not judged; the dark check and the quality signals cover it.
+                comparisons, central = [False], [False]
             if comparisons and all(comparisons):
                 self.unchanged_since = self.unchanged_since if self.unchanged_since is not None else self.previous_at
             elif comparisons:
@@ -717,7 +750,8 @@ class ContentMonitor:
             else:
                 cached = (np.zeros(0, np.int64), np.zeros((0, LOOP_BLOCKS[0] * LOOP_BLOCKS[1]), np.float32))
             self.areas.append((at, area.astype(np.float16), cached))
-            self._position(at, middle)
+            self.poses.append((at, pose(middle)))
+            self.poses = [p for p in self.poses if at - p[0] <= LOOP_HISTORY_MS]
             self.areas = [entry for entry in self.areas if at - entry[0] <= LOOP_HISTORY_MS]
             # A loop keeps one period: matches at a lag that wanders are poses that happen to recur.
             self._found = None

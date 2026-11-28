@@ -111,13 +111,42 @@ def test_an_honest_person_through_jpeg_with_a_fan_behind_them_keeps_a_moving_cen
 # ---------------------------------------------------------------- steady rocking is not a loop
 
 
-@pytest.mark.parametrize("jitter,period,swing,amp,seed", [
-    (0.0, 4, 30, 0.5, 1), (0.0, 2.5, 15, 1.0, 2), (0.03, 3, 20, 2.0, 2), (0.03, 4, 30, 0.5, 3),
-    (0.05, 5, 30, 2.0, 3), (0.08, 2.5, 15, 1.0, 1), (0.1, 4, 30, 0.5, 4), (0.12, 4, 15, 2.0, 4),
+def _leaning(seconds, period, scale, dy, jitter, seed, amp=0.5):
+    """#138 lean.py: a person rocking forward and back: scaled about the bottom of the frame by up to +-`scale`, and
+    shifted up to +-`dy` px with it, each step up to +-jitter faster or slower; sway, breathing, blinks, noise."""
+    import cv2
+    rng = np.random.default_rng(seed)
+    bg = _background(seed)
+    leaning = sway = breath = 0.0
+    for _ in range(seconds):
+        leaning += 2 * np.pi / (period * (1 + jitter * rng.uniform(-1, 1)))
+        sway += 2 * np.pi / (4.3 * rng.uniform(0.8, 1.2))
+        breath += 2 * np.pi / (3.7 * rng.uniform(0.8, 1.2))
+        cx, cy = W / 2 + amp * np.sin(sway), H / 2 - 20 + 0.6 * amp * np.sin(breath)
+        layer = _person(np.zeros((H, W, 3), np.float32), cx, cy, blink=rng.random() < 0.1)
+        mask = (_person(np.zeros((H, W, 3), np.float32), cx, cy).sum(axis=2) > 0).astype(np.float32)
+        k = 1 + scale * np.sin(leaning)
+        move = np.float32([[k, 0, (1 - k) * W / 2], [0, k, (1 - k) * H + dy * np.sin(leaning)]])
+        layer = cv2.warpAffine(layer, move, (W, H))
+        mask = cv2.warpAffine(mask, move, (W, H))[..., None]
+        yield _noisy(bg * (1 - mask) + layer * mask, rng, 3)
+
+
+@pytest.mark.parametrize("motion", [
+    ("rock", 0.0, 4, 30, 0.5, 1), ("rock", 0.0, 2.5, 15, 1.0, 2), ("rock", 0.03, 3, 20, 2.0, 2), ("rock", 0.03, 4, 30, 0.5, 3),
+    ("rock", 0.05, 5, 30, 2.0, 3), ("rock", 0.08, 2.5, 15, 1.0, 1), ("rock", 0.1, 4, 30, 0.5, 4), ("rock", 0.12, 4, 15, 2.0, 4),
+    # #138 lean.py: forward and back (period s, scale, vertical shift px, jitter, seed), 4 minutes.
+    ("lean", 3, 0.06, 8, 0.0, 1), ("lean", 3, 0.06, 8, 0.05, 2), ("lean", 4, 0.1, 12, 0.03, 3),
+    ("lean", 2.5, 0.04, 5, 0.08, 4), ("lean", 4, 0.08, 0, 0.05, 5), ("lean", 3, 0.06, 8, 0.1, 6),
 ])
-def test_a_person_rocking_steadily_is_not_a_loop(jitter, period, swing, amp, seed):
-    # j5/rock.py: each step of the rocking up to +-jitter faster or slower, 5 minutes.
-    assert starts(_run(_person_frames(300, amp, seed, rock=(period, swing, jitter)))) == [], (jitter, period, swing, amp, seed)
+def test_a_person_rocking_steadily_is_not_a_loop(motion):
+    # j5/rock.py: rocking from side to side, each step up to +-jitter faster or slower, 5 minutes; #138: leaning.
+    if motion[0] == "rock":
+        jitter, period, swing, amp, seed = motion[1:]
+        frames = _person_frames(300, amp, seed, rock=(period, swing, jitter))
+    else:
+        frames = _leaning(240, *motion[1:])
+    assert starts(_run(frames)) == [], motion
 
 
 def _rocking_clip(seconds, period, swing, seed=5):
@@ -149,4 +178,4 @@ def test_a_replay_of_a_two_axis_clip_is_judged_with_the_usual_ratio():
 
 def test_the_one_axis_ratio_is_far_stricter_than_the_usual_one():
     assert stall.LOOP_RATIO_ONE_AXIS <= 0.5 * stall.LOOP_RATIO
-    assert 0.1 <= stall.LOOP_AXIS_RATIO <= 0.2
+    assert 0.15 <= stall.LOOP_AXIS_RATIO <= 0.3
