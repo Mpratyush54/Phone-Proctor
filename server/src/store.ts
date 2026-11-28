@@ -1466,11 +1466,15 @@ export class Store {
     const finding = this.findings.get(findingId);
     if (!finding) throw new ApiError("NOT_FOUND", "finding", 404);
     this.assertOrg(ctx, finding.orgId);
+    this.requireOnExam(ctx, "review.annotate", this.findingExam(findingId));
     if (decision !== "confirmed" && decision !== "cleared") throw new ApiError("VALIDATION", "Choose confirm or clear.", 400);
     if (note !== undefined && (typeof note !== "string" || note.length > 2000)) throw new ApiError("VALIDATION", "The review note must be at most 2000 characters.", 400);
     if (finding.status !== "provisional") throw new ApiError("CONFLICT", "This finding has already been reviewed.", 409);
-    const { assigned } = this.findingReviewers(findingId);
-    if (assigned.length && !assigned.includes(ctx.userId)) throw new ApiError("TENANT_DENIED", "Only an assigned reviewer can decide this finding.", 403);
+    // Only the two assigned reviewers decide (#116), and never whoever recorded the finding.
+    const { assigned, original } = this.findingReviewers(findingId);
+    if (!assigned.length) throw new ApiError("TENANT_DENIED", "Assign two reviewers before this finding is decided.", 403);
+    if (!assigned.includes(ctx.userId)) throw new ApiError("TENANT_DENIED", "Only an assigned reviewer can decide this finding.", 403);
+    if (ctx.userId === finding.actorId || ctx.userId === original) throw new ApiError("TENANT_DENIED", "The person who recorded this finding cannot decide it.", 403);
     finding.status = decision;
     finding.decidedBy = ctx.userId;
     finding.decidedAt = Date.now();
@@ -1488,6 +1492,7 @@ export class Store {
     const finding = appeal && this.findings.get(appeal.findingId);
     if (!appeal || !finding) throw new ApiError("NOT_FOUND", "appeal", 404);
     this.assertOrg(ctx, finding.orgId);
+    this.requireOnExam(ctx, "review.annotate", this.findingExam(finding.id));
     if (outcome !== "upheld" && outcome !== "overturned" && outcome !== "modified") throw new ApiError("VALIDATION", "Choose upheld, overturned or modified.", 400);
     if (typeof rationale !== "string" || !rationale.trim() || rationale.length > 4000) throw new ApiError("VALIDATION", "Explain the decision in at most 4000 characters.", 400);
     if (!appeal.appealReviewer || appeal.appealReviewer !== ctx.userId) throw new ApiError("TENANT_DENIED", "Only the assigned appeal reviewer can record this decision.", 403);
@@ -1559,6 +1564,72 @@ export class Store {
     this.appeals.set(id, { id, findingId, original: f.actorId ?? [...excluded][0] ?? "", appealReviewer, requestedAt: Date.now(),
       excluded: [...excluded], findingRevision: revision, findingStatus: f.status });
     return this.appeals.get(id)!;
+  }
+
+  /** The exam a finding belongs to, through its session. */
+  findingExam(findingId: string): string {
+    const finding = this.findings.get(findingId);
+    const examId = finding && this.sessions.get(finding.sessionId)?.examId;
+    if (!examId) throw new ApiError("NOT_FOUND", "not found", 404);
+    return examId;
+  }
+
+  /** Whether the caller is an exam admin or lead invigilator on this exam (they choose reviewers and appeal reviewers). */
+  isReviewLead(ctx: StaffContext, examId: string) {
+    if (!this.hasExamScope(ctx, examId)) return false;
+    const roles = this.examContext(ctx, examId).roles;
+    return roles.includes("exam_admin") || roles.includes("lead_invigilator");
+  }
+
+  /** Reviewer and appeal-reviewer choices belong to an exam admin or lead invigilator on the finding's exam. */
+  private requireReviewLead(ctx: StaffContext, examId: string) {
+    this.assertExamScope(ctx, examId);
+    if (this.isReviewLead(ctx, examId)) return;
+    this.audit.push({ orgId: ctx.orgId, actorId: ctx.userId, action: "deny:review.assign", payload: { examId } });
+    throw new ApiError("TENANT_DENIED", "Only an exam administrator or lead invigilator on this exam can choose reviewers.", 403);
+  }
+
+  /**
+   * Choose a finding's two reviewers (#116): the caller is an exam admin or lead on its exam and
+   * names neither themselves nor the finding's author; both are reviewers on that exam.
+   */
+  assignFindingReviewers(ctx: StaffContext, findingId: string, a: unknown, b: unknown) {
+    const finding = this.findings.get(findingId);
+    if (!finding) throw new ApiError("NOT_FOUND", "not found", 404);
+    this.assertOrg(ctx, finding.orgId);
+    const examId = this.findingExam(findingId);
+    this.requireReviewLead(ctx, examId);
+    if (typeof a !== "string" || typeof b !== "string" || !a || !b) throw new ApiError("VALIDATION", "Choose two reviewers.", 400);
+    if (a === ctx.userId || b === ctx.userId) throw new ApiError("TENANT_DENIED", "You cannot assign yourself to review this finding.", 403);
+    const { original } = this.findingReviewers(findingId);
+    if ([finding.actorId, original].some((author) => author && (author === a || author === b))) {
+      throw new ApiError("VALIDATION", "The person who recorded this finding cannot review it.", 400);
+    }
+    for (const user of [a, b]) {
+      if (!this.canOnExam(finding.orgId, user, "review.annotate", examId)) throw new ApiError("TENANT_DENIED", "Each reviewer must be a reviewer on this exam.", 403);
+    }
+    if (finding.status !== "provisional") throw new ApiError("CONFLICT", "This finding has already been reviewed.", 409);
+    this.assignReviewers(findingId, a, b);
+    this.audit.push({ orgId: finding.orgId, actorId: ctx.userId, action: "finding.reviewers_assigned", payload: { findingId, reviewers: [a, b] } });
+    return { ok: true };
+  }
+
+  /** Open an appeal (#116): an exam admin or lead on the finding's exam names a reviewer on that exam, never themselves. */
+  openAppeal(ctx: StaffContext, findingId: string, original: unknown, appealReviewer: unknown) {
+    const finding = this.findings.get(findingId);
+    if (!finding) throw new ApiError("NOT_FOUND", "not found", 404);
+    this.assertOrg(ctx, finding.orgId);
+    const examId = this.findingExam(findingId);
+    this.requireReviewLead(ctx, examId);
+    if (original !== undefined && typeof original !== "string") throw new ApiError("VALIDATION", "invalid original reviewer", 400);
+    if (typeof appealReviewer !== "string" || !appealReviewer) throw new ApiError("VALIDATION", "Choose an appeal reviewer.", 400);
+    if (appealReviewer === ctx.userId) throw new ApiError("TENANT_DENIED", "You cannot name yourself as the appeal reviewer.", 403);
+    if (!this.canOnExam(finding.orgId, appealReviewer, "review.annotate", examId)) {
+      throw new ApiError("TENANT_DENIED", "The appeal reviewer must be a reviewer on this exam.", 403);
+    }
+    const appeal = this.appeal(findingId, original, appealReviewer);
+    this.audit.push({ orgId: finding.orgId, actorId: ctx.userId, action: "appeal.opened", payload: { appealId: appeal.id, findingId, appealReviewer } });
+    return appeal;
   }
 
   setAlias(alias: string, version: string, body: unknown) {

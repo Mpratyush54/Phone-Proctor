@@ -61,9 +61,9 @@ const OPENAPI = {
     "/api/v1/sessions/{id}/live/stop": { post: { summary: "Stop live when last viewer leaves" } },
     "/api/v1/sessions/{id}/legal-hold": { post: { summary: "Freeze legal hold" } },
     "/api/v1/sessions/{id}/findings": { post: { summary: "Add finding" } },
-    "/api/v1/findings/{id}/reviewers": { post: { summary: "Assign two reviewers" } },
-    "/api/v1/findings/{id}/appeal": { post: { summary: "Appeal finding" } },
-    "/api/v1/findings/{id}/decision": { post: { summary: "Confirm or clear a provisional finding" } },
+    "/api/v1/findings/{id}/reviewers": { post: { summary: "Assign two reviewers (exam admin or lead on the exam; not yourself or the author)" } },
+    "/api/v1/findings/{id}/appeal": { post: { summary: "Appeal finding (exam admin or lead on the exam; appeal reviewer is not yourself)" } },
+    "/api/v1/findings/{id}/decision": { post: { summary: "Confirm or clear a provisional finding (assigned reviewers only, never the author)" } },
     "/api/v1/appeals/{id}/decision": { post: { summary: "Record an appeal outcome" } },
     "/api/v1/staff": { get: { summary: "List organization staff with a role" } },
     "/api/v1/sessions/{id}/phone-unpair": { post: { summary: "Phone ends its own pairing" } },
@@ -448,16 +448,6 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     }
   }
 
-  function findingFrom(req: Request, id: string) {
-    const ctx = req.staff || staffFrom(req);
-    store.require(ctx, "review.annotate");
-    const finding = store.findings.get(id);
-    if (!finding) throw new ApiError("NOT_FOUND", "not found", 404);
-    store.assertOrg(ctx, finding.orgId);
-    if (!sessionInScope(ctx, finding.sessionId, "review.annotate")) throw new ApiError("NOT_FOUND", "not found", 404);
-    return finding;
-  }
-
   app.get("/api/v1/me", (req, res) => {
     const ctx = staffFrom(req);
     res.json({ user_id: ctx.userId, org_id: ctx.orgId, roles: ctx.roles, permissions: [...ctx.permissions], csrf: ctx.csrf });
@@ -796,22 +786,14 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     }) });
   });
 
+  // An exam admin or lead invigilator on the finding's exam picks its reviewers (never themselves or the author).
   app.post("/api/v1/findings/:id/reviewers", (req, res) => {
-    const finding = findingFrom(req, req.params.id);
-    for (const user of [req.body.a, req.body.b]) {
-      if (!store.roles.some((r) => r.orgId === finding.orgId && r.userId === user && r.role === "reviewer")) throw new ApiError("TENANT_DENIED", "reviewer must belong to organization", 403);
-    }
-    store.assignReviewers(req.params.id, req.body.a, req.body.b);
-    res.json({ ok: true });
+    res.json(store.assignFindingReviewers(req.staff!, req.params.id, req.body.a, req.body.b));
   });
 
+  // The original decision-makers come from server records; a supplied id is only a hint that must agree.
   app.post("/api/v1/findings/:id/appeal", (req, res) => {
-    const finding = findingFrom(req, req.params.id);
-    // The original decision-makers come from server records; a supplied id is only a hint that must agree.
-    const supplied = req.body.original_reviewer_id;
-    if (supplied !== undefined && typeof supplied !== "string") throw new ApiError("VALIDATION", "invalid original reviewer", 400);
-    if (!store.roles.some((r) => r.orgId === finding.orgId && r.userId === req.body.appeal_reviewer_id && r.role === "reviewer")) throw new ApiError("TENANT_DENIED", "appeal reviewer must belong to organization", 403);
-    res.json(store.appeal(req.params.id, supplied, req.body.appeal_reviewer_id));
+    res.json(store.openAppeal(req.staff!, req.params.id, req.body.original_reviewer_id, req.body.appeal_reviewer_id));
   });
 
   app.put("/api/v1/models/:alias", (req, res) => {

@@ -70,18 +70,22 @@ test("appeals: original reviewer is recorded, reviewers are assigned, decisions 
     assert.equal(row.original_reviewer_id, author.id);
     assert.equal(row.candidate_name, "Ada Lovelace");
 
-    // Only a decided finding can be appealed; the console path needs no separate assignment step.
+    // Only a decided finding can be appealed, and only assigned reviewers other than the author decide it (#116).
     assert.equal((await call(base, `/api/v1/findings/${findingId}/appeal`, { method: "POST", staff: author.session, body: JSON.stringify({ appeal_reviewer_id: second.id }) })).status, 409);
-    assert.equal((await call(base, `/api/v1/findings/${findingId}/decision`, { method: "POST", staff: author.session, body: JSON.stringify({ decision: "confirmed" }) })).status, 200);
+    assert.equal((await call(base, `/api/v1/findings/${findingId}/decision`, { method: "POST", staff: author.session, body: JSON.stringify({ decision: "confirmed" }) })).status, 403);
+    const fourth = addStaff(store, seeded.orgId, "Barbara", ["reviewer"]);
+    store.assignStaff(store.lookupStaff(author.session.raw)!, exam.id, fourth.id, "reviewer");
+    assert.equal((await call(base, `/api/v1/findings/${findingId}/reviewers`, { method: "POST", staff: author.session, body: JSON.stringify({ a: third.id, b: fourth.id }) })).status, 200);
+    assert.equal((await call(base, `/api/v1/findings/${findingId}/decision`, { method: "POST", staff: third.session, body: JSON.stringify({ decision: "confirmed" }) })).status, 200);
     const self = await call(base, `/api/v1/findings/${findingId}/appeal`, { method: "POST", staff: author.session, body: JSON.stringify({ original_reviewer_id: author.id, appeal_reviewer_id: author.id }) });
-    assert.equal(self.status, 400);
+    assert.equal(self.status, 403);
     const appeal = await call(base, `/api/v1/findings/${findingId}/appeal`, { method: "POST", staff: author.session, body: JSON.stringify({ original_reviewer_id: author.id, appeal_reviewer_id: second.id }) });
     assert.equal(appeal.status, 200);
     const appealId = appeal.json.id;
 
     const byAuthor = await call(base, `/api/v1/appeals/${appealId}/decision`, { method: "POST", staff: author.session, body: JSON.stringify({ outcome: "overturned", rationale: "I disagree" }) });
     assert.equal(byAuthor.status, 403);
-    const byOther = await call(base, `/api/v1/appeals/${appealId}/decision`, { method: "POST", staff: third.session, body: JSON.stringify({ outcome: "upheld", rationale: "Looks fine" }) });
+    const byOther = await call(base, `/api/v1/appeals/${appealId}/decision`, { method: "POST", staff: fourth.session, body: JSON.stringify({ outcome: "upheld", rationale: "Looks fine" }) });
     assert.equal(byOther.status, 403);
     const invalid = await call(base, `/api/v1/appeals/${appealId}/decision`, { method: "POST", staff: second.session, body: JSON.stringify({ outcome: "maybe", rationale: "x" }) });
     assert.equal(invalid.status, 400);
