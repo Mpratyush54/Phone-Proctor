@@ -24,6 +24,17 @@ export function installSupervision(store: Store, covered: (sessionId: string) =>
 }
 
 /**
+ * Record that the candidate is covered now, if they are. The clock calls this on every check, also
+ * while another hold (a pause, an outage, a gate) decides it and supervisionLapsedAt is not asked
+ * (#131): otherwise the last covered moment goes stale during the hold and the grace is skipped
+ * when the hold ends.
+ */
+export function noteSupervision(store: Store, sessionId: string, now = Date.now()) {
+  const probe = probes.get(store);
+  if (probe?.covered(sessionId)) probe.lastCovered.set(sessionId, now);
+}
+
+/**
  * When the grace ran out for this candidate (ms), or undefined while they are covered or still
  * inside the grace. `startedAt` is the attempt start, which was itself covered. Without an
  * installed probe (unit tests, tools) supervision never lapses.
