@@ -278,14 +278,79 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
       let bucket = { count: 0, start: Date.now() };
       let pending = 0;
       let messageChain = Promise.resolve();
-      ws.on("message", (data) => {
+      /** Received, not yet processed messages, in order. Each chain step takes the next one. */
+      const inbox: WebSocket.RawData[] = [];
+      const nackFor = (msg: { type?: unknown; seq_no?: unknown; batch_id?: unknown } | undefined, error: unknown) => {
+        const code = (error as { code?: string }).code || "UNAVAILABLE";
+        const retryAfterS = (error as { retryAfterS?: number }).retryAfterS;
+        const batch = BATCH_TERMINAL_NACKS.has(code) && msg?.type === "event" && Number.isSafeInteger(msg.seq_no)
+          ? { scope: "batch", seq_no: msg.seq_no, ...(typeof msg.batch_id === "string" ? { batch_id: msg.batch_id.slice(0, 200) } : {}) } : {};
+        send(ws, { v: 1, type: "nack", payload: { code, terminal: TERMINAL_NACKS.has(code), ...batch,
+          ...(retryAfterS ? { retry_after_s: retryAfterS } : {}) } });
+        if (code === "AUTH_DENIED") ws.close(4401, "invalid credential");
+        return code;
+      };
+      /**
+       * Event messages already waiting behind this one (an agent flushes up to 20 at once) join it
+       * in one write transaction instead of one transaction each (#117). Anything that is not a
+       * valid event stays queued for its own step.
+       */
+      const takeQueuedEvents = (sessionId: string) => {
+        const taken: Array<Record<string, unknown>> = [];
+        while (inbox.length && taken.length < 19) {
+          let next: Record<string, unknown>;
+          try { next = JSON.parse(String(inbox[0])); } catch { break; }
+          if (!next || typeof next !== "object" || Array.isArray(next) || next.type !== "event" || next.v !== 1) break;
+          try { spendEventBytes(sessionId, validateEventMessage(next)); } catch { break; }
+          inbox.shift();
+          taken.push(next);
+        }
+        return taken;
+      };
+      const ingestOne = (auth: { sessionId: string; deviceId: string; secret: string }, msg: Record<string, any>) => mutate(async () => {
+        if (agents.get(auth.sessionId) !== ws) throw Object.assign(new Error("resume required"), { code: "AUTH_DENIED" });
+        if (!store.authenticateDevice(auth.sessionId, auth.deviceId, auth.secret, "laptop")) throw Object.assign(new Error("credential revoked"), { code: "AUTH_DENIED" });
+        const result = store.ingestEvent(auth.sessionId, msg.seq_no, msg.batch_id, msg.payload_hash, msg.payload);
+        await store.awaitDurable();
+        return result;
+      });
+      const ingestBatch = async (auth: { sessionId: string; deviceId: string; secret: string }, batch: Array<Record<string, any>>) => {
+        let results: Array<{ acked_through: number }> | undefined;
+        try {
+          results = await mutate(async () => {
+            if (agents.get(auth.sessionId) !== ws) throw Object.assign(new Error("resume required"), { code: "AUTH_DENIED" });
+            if (!store.authenticateDevice(auth.sessionId, auth.deviceId, auth.secret, "laptop")) throw Object.assign(new Error("credential revoked"), { code: "AUTH_DENIED" });
+            const rows = batch.map((msg) => store.ingestEvent(auth.sessionId, msg.seq_no, msg.batch_id, msg.payload_hash, msg.payload));
+            await store.awaitDurable();
+            return rows;
+          });
+        } catch {
+          // The whole batch rolled back. Isolate the failure: one transaction per event, exactly
+          // as without batching, so each event gets its own ACK or NACK.
+          for (const msg of batch) {
+            try {
+              const result = await ingestOne(auth, msg);
+              send(ws, { v: 1, type: "ack", payload: { acked_through: result.acked_through, session_id: auth.sessionId } });
+            } catch (error) {
+              if (nackFor(msg, error) === "AUTH_DENIED") return;
+            }
+          }
+          return;
+        }
+        for (const result of results) send(ws, { v: 1, type: "ack", payload: { acked_through: result.acked_through, session_id: auth.sessionId } });
+      };
+      ws.on("message", (raw) => {
         if (Date.now() - bucket.start >= 1000) bucket = { count: 0, start: Date.now() };
         if (++bucket.count > 40 || ++pending > 40) { ws.close(4429, "rate limit"); return; }
+        inbox.push(raw);
         messageChain = messageChain.then(async () => {
           const outgoing: unknown[] = [];
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           let msg: any;
           try {
+            // An earlier step may have taken this message into its event batch.
+            const data = inbox.shift();
+            if (data === undefined) return;
             msg = JSON.parse(String(data));
             if (!msg || typeof msg !== "object" || Array.isArray(msg)) throw Object.assign(new Error("invalid envelope"), { code: "SCHEMA_REJECT" });
             rejectUnknownMajor(msg);
@@ -331,6 +396,8 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
               const auth = authenticated.get(ws);
               if (!auth || agents.get(auth.sessionId) !== ws) { ws.close(4401, "resume required"); return; }
               spendEventBytes(auth.sessionId, validateEventMessage(msg));
+              const queued = takeQueuedEvents(auth.sessionId);
+              if (queued.length) { await ingestBatch(auth, [msg, ...queued]); return; }
             }
             if (msg.type === "resume") {
               if (authenticated.has(ws)) throw Object.assign(new Error("already authenticated"), { code: "CONFLICT" });
@@ -424,13 +491,7 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
             }
             for (const reply of outgoing) send(ws, reply);
           } catch (error) {
-            const code = (error as { code?: string }).code || "UNAVAILABLE";
-            const retryAfterS = (error as { retryAfterS?: number }).retryAfterS;
-            const batch = BATCH_TERMINAL_NACKS.has(code) && msg?.type === "event" && Number.isSafeInteger(msg.seq_no)
-              ? { scope: "batch", seq_no: msg.seq_no, ...(typeof msg.batch_id === "string" ? { batch_id: msg.batch_id.slice(0, 200) } : {}) } : {};
-            send(ws, { v: 1, type: "nack", payload: { code, terminal: TERMINAL_NACKS.has(code), ...batch,
-              ...(retryAfterS ? { retry_after_s: retryAfterS } : {}) } });
-            if (code === "AUTH_DENIED") ws.close(4401, "invalid credential");
+            nackFor(msg, error);
           } finally { pending -= 1; }
         }).catch((error) => { log.error({ error }, "gateway message failure"); ws.close(1011, "message failure"); });
       });
