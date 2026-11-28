@@ -42,6 +42,6 @@ export function Login() {
         <p>Signals point you to moments worth a closer look. They never decide an outcome.</p>
       </section>
     </main>
-    <footer className="login-footer"><span>© {new Date().getFullYear()} Phone-Proctor</span><Link to="/">Product overview</Link><Link to="/candidate">Candidate sign-in</Link></footer>
+    <footer className="login-footer"><span>© {new Date().getFullYear()} Phone-Proctor</span><Link to="/">Product overview</Link><span>Candidates: open your exam in the installed Phone-Proctor app.</span></footer>
   </div>;
 }
