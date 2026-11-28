@@ -9,7 +9,7 @@ import { loadConfig } from "../src/config.js";
 import { DurableStore, verifyAuditChain } from "../src/db/checkpoint.js";
 import { runMigrations } from "../src/db/migrate.js";
 import { closePool } from "../src/db/pool.js";
-import { upsertOrganization } from "../src/db/persist.js";
+import { upsertCommand, upsertOrganization } from "../src/db/persist.js";
 import { Keyring } from "../src/keyring.js";
 import { LiveDesk } from "../src/live-desk.js";
 import { approveCheck, checkRecord, completeCheck, redoCheck, startCheck, workerVerdict } from "../src/prechecks.js";
@@ -107,8 +107,13 @@ test("PostgreSQL (#114): pre-check erasure and export; audit retention respects 
   const auditText = JSON.stringify((await admin.query("SELECT payload FROM audit_action WHERE org_id = $1", [org.id])).rows);
   assert.doesNotMatch(auditText, /Watched the desk|Turn slowly/);
 
+  // #129: warnings sent to each candidate. Settled commands leave memory after a while; the export
+  // then reads the durable command rows.
+  for (const [c, message] of [[target, "Target: please face the camera."], [held, "Held: not for the target's export."]] as const) {
+    await upsertCommand({ id: randomUUID(), sessionId: c.session.id, type: "WARN", idempotencyKey: "r114-warn", status: "acked", orgId: org.id, body: { message } });
+  }
   // Export (finding 1): every durable attempt, outside the write queue, audited durably (finding 4).
-  const exported = await fetch(`${base}/enrollments/${target.enrollment.id}/export`, { method: "POST", headers, body: "{}" });
+  const exported =await fetch(`${base}/enrollments/${target.enrollment.id}/export`, { method: "POST", headers, body: "{}" });
   assert.equal(exported.status, 200, await exported.clone().text());
   const files = readZip(Buffer.from(await exported.arrayBuffer()));
   const checks = JSON.parse(files.get("prechecks.json")!.toString());
@@ -117,6 +122,8 @@ test("PostgreSQL (#114): pre-check erasure and export; audit retention respects 
   assert.equal(checks[0].staff_note, "Watched the desk on the live view");
   assert.deepEqual(checks[1].reasons, ["coverage_low"]);
   assert.ok(!files.get("prechecks.json")!.toString().includes("held notes"));
+  const warnings = JSON.parse(files.get("warnings.json")!.toString());
+  assert.deepEqual(warnings.map((w: { message: string; session_id: string }) => [w.session_id, w.message]), [[target.session.id, "Target: please face the camera."]]);
   assert.equal((await admin.query("SELECT count(*)::int AS n FROM audit_action WHERE org_id = $1 AND action = 'privacy.export'", [org.id])).rows[0].n, 1);
 
   // Erasure (finding 1): precheck_step and legacy precheck_result rows of this candidate only.
