@@ -376,21 +376,22 @@ export async function insertResultRelease(row: {
 export async function upsertPrecheckStep(row: {
   orgId: string; examId: string; sessionId: string; step: string; attempt: number; state: string; startedAt?: number;
   endedAt?: number; stillAssetId?: string; reasons: string[]; decidedVia?: string; decidedBy?: string; decidedAt?: number;
-  detectorVersion?: string; message?: string; notes?: string; updatedAt: number;
+  detectorVersion?: string; message?: string; notes?: string; staffNote?: string; updatedAt: number;
 }): Promise<void> {
   await withOrg(row.orgId, async (c) => {
     await c.query(
       `INSERT INTO precheck_step (org_id, exam_id, session_id, step, attempt, state, started_at, ended_at, still_asset_id, reasons,
-         decided_via, decided_by, decided_at, detector_version, message, notes, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+         decided_via, decided_by, decided_at, detector_version, message, notes, updated_at, staff_note)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
        ON CONFLICT (session_id, step, attempt) DO UPDATE SET state = EXCLUDED.state, started_at = EXCLUDED.started_at,
          ended_at = EXCLUDED.ended_at, still_asset_id = EXCLUDED.still_asset_id, reasons = EXCLUDED.reasons,
          decided_via = EXCLUDED.decided_via, decided_by = EXCLUDED.decided_by, decided_at = EXCLUDED.decided_at,
          detector_version = EXCLUDED.detector_version, message = EXCLUDED.message, notes = EXCLUDED.notes,
-         updated_at = EXCLUDED.updated_at`,
+         updated_at = EXCLUDED.updated_at, staff_note = EXCLUDED.staff_note`,
       [row.orgId, row.examId, row.sessionId, row.step, row.attempt, row.state, toTimestamp(row.startedAt), toTimestamp(row.endedAt),
         row.stillAssetId ?? null, JSON.stringify(row.reasons), row.decidedVia ?? null, row.decidedBy ?? null,
-        toTimestamp(row.decidedAt), row.detectorVersion ?? null, row.message ?? null, row.notes ?? null, toTimestamp(row.updatedAt)],
+        toTimestamp(row.decidedAt), row.detectorVersion ?? null, row.message ?? null, row.notes ?? null, toTimestamp(row.updatedAt),
+        row.staffNote ?? null],
     );
   });
 }

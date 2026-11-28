@@ -13,7 +13,7 @@ import { loadConfig } from "../src/config.js";
 import { Store, type Role } from "../src/store.js";
 import { admitMutation } from "../src/admission.js";
 import { mintWorkerCredential } from "../src/triage.js";
-import { checksDue, checksTick, requiredSteps, WORKER_VERDICT_TIMEOUT_MS } from "../src/prechecks.js";
+import { checkRecord, checksDue, checksTick, MIN_WINDOW_MS, requiredSteps, WORKER_VERDICT_TIMEOUT_MS } from "../src/prechecks.js";
 import { policySchema } from "../src/validation.js";
 import { tickDue } from "../src/worker.js";
 
@@ -147,6 +147,8 @@ test("transitions: window steps pass, staff steps need review, server times are 
     assert.ok(started.body.started_at >= before);
     // Retried start keeps the same window.
     assert.equal((await call("POST", `/desktop/${a.session.id}/checks/gaze_calibration/start`, a.laptop)).body.started_at, started.body.started_at);
+    // The dots take about 9 s: open the window long enough (#114 minimum window).
+    checkRecord(a.session, "gaze_calibration").startedAt! -= MIN_WINDOW_MS.gaze_calibration!;
     const done = await call("POST", `/desktop/${a.session.id}/checks/gaze_calibration/complete`, a.laptop, { ended_at: 1 });
     assert.deepEqual(done.body, { step: "gaze_calibration", state: "passed" });
     const record = (a.session as { checks?: Record<string, { endedAt?: number; clientEndedAt?: number }> }).checks!.gaze_calibration;
@@ -193,8 +195,10 @@ test("stills: stored encrypted with quota, never as a live thumbnail; worker ver
   const f = fixture();
   const [a, b] = f.candidates;
   const { base, call, close } = await serve(f.store);
+  // Bound to the step's current attempt and window unless the test says otherwise (#114).
+  const bound = (step: unknown) => { const r = checkRecord(a.session, String(step) as never); return { attempt: r.attempt, started_at: r.startedAt ?? 0 }; };
   const verdict = (body: Record<string, unknown>, exam = f.exam) => call("POST", `/exams/${exam.id}/worker/check-results`, workerHeaders(f.store, exam),
-    { session_id: a.session.id, reasons: [], detector_version: "prechecks@1", ...body });
+    { session_id: a.session.id, reasons: [], detector_version: "prechecks@1", ...bound(body.step), ...body });
   try {
     await call("POST", `/desktop/${a.session.id}/checks/id_face/start`, a.laptop);
     assert.equal((await call("POST", `/desktop/${a.session.id}/checks/id_face/complete`, a.laptop, { still_base64: "bm90IGEganBlZw==" })).status, 400);
@@ -221,8 +225,10 @@ test("stills: stored encrypted with quota, never as a live thumbnail; worker ver
     assert.equal((await verdict({ step: "desk_sweep", verdict: "pass" })).status, 409, "not a worker step");
     assert.equal((await verdict({ step: "placement", verdict: "pass" })).status, 409, "not submitted");
     assert.equal((await verdict({ step: "id_face", verdict: "pass", session_id: randomUUID() })).status, 404);
+    // id_face never passes on the worker's say-so (#114): a person approves it.
     const passed = await verdict({ step: "id_face", verdict: "pass", reasons: ["one_face"] });
-    assert.equal(passed.body.state, "passed");
+    assert.equal(passed.body.state, "needs_review");
+    assert.deepEqual(checkRecord(a.session, "id_face").reasons, ["one_face", "id_review_required"]);
     assert.equal((await verdict({ step: "id_face", verdict: "pass" })).status, 409, "a decided step takes no second verdict");
 
     // A failing room scan: attempt 1 → 2 → 3, then only staff can approve.
@@ -252,8 +258,10 @@ test("stills: stored encrypted with quota, never as a live thumbnail; worker ver
     await call("POST", `/desktop/${b.session.id}/checks/id_face/start`, b.laptop);
     await call("POST", `/desktop/${b.session.id}/checks/id_face/complete`, b.laptop);
     const noPhoto = await call("POST", `/exams/${f.exam.id}/worker/check-results`, workerHeaders(f.store, f.exam),
-      { session_id: b.session.id, step: "id_face", verdict: "pass", reasons: [], detector_version: "prechecks@1" });
+      { session_id: b.session.id, step: "id_face", verdict: "pass", reasons: [], detector_version: "prechecks@1",
+        attempt: 1, started_at: checkRecord(b.session, "id_face").startedAt });
     assert.equal(noPhoto.body.state, "needs_review");
+    assert.deepEqual(checkRecord(b.session, "id_face").reasons, ["no_id_still", "id_review_required"]);
   } finally {
     await close();
     if (previous === undefined) delete process.env.EVIDENCE_DIR; else process.env.EVIDENCE_DIR = previous;
@@ -291,6 +299,7 @@ test("Tier 1 (#100): the worker reads a submitted id_face still once per verdict
     // Identity reasons (similarity, embedding hash) are accepted; a low match is a review, never a fail from the worker.
     const verdict = await call("POST", `/exams/${f.exam.id}/worker/check-results`, workerHeaders(f.store, f.exam),
       { session_id: a.session.id, step: "id_face", verdict: "review", detector_version: "prechecks@0.1.0",
+        attempt: 1, started_at: checkRecord(a.session, "id_face").startedAt,
         reasons: ["one_face", "id_match_low", "id_match:0.214", "id_emb:0123456789ab", "selfie_frames:6"] });
     assert.equal(verdict.body.state, "needs_review");
     assert.deepEqual(f.store.sessions.get(a.session.id)!.checks!.id_face!.reasons!.slice(1, 3), ["id_match_low", "id_match:0.214"]);
@@ -298,6 +307,7 @@ test("Tier 1 (#100): the worker reads a submitted id_face still once per verdict
 
     // The gaze calibration window (passed by the server) is listed for the worker until the exam starts.
     await call("POST", `/desktop/${b.session.id}/checks/gaze_calibration/start`, b.laptop);
+    checkRecord(b.session, "gaze_calibration").startedAt! -= MIN_WINDOW_MS.gaze_calibration!;
     await call("POST", `/desktop/${b.session.id}/checks/gaze_calibration/complete`, b.laptop);
     const state = await call("GET", `/exams/${f.exam.id}/worker/state`, workerHeaders(f.store, f.exam));
     const row = state.body.sessions.find((s: { session_id: string }) => s.session_id === b.session.id);
@@ -489,7 +499,8 @@ test("PostgreSQL: every attempt is a precheck_step row and check state survives 
       const session = store.sessions.get(laptop.session_id)!;
       startCheck(store, session, "room_scan", "phone");
       completeCheck(store, session, "room_scan", "phone", {}, undefined);
-      workerVerdict(store, exam.id, { session_id: session.id, step: "room_scan", verdict: "fail", reasons: ["coverage_low"], detector_version: "prechecks@1" });
+      workerVerdict(store, exam.id, { session_id: session.id, step: "room_scan", verdict: "fail", reasons: ["coverage_low"], detector_version: "prechecks@1",
+        attempt: 1, started_at: (session as { checks?: Record<string, { startedAt?: number }> }).checks!.room_scan!.startedAt! });
       redoCheck(store, ctx, session, "room_scan", "Turn slowly.");
       startCheck(store, session, "desk_sweep", "phone");
       completeCheck(store, session, "desk_sweep", "phone", {}, undefined);
@@ -497,12 +508,13 @@ test("PostgreSQL: every attempt is a precheck_step row and check state survives 
       await store.awaitDurable();
       return { sessionId: session.id, orgId: seeded.orgId, ctxId: ctx.userId };
     });
-    const rows = (await client.query(`SELECT step, attempt, state, decided_via, decided_by, reasons, started_at IS NOT NULL AS has_window
+    const rows = (await client.query(`SELECT step, attempt, state, decided_via, decided_by, reasons, staff_note, started_at IS NOT NULL AS has_window
       FROM precheck_step WHERE session_id = $1 ORDER BY step, attempt`, [sessionId])).rows;
     assert.deepEqual(rows.map((r) => [r.step, r.attempt, r.state, r.decided_via]), [
       ["desk_sweep", 1, "passed", "staff"], ["room_scan", 1, "failed", "worker"], ["room_scan", 2, "pending", "staff"],
     ]);
     assert.equal(rows[0].decided_by, ctxId);
+    assert.equal(rows[0].staff_note, "looked fine", "the approval note is kept on the check (#114), not in the audit log");
     assert.deepEqual(rows[1].reasons, ["coverage_low"]);
     assert.equal(rows[1].has_window, true);
     // Restart: the checkpoint brings the step states back.

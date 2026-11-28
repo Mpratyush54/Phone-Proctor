@@ -102,6 +102,8 @@ declare global {
 export interface AppOptions {
   /** Durable write path for routes that perform network I/O before changing state. */
   mutate?: <T>(work: () => T | Promise<T>) => Promise<T>;
+  /** Consistent read of the in-memory state (never waits behind queued writes; see DurableStore.read). */
+  inspect?: <T>(work: () => T) => Promise<T>;
   /** Set when the caller already mounted this guard before queue admission (see createAttemptGuard). */
   attemptGuard?: RequestHandler;
 }
@@ -375,7 +377,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   installLiveDesk(app, store, live, staffFrom);
   installMedia(app, store, cfg, staffFrom, { staffMedia: (identity, examId, joined) => live.staffMedia(identity, examId, joined) });
   installTriage(app, store, cfg, staffFrom);
-  installPrivacy(app, store, cfg, staffFrom);
+  installPrivacy(app, store, cfg, staffFrom, { mutate, inspect: opts.inspect });
   installPrechecks(app, store, cfg, staffFrom);
   installWorkerBaselines(app, store);
 

@@ -168,6 +168,7 @@ function DataRequests() {
       <ul className="dialog-list">
         <li>{String(pending.summary.evidence_files ?? 0)} evidence files, {String(pending.summary.triage_items ?? 0)} queue items and {String(pending.summary.findings ?? 0)} findings</li>
         <li>{String(pending.summary.consent_records ?? 0)} consent records, answers and the session timeline</li>
+        <li>{String(pending.summary.prechecks ?? 0)} pre-exam checks, with their notes and redo reasons</li>
         <li>Kept: an anonymous roster entry and access-log entries that contain no personal data.</li>
       </ul>
     </ConfirmDialog>}

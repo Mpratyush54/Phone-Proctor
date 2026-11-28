@@ -296,7 +296,7 @@ export async function runRetention(store: Store, opts: RetentionOptions = {}): P
     for (const orgId of orgs) {
       const pruned = await mutate(async () => {
         const policy = orgPolicy(store, orgId);
-        const result = await pruneAuditRows(orgId, policy.audit_log_days);
+        const result = await pruneAuditRows(orgId, policy.audit_log_days, undefined, heldReferences(store, orgId));
         if (!result || (!result.chained && !result.legacy)) return 0;
         store.audit.push({ orgId, action: "retention.audit_pruned", payload: { through_seq: result.through ?? null,
           anchor_hash: result.anchor ?? null, deleted: result.chained + result.legacy, older_than_days: policy.audit_log_days } });
@@ -314,6 +314,18 @@ export async function runRetention(store: Store, opts: RetentionOptions = {}): P
     if (store.privacy.runs.length > RUNS_KEPT) store.privacy.runs.splice(0, store.privacy.runs.length - RUNS_KEPT);
   }).catch(() => undefined);
   return run;
+}
+
+/** Sessions of an organisation under legal hold, and their enrollments: access-log entries naming them are kept. */
+export function heldReferences(store: Store, orgId: string) {
+  const sessionIds: string[] = [], enrollmentIds = new Set<string>();
+  for (const id of store.legalHold.keys()) {
+    const session = store.sessions.get(id);
+    if (!session || session.orgId !== orgId) continue;
+    sessionIds.push(session.id);
+    enrollmentIds.add(session.enrollmentId);
+  }
+  return { sessionIds, enrollmentIds: [...enrollmentIds] };
 }
 
 /**

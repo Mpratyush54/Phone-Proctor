@@ -339,6 +339,8 @@ export type Admit = (req: Request) => Admission;
 const SELF_MANAGED: Array<[string, RegExp]> = [
   ["GET", /^\/api\/v1\/auth\/callback$/],
   ["POST", /^\/api\/v1\/auth\/step-up$/],
+  // Candidate export: snapshot on the read path, ZIP built outside the queue, audit as a short write (privacy.ts).
+  ["POST", /^\/api\/v1\/enrollments\/[^/]+\/export$/],
 ];
 /** POST routes that only read state (the AI worker's screen-code check, about once a second per phone). */
 const READ_ONLY_POSTS = [

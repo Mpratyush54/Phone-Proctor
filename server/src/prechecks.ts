@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Express, Request, RequestHandler } from "express";
 import { z } from "zod";
 import type { AppConfig } from "./config.js";
@@ -28,6 +29,17 @@ export const MAX_ATTEMPTS = 3;
 /** A step the worker has not answered within this time goes to staff review. */
 export const WORKER_VERDICT_TIMEOUT_MS = 2 * 60_000;
 const NOTE_MAX = 500;
+/**
+ * Shortest evidence window (server receive times) a device-timed step accepts. The server cannot
+ * check what the device showed, so it at least requires the window to have been open long enough
+ * for the task: 9 calibration dots at about 1 s each, a 4 s spoken sentence, less some network
+ * jitter. A shorter window goes to staff review (docs/prechecks-contract.md).
+ */
+export const MIN_WINDOW_MS: Partial<Record<CheckStep, number>> = { gaze_calibration: 8_000, voice_sample: 3_000 };
+/** Staff free text goes to the audit log only as a fingerprint; the text stays on the check record. */
+const textFingerprint = (name: string, text: string) => ({
+  [`${name}_sha256`]: createHash("sha256").update(text, "utf8").digest("hex"), [`${name}_length`]: text.length,
+});
 
 export const STEP_INFO: Record<CheckStep, { on: DeviceKind; verifier: Verifier; still?: true; instructions: string }> = {
   pair_phone: { on: "phone", verifier: "server", instructions: "Pair your phone with the code on your laptop and keep its camera on." },
@@ -59,6 +71,8 @@ export type CheckRecord = {
   message?: string;
   /** Free text from the device; stored, never logged. */
   notes?: string;
+  /** Free text from the approving staff member; stored with the check, never logged. */
+  staffNote?: string;
   decidedVia?: "server" | "worker" | "staff" | "timeout";
   decidedBy?: string;
   decidedAt?: number;
@@ -205,7 +219,7 @@ function save(store: Store, session: SessionRow, step: CheckStep, record: CheckR
     enqueuePersist(() => upsertPrecheckStep({ orgId: session.orgId, examId: session.examId, sessionId: session.id, step,
       attempt: row.attempt, state: row.state, startedAt: row.startedAt, endedAt: row.endedAt, stillAssetId: row.stillAssetId,
       reasons: row.reasons ?? [], decidedVia: row.decidedVia, decidedBy: row.decidedBy, decidedAt: row.decidedAt,
-      detectorVersion: row.detectorVersion, message: row.message, notes: row.notes, updatedAt: row.updatedAt }));
+      detectorVersion: row.detectorVersion, message: row.message, notes: row.notes, staffNote: row.staffNote, updatedAt: row.updatedAt }));
   }
 }
 
@@ -281,7 +295,13 @@ export function completeCheck(store: Store, session: SessionRow, step: CheckStep
   delete submitted.message;
   save(store, session, step, submitted, "CHECK_SUBMITTED", { started_at: submitted.startedAt, ended_at: submitted.endedAt, still: !!stillAssetId }, now);
   switch (info.verifier) {
-    case "window": return decide(store, session, step, submitted, "passed", "server", ["window_recorded"], now);
+    case "window": {
+      const length = submitted.endedAt! - (submitted.startedAt ?? submitted.endedAt!);
+      if (length < (MIN_WINDOW_MS[step] ?? 0)) {
+        return decide(store, session, step, submitted, "needs_review", "server", ["window_too_short", `window_ms:${length}`], now);
+      }
+      return decide(store, session, step, submitted, "passed", "server", ["window_recorded"], now);
+    }
     case "staff": return decide(store, session, step, submitted, "needs_review", "server", ["staff_review_required"], now);
     case "server": {
       const reasons = verifyPairPhone(store, session);
@@ -297,6 +317,9 @@ export const verdictSchema = z.strictObject({
   verdict: z.enum(["pass", "review", "fail"]),
   reasons: z.array(z.string().regex(/^[a-z0-9_.:-]{1,64}$/)).max(10),
   detector_version: z.string().regex(/^[A-Za-z0-9_.+@-]{1,60}$/),
+  /** The attempt and window start (server time, from /worker/state) this verdict was computed for. */
+  attempt: z.number().int().min(1).max(MAX_ATTEMPTS),
+  started_at: z.number().int().nonnegative(),
 });
 
 /** The AI worker's verdict on a submitted step. */
@@ -305,13 +328,19 @@ export function workerVerdict(store: Store, examId: string, body: z.infer<typeof
   if (!session || session.examId !== examId) throw new ApiError("NOT_FOUND", "session not found in this exam", 404);
   if (STEP_INFO[body.step].verifier !== "worker") throw new ApiError("CONFLICT", "This step is not verified by the worker.", 409);
   const record = checkRecord(session, body.step);
+  // A verdict computed for another attempt (a late retry) or another window must never decide this one.
+  if (body.attempt !== record.attempt || body.started_at !== record.startedAt) {
+    throw new ApiError("STALE_VERDICT", "This verdict is for another attempt of this step.", 409);
+  }
   if (record.state !== "submitted") throw new ApiError("CONFLICT", "This step is not waiting for a verdict.", 409);
   let state: CheckState = body.verdict === "pass" ? "passed" : body.verdict === "review" ? "needs_review" : "failed";
   const reasons = [...body.reasons];
-  // The ID card photo is evidence a person may need: without it, a pass still goes to review.
-  if (state === "passed" && STEP_INFO[body.step].still && body.step === "id_face" && !record.stillAssetId) {
+  // id_face never passes automatically: the worker counts faces, and the ID still is chosen by the
+  // client, so nothing yet proves the person matches a real ID. A person approves it.
+  if (state === "passed" && body.step === "id_face") {
     state = "needs_review";
-    reasons.push("no_id_still");
+    if (!record.stillAssetId) reasons.push("no_id_still");
+    reasons.push("id_review_required");
   }
   return decide(store, session, body.step, record, state, "worker", reasons, now, { detectorVersion: body.detector_version });
 }
@@ -321,9 +350,10 @@ export function approveCheck(store: Store, ctx: StaffContext, session: SessionRo
   if (closed(session)) throw new ApiError("SESSION_CLOSED", "This exam session is closed.", 409);
   const record = checkRecord(session, step);
   if (record.state === "passed") throw new ApiError("CONFLICT", "This step has already passed.", 409);
-  const next = decide(store, session, step, record, "passed", "staff", ["staff_approved"], now, { decidedBy: ctx.userId }, "CHECK_APPROVED");
+  const next = decide(store, session, step, record, "passed", "staff", ["staff_approved"], now,
+    { decidedBy: ctx.userId, ...(note ? { staffNote: note } : {}) }, "CHECK_APPROVED");
   store.audit.push({ orgId: session.orgId, actorId: ctx.userId, action: "checks.approve",
-    payload: { session_id: session.id, step, attempt: next.attempt, previous: record.state, ...(note ? { note } : {}) } });
+    payload: { session_id: session.id, step, attempt: next.attempt, previous: record.state, ...(note ? textFingerprint("note", note) : {}) } });
   return next;
 }
 
@@ -340,7 +370,7 @@ export function redoCheck(store: Store, ctx: StaffContext, session: SessionRow, 
   if (step === "id_face") dropBaselines(store, session.id, ["identity_template"]);
   if (step === "gaze_calibration") dropBaselines(store, session.id, ["head_pose"]);
   store.audit.push({ orgId: session.orgId, actorId: ctx.userId, action: "checks.redo",
-    payload: { session_id: session.id, step, attempt: next.attempt, previous: record.state, reason } });
+    payload: { session_id: session.id, step, attempt: next.attempt, previous: record.state, ...textFingerprint("reason", reason) } });
   return next;
 }
 

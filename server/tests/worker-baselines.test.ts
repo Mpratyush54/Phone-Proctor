@@ -10,7 +10,7 @@ import { loadConfig } from "../src/config.js";
 import { admitMutation } from "../src/admission.js";
 import { captureStore } from "../src/db/checkpoint.js";
 import { Keyring, KEY_ENV, KEY_PURPOSES } from "../src/keyring.js";
-import { completeCheck, redoCheck, startCheck } from "../src/prechecks.js";
+import { completeCheck, MIN_WINDOW_MS, redoCheck, startCheck } from "../src/prechecks.js";
 import { runRetention } from "../src/retention.js";
 import { Store } from "../src/store.js";
 import { mintWorkerCredential } from "../src/triage.js";
@@ -51,8 +51,10 @@ function fixture() {
 
 /** Submit a laptop step so the worker may store the baseline derived from it. */
 function submit(store: Store, session: Parameters<typeof startCheck>[1], step: "id_face" | "gaze_calibration") {
-  startCheck(store, session, step, "laptop");
-  completeCheck(store, session, step, "laptop", {}, undefined);
+  const now = Date.now();
+  // A full-length window (#114 enforces a minimum for gaze_calibration).
+  startCheck(store, session, step, "laptop", now - (MIN_WINDOW_MS[step] ?? 0));
+  completeCheck(store, session, step, "laptop", {}, undefined, now);
 }
 
 async function serve(store: Store) {
