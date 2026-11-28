@@ -64,6 +64,12 @@ const schema = z.object({
    * needs such a credential. Unset: only an exam admin can mint worker credentials.
    */
   WORKER_SERVICE_TOKEN: z.string().optional(),
+  /**
+   * Absolute limit, in seconds, on a chain of refreshed worker credentials (#116), counted from the
+   * first credential of the chain. After it a refresh is refused and the worker starts a new chain
+   * with WORKER_SERVICE_TOKEN (or an exam admin mints one). Default 12 hours.
+   */
+  WORKER_CREDENTIAL_CHAIN_MAX_S: z.coerce.number().int().min(60).max(7 * 86400).default(12 * 3600),
   /** Minutes between random spot checks of quiet candidates in each live exam (0 turns them off). */
   TRIAGE_SPOT_CHECK_MINUTES: z.coerce.number().min(0).max(240).default(5),
   /** Automatic deletion of expired evidence (retention.ts, #104). "false" leaves only the preview and manual runs. */

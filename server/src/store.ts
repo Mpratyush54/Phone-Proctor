@@ -22,7 +22,7 @@ import type { AnswerRevision } from "./integrity.js";
 import { accrueClock } from "./assessment.js";
 import { assertPrechecksPassed, checksSummary, noteBeaconPlayed } from "./prechecks.js";
 import type { Assessment, CandidateAccess, ExamAttempt } from "./assessment.js";
-import type { SessionAi, SessionRisk, TriageItem } from "./triage.js";
+import type { SessionAi, SessionRisk, TriageItem, WorkerCredentialRecord } from "./triage.js";
 import { emptyPrivacyState, type PrivacyState } from "./privacy-state.js";
 import type { SessionBaselines } from "./worker-baselines.js";
 import type { AnswerMarkRow, ResultMark, ResultRelease } from "./results.js";
@@ -303,6 +303,8 @@ export class Store {
   privacy: PrivacyState = emptyPrivacyState();
   /** AI worker baselines per session, sealed with the worker-baseline key (worker-baselines.ts). Never on the session row. */
   workerBaselines = new Map<string, SessionBaselines>();
+  /** Live AI worker credentials by id (#116): a credential is accepted only while it is recorded here and not revoked. */
+  workerCredentials = new Map<string, WorkerCredentialRecord>();
   pairingTokens = new Map<string, { sessionId: string; hash: string; expires: number; redeemed?: boolean; canRegisterAgent: false }>();
   staffAssignments: { examId: string; userId: string; role: string }[] = [];
   shadows: { sessionId: string; seq: number; scores: unknown }[] = [];

@@ -76,6 +76,8 @@ const OPENAPI = {
     "/api/v1/exams/{id}/checks": { get: { summary: "Pre-exam checks per session, needing review first" } },
     "/api/v1/sessions/{id}/checks/{step}/approve": { post: { summary: "Staff approve a pre-exam check step" } },
     "/api/v1/sessions/{id}/checks/{step}/redo": { post: { summary: "Staff ask for a pre-exam check step to be redone" } },
+    "/api/v1/exams/{id}/worker-credentials": { get: { summary: "Live AI worker credentials (exam.end or platform.ops, recent step-up)" } },
+    "/api/v1/exams/{id}/worker-credentials/revoke": { post: { summary: "Revoke a worker credential chain, or all of the exam's (audited)" } },
     "/api/v1/exams/{id}/worker/check-results": { post: { summary: "AI worker verdict on a pre-exam check" } },
     "/api/v1/exams/{id}/worker/baselines": { get: { summary: "AI worker reads a session's baselines after a restart (audited)" },
       put: { summary: "AI worker stores a baseline derived from pre-exam checks (encrypted at rest)" } },
