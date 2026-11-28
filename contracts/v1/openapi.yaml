@@ -788,6 +788,7 @@ paths:
     post:
       tags: [Findings]
       summary: Assign two reviewers
+      description: Exam admin or lead invigilator on the finding's exam. Both are reviewers on that exam; neither is the caller nor the finding's author.
       operationId: assignReviewers
       security:
         - staffCookie: []
@@ -811,6 +812,7 @@ paths:
     post:
       tags: [Findings]
       summary: Appeal finding
+      description: Exam admin or lead invigilator on the finding's exam. The appeal reviewer is a reviewer on that exam and never the caller.
       operationId: appealFinding
       security:
         - staffCookie: []

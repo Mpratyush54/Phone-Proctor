@@ -22,7 +22,7 @@ import type { AnswerRevision } from "./integrity.js";
 import { accrueClock } from "./assessment.js";
 import { assertPrechecksPassed, checksSummary, noteBeaconPlayed } from "./prechecks.js";
 import type { Assessment, CandidateAccess, ExamAttempt } from "./assessment.js";
-import type { SessionAi, SessionRisk, TriageItem } from "./triage.js";
+import type { SessionAi, SessionRisk, TriageItem, WorkerCredentialRecord } from "./triage.js";
 import { aiWorkerStatus, noteIntegrityHint, notePhoneBack, noteServerSignal, type SignalState } from "./signals.js";
 import { emptyPrivacyState, type PrivacyState } from "./privacy-state.js";
 import type { SessionBaselines } from "./worker-baselines.js";
@@ -310,6 +310,8 @@ export class Store {
   privacy: PrivacyState = emptyPrivacyState();
   /** AI worker baselines per session, sealed with the worker-baseline key (worker-baselines.ts). Never on the session row. */
   workerBaselines = new Map<string, SessionBaselines>();
+  /** Live AI worker credentials by id (#116): a credential is accepted only while it is recorded here and not revoked. */
+  workerCredentials = new Map<string, WorkerCredentialRecord>();
   pairingTokens = new Map<string, { sessionId: string; hash: string; expires: number; redeemed?: boolean; canRegisterAgent: false }>();
   staffAssignments: { examId: string; userId: string; role: string }[] = [];
   shadows: { sessionId: string; seq: number; scores: unknown }[] = [];
@@ -714,6 +716,7 @@ export class Store {
     if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, exam.orgId);
     this.require(ctx, "exam.write");
+    this.requireOnExam(ctx, "exam.write", exam.id);
     if (exam.status !== "DRAFT") throw new ApiError("CONFLICT", "only a draft exam can be opened", 409);
     exam.status = "OPEN";
     exam.version += 1;
@@ -740,6 +743,7 @@ export class Store {
     if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, exam.orgId);
     this.require(ctx, "exam.end");
+    this.requireOnExam(ctx, "exam.end", exam.id);
     if (exam.status !== "OPEN") throw new ApiError("CONFLICT", "Only an open exam can be closed.", 409);
     const active = this.activeExamSessions(examId);
     if (active.length && !force) {
@@ -763,6 +767,7 @@ export class Store {
     const exam = this.exams.get(examId);
     if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, exam.orgId);
+    this.requireOnExam(ctx, "exam.write", exam.id);
     const pol = [...this.policies.values()].find((p) => p.examId === examId);
     if (exam.status !== "DRAFT" || pol?.immutable) {
       throw new ApiError("CONFLICT", "policy immutable after OPEN", 409);
@@ -778,6 +783,7 @@ export class Store {
     const exam = this.exams.get(examId);
     if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, exam.orgId);
+    this.requireOnExam(ctx, "roster.import", exam.id);
     if (exam.status === "CLOSED") throw new ApiError("CONFLICT", "This exam is closed.", 409);
     const results = [];
     for (const row of rows) {
@@ -808,6 +814,7 @@ export class Store {
     const en = this.enrollments.get(enrollmentId);
     if (!en) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, en.orgId);
+    this.requireOnExam(ctx, "roster.import", en.examId);
     if (this.exams.get(en.examId)?.status === "CLOSED") throw new ApiError("CONFLICT", "This exam is closed.", 409);
     const session = [...this.sessions.values()].find((s) => s.enrollmentId === en.id);
     if (session?.desired === "ENDED" || session?.observed === "ENDED") throw new ApiError("CONFLICT", "ended enrollment cannot issue new credentials", 409);
@@ -915,6 +922,7 @@ export class Store {
     const session = this.sessions.get(sessionId);
     if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, session.orgId);
+    this.requireOnExam(ctx, "session.command", session.examId);
     if (session.desired === "ENDED" || session.observed === "ENDED") throw new ApiError("CONFLICT", "ended sessions cannot pair devices", 409);
     if (this.exams.get(session.examId)?.status === "CLOSED") throw new ApiError("CONFLICT", "This exam is closed.", 409);
     for (const earlier of this.pairingTokens.values()) {
@@ -936,6 +944,7 @@ export class Store {
     const session = this.sessions.get(sessionId);
     if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, session.orgId);
+    this.requireOnExam(ctx, "session.command", session.examId);
     for (const t of this.pairingTokens.values()) {
       if (t.sessionId === sessionId) t.redeemed = true;
     }
@@ -1139,6 +1148,7 @@ export class Store {
     this.assertOrg(ctx, session.orgId);
     const perm = type === "EXAM_END" || type === "END" ? "exam.end" : type === "WARN" ? "session.warn" : type === "KICK" ? "session.terminate" : "session.command";
     this.require(ctx, perm);
+    this.requireOnExam(ctx, perm, session.examId);
     if (typeof idempotencyKey !== "string" || !idempotencyKey.trim() || idempotencyKey.length > 200) throw new ApiError("VALIDATION", "idempotency key is required", 400);
     const commandTypes = ["EXAM_START", "EXAM_PAUSE", "EXAM_RESUME", "EXAM_END", "WARN", "REQUEST_CLIP", "UPDATE_POLICY", "KICK", "STOP_LIVE", "START", "PAUSE", "RESUME", "END"];
     if (!commandTypes.includes(type)) throw new ApiError("VALIDATION", "unknown command type", 400);
@@ -1358,6 +1368,7 @@ export class Store {
     const s = this.sessions.get(sessionId);
     if (!s) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, s.orgId);
+    this.requireOnExam(ctx, "assignment.claim", s.examId);
     if (s.claimOwner && s.claimOwner !== ctx.userId && (s.claimUntil || 0) > Date.now()) {
       throw new ApiError("CONFLICT", "claimed", 409);
     }
@@ -1373,7 +1384,11 @@ export class Store {
     const s = this.sessions.get(sessionId);
     if (!s) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, s.orgId);
+    this.requireOnExam(ctx, "assignment.claim", s.examId);
     if (!this.memberships.has(this.memKey(s.orgId, toUserId))) throw new ApiError("TENANT_DENIED", "handoff target is outside organization", 403);
+    if (typeof toUserId !== "string" || !this.canOnExam(s.orgId, toUserId, "assignment.claim", s.examId)) {
+      throw new ApiError("TENANT_DENIED", "Hand over only to staff who can handle candidates on this exam.", 403);
+    }
     if (s.claimOwner !== ctx.userId || (s.claimUntil || 0) < Date.now()) throw new ApiError("CONFLICT", "an active claim is required for handoff", 409);
     s.claimOwner = toUserId;
     s.claimUntil = Date.now() + 30_000;
@@ -1409,6 +1424,7 @@ export class Store {
     const session = this.sessions.get(sessionId);
     if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, session.orgId);
+    this.requireOnExam(ctx, "session.read", session.examId);
     const asset = [...this.media.values()].reverse().find((m) => m.sessionId === sessionId && m.status === "verified" && !(m as { purpose?: string }).purpose);
     if (!asset) return { available: false };
     return { available: true, url: `/api/v1/media/${asset.id}/thumbnail`, expires_s: 0,
@@ -1421,6 +1437,7 @@ export class Store {
     const session = this.sessions.get(sessionId);
     if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, session.orgId);
+    this.requireOnExam(ctx, "session.live_view", session.examId);
     const watched = [...this.sessions.values()].filter((s) => s.claimOwner === ctx.userId).length;
     if (role === "subscribe" && watched > 1) throw new ApiError("QUOTA", "one watched student", 507);
     this.audit.push({ orgId: ctx.orgId, actorId: ctx.userId, action: "livekit:" + role, payload: { sessionId } });
@@ -1432,6 +1449,7 @@ export class Store {
     const session = this.sessions.get(sessionId);
     if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, session.orgId);
+    this.requireOnExam(ctx, "review.annotate", session.examId);
     if (typeof label !== "string" || !label.trim() || label.length > 2000) throw new ApiError("VALIDATION", "finding note is required", 400);
     const id = uuid();
     this.findings.set(id, { id, sessionId, orgId: session.orgId, label, status: "provisional", actorId: ctx.userId, createdAt: Date.now() });
@@ -1460,11 +1478,15 @@ export class Store {
     const finding = this.findings.get(findingId);
     if (!finding) throw new ApiError("NOT_FOUND", "finding", 404);
     this.assertOrg(ctx, finding.orgId);
+    this.requireOnExam(ctx, "review.annotate", this.findingExam(findingId));
     if (decision !== "confirmed" && decision !== "cleared") throw new ApiError("VALIDATION", "Choose confirm or clear.", 400);
     if (note !== undefined && (typeof note !== "string" || note.length > 2000)) throw new ApiError("VALIDATION", "The review note must be at most 2000 characters.", 400);
     if (finding.status !== "provisional") throw new ApiError("CONFLICT", "This finding has already been reviewed.", 409);
-    const { assigned } = this.findingReviewers(findingId);
-    if (assigned.length && !assigned.includes(ctx.userId)) throw new ApiError("TENANT_DENIED", "Only an assigned reviewer can decide this finding.", 403);
+    // Only the two assigned reviewers decide (#116), and never whoever recorded the finding.
+    const { assigned, original } = this.findingReviewers(findingId);
+    if (!assigned.length) throw new ApiError("TENANT_DENIED", "Assign two reviewers before this finding is decided.", 403);
+    if (!assigned.includes(ctx.userId)) throw new ApiError("TENANT_DENIED", "Only an assigned reviewer can decide this finding.", 403);
+    if (ctx.userId === finding.actorId || ctx.userId === original) throw new ApiError("TENANT_DENIED", "The person who recorded this finding cannot decide it.", 403);
     finding.status = decision;
     finding.decidedBy = ctx.userId;
     finding.decidedAt = Date.now();
@@ -1482,6 +1504,7 @@ export class Store {
     const finding = appeal && this.findings.get(appeal.findingId);
     if (!appeal || !finding) throw new ApiError("NOT_FOUND", "appeal", 404);
     this.assertOrg(ctx, finding.orgId);
+    this.requireOnExam(ctx, "review.annotate", this.findingExam(finding.id));
     if (outcome !== "upheld" && outcome !== "overturned" && outcome !== "modified") throw new ApiError("VALIDATION", "Choose upheld, overturned or modified.", 400);
     if (typeof rationale !== "string" || !rationale.trim() || rationale.length > 4000) throw new ApiError("VALIDATION", "Explain the decision in at most 4000 characters.", 400);
     if (!appeal.appealReviewer || appeal.appealReviewer !== ctx.userId) throw new ApiError("TENANT_DENIED", "Only the assigned appeal reviewer can record this decision.", 403);
@@ -1555,6 +1578,72 @@ export class Store {
     return this.appeals.get(id)!;
   }
 
+  /** The exam a finding belongs to, through its session. */
+  findingExam(findingId: string): string {
+    const finding = this.findings.get(findingId);
+    const examId = finding && this.sessions.get(finding.sessionId)?.examId;
+    if (!examId) throw new ApiError("NOT_FOUND", "not found", 404);
+    return examId;
+  }
+
+  /** Whether the caller is an exam admin or lead invigilator on this exam (they choose reviewers and appeal reviewers). */
+  isReviewLead(ctx: StaffContext, examId: string) {
+    if (!this.hasExamScope(ctx, examId)) return false;
+    const roles = this.examContext(ctx, examId).roles;
+    return roles.includes("exam_admin") || roles.includes("lead_invigilator");
+  }
+
+  /** Reviewer and appeal-reviewer choices belong to an exam admin or lead invigilator on the finding's exam. */
+  private requireReviewLead(ctx: StaffContext, examId: string) {
+    this.assertExamScope(ctx, examId);
+    if (this.isReviewLead(ctx, examId)) return;
+    this.audit.push({ orgId: ctx.orgId, actorId: ctx.userId, action: "deny:review.assign", payload: { examId } });
+    throw new ApiError("TENANT_DENIED", "Only an exam administrator or lead invigilator on this exam can choose reviewers.", 403);
+  }
+
+  /**
+   * Choose a finding's two reviewers (#116): the caller is an exam admin or lead on its exam and
+   * names neither themselves nor the finding's author; both are reviewers on that exam.
+   */
+  assignFindingReviewers(ctx: StaffContext, findingId: string, a: unknown, b: unknown) {
+    const finding = this.findings.get(findingId);
+    if (!finding) throw new ApiError("NOT_FOUND", "not found", 404);
+    this.assertOrg(ctx, finding.orgId);
+    const examId = this.findingExam(findingId);
+    this.requireReviewLead(ctx, examId);
+    if (typeof a !== "string" || typeof b !== "string" || !a || !b) throw new ApiError("VALIDATION", "Choose two reviewers.", 400);
+    if (a === ctx.userId || b === ctx.userId) throw new ApiError("TENANT_DENIED", "You cannot assign yourself to review this finding.", 403);
+    const { original } = this.findingReviewers(findingId);
+    if ([finding.actorId, original].some((author) => author && (author === a || author === b))) {
+      throw new ApiError("VALIDATION", "The person who recorded this finding cannot review it.", 400);
+    }
+    for (const user of [a, b]) {
+      if (!this.canOnExam(finding.orgId, user, "review.annotate", examId)) throw new ApiError("TENANT_DENIED", "Each reviewer must be a reviewer on this exam.", 403);
+    }
+    if (finding.status !== "provisional") throw new ApiError("CONFLICT", "This finding has already been reviewed.", 409);
+    this.assignReviewers(findingId, a, b);
+    this.audit.push({ orgId: finding.orgId, actorId: ctx.userId, action: "finding.reviewers_assigned", payload: { findingId, reviewers: [a, b] } });
+    return { ok: true };
+  }
+
+  /** Open an appeal (#116): an exam admin or lead on the finding's exam names a reviewer on that exam, never themselves. */
+  openAppeal(ctx: StaffContext, findingId: string, original: unknown, appealReviewer: unknown) {
+    const finding = this.findings.get(findingId);
+    if (!finding) throw new ApiError("NOT_FOUND", "not found", 404);
+    this.assertOrg(ctx, finding.orgId);
+    const examId = this.findingExam(findingId);
+    this.requireReviewLead(ctx, examId);
+    if (original !== undefined && typeof original !== "string") throw new ApiError("VALIDATION", "invalid original reviewer", 400);
+    if (typeof appealReviewer !== "string" || !appealReviewer) throw new ApiError("VALIDATION", "Choose an appeal reviewer.", 400);
+    if (appealReviewer === ctx.userId) throw new ApiError("TENANT_DENIED", "You cannot name yourself as the appeal reviewer.", 403);
+    if (!this.canOnExam(finding.orgId, appealReviewer, "review.annotate", examId)) {
+      throw new ApiError("TENANT_DENIED", "The appeal reviewer must be a reviewer on this exam.", 403);
+    }
+    const appeal = this.appeal(findingId, original, appealReviewer);
+    this.audit.push({ orgId: finding.orgId, actorId: ctx.userId, action: "appeal.opened", payload: { appealId: appeal.id, findingId, appealReviewer } });
+    return appeal;
+  }
+
   setAlias(alias: string, version: string, body: unknown) {
     this.modelRegistry.set(alias, { version, body });
   }
@@ -1593,6 +1682,19 @@ export class Store {
     return scoped;
   }
 
+  /** A staff member's organisation roles as a context without a sign-in, to check what they may do on an exam. */
+  staffMember(orgId: string, userId: string): StaffContext {
+    const roles = [...new Set(this.roles.filter((r) => r.orgId === orgId && r.userId === userId && !r.examId).map((r) => r.role))];
+    return { userId, orgId, roles, permissions: new Set(roles.flatMap((role) => ROLE_PERMS[role] || [])) };
+  }
+
+  /** Whether a member of the organisation holds `perm` through the roles that apply on this exam. */
+  canOnExam(orgId: string, userId: string, perm: string, examId: string) {
+    if (!this.memberships.has(this.memKey(orgId, userId))) return false;
+    const member = this.staffMember(orgId, userId);
+    return this.hasExamScope(member, examId) && this.examContext(member, examId).permissions.has(perm);
+  }
+
   /** Uniform 404 for exams outside the caller's organisation or assignments. */
   assertExamScope(ctx: StaffContext, examId: string) {
     if (this.hasExamScope(ctx, examId)) return;
@@ -1604,7 +1706,7 @@ export class Store {
     this.require(ctx, "exam.write");
     const exam = this.exams.get(examId);
     if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
-    this.assertExamScope(ctx, examId);
+    this.requireOnExam(ctx, "exam.write", examId);
     if (typeof role !== "string" || !(EXAM_ROLES as readonly string[]).includes(role)) {
       throw new ApiError("VALIDATION", `role must be one of ${EXAM_ROLES.join(", ")}`, 400);
     }

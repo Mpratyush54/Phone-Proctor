@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { assignable, groupAssignments } from "./staff";
 import { safeLogoutUrl } from "./logout";
-import { appealable, findingsPath, loadAllFindings, pageRange } from "./findings";
+import { appealable, examReviewersPath, findingsPath, loadAllFindings, pageRange, reviewerChoices } from "./findings";
 import { shortDigest } from "./labels";
 
 test("staff assignments group by person with roles in a fixed order", () => {
@@ -37,6 +37,13 @@ test("logout only follows https URLs on the identity provider", () => {
   assert.equal(safeLogoutUrl("http://any.example.com/logout"), null);
   assert.equal(safeLogoutUrl("http://127.0.0.1:5556/logout", "http://127.0.0.1:5556"), "http://127.0.0.1:5556/logout", "local development provider");
   assert.equal(safeLogoutUrl("http://idp.example.edu/logout", "http://idp.example.edu"), null, "plain http only on loopback");
+});
+
+test("reviewer pickers offer exam reviewers other than the caller, the author and deciders", () => {
+  assert.equal(examReviewersPath("e 1"), "/api/v1/staff?role=reviewer&exam_id=e%201");
+  const staff = [{ user_id: "me" }, { user_id: "author" }, { user_id: "decider" }, { user_id: "other" }];
+  assert.deepEqual(reviewerChoices(staff, ["me", "author", "decider"]).map((s) => s.user_id), ["other"]);
+  assert.deepEqual(reviewerChoices(staff, [undefined]).length, 4);
 });
 
 test("findings paths carry exam, status and cursor", () => {

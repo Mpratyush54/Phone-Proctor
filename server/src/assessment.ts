@@ -305,7 +305,8 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
     const exam = store.exams.get(String(req.params.id));
     if (!exam) throw new ApiError("NOT_FOUND", "Exam not found", 404);
     store.assertOrg(ctx, exam.orgId);
-    return { ctx, exam };
+    // The roles that apply on this exam decide what else the caller may see (paper.read, roster.import).
+    return { ctx: store.requireOnExam(ctx, "exam.write", exam.id), exam };
   }
   function candidate(req: Request, write = false, replayReceipt = false) {
     // A closed (ended/blocked) session can still read its own receipt, never write.
@@ -414,15 +415,23 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
     items.sort((a, b) => (req.query.order === "review" ? flags(b) - flags(a) : 0) || a.displayName.localeCompare(b.displayName) || a.id.localeCompare(b.id));
     res.json({ items: items.slice(offset, offset + 50), total: items.length });
   }));
+  // A candidate's written answers (#116): answers need results.mark on this exam; the question
+  // prompts need paper.read with a recent step-up, or a closed exam (the paper is no longer secret).
   app.get("/api/v1/exams/:id/submissions/:enrollmentId", handle((req, res) => {
-    const { exam } = adminExam(req);
+    const staffCtx = staff(req);
+    store.require(staffCtx, "results.mark");
+    const exam = store.exams.get(String(req.params.id));
+    if (!exam) throw new ApiError("NOT_FOUND", "Exam not found", 404);
+    store.assertOrg(staffCtx, exam.orgId);
+    const ctx = store.requireOnExam(staffCtx, "results.mark", exam.id);
     const enrollment = store.enrollments.get(String(req.params.enrollmentId));
     if (!enrollment || enrollment.examId !== exam.id) throw new ApiError("NOT_FOUND", "Submission not found", 404);
     const attempt = store.examAttempts.get(enrollment.id);
     if (!attempt?.receipt) throw assessmentError("Written answers are available after submission.");
+    const prompts = exam.status === "CLOSED" || (ctx.permissions.has("paper.read") && (ctx.stepUpUntil || 0) >= Date.now());
     const written = (store.assessments.get(exam.id)?.questions || []).flatMap((q, index) =>
-      q.type === "written" ? [{ prompt: q.prompt, answer: attempt.answers[index] || "" }] : []);
-    res.json({ written });
+      q.type === "written" ? [{ question: index + 1, ...(prompts ? { prompt: q.prompt } : {}), answer: attempt.answers[index] || "" }] : []);
+    res.json({ written, prompts_visible: prompts });
   }));
 
   app.get("/api/v1/exams/:id/submissions/:enrollmentId/verify", async (req, res, next) => {
@@ -432,6 +441,7 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
       const exam = store.exams.get(String(req.params.id));
       if (!exam) throw new ApiError("NOT_FOUND", "Exam not found", 404);
       store.assertOrg(ctx, exam.orgId);
+      store.requireOnExam(ctx, "submission.verify", exam.id);
       const enrollment = store.enrollments.get(String(req.params.enrollmentId));
       if (!enrollment || enrollment.examId !== exam.id) throw new ApiError("NOT_FOUND", "Submission not found", 404);
       const attempt = store.examAttempts.get(enrollment.id);

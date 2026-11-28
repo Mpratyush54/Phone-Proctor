@@ -703,13 +703,35 @@ export function bootstrapAuthorized(cfg: Pick<AppConfig, "WORKER_SERVICE_TOKEN">
 /** Kept for callers of the earlier name: the bootstrap check. */
 export const workerAuthorized = bootstrapAuthorized;
 
-export type WorkerCredential = { id: string; org: string; exam: string; iat: number; exp: number };
+/** Default absolute limit on a chain of refreshed credentials (config WORKER_CREDENTIAL_CHAIN_MAX_S). */
+export const WORKER_CREDENTIAL_CHAIN_MAX_S = 12 * 3600;
 
-/** A short-lived credential bound to one organisation and exam: `pwc1.<claims>.<key id>.<mac>` (keyring purpose "worker"). */
-export function mintWorkerCredential(store: Store, exam: { id: string; orgId: string }, now = Date.now()) {
+/**
+ * Claims of a worker credential. `root` is when the first credential of its refresh chain was
+ * issued and `chain` that credential's id; a refresh copies both (#116).
+ */
+export type WorkerCredential = { id: string; org: string; exam: string; iat: number; exp: number; root?: number; chain?: string };
+
+/** The server's record of a live worker credential (#116), checked on every use. */
+export type WorkerCredentialRecord = { id: string; orgId: string; examId: string; chain: string; root: number; iat: number; exp: number;
+  revokedAt?: number; revokedBy?: string };
+
+/**
+ * A short-lived credential bound to one organisation and exam: `pwc1.<claims>.<key id>.<mac>` (keyring purpose "worker").
+ * `chain` continues a refresh chain: the credential never outlives `rootMs + maxChainS`. It is recorded in
+ * store.workerCredentials, and only recorded, unrevoked credentials are accepted.
+ */
+export function mintWorkerCredential(store: Store, exam: { id: string; orgId: string }, now = Date.now(),
+  chain: { rootMs?: number; chain?: string; maxChainS?: number } = {}) {
   const { id: keyId, key } = store.keyring.current("worker");
   const iat = Math.floor(now / 1000);
-  const claims: WorkerCredential = { id: randomUUID(), org: exam.orgId, exam: exam.id, iat, exp: iat + WORKER_CREDENTIAL_TTL_S };
+  const root = chain.rootMs === undefined ? iat : Math.floor(chain.rootMs / 1000);
+  const id = randomUUID();
+  const claims: WorkerCredential = { id, org: exam.orgId, exam: exam.id, iat,
+    exp: Math.min(iat + WORKER_CREDENTIAL_TTL_S, root + (chain.maxChainS ?? WORKER_CREDENTIAL_CHAIN_MAX_S)), root, chain: chain.chain ?? id };
+  // Expired records are useless (the claims are refused anyway); revoked ones stay until they expire.
+  for (const [recordId, row] of store.workerCredentials) if (row.exp * 1000 <= Date.now()) store.workerCredentials.delete(recordId);
+  store.workerCredentials.set(id, { id, orgId: exam.orgId, examId: exam.id, chain: claims.chain!, root, iat, exp: claims.exp });
   const body = Buffer.from(JSON.stringify(claims)).toString("base64url");
   const mac = createHmac("sha256", key).update(`worker.v1:${keyId}:${body}`).digest("base64url");
   return { credential: `${CREDENTIAL_PREFIX}.${body}.${keyId}.${mac}`, claims };
@@ -730,6 +752,9 @@ export function readWorkerCredential(store: Store, authorization: string | undef
     const claims = JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as WorkerCredential;
     if (typeof claims?.exam !== "string" || typeof claims.org !== "string" || typeof claims.exp !== "number" || typeof claims.id !== "string") return;
     if (claims.exp * 1000 <= now) return;
+    // Authentic is not enough: the server must still hold a live, unrevoked record of it (#116).
+    const row = store.workerCredentials.get(claims.id);
+    if (!row || row.revokedAt !== undefined || row.examId !== claims.exam || row.orgId !== claims.org) return;
     return claims;
   } catch { return; }
 }
@@ -788,7 +813,8 @@ export function installTriage(app: Express, store: Store, cfg: AppConfig, staffF
     const exam = store.exams.get(examId);
     let via: "staff" | "refresh" | "bootstrap";
     let actorId: string | undefined;
-    if (exam && workerCredentialFor(store, authorization, examId)) via = "refresh";
+    const previous = exam ? workerCredentialFor(store, authorization, examId) : undefined;
+    if (previous) via = "refresh";
     else if (bearer(authorization) && bootstrapAuthorized(cfg, authorization)) via = "bootstrap";
     else if (bearer(authorization)) throw new ApiError("AUTH_DENIED", "invalid worker credential", 401);
     else {
@@ -803,9 +829,60 @@ export function installTriage(app: Express, store: Store, cfg: AppConfig, staffF
     }
     if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
     openOnly(exam);
-    const { credential, claims } = mintWorkerCredential(store, exam);
-    store.audit.push({ orgId: exam.orgId, actorId, action: "worker.credential_issued", payload: { examId: exam.id, credentialId: claims.id, via, expiresAt: claims.exp * 1000 } });
-    res.status(201).json({ credential, credential_id: claims.id, exam_id: exam.id, expires_at: new Date(claims.exp * 1000).toISOString(), expires_in_s: WORKER_CREDENTIAL_TTL_S });
+    // A refresh continues its chain, which ends WORKER_CREDENTIAL_CHAIN_MAX_S after its first credential (#116).
+    const maxChainS = cfg.WORKER_CREDENTIAL_CHAIN_MAX_S ?? WORKER_CREDENTIAL_CHAIN_MAX_S;
+    const root = previous ? previous.root ?? previous.iat : undefined;
+    if (root !== undefined && Date.now() / 1000 - root >= maxChainS) {
+      throw new ApiError("AUTH_DENIED", "This worker credential chain reached its time limit. Start a new one.", 401);
+    }
+    const { credential, claims } = mintWorkerCredential(store, exam, Date.now(),
+      previous ? { rootMs: root! * 1000, chain: previous.chain ?? previous.id, maxChainS } : { maxChainS });
+    store.audit.push({ orgId: exam.orgId, actorId, action: "worker.credential_issued", payload: { examId: exam.id, credentialId: claims.id, via,
+      chainId: claims.chain, chainStartedAt: claims.root! * 1000, expiresAt: claims.exp * 1000 } });
+    res.status(201).json({ credential, credential_id: claims.id, exam_id: exam.id, expires_at: new Date(claims.exp * 1000).toISOString(),
+      expires_in_s: Math.max(0, claims.exp - claims.iat) });
+  }));
+
+  /** Staff who may mint worker credentials for an exam may also list and revoke them (recent step-up). */
+  const credentialAdmin = (req: Request) => {
+    const ctx = staffFrom(req);
+    const exam = store.exams.get(String(req.params.id));
+    if (!exam) throw new ApiError("NOT_FOUND", "not found", 404);
+    store.assertOrg(ctx, exam.orgId);
+    if (ctx.permissions.has("platform.ops")) store.require(ctx, "platform.ops");
+    else store.requireOnExam(ctx, "exam.end", exam.id);
+    if ((ctx.stepUpUntil || 0) < Date.now()) throw new ApiError("STEP_UP_REQUIRED", "recent auth required", 403);
+    return { ctx, exam };
+  };
+  const liveCredentials = (examId: string) => [...store.workerCredentials.values()].filter((row) => row.examId === examId && row.exp * 1000 > Date.now());
+
+  // Live worker credentials of the exam (no secrets: ids and times only).
+  app.get("/api/v1/exams/:id/worker-credentials", handle((req, res) => {
+    const { exam } = credentialAdmin(req);
+    res.json({ items: liveCredentials(exam.id).map((row) => ({ credential_id: row.id, chain_id: row.chain,
+      issued_at: new Date(row.iat * 1000).toISOString(), chain_started_at: new Date(row.root * 1000).toISOString(),
+      expires_at: new Date(row.exp * 1000).toISOString(), revoked_at: row.revokedAt ? new Date(row.revokedAt).toISOString() : null })) });
+  }));
+
+  // Revoke one credential's whole refresh chain, or (no credential_id) every live worker credential of the exam. Audited.
+  app.post("/api/v1/exams/:id/worker-credentials/revoke", handle((req, res) => {
+    const { ctx, exam } = credentialAdmin(req);
+    const body = parseBody(z.strictObject({ credential_id: z.string().uuid().optional() }), req.body, "worker credential revocation");
+    let targets = liveCredentials(exam.id);
+    if (body.credential_id) {
+      const named = store.workerCredentials.get(body.credential_id);
+      if (!named || named.examId !== exam.id) throw new ApiError("NOT_FOUND", "Worker credential not found.", 404);
+      targets = targets.filter((row) => row.chain === named.chain);
+    }
+    const now = Date.now();
+    const revoked = targets.filter((row) => row.revokedAt === undefined).map((row) => {
+      row.revokedAt = now;
+      row.revokedBy = ctx.userId;
+      return row.id;
+    });
+    store.audit.push({ orgId: exam.orgId, actorId: ctx.userId, action: "worker.credential_revoked", payload: { examId: exam.id,
+      credentialIds: revoked, ...(body.credential_id ? { credentialId: body.credential_id } : { all: true }) } });
+    res.json({ revoked });
   }));
 
   // Subscribe-only, hidden LiveKit token for the AI worker.

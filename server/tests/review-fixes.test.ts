@@ -56,7 +56,9 @@ function reviewFixture() {
   const bea = addStaff(store, seeded.orgId, "Bea");
   const cal = addStaff(store, seeded.orgId, "Cal");
   const dee = addStaff(store, seeded.orgId, "Dee");
-  const { creds } = enrolled(store, author.ctx);
+  const { exam, creds } = enrolled(store, author.ctx);
+  // Reviewers act on exams they are assigned to (#116).
+  for (const reviewer of [bea, cal, dee]) store.staffAssignments.push({ examId: exam.id, userId: reviewer.id, role: "reviewer" });
   return { store, author, bea, cal, dee, sessionId: creds[0].session_id };
 }
 
@@ -71,8 +73,8 @@ test("F1: the finding author and its deciders can never decide an appeal, whatev
     store.decideFinding(bea.ctx, finding.id, "confirmed", "seen");
     const appeal = (body: unknown) => call(base, `/api/v1/findings/${finding.id}/appeal`, { method: "POST", staff: author.session, body: JSON.stringify(body) });
     // Naming an assigned (non-deciding) reviewer as "original" must not let the author decide.
-    assert.equal((await appeal({ original_reviewer_id: cal.id, appeal_reviewer_id: author.id })).status, 400);
-    assert.equal((await appeal({ appeal_reviewer_id: author.id })).status, 400, "author cannot be the appeal reviewer");
+    assert.equal((await appeal({ original_reviewer_id: cal.id, appeal_reviewer_id: author.id })).status, 403);
+    assert.equal((await appeal({ appeal_reviewer_id: author.id })).status, 403, "author cannot be the appeal reviewer (nor name themselves, #116)");
     assert.equal((await appeal({ appeal_reviewer_id: bea.id })).status, 400, "the reviewer who confirmed cannot be the appeal reviewer");
     assert.equal((await appeal({ original_reviewer_id: cal.id, appeal_reviewer_id: dee.id })).status, 400, "a supplied original that conflicts with server records is rejected");
     const opened = await appeal({ original_reviewer_id: author.id, appeal_reviewer_id: dee.id });
@@ -96,6 +98,7 @@ test("F2: appeals need a decided finding, one active appeal per revision, and de
   const sessionId = [...store.sessions.keys()][0];
   const finding = store.addFinding(author.ctx, sessionId, "Looked away");
   assert.throws(() => store.appeal(finding.id, undefined, dee.id), (e: ApiError) => e.status === 409, "provisional findings cannot be appealed");
+  store.assignReviewers(finding.id, bea.id, cal.id);
   store.decideFinding(bea.ctx, finding.id, "cleared", "fine");
   const first = store.appeal(finding.id, undefined, dee.id);
   assert.throws(() => store.appeal(finding.id, undefined, cal.id), (e: ApiError) => e.status === 409, "one active appeal per finding decision");
@@ -202,7 +205,10 @@ test("F5: nested writes fail fast and a hung request releases the write queue", 
       fetch(base + "/api/v1/auth/step-up/", { method: "POST", headers: { cookie, "x-csrf-token": csrf, "content-type": "application/json" }, body: "{}" }).then((r) => r.status),
       new Promise((resolve) => setTimeout(() => resolve("deadlock"), 3000)),
     ]);
-    assert.equal(stepUp, 200);
+    // Strict routing (#116): the alias is no longer a route, and answering it never deadlocks the queue.
+    assert.equal(stepUp, 404);
+    const direct = await fetch(base + "/api/v1/auth/step-up", { method: "POST", headers: { cookie, "x-csrf-token": csrf, "content-type": "application/json" }, body: "{}" });
+    assert.equal(direct.status, 200);
     // A handler that never ends must not hold the transaction forever.
     const session = store.createStaffSession([...store.orgs.keys()][0], [...store.users.keys()][0]);
     const hung = fetch(base + "/api/test/hang", { method: "POST", headers: { cookie: `pp_session=${session.raw}`, "x-csrf-token": session.csrf } }).catch(() => "reset");

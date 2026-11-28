@@ -164,7 +164,7 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
           const exam = store.exams.get(console.examId!);
           if (!exam) throw new Error("exam missing");
           store.assertOrg(ctx, exam.orgId);
-          store.assertExamScope(ctx, exam.id);
+          store.requireOnExam(ctx, "session.read", exam.id);
           for (const item of store.deltas(console.examId!, console.seq)) {
             send(ws, { v: 1, type: "console-delta", payload: item });
             console.seq = item.stream_seq;
@@ -218,7 +218,7 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
         const examId = url.searchParams.get("exam_id") || "";
         const seq = Number(url.searchParams.get("after_seq") || 0);
         // Without exam_id the socket only carries console push topics, each authorized on subscribe.
-        if (!ctx.permissions.has("session.read") || (url.searchParams.has("exam_id") && !store.hasExamScope(ctx, examId))) return 403;
+        if (!ctx.permissions.has("session.read") || (url.searchParams.has("exam_id") && !(store.hasExamScope(ctx, examId) && store.examContext(ctx, examId).permissions.has("session.read")))) return 403;
         if (!Number.isSafeInteger(seq) || seq < 0) return 400;
         return { console: { examId: url.searchParams.has("exam_id") ? examId : undefined, session: raw, seq } };
       }).then((result) => {
