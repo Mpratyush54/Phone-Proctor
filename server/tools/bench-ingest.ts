@@ -85,7 +85,13 @@ const percentile = (values: number[], p: number) => {
 async function durableWrites() {
   if (!databaseUrl) return undefined;
   const durable = new DurableStore(store, databaseUrl, "bench-secret");
+  // Longest event-loop stall during a phase (10 ms resolution histogram).
+  const loop = () => { const h = monitorEventLoopDelay({ resolution: 10 }); h.enable(); return () => { h.disable(); return Math.round(h.max / 1e6); }; };
+  // Startup: load the checkpoint (an empty database: write the whole state once).
+  const initLoop = loop();
+  const initStart = performance.now();
   await durable.initialize();
+  const initialize = { ms: Math.round(performance.now() - initStart), loop_max_ms: initLoop() };
   const enrollments = [...store.examAttempts.keys()];
   let edit = 0;
   const autosave = () => durable.run(() => {
@@ -93,8 +99,6 @@ async function durableWrites() {
     attempt.answers[QUESTIONS - 1] = "Edited " + edit;
     attempt.version += 1;
   });
-  // Longest event-loop stall during a phase (10 ms resolution histogram).
-  const loop = () => { const h = monitorEventLoopDelay({ resolution: 10 }); h.enable(); return () => { h.disable(); return Math.round(h.max / 1e6); }; };
   try {
     await autosave(); // warm up
     const sequentialLoop = loop();
@@ -117,7 +121,7 @@ async function durableWrites() {
     const burstMs = performance.now() - burstStart;
     const burstStall = burstLoop();
     return {
-      writes,
+      initialize, writes,
       sequential: { p50_ms: percentile(sequential, 0.5), p95_ms: percentile(sequential, 0.95), writes_per_s: Number((writes / (sequentialMs / 1000)).toFixed(2)), loop_max_ms: sequentialStall },
       burst: { ok: concurrent.length, failed: outcomes.filter((o) => o.status === "rejected").length,
         p50_ms: percentile(concurrent, 0.5), p95_ms: percentile(concurrent, 0.95), writes_per_s: Number((concurrent.length / (burstMs / 1000)).toFixed(2)), loop_max_ms: burstStall },
