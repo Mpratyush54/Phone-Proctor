@@ -374,6 +374,10 @@ legend { font-size: var(--text-sm); font-weight: var(--weight-medium); padding: 
 .form-footer > button { flex-shrink: 0; }
 .unsaved-label { display: inline-flex; font-size: var(--text-xs); color: var(--warning); font-weight: var(--weight-regular); }
 .csv-input { margin-top: var(--space-2); font-family: var(--font-mono); font-size: var(--text-xs); }
+.csv-input::placeholder { color: var(--text-subtle); }
+.csv-problems { display: flex; flex-direction: column; gap: 2px; margin: var(--space-2) 0 0; padding: 0; list-style: none; }
+.csv-problems .field-error { font-size: var(--text-sm); }
+.token-dialog .token-value { display: block; margin-top: var(--space-4); }
 
 /* ---------- Workspace shell ---------- */
 
@@ -568,11 +572,19 @@ legend { font-size: var(--text-sm); font-weight: var(--weight-medium); padding: 
   list-style: none;
   font-size: var(--text-base);
 }
-.breadcrumb li { display: flex; align-items: center; gap: var(--space-2); min-width: 0; white-space: nowrap; }
+/* Earlier crumbs keep their width; the exam crumb and the page crumb shorten with an ellipsis instead of overlapping. */
+.breadcrumb li { display: flex; align-items: center; gap: var(--space-2); flex-shrink: 0; white-space: nowrap; }
+.breadcrumb li:last-child { flex-shrink: 1; min-width: 0; }
+.breadcrumb li.crumb-exam { flex-shrink: 1; min-width: 64px; max-width: 280px; }
 .breadcrumb li + li::before { content: "/"; color: var(--border-strong); }
 .breadcrumb a { color: var(--text-muted); }
 .breadcrumb a:hover { color: var(--text); }
+.breadcrumb .crumb-exam a, .breadcrumb .crumb-page { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .breadcrumb [aria-current="page"] { display: flex; align-items: center; gap: var(--space-2); font-weight: var(--weight-medium); overflow: hidden; text-overflow: ellipsis; }
+.breadcrumb .crumb-page { display: block; }
+.more-menu { position: relative; }
+.more-menu > button svg { color: var(--text-muted); }
+.more-menu > .menu { top: calc(100% + var(--space-1)); right: 0; min-width: 180px; }
 .breadcrumb svg { flex-shrink: 0; color: var(--text-muted); }
 .topbar-actions { display: flex; align-items: center; gap: var(--space-2); flex-shrink: 0; }
 .connection-label { display: inline-flex; align-items: center; gap: 6px; color: var(--warning); font-size: var(--text-xs); font-weight: var(--weight-medium); }
@@ -741,6 +753,9 @@ tr:last-child td { border-bottom: 0; }
 tbody tr:hover { background: var(--surface-subtle); }
 .record-title { display: flex; align-items: center; gap: 10px; font-weight: var(--weight-medium); color: var(--text); }
 .record-title:hover { color: var(--accent-text); }
+/* Long titles stay on one line in tables; the full title is in the title attribute. */
+.record-title-text { min-width: 0; max-width: min(440px, 36vw); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+td.nowrap, th.nowrap, .nowrap { white-space: nowrap; }
 .record-icon {
   display: inline-flex;
   align-items: center;
@@ -860,7 +875,15 @@ tbody tr:hover { background: var(--surface-subtle); }
 .exam-state-rail > div:last-child { border-right: 0; }
 .exam-state-rail > div > span:first-child { color: var(--text-muted); font-size: var(--text-xs); }
 .exam-state-rail > div > strong { font-size: var(--text-md); font-weight: var(--weight-medium); font-variant-numeric: tabular-nums; }
-.rail-note { margin: calc(var(--space-5) * -1 + var(--space-2)) 0 var(--space-5); color: var(--text-muted); font-size: var(--text-xs); }
+.rail-note { display: flex; flex-direction: column; gap: var(--space-1); margin: calc(var(--space-5) * -1 + var(--space-2)) 0 var(--space-5); color: var(--text-muted); font-size: var(--text-xs); }
+.rail-reason { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; color: var(--text); font-size: var(--text-sm); }
+.rail-reason > svg { color: var(--warning); flex-shrink: 0; }
+.rail-reason .text-link { margin-left: var(--space-1); }
+/* The desk's own refresh state: a quiet dot, so it isn't read as the exam's status. */
+.live-indicator { display: inline-flex; align-items: center; gap: 6px; color: var(--text-muted); font-size: var(--text-xs); font-weight: var(--weight-medium); white-space: nowrap; }
+.live-indicator > span { width: 7px; height: 7px; border-radius: 50%; background: var(--text-subtle); }
+.live-indicator.is-connected > span { background: var(--success); }
+.live-indicator.is-reconnecting > span { background: var(--warning); }
 .page-tabs { display: flex; gap: var(--space-5); margin-bottom: var(--space-4); border-bottom: 1px solid var(--border); }
 .page-tabs > button {
   min-height: 40px;
