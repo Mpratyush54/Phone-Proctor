@@ -237,7 +237,7 @@ export function Candidate() {
     setDraft(value);
   }
   return <div className="candidate-shell">
-    <header className="candidate-header"><span><span className="brand-mark"><Icon name="shield" size={16}/></span><b>Phone-Proctor</b></span>{view && time && !view.receipt && <span className="candidate-clock" aria-hidden="true">{view.clockStopped ? `Paused at ${time}` : time}</span>}</header>
+    <header className="candidate-header"><span><span className="brand-mark"><Icon name="shield" size={16}/></span><b>Phone-Proctor</b></span>{view && time && !view.receipt && <span className="candidate-clock" role="timer" aria-label="Time remaining">{view.clockStopped ? `Clock paused at ${time}` : `${time} left`}</span>}</header>
     {view && !view.receipt && view.state !== "ended" && <ScreenCodeBadge/>}
     <main className="candidate-main" id="main-content">
       {booting ? <p role="status" className="candidate-status">Checking your exam access…</p> : !view ? <>
@@ -250,9 +250,7 @@ export function Candidate() {
         {warnings.map((w) => <div key={w.id} className="notice notice-warning" role="alert"><span><strong>Message from your invigilator</strong> · {new Date(w.at).toLocaleTimeString()}<br/>{w.message}</span><button onClick={() => setDismissed((list) => [...list, w.id])}>I understand</button></div>)}
         <section className="candidate-intro"><h1>{view.title}</h1>
           {view.instructions && view.state !== "submitted" && <p className="candidate-instructions">{view.instructions}</p>}</section>
-        {(time && !view.receipt) && <div className="candidate-meter"><span>{view.completed.length} of {plural(view.total, "question")} answered</span>
-          <span role="timer" aria-label="Time remaining"><strong>{view.clockStopped ? `Clock paused at ${time}` : `${time} left`}</strong></span>
-          {writable && <span className="candidate-observation"><Icon name="shield" size={14}/> Your laptop is being observed</span>}
+        {(time && !view.receipt) && <div className="candidate-meter"><span>{view.completed.length} of {plural(view.total, "question")} answered</span>          {writable && <span className="candidate-observation"><Icon name="shield" size={14}/> Your laptop is being observed</span>}
           {!!view.creditedMinutes && <span>{plural(view.creditedMinutes, "minute")} added back for interruptions</span>}</div>}
         {connectionLost && !view.receipt && <div className="notice notice-warning" role="status"><span>{CONNECTION_LOST}</span><button onClick={() => void load()}>Reconnect now</button></div>}
         {view.receipt ? <section className="candidate-card candidate-done"><span className="candidate-done-icon"><Icon name="check" size={22}/></span><h2>Your exam has been submitted</h2>

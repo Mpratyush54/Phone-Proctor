@@ -71,6 +71,13 @@ CAMERA_CONSENT_NOTICE = "laptop.camera.v1"
 CAMERA_CONSENT_TEXT = "I agree to camera analysis and live camera viewing while the exam is active."
 SCREEN_CONSENT_NOTICE = "laptop.screen.v1"
 SCREEN_CONSENT_TEXT = "I agree to share the whole display with authorized invigilators while the exam is active."
+# Connect screen wording (#120): the same terms as the staff console ("laptop token", admin/DESIGN.md).
+TOKEN_LABEL = "Laptop token"
+CONNECT_EXPLANATION = "Enter the laptop token from your invigilator. When the exam page opens, it asks for your separate candidate code."
+MISSING_TOKEN_TEXT = "Enter your laptop token and agree to the camera notice to continue."
+RECONNECT_LABEL = "Reconnect to my exam"
+ADDRESS_MISMATCH_TEXT = ("This laptop's Phone-Proctor app isn't set up correctly for your institution, so it can't connect. "
+                         "Ask your invigilator or IT support to check the app's settings.")
 MICROPHONE_CONSENT_NOTICE = "laptop.microphone.v1"
 MICROPHONE_CONSENT_DECLINED = ("Without the microphone your invigilator cannot start this exam for you. "
                                "Select Review microphone to change your answer.")
@@ -395,13 +402,13 @@ class DesktopWindow(QMainWindow):
         title = QLabel("Connect to your exam")
         title.setStyleSheet("font-size: 24px; font-weight: 650")
         layout.addWidget(title)
-        explanation = QLabel("Enter the laptop enrollment token from your invigilator. The exam will then ask for your separate candidate code.")
+        explanation = QLabel(CONNECT_EXPLANATION)
         explanation.setWordWrap(True)
         layout.addWidget(explanation)
         self.token = QLineEdit()
         self.token.setEchoMode(QLineEdit.EchoMode.Password)
-        self.token.setPlaceholderText("Laptop enrollment token")
-        self.token.setAccessibleName("Laptop enrollment token")
+        self.token.setPlaceholderText(TOKEN_LABEL)
+        self.token.setAccessibleName(TOKEN_LABEL)
         layout.addWidget(self.token)
         self.camera = QCheckBox(CAMERA_CONSENT_TEXT)
         self.screen = QCheckBox(SCREEN_CONSENT_TEXT)
@@ -413,7 +420,7 @@ class DesktopWindow(QMainWindow):
         self.connect_button = QPushButton("Connect to exam")
         self.connect_button.clicked.connect(self.start)
         layout.addWidget(self.connect_button)
-        self.resume_button = QPushButton("Reconnect to last enrollment")
+        self.resume_button = QPushButton(RECONNECT_LABEL)
         self.resume_button.setVisible(bool(self.settings_store.value("enrollment")))
         self.resume_button.clicked.connect(lambda: self.start(True))
         layout.addWidget(self.resume_button)
@@ -425,7 +432,7 @@ class DesktopWindow(QMainWindow):
             return
         token = self.token.text().strip()
         if not self.camera.isChecked() or (not resume and not token):
-            self.notice.setText("Enter your enrollment token and review the camera consent to continue.")
+            self.notice.setText(MISSING_TOKEN_TEXT)
             return
         if self.screen.isChecked() and not self.screen_available():
             self.notice.setText("Use one display and grant Phone-Proctor screen recording permission before connecting.")
@@ -452,7 +459,7 @@ class DesktopWindow(QMainWindow):
             args.enroll_token = token or None
             validate_endpoints(self.origin, args.gateway)
             if not self.config.development and urlsplit(self.origin).hostname != urlsplit(args.gateway).hostname:
-                raise PermissionError("The managed exam and gateway must use the same institution hostname.")
+                raise PermissionError(ADDRESS_MISMATCH_TEXT)
             cert = None
             if not self.config.development:
                 directory = Path(self.config.cert_dir).expanduser() if self.config.cert_dir else None
