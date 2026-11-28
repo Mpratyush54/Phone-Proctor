@@ -90,9 +90,13 @@ loop like a recording ("looped"), and one that stays dark for 10 s. Known misses
   judged. A dim, flat still photo (mean brightness well under normal but above the dark check's
   threshold, with little contrast) can therefore avoid the frozen check without any added noise,
   and the dark check does not catch it either; face detection, the identity re-checks and the
-  sampling-quality details remain;
+  sampling-quality details remain. In a dim but not dark room with a noisy webcam, the frozen
+  check compares pictures averaged over neighbouring pixels, so an honest person's small movements
+  stand out from the noise. A camera whose noise is smoothed or correlated across pixels gains less
+  from this averaging;
 - a camera that changes resolution mid-exam is judged on from the change; frozen, dark and loop
-  times carry on across it;
+  times carry on across it. Each picture size is compared with its own earlier samples, so a still
+  photo that switches between two sizes, even on every sample, is still flagged frozen;
 - a candidate who sits very still for a long time can be flagged frozen. Steady rocking or leaning
   is rarely flagged looped, but a movement as regular as a metronome can be; reviewers should check
   the clip. Neither is misconduct, and both must be reviewed by a person.
