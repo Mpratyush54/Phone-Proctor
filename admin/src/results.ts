@@ -65,6 +65,20 @@ export const scoreText = (points: number, max: number) => `${formatPoints(points
 
 export type ResultCounts = Partial<Record<ResultStatus, number>>;
 
+/** Reason length the server accepts when reopening a released result (#113). */
+export const REOPEN_REASON = { min: 5, max: 500 };
+
+/** Check a reopen reason before sending it; the server applies the same rule. */
+export function reopenReason(input: string): { ok: true; value: string } | { ok: false; message: string } {
+  const value = input.trim();
+  if (value.length < REOPEN_REASON.min) return { ok: false, message: `Give a reason of at least ${REOPEN_REASON.min} characters. It is kept in the audit log.` };
+  if (value.length > REOPEN_REASON.max) return { ok: false, message: `Keep the reason under ${REOPEN_REASON.max} characters.` };
+  return { ok: true, value };
+}
+
+/** Whether this viewer can reopen this result: only a released result, only with the release permission. */
+export const canReopen = (status: ResultStatus | undefined, canRelease: boolean) => canRelease && status === "released";
+
 /** What a release would do, for the confirmation dialog. */
 export function releasePlan(counts: ResultCounts) {
   const ready = counts.marked ?? 0;

@@ -10,6 +10,12 @@ The installed candidate desktop, Android companion and staff console share the c
 6. Authorized staff select **Start live viewing** on the exam’s candidate wall. Up to 100 candidates have a display preview, webcam preview, and latest consented phone snapshot in roster order. Enlarge a candidate directly or from a review alert. Open the session record when historical evidence is needed.
 7. Confirmation, the deadline, or staff ending the session finalizes the saved answers. The candidate receives a durable receipt. Submission queues the terminal laptop command and disables live and phone capture. Multiple-choice scoring runs automatically. Staff can fetch written answers and review monitoring evidence separately.
 
+## Marking, release and reopening
+
+Markers (`results.mark`) mark written answers on the **Results** page until the result is released. Releasing (`results.release`, with a recent identity check) freezes the candidate's marks and shows their score on the candidate page. The page checks for a released result after submission without a reload: first after 15 seconds, then less often, up to every 5 minutes. It stops once the result is shown or the candidate's access ends.
+
+A released result is the only frozen state, so reopening it withdraws the release. Staff with `results.release` (and a recent identity check) select **Reopen result** on the candidate's marking view and give a reason (5 to 500 characters). The candidate stops seeing the score at once, marks can change again, and the result has to be released again. The reopen is written to the hash-chained audit log (`result.reopened`, with the reason and the withdrawn score) and to the append-only `result_withdrawal` table. `result_release` keeps every release, so the history shows each release and reopen.
+
 ## Checks before the exam
 
 Turn on **Checks before the exam** in exam setup before you open enrollment. New exams have it on. The exam policy key is `prechecks` (`true`, or `{ "required": [...] }` to choose the steps). The default steps depend on the policy:

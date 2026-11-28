@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import http from "node:http";
 import test from "node:test";
 import { createApp } from "../src/app.js";
@@ -257,5 +258,117 @@ test("results: release rules, candidate sees only their own result after release
     const theirs = lines.find((line) => line !== mine && line !== lines[0])!;
     assert.equal(theirs, `'=cmd|' /C calc'!A0,"Smith, ""Jo""",0,,,0,8,submitted,'@digest`);
     assert.ok(store.audit.some((row) => row.action === "results.exported"));
+  } finally { await server.close(); }
+});
+
+test("results: reopening a released result withdraws the release, needs the release permission and a reason, and is audited", async () => {
+  const store = new Store("results-pepper");
+  const server = await serve(store);
+  try {
+    const c = await setup(store, server.base);
+    await answerAll(c, true);
+    const marker = staffWith(store, c.orgId, "marker", ["reviewer"], [c.exam.id]);
+    const stranger = staffWith(store, c.orgId, "stranger", ["reviewer"]);
+    const admin = staffWith(store, c.orgId, "admin", ["exam_admin"], [], true);
+    const noStepUp = staffWith(store, c.orgId, "admin2", ["exam_admin"]);
+    const reopen = `${c.url}/${c.enrollment.id}/reopen`;
+    const mark = (q: number, points: number, version: number) => call(`${c.url}/${c.enrollment.id}/marks/${q}`, marker, "PUT", { points, version });
+    const reason = "Second marker found an adding-up error";
+
+    await mark(1, 5, 0);
+    await mark(2, 1, 0);
+    assert.equal((await call(reopen, admin, "POST", { reason })).status, 409, "nothing to reopen before release");
+    assert.equal((await call(`${c.url}/release`, admin, "POST", {})).status, 200);
+    assert.equal((await c.candidate("assessment")).json.result.points, 8);
+    assert.equal((await mark(2, 0, 1)).status, 409, "released marks are frozen");
+
+    // Permissions follow release: markers can't reopen, unassigned staff get 404, admins need step-up.
+    assert.equal((await call(reopen, marker, "POST", { reason })).status, 403);
+    assert.equal((await call(reopen, stranger, "POST", { reason })).status, 404);
+    const stepUp = await call(reopen, noStepUp, "POST", { reason });
+    assert.equal(stepUp.status, 403);
+    assert.equal(stepUp.json.code, "STEP_UP_REQUIRED");
+    for (const bad of [undefined, "", "   ", "abc", 42, "x".repeat(501)]) {
+      assert.equal((await call(reopen, admin, "POST", { reason: bad })).status, 400, String(bad));
+    }
+    assert.equal(store.resultReleases.has(c.enrollment.id), true, "refused attempts change nothing");
+    assert.equal(store.audit.some((row) => row.action === "result.reopened"), false);
+
+    const reopened = await call(reopen, admin, "POST", { reason: `  ${reason}  ` });
+    assert.equal(reopened.status, 200, JSON.stringify(reopened.json));
+    assert.equal(reopened.json.status, "marked");
+    assert.equal(store.resultReleases.has(c.enrollment.id), false);
+    assert.equal((await c.candidate("assessment")).json.result, undefined, "the candidate stops seeing the withdrawn result");
+    const entry = store.audit.find((row) => row.action === "result.reopened");
+    assert.ok(entry, "reopen is audited");
+    const payload = entry.payload as { examId: string; enrollmentId: string; reason: string; release: { points: number; total: number } };
+    assert.deepEqual([payload.examId, payload.enrollmentId, payload.reason], [c.exam.id, c.enrollment.id, reason]);
+    assert.deepEqual([payload.release.points, payload.release.total], [8, 8]);
+    assert.equal((await call(reopen, admin, "POST", { reason })).status, 409, "already reopened");
+
+    // Marks change again, then the result is released again with the new score.
+    assert.equal((await mark(2, 0, 1)).status, 200);
+    assert.equal((await call(`${c.url}/release`, admin, "POST", {})).status, 200);
+    assert.equal((await c.candidate("assessment")).json.result.points, 7);
+  } finally { await server.close(); }
+});
+
+const OPENAPI_YAML = readFileSync(new URL("../../contracts/v1/openapi.yaml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+
+/** The methods documented for one path in contracts/v1/openapi.yaml. */
+function documentedMethods(path: string): string[] {
+  const start = OPENAPI_YAML.indexOf(`\n  ${path}:\n`);
+  if (start < 0) return [];
+  const body = OPENAPI_YAML.slice(start + path.length + 5);
+  const block = body.slice(0, body.search(/\n {2}\S|\ncomponents:/));
+  return [...block.matchAll(/^ {4}(get|put|post|patch|delete):$/gm)].map((m) => m[1]);
+}
+
+/** The `required` list of a named component schema in the YAML (top-level of the schema only). */
+function requiredOf(schema: string): string[] {
+  const start = OPENAPI_YAML.indexOf(`\n    ${schema}:\n`);
+  assert.ok(start >= 0, `schema ${schema} is documented`);
+  const body = OPENAPI_YAML.slice(start + schema.length + 7);
+  const block = body.slice(0, body.search(/\n {4}\S/));
+  const line = block.match(/^ {6}required: \[([^\]]*)\]$/m);
+  assert.ok(line, `schema ${schema} lists required fields`);
+  return line[1].split(",").map((name) => name.trim());
+}
+
+function assertShape(body: Record<string, unknown>, schema: string) {
+  for (const key of requiredOf(schema)) assert.ok(key in body, `${schema}.${key} is in the response: ${JSON.stringify(body).slice(0, 300)}`);
+}
+
+test("OpenAPI documents every results route and the response shapes they return", async () => {
+  const store = new Store("results-pepper");
+  const app = createApp(loadConfig({ NODE_ENV: "test" } as NodeJS.ProcessEnv), store);
+  const stack = (app as unknown as { _router: { stack: { route?: { path: string; methods: Record<string, boolean> } }[] } })._router.stack;
+  const routes = stack.flatMap((layer) => layer.route && layer.route.path.includes("/results")
+    ? Object.keys(layer.route.methods).map((method) => ({ path: layer.route!.path.replace(/:(\w+)/g, "{$1}"), method })) : []);
+  assert.ok(routes.length >= 6, JSON.stringify(routes));
+  for (const route of routes) {
+    assert.ok(documentedMethods(route.path).includes(route.method), `${route.method.toUpperCase()} ${route.path} is in contracts/v1/openapi.yaml`);
+  }
+
+  const server = await serve(store);
+  try {
+    const json = await (await fetch(`${server.base}/openapi.json`)).json() as { paths: Record<string, Record<string, unknown>> };
+    for (const route of routes) assert.ok(json.paths[route.path]?.[route.method], `${route.method.toUpperCase()} ${route.path} is in /api/v1/openapi.json`);
+
+    const c = await setup(store, server.base);
+    await answerAll(c, true);
+    const marker = staffWith(store, c.orgId, "marker", ["reviewer"], [c.exam.id]);
+    const admin = staffWith(store, c.orgId, "admin", ["exam_admin"], [], true);
+    const list = (await call(c.url, marker)).json;
+    assertShape(list, "ResultsPage");
+    assertShape(list.items[0], "ResultRow");
+    assertShape(list.items[0].auto, "Score");
+    assertShape((await call(`${c.url}/${c.enrollment.id}`, marker)).json, "ResultDetail");
+    const saved = (await call(`${c.url}/${c.enrollment.id}/marks/1`, marker, "PUT", { points: 5, version: 0 })).json;
+    assertShape(saved, "MarkSaved");
+    assertShape(saved.mark, "ResultMark");
+    await call(`${c.url}/${c.enrollment.id}/marks/2`, marker, "PUT", { points: 1, version: 0 });
+    assertShape((await call(`${c.url}/release`, admin, "POST", {})).json, "ReleaseOutcome");
+    assertShape((await call(`${c.url}/${c.enrollment.id}/reopen`, admin, "POST", { reason: "Checking the contract" })).json, "ReopenOutcome");
   } finally { await server.close(); }
 });

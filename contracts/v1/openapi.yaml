@@ -20,6 +20,7 @@ tags:
   - name: Findings
   - name: Health
   - name: Platform
+  - name: Results
 security:
   - staffCookie: []
 paths:
@@ -903,6 +904,230 @@ paths:
                   event_partitioning: { type: boolean }
                   kafka: { type: boolean }
                   checks: { type: object }
+  /api/v1/exams/{id}/results:
+    get:
+      tags: [Results]
+      summary: Results per candidate
+      description: |
+        Needs `results.mark` on the exam; staff not assigned to the exam get 404.
+        Pages hold 50 candidates. Multiple-choice points are computed on read;
+        written answers count once marked.
+      operationId: listResults
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - in: query
+          name: offset
+          schema: { type: integer, minimum: 0, default: 0 }
+        - in: query
+          name: status
+          schema:
+            $ref: "#/components/schemas/ResultStatus"
+        - in: query
+          name: order
+          description: "`unmarked` puts candidates with answers still to mark first."
+          schema: { type: string, enum: [unmarked] }
+      responses:
+        "200":
+          description: Page of results with counts per status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResultsPage"
+        "400":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/results.csv:
+    get:
+      tags: [Results]
+      summary: Export results as CSV
+      description: |
+        Needs `results.export`. Audited as `results.exported`. Columns:
+        `student_external_id, display_name, q1_points … qN_points, total, max, status, receipt_digest`.
+        Cells that start with `= + - @`, tab or carriage return are prefixed with `'`.
+      operationId: exportResults
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: 'CSV attachment (`content-disposition: attachment; filename="<code>-results.csv"`)'
+          content:
+            text/csv:
+              schema: { type: string }
+        "403":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/results/{enrollmentId}:
+    get:
+      tags: [Results]
+      summary: One candidate's answers and marks
+      description: Needs `results.mark`. Available after the candidate submits (409 before). The correct option is never included.
+      operationId: getResult
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/EnrollmentId"
+      responses:
+        "200":
+          description: Answers, marks and totals
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResultDetail"
+        "403":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/results/{enrollmentId}/marks/{questionIndex}:
+    put:
+      tags: [Results]
+      summary: Mark a written answer
+      description: |
+        Needs `results.mark`. `version` is the version of the mark the marker
+        loaded (0 when unmarked); a stale version gets 409 with the current mark.
+        Each change is appended to `answer_mark` and audited as `result.marked`.
+        Refused with 409 before submission and while the result is released
+        (reopen it first).
+      operationId: putMark
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/EnrollmentId"
+        - in: path
+          name: questionIndex
+          required: true
+          description: Index of the question in the paper (not the candidate's shuffled order).
+          schema: { type: integer, minimum: 0 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [points, version]
+              properties:
+                points: { type: number, minimum: 0, description: "Up to the question's points, at most two decimal places." }
+                comment: { type: string, maxLength: 2000, default: "" }
+                version: { type: integer, minimum: 0 }
+      responses:
+        "200":
+          description: Mark saved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MarkSaved"
+        "400":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: Not submitted, released, or another marker changed this mark (`current` holds their mark, or null)
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiError"
+                  - type: object
+                    properties:
+                      current:
+                        oneOf:
+                          - $ref: "#/components/schemas/ResultMark"
+                          - type: "null"
+  /api/v1/exams/{id}/results/release:
+    post:
+      tags: [Results]
+      summary: Release marked results
+      description: |
+        Needs `results.release` and a recent step-up. Releases every fully marked
+        candidate. If submitted candidates still have answers to mark, the call
+        is refused with 409 and `held`, unless `partial` is true. Audited as
+        `results.released`; each release is appended to `result_release`.
+      operationId: releaseResults
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                partial: { type: boolean, default: false }
+      responses:
+        "200":
+          description: Results released
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReleaseOutcome"
+        "403":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: Nothing to release, or candidates still to mark (`held`)
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiError"
+                  - type: object
+                    properties:
+                      held:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/HeldResult"
+  /api/v1/exams/{id}/results/{enrollmentId}/reopen:
+    post:
+      tags: [Results]
+      summary: Reopen a released result
+      description: |
+        Needs `results.release` and a recent step-up. Withdraws the candidate's
+        release so marks can change: the candidate stops seeing the score and
+        the result has to be released again. The reason is recorded in the
+        hash-chained audit log (`result.reopened`) and in `result_withdrawal`.
+        409 when the result is not released.
+      operationId: reopenResult
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/EnrollmentId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 5, maxLength: 500, description: Trimmed before the length check. }
+      responses:
+        "200":
+          description: Result reopened
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReopenOutcome"
+        "400":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
 components:
   securitySchemes:
     staffCookie:
@@ -917,6 +1142,11 @@ components:
     Id:
       in: path
       name: id
+      required: true
+      schema: { type: string }
+    EnrollmentId:
+      in: path
+      name: enrollmentId
       required: true
       schema: { type: string }
   responses:
@@ -1055,3 +1285,164 @@ components:
       $ref: ./health.schema.json
     Register:
       $ref: ./register.schema.json
+    ResultStatus:
+      type: string
+      enum: [not_started, in_progress, submitted, marked, released]
+      description: "`submitted` means answers are still to mark; `marked` is ready to release."
+    Score:
+      type: object
+      required: [points, max]
+      properties:
+        points: { type: number }
+        max: { type: number }
+    ResultRow:
+      type: object
+      required: [enrollmentId, studentExternalId, displayName, status, auto, points, max, unmarked, written]
+      properties:
+        enrollmentId: { type: string }
+        studentExternalId: { type: string }
+        displayName: { type: string }
+        status: { $ref: "#/components/schemas/ResultStatus" }
+        auto: { $ref: "#/components/schemas/Score" }
+        points: { type: number }
+        max: { type: number }
+        unmarked: { type: integer, minimum: 0 }
+        written:
+          type: array
+          items:
+            type: object
+            properties:
+              index: { type: integer }
+              max: { type: number }
+              points: { type: [number, "null"] }
+        submittedAt: { type: integer, description: Epoch milliseconds }
+        releasedAt: { type: integer, description: Epoch milliseconds }
+    ResultsPage:
+      type: object
+      required: [items, total, counts, questions, max, exam]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/ResultRow" }
+        total: { type: integer }
+        counts:
+          type: object
+          description: Candidates per status, before the status filter.
+          additionalProperties: { type: integer }
+        questions:
+          type: array
+          items:
+            type: object
+            properties:
+              index: { type: integer }
+              type: { type: string, enum: [choice, written] }
+              max: { type: number }
+        max: { type: number }
+        exam:
+          type: object
+          properties:
+            id: { type: string }
+            code: { type: string }
+            title: { type: string }
+            status: { type: string }
+    ResultMark:
+      type: object
+      required: [points, comment, markerId, markedAt, version]
+      properties:
+        points: { type: number }
+        comment: { type: string }
+        markerId: { type: string }
+        markerName: { type: string }
+        markedAt: { type: integer, description: Epoch milliseconds }
+        version: { type: integer, minimum: 1 }
+    ResultRelease:
+      type: object
+      properties:
+        at: { type: integer, description: Epoch milliseconds }
+        by: { type: string }
+        points: { type: number }
+        total: { type: number }
+    ResultDetail:
+      type: object
+      required: [enrollmentId, studentExternalId, displayName, status, points, max, auto, unmarked, submittedAt, answers]
+      properties:
+        enrollmentId: { type: string }
+        studentExternalId: { type: string }
+        displayName: { type: string }
+        status: { $ref: "#/components/schemas/ResultStatus" }
+        points: { type: number }
+        max: { type: number }
+        auto: { $ref: "#/components/schemas/Score" }
+        unmarked: { type: integer }
+        submittedAt: { type: integer }
+        receiptDigest: { type: string }
+        released: { $ref: "#/components/schemas/ResultRelease" }
+        answers:
+          type: array
+          items:
+            oneOf:
+              - type: object
+                required: [index, type, prompt, max, answer, correct, points]
+                properties:
+                  index: { type: integer }
+                  type: { const: choice }
+                  prompt: { type: string }
+                  max: { type: number }
+                  answer: { type: [string, "null"], description: Text of the chosen option. }
+                  correct: { type: boolean }
+                  points: { type: [number, "null"] }
+              - type: object
+                required: [index, type, prompt, rubric, max, answer, mark]
+                properties:
+                  index: { type: integer }
+                  type: { const: written }
+                  prompt: { type: string }
+                  rubric: { type: string }
+                  max: { type: number }
+                  answer: { type: string }
+                  mark:
+                    oneOf:
+                      - $ref: "#/components/schemas/ResultMark"
+                      - type: "null"
+    MarkSaved:
+      type: object
+      required: [mark, status, points, max, unmarked]
+      properties:
+        mark: { $ref: "#/components/schemas/ResultMark" }
+        status: { $ref: "#/components/schemas/ResultStatus" }
+        points: { type: number }
+        max: { type: number }
+        unmarked: { type: integer }
+    HeldResult:
+      type: object
+      properties:
+        enrollmentId: { type: string }
+        displayName: { type: string }
+        unmarked: { type: integer }
+    ReleaseOutcome:
+      type: object
+      required: [released, held, inProgress]
+      properties:
+        released:
+          type: array
+          items:
+            type: object
+            properties:
+              enrollmentId: { type: string }
+              displayName: { type: string }
+              points: { type: number }
+              total: { type: number }
+        held:
+          type: array
+          items: { $ref: "#/components/schemas/HeldResult" }
+        inProgress: { type: integer, description: Candidates who have not submitted yet. }
+    ReopenOutcome:
+      type: object
+      required: [enrollmentId, status, points, max, unmarked, reopenedAt]
+      properties:
+        enrollmentId: { type: string }
+        status: { $ref: "#/components/schemas/ResultStatus" }
+        points: { type: number }
+        max: { type: number }
+        unmarked: { type: integer }
+        reopenedAt: { type: integer, description: Epoch milliseconds }

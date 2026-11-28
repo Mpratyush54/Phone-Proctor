@@ -6,6 +6,7 @@ import pg from "pg";
 import { createApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { DurableStore } from "../src/db/checkpoint.js";
+import { auditEntryHash, auditGenesis } from "../src/integrity.js";
 import { runMigrations } from "../src/db/migrate.js";
 import { closePool } from "../src/db/pool.js";
 import { flushPersist } from "../src/db/persist.js";
@@ -78,6 +79,30 @@ test("PostgreSQL: marks and released results survive a restart and keep an appen
       assert.deepEqual(release, [{ points: 3.5, total: 4 }]);
       await assert.rejects(admin.query("UPDATE answer_mark SET points = 4 WHERE enrollment_id = $1", [c.enrollment.id]), /append-only/);
       await assert.rejects(admin.query("DELETE FROM result_release WHERE enrollment_id = $1", [c.enrollment.id]), /append-only/);
+
+      // Reopen (#113): the withdrawal is recorded with its reason, the audit chain holds, and a re-release adds a row.
+      const reopened = await fetch(`${server.base}/exams/${c.exam.id}/results/${c.enrollment.id}/reopen`, { method: "POST", headers: c.staffHeaders,
+        body: JSON.stringify({ reason: "Rubric applied incorrectly" }) });
+      assert.equal(reopened.status, 200, await reopened.clone().text());
+      const withdrawn = (await admin.query(`SELECT points::float8 AS points, total::float8 AS total, reason, withdrawn_by
+        FROM result_withdrawal WHERE enrollment_id = $1`, [c.enrollment.id])).rows;
+      assert.deepEqual(withdrawn, [{ points: 3.5, total: 4, reason: "Rubric applied incorrectly", withdrawn_by: c.userId }]);
+      await assert.rejects(admin.query("DELETE FROM result_withdrawal WHERE enrollment_id = $1", [c.enrollment.id]), /append-only/);
+      const audit = (await admin.query(`SELECT actor_id, action, payload, chain_seq, prev_hash, entry_hash FROM audit_action
+        WHERE org_id = $1 AND action = 'result.reopened' AND payload->>'enrollmentId' = $2`, [c.orgId, c.enrollment.id])).rows;
+      assert.equal(audit.length, 1);
+      assert.equal(audit[0].payload.reason, "Rubric applied incorrectly");
+      // The reopen entry is hash-chained: its hash covers its contents and links to the previous entry.
+      // (Other DB tests share this organisation and deliberately tamper with older rows, so check this link only.)
+      const row = audit[0];
+      assert.equal(row.entry_hash, auditEntryHash({ orgId: c.orgId, seq: Number(row.chain_seq), actorId: row.actor_id, action: row.action, payload: row.payload, prevHash: row.prev_hash }));
+      const previous = (await admin.query("SELECT entry_hash FROM audit_action WHERE org_id = $1 AND chain_seq = $2", [c.orgId, Number(row.chain_seq) - 1])).rows;
+      assert.equal(row.prev_hash, previous[0]?.entry_hash ?? auditGenesis(c.orgId));
+      assert.equal((await put(4, 2)).status, 200, "marks change again once reopened");
+      const again = await fetch(`${server.base}/exams/${c.exam.id}/results/release`, { method: "POST", headers: c.staffHeaders, body: "{}" });
+      assert.equal(again.status, 200, await again.clone().text());
+      const releases = (await admin.query("SELECT points::float8 AS points FROM result_release WHERE enrollment_id = $1 ORDER BY released_at, id", [c.enrollment.id])).rows;
+      assert.deepEqual(releases.map((r) => r.points), [3.5, 4]);
     } finally { await server.close(); }
     await durable.close();
 
@@ -86,9 +111,9 @@ test("PostgreSQL: marks and released results survive a restart and keep an appen
     try {
       await again.initialize();
       const mark = restarted.resultMarks.get(enrollmentId!)?.[0];
-      assert.equal(mark?.points, 3.5);
-      assert.equal(mark?.version, 2);
-      assert.deepEqual({ ...restarted.resultReleases.get(enrollmentId!), at: 0, by: "" }, { at: 0, by: "", points: 3.5, total: 4 });
+      assert.equal(mark?.points, 4);
+      assert.equal(mark?.version, 3);
+      assert.deepEqual({ ...restarted.resultReleases.get(enrollmentId!), at: 0, by: "" }, { at: 0, by: "", points: 4, total: 4 });
     } finally { await again.close(); }
   } finally {
     await admin.query("DELETE FROM control_checkpoint WHERE id = 1").catch(() => undefined);

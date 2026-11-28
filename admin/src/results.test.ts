@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { arrangeResults, formatPoints, markable, neighbour, parsePoints, releasePlan, resultStatusLabel, scoreText, type ResultRow } from "./results.ts";
+import { arrangeResults, canReopen, formatPoints, markable, neighbour, parsePoints, releasePlan, REOPEN_REASON, reopenReason, resultStatusLabel, scoreText, type ResultRow } from "./results.ts";
 
 const row = (id: string, name: string, status: ResultRow["status"], unmarked = 0): ResultRow => ({
   enrollmentId: id, studentExternalId: "S" + id, displayName: name, status, auto: { points: 0, max: 0 }, points: 0, max: 10, unmarked, written: [],
@@ -52,4 +52,13 @@ test("release plan explains partial releases", () => {
   assert.deepEqual(releasePlan({ marked: 3, submitted: 0 }), { ready: 3, toMark: 0, partial: false, possible: true });
   assert.deepEqual(releasePlan({ marked: 3, submitted: 2 }), { ready: 3, toMark: 2, partial: true, possible: true });
   assert.equal(releasePlan({ submitted: 2 }).possible, false);
+});
+
+test("reopening needs a released result, the release permission and a reason", () => {
+  assert.equal(canReopen("released", true), true);
+  for (const status of ["marked", "submitted", "in_progress", "not_started", undefined] as const) assert.equal(canReopen(status, true), false, String(status));
+  assert.equal(canReopen("released", false), false, "markers without the release permission can't reopen");
+  assert.deepEqual(reopenReason("  Adding-up error  "), { ok: true, value: "Adding-up error" });
+  for (const bad of ["", "    ", "abcd", "x".repeat(REOPEN_REASON.max + 1)]) assert.equal(reopenReason(bad).ok, false, JSON.stringify(bad));
+  assert.equal(reopenReason("x".repeat(REOPEN_REASON.max)).ok, true);
 });
