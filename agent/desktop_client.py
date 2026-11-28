@@ -429,8 +429,8 @@ class DesktopWindow(QMainWindow):
     microphone_consent_requested = Signal()
     screen_code_changed = Signal(str)
     enrollment_saved = Signal(str)
-    microphone_answer_failed = Signal()
-    microphone_answer_saved = Signal(bool)
+    microphone_answer_failed = Signal(int)  # answer number (#130)
+    microphone_answer_saved = Signal(int)  # answer number (#130)
 
     def __init__(self, config: argparse.Namespace):
         super().__init__()
@@ -456,8 +456,8 @@ class DesktopWindow(QMainWindow):
         self.resize(1000, 760)
         self.connected.connect(self.show_exam)
         self.enrollment_saved.connect(self.remember_enrollment)
-        self.microphone_answer_failed.connect(self.microphone_not_saved)
-        self.microphone_answer_saved.connect(self.apply_microphone)
+        self.microphone_answer_failed.connect(self.microphone_failed)
+        self.microphone_answer_saved.connect(self.microphone_saved)
         self.problem.connect(self.show_problem)
         self.finished.connect(self.worker_finished)
         self.sharing.connect(self.sharing_notice)
@@ -486,6 +486,11 @@ class DesktopWindow(QMainWindow):
         # Device credential and client certificate of the connected exam, for consent records.
         self.consent_target: tuple[dict, object] | None = None
         self.microphone_answer: bool | None = None
+        # Numbered answers (#130): the latest unrecorded one, recorded by one worker at a time.
+        self.microphone_lock = threading.Lock()
+        self.microphone_record_lock = threading.Lock()
+        self.microphone_sequence = 0
+        self.microphone_pending: tuple[int, bool, tuple[dict, object]] | None = None
         self.microphone_consent_requested.connect(self.ask_microphone_consent)
         # Screen code window for capture-protected exams (#98).
         self.screen_code_overlay: ScreenCodeOverlay | None = None
@@ -746,27 +751,59 @@ class DesktopWindow(QMainWindow):
 
     def answer_microphone(self, granted: bool):
         """Record the answer first (#123): a yes turns the microphone on only once the service has
-        stored it; a no turns it off at once and is recorded as a withdrawal."""
-        self.microphone_answer = granted
-        target = self.consent_target
+        stored it; a no turns it off at once and is recorded as a withdrawal.
+
+        Answers are numbered (#130). The latest one waits in a single slot and is recorded by one
+        worker at a time (record_microphone_answers), so a slow, stale yes can neither be stored
+        after a later no nor turn the microphone on: only the latest answer is applied."""
+        with self.microphone_lock:
+            self.microphone_sequence += 1
+            sequence = self.microphone_sequence
+            self.microphone_answer = granted
+            target = self.consent_target
+            self.microphone_pending = None if target is None else (sequence, granted, target)
         if not granted:
             self.apply_microphone(False)
         if target is None:
             if granted:
                 self.microphone_not_saved()
             return
-        credentials, cert = target
-        item = consent_item(MICROPHONE_CONSENT_NOTICE, microphone_notice_text(), granted)
+        self.consent_runner(self.record_microphone_answers)
 
-        def record():
-            try:
-                record_consent(self.origin, credentials, [item], cert)
-            except ConsentNotRecorded:
-                self.microphone_answer_failed.emit()
-                return
-            if granted:
-                self.microphone_answer_saved.emit(True)
-        self.consent_runner(record)
+    def record_microphone_answers(self):
+        """Store the pending answer, one record at a time, until none is left. An answer replaced
+        before its turn is skipped; one replaced while it was being stored is not applied."""
+        with self.microphone_record_lock:
+            while True:
+                with self.microphone_lock:
+                    pending, self.microphone_pending = self.microphone_pending, None
+                if pending is None:
+                    return
+                sequence, granted, (credentials, cert) = pending
+                item = consent_item(MICROPHONE_CONSENT_NOTICE, microphone_notice_text(), granted)
+                try:
+                    record_consent(self.origin, credentials, [item], cert)
+                except ConsentNotRecorded:
+                    if self.is_latest_microphone_answer(sequence):
+                        self.microphone_answer_failed.emit(sequence)
+                    continue
+                if granted and self.is_latest_microphone_answer(sequence):
+                    self.microphone_answer_saved.emit(sequence)
+
+    def is_latest_microphone_answer(self, sequence: int) -> bool:
+        with self.microphone_lock:
+            return sequence == self.microphone_sequence
+
+    @Slot(int)
+    def microphone_saved(self, sequence: int):
+        """A stored yes: turn the microphone on only if the candidate has not answered since."""
+        if self.is_latest_microphone_answer(sequence) and self.microphone_answer is True:
+            self.apply_microphone(True)
+
+    @Slot(int)
+    def microphone_failed(self, sequence: int):
+        if self.is_latest_microphone_answer(sequence):
+            self.microphone_not_saved()
 
     @Slot()
     def microphone_not_saved(self):
