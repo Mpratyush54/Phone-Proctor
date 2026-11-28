@@ -257,7 +257,8 @@ class RemoteAgent:
                  microphone_consent: Callable[[], None] | None = None,
                  microphone_stop: Callable[[], None] | None = None,
                  beacon_fetch: Callable[[], dict[str, Any]] | None = None,
-                 beacon_sink: Any = None) -> None:
+                 beacon_sink: Any = None,
+                 integrity_consent: bool | None = None) -> None:
         self.runtime = runtime
         self.credentials = credentials
         self.sensor = sensor_factory()
@@ -285,6 +286,10 @@ class RemoteAgent:
         self._highest_sent = 0
         self._receipts_sent: dict[str, dict[str, Any]] = {}
         self.integrity_probe = integrity_probe or IntegrityProbe()
+        # Client-side gate (#123): no integrity probe without the candidate's laptop.integrity answer.
+        # The server refuses hints without a granted record too. Fail closed when not told.
+        self.integrity_consent = (os.environ.get("PHONE_PROCTOR_CONSENT_INTEGRITY", "0") == "1"
+                                  if integrity_consent is None else integrity_consent is True)
         self._integrity_last: dict | None = None
         self._integrity_next = 0.0
         self._integrity_sent_at = 0.0
@@ -363,7 +368,7 @@ class RemoteAgent:
         Only a completed background result touches the WAL. A slow native probe
         cannot hold up commands, heartbeats, or the GUI, or spawn extra workers.
         """
-        active = self.runtime.supervisor.desired_lifecycle_state is LifecycleState.IN_EXAM
+        active = self.integrity_consent and self.runtime.supervisor.desired_lifecycle_state is LifecycleState.IN_EXAM
         if active != self._integrity_active:
             self._integrity_active = active
             self._integrity_generation += 1

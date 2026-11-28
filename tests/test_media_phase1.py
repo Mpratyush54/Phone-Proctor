@@ -476,15 +476,20 @@ def window(qt, monkeypatch):
     application.processEvents()
 
 
-def test_microphone_consent_prompt_explains_who_hears_it_and_relays_the_answer(qt, window):
+def test_microphone_consent_prompt_explains_who_hears_it_and_relays_the_answer(qt, window, monkeypatch):
     desktop, application = qt
     relayed = []
+    recorded = []
 
     class Loop:
         def call_soon_threadsafe(self, fn, *args):
             relayed.append((fn, args))
     agent = SimpleNamespace(set_microphone_consent=lambda granted: None)
     window.agent, window.loop = agent, Loop()
+    # #123: the answer is recorded with the exam service before the microphone turns on.
+    window.consent_target = ({"session_id": "s"}, None)
+    window.consent_runner = lambda work: work()
+    monkeypatch.setattr(desktop, "record_consent", lambda origin, credentials, items, cert=None: recorded.append(items[0]["granted"]))
     window.microphone_consent_requested.emit()
     application.processEvents()
     box = window.microphone_box
@@ -505,7 +510,53 @@ def test_microphone_consent_prompt_explains_who_hears_it_and_relays_the_answer(q
     decline.click()
     application.processEvents()
     assert relayed[-1][1] == (False,) and window.microphone_answer is False
+    assert recorded == [True, False], "both answers are recorded; the no is a withdrawal"
+
+    # The service could not store a yes: the microphone stays off and the candidate is told to retry.
+    def unavailable(*_args, **_kwargs):
+        raise desktop.ConsentNotRecorded(desktop.CONSENT_NOT_SAVED_TEXT)
+    monkeypatch.setattr(desktop, "record_consent", unavailable)
+    relayed.clear()
+    window.ask_microphone_consent()
+    application.processEvents()
+    next(button for button in window.microphone_box.buttons() if button.text() == "Allow microphone").click()
+    application.processEvents()
+    assert relayed == [(agent.set_microphone_consent, (False,))], "never turned on"
+    assert window.microphone_answer is False
     window.agent = window.loop = None
+
+
+def test_connect_stops_with_a_retry_message_when_consent_cannot_be_recorded(qt, window, monkeypatch, tmp_path):
+    """#123: the server refuses media, checks and hints without consent records, so the laptop app
+    must not carry on "best effort" when posting them fails. It shows a retry message, keeps the
+    enrollment for Reconnect, and never starts the exam agent."""
+    desktop, application = qt
+    import uuid as uuid_module
+    problems, sent = [], []
+    window.problem.connect(problems.append)
+    for name in ("CAMERA", "SCREEN", "INTEGRITY"):  # run_agent sets these; restore them afterwards
+        monkeypatch.setenv("PHONE_PROCTOR_CONSENT_" + name, "0")
+    monkeypatch.setattr(desktop, "build_runtime", lambda *_a, **_k: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(desktop, "load_credentials", lambda *_a, **_k: {"session_id": "s", "refresh_token": "r", "device_credential_id": "d"})
+    monkeypatch.setattr(desktop, "open_desktop", lambda *_a, **_k: "proof")
+    monkeypatch.setattr(desktop, "user_data_root", lambda: tmp_path)
+    window.config.gateway = "ws://localhost/agent"
+
+    def refuse(origin, credentials, items, cert=None):
+        sent.append([item["notice_id"] for item in items])
+        raise desktop.ConsentNotRecorded(desktop.CONSENT_NOT_SAVED_TEXT)
+    monkeypatch.setattr(desktop, "record_consent", refuse)
+
+    def no_agent(*_a, **_k):
+        raise AssertionError("the exam agent must not start without recorded consent")
+    monkeypatch.setattr(desktop, "RemoteAgent", no_agent)
+    window.run_agent("token", str(uuid_module.uuid4()), False)
+    application.processEvents()
+    assert sent == [[desktop.CAMERA_CONSENT_NOTICE, desktop.INTEGRITY_CONSENT_NOTICE, desktop.SCREEN_CONSENT_NOTICE]]
+    assert problems == [desktop.CONSENT_NOT_SAVED_TEXT]
+    assert "Reconnect to my exam" in desktop.CONSENT_NOT_SAVED_TEXT
+    assert window.agent is None
+    assert window.resume_button.isVisibleTo(window), "the candidate can retry without a new token"
 
 
 def test_screen_code_window_appears_only_while_the_exam_window_is_capture_protected(qt, window, monkeypatch):

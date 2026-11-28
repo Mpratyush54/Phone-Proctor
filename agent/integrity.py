@@ -72,7 +72,6 @@ def _user32():
         "IsWindowVisible": ([wintypes.HWND], wintypes.BOOL),
         "GetWindowThreadProcessId": ([wintypes.HWND, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD),
         "GetWindowDisplayAffinity": ([wintypes.HWND, ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL),
-        "GetWindowTextW": ([wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int),
     }
     for name, (args, result) in signatures.items():
         fn = getattr(dll, name)
@@ -289,10 +288,9 @@ def capture_excluded_windows() -> list[dict]:
                 errors.append("affinity unavailable")
                 return True
             if affinity.value in (0x11, 0x1) and len(found) < MAX_ENTRIES:
-                title = ctypes.create_unicode_buffer(MAX_STRING + 1)
-                user.GetWindowTextW(hwnd, title, len(title))
-                found.append({"title": bounded_text(title.value),
-                              "process": bounded_text(processes.get(pid.value, UNKNOWN)),
+                # App name only (#123, data minimisation): a window title can reveal private
+                # content (a chat partner, a document, a medical result) and is never read.
+                found.append({"process": bounded_text(processes.get(pid.value, UNKNOWN)),
                               "affinity": affinity.value})
         except Exception:
             errors.append("window query failed")
@@ -301,7 +299,7 @@ def capture_excluded_windows() -> list[dict]:
     callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)(visit)
     if not user.EnumWindows(callback, 0) or errors:
         raise OSError("Window affinity enumeration unavailable")
-    return sorted(found, key=lambda row: (row["process"], row["title"], row["affinity"]))
+    return sorted(found, key=lambda row: (row["process"], row["affinity"]))
 
 
 def unknown_snapshot(error: str) -> dict:

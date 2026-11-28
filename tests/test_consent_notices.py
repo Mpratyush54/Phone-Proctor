@@ -1,8 +1,8 @@
 """Laptop consent notices must match the server's published notice file (#104).
 
 The server stores the SHA-256 of the exact text the candidate saw and refuses any text it did
-not publish, so the laptop's strings and the current notice file (server/consent/notices.v2.json,
-#107) may never drift.
+not publish, so the laptop's strings and the current notice file (server/consent/notices.v3.json,
+#107, #123) may never drift.
 """
 import ast
 import hashlib
@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-NOTICES = json.loads((ROOT / "server" / "consent" / "notices.v2.json").read_text("utf-8"))
+NOTICES = json.loads((ROOT / "server" / "consent" / "notices.v3.json").read_text("utf-8"))
 V1 = json.loads((ROOT / "server" / "consent" / "notices.v1.json").read_text("utf-8"))
 
 
@@ -53,14 +53,30 @@ def test_laptop_notice_texts_match_the_published_file():
     assert c["CAMERA_CONSENT_TEXT"] == c["CAMERA_CONSENT_AGREEMENT"] + " " + c["CAMERA_CONSENT_DETAILS"]
     assert notice(c["SCREEN_CONSENT_NOTICE"])["text"]["en"] == c["SCREEN_CONSENT_TEXT"]
     assert notice(c["MICROPHONE_CONSENT_NOTICE"])["text"]["en"] == c["MICROPHONE_CONSENT_TITLE"] + "\n\n" + c["MICROPHONE_CONSENT_TEXT"]
-    for notice_id in ("CAMERA_CONSENT_NOTICE", "SCREEN_CONSENT_NOTICE", "MICROPHONE_CONSENT_NOTICE"):
+    assert notice(c["INTEGRITY_CONSENT_NOTICE"])["text"]["en"] == c["INTEGRITY_CONSENT_TEXT"]
+    assert c["INTEGRITY_CONSENT_TEXT"] == c["INTEGRITY_CONSENT_AGREEMENT"] + " " + c["INTEGRITY_CONSENT_DETAILS"]
+    for notice_id in ("CAMERA_CONSENT_NOTICE", "SCREEN_CONSENT_NOTICE", "MICROPHONE_CONSENT_NOTICE", "INTEGRITY_CONSENT_NOTICE"):
         assert notice(c[notice_id])["device"] == "laptop"
+    # Every laptop notice the server publishes is shown and recorded by the laptop app.
+    shown = {c[name] for name in ("CAMERA_CONSENT_NOTICE", "SCREEN_CONSENT_NOTICE", "MICROPHONE_CONSENT_NOTICE", "INTEGRITY_CONSENT_NOTICE")}
+    assert shown == {n["id"] for n in NOTICES["notices"] if n["device"] == "laptop"}
+
+
+def test_v3_notices_name_the_face_template_and_the_integrity_data():
+    """#123: the biometric template, its re-matching, the baselines and the integrity hints are disclosed."""
+    c = client_constants()
+    assert c["CAMERA_CONSENT_NOTICE"] == "laptop.camera.v3" and c["INTEGRITY_CONSENT_NOTICE"] == "laptop.integrity.v1"
+    for phrase in ("face template", "128 numbers", "every 10 to 20 minutes", "head-pose baseline", "deleted when your exam session ends"):
+        assert phrase in c["CAMERA_CONSENT_DETAILS"], phrase
+    for phrase in ("displays", "remote-access apps", "virtual machine", "virtual camera", "hidden from screen capture",
+                   "Window titles and what is inside windows are not collected", "fingerprint", "never proof of cheating"):
+        assert phrase in c["INTEGRITY_CONSENT_DETAILS"], phrase
 
 
 def test_notice_file_shape():
     ids = [n["id"] for n in NOTICES["notices"]]
     assert len(ids) == len(set(ids))
-    assert {"phone.snapshot.v1", "phone.live_video.v2", "laptop.camera.v2", "laptop.microphone.v2"} <= set(ids)
+    assert {"phone.snapshot.v1", "phone.live_video.v3", "laptop.camera.v3", "laptop.microphone.v2", "laptop.integrity.v1"} <= set(ids)
     for n in NOTICES["notices"]:
         assert n["text"][NOTICES["default_locale"]].strip()
         assert n["capabilities"]
@@ -70,7 +86,7 @@ def test_laptop_notices_state_what_is_recorded_and_the_old_texts_stay_as_publish
     """#115: the v1 microphone notice promised clips that did not exist. v2 states what is recorded
     and for how long; v1 stays unchanged so the records made under it can still be verified."""
     c = client_constants()
-    assert c["CAMERA_CONSENT_NOTICE"] == "laptop.camera.v2" and c["MICROPHONE_CONSENT_NOTICE"] == "laptop.microphone.v2"
+    assert c["CAMERA_CONSENT_NOTICE"] == "laptop.camera.v3" and c["MICROPHONE_CONSENT_NOTICE"] == "laptop.microphone.v2"
     for text in (c["CAMERA_CONSENT_TEXT"], c["MICROPHONE_CONSENT_TEXT"]):
         assert "starts at the flag" in text and "Nothing before the flag is recorded" in text
         assert "one year after the exam closes" in text and "90 days" in text
@@ -111,3 +127,51 @@ def test_post_consent_sends_notice_hash_with_the_device_credential(monkeypatch):
 
     monkeypatch.setattr(desktop_client.requests, "post", broken)
     assert desktop_client.post_consent("https://exam.example.edu", credentials, [item]) is False
+
+
+def test_record_consent_retries_then_blocks_with_a_retry_message(monkeypatch):
+    """#123: recording consent is required. Network and server errors are retried; when it still
+    fails the app gets a clear message to show (it must not continue on a best-effort basis)."""
+    try:
+        from agent import desktop_client
+    except Exception as error:  # PySide6 / Qt WebEngine unavailable in this runtime
+        pytest.skip(f"desktop client unavailable: {error}")
+    credentials = {"session_id": "s-1", "refresh_token": "r", "device_credential_id": "d"}
+    item = desktop_client.consent_item(desktop_client.INTEGRITY_CONSENT_NOTICE, desktop_client.INTEGRITY_CONSENT_TEXT, True)
+    calls, waits = [], []
+
+    class Response:
+        def __init__(self, status, body=None):
+            self.status_code, self._body = status, body or {}
+
+        def json(self):
+            return self._body
+
+    replies = iter([None, Response(503), Response(201)])
+
+    def post(url, **kwargs):
+        calls.append(url)
+        reply = next(replies)
+        if reply is None:
+            raise desktop_client.requests.ConnectionError("offline")
+        return reply
+
+    monkeypatch.setattr(desktop_client.requests, "post", post)
+    desktop_client.record_consent("https://exam.example.edu", credentials, [item], wait=waits.append)
+    assert len(calls) == 3 and len(waits) == 2, "offline, then a server error, then stored"
+
+    calls.clear()
+    monkeypatch.setattr(desktop_client.requests, "post", lambda url, **kwargs: calls.append(url) or Response(503))
+    with pytest.raises(desktop_client.ConsentNotRecorded) as failed:
+        desktop_client.record_consent("https://exam.example.edu", credentials, [item], wait=lambda _s: None)
+    assert str(failed.value) == desktop_client.CONSENT_NOT_SAVED_TEXT
+    assert len(calls) == desktop_client.CONSENT_ATTEMPTS
+    assert isinstance(failed.value, PermissionError), "the connect flow shows PermissionError messages and stops"
+
+    # A refusal retrying cannot fix stops at once; the guardian rule shows the server's explanation.
+    calls.clear()
+    guardian = Response(409, {"code": "GUARDIAN_CONSENT_REQUIRED", "error": "This candidate is under 18."})
+    monkeypatch.setattr(desktop_client.requests, "post", lambda url, **kwargs: calls.append(url) or guardian)
+    with pytest.raises(desktop_client.ConsentNotRecorded) as minor:
+        desktop_client.record_consent("https://exam.example.edu", credentials, [item], wait=lambda _s: None)
+    assert str(minor.value) == "This candidate is under 18." and len(calls) == 1

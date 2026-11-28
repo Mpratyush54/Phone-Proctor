@@ -72,27 +72,58 @@ MICROPHONE_CONSENT_TEXT = (
     "the default periods: your institution may set others, and may keep evidence longer for an appeal or "
     "a legal reason.\n"
     "When it stops: as soon as your exam ends, is paused or you close this app.")
-# Consent notices (#104; v2 for #107). The texts must match the current notice file
-# (server/consent/notices.v2.json) exactly: the server stores the SHA-256 of the text shown and
-# refuses a notice it did not publish. The camera notice is shown as its agreement sentence (the
-# checkbox) with the details right below it; the hashed text is both, joined by one space.
-CAMERA_CONSENT_NOTICE = "laptop.camera.v2"
+# Consent notices (#104; v2 for #107; v3 for #123). The texts must match the current notice file
+# (server/consent/notices.v3.json) exactly: the server stores the SHA-256 of the text shown and
+# refuses a notice it did not publish. The camera and integrity notices are shown as their agreement
+# sentence (the checkbox) with the details right below it; the hashed text is both, joined by one space.
+CAMERA_CONSENT_NOTICE = "laptop.camera.v3"
 CAMERA_CONSENT_AGREEMENT = "I agree to camera analysis and live camera viewing while the exam is active."
 CAMERA_CONSENT_DETAILS = (
     "What is recorded: when an automatic check flags a moment, the camera frame that raised the flag is "
     "kept as a still photo, and the camera is recorded in a short clip (usually 30 seconds, at most 2 "
     "minutes) that starts at the flag. Nothing before the flag is recorded. The ID card and face check "
-    "before the exam is recorded on video. Evidence of an exam "
-    "with a flag that was not cleared is kept for one year after the exam closes; other evidence is "
-    "deleted about 90 days after the exam closes. These are the default periods: your institution may set "
-    "others, and may keep evidence longer for an appeal or a legal reason.")
+    "before the exam is recorded on video. Face template: from your check-in photo the system makes a face "
+    "template, a list of 128 numbers that describes your face. It is compared with your ID card photo and, "
+    "every 10 to 20 minutes during the exam, with your face on the camera, to check that the same person is "
+    "taking the exam. The system also notes how you normally hold your head during the eye calibration (a "
+    "head-pose baseline), to tell when you look away. The face template and the head-pose baseline are kept "
+    "encrypted, are never shown to anyone, and are deleted when your exam session ends or the exam closes. "
+    "Evidence of an exam with a flag that was not cleared is kept for one year after the exam closes; other "
+    "evidence is deleted about 90 days after the exam closes. These are the default periods: your institution "
+    "may set others, and may keep evidence longer for an appeal or a legal reason.")
 CAMERA_CONSENT_TEXT = CAMERA_CONSENT_AGREEMENT + " " + CAMERA_CONSENT_DETAILS
 SCREEN_CONSENT_NOTICE = "laptop.screen.v1"
 SCREEN_CONSENT_TEXT = "I agree to share the whole display with authorized invigilators while the exam is active."
+INTEGRITY_CONSENT_NOTICE = "laptop.integrity.v1"
+INTEGRITY_CONSENT_AGREEMENT = "I agree to integrity checks on this laptop while the exam is running."
+INTEGRITY_CONSENT_DETAILS = (
+    "What is checked: about every 15 seconds the app looks at this laptop and reports to the exam service "
+    "when something changes, and at least once a minute: how many displays are connected; whether this is a "
+    "remote session and the names of remote-access apps that are running (for example AnyDesk or "
+    "TeamViewer); whether the laptop seems to be a virtual machine; the names of virtual camera apps that are "
+    "installed (for example OBS Virtual Camera); and the app names of windows that are hidden from screen "
+    "capture. Window titles and what is inside windows are not collected. On a computer your institution "
+    "manages, the fingerprint of the institution's certificate on this computer is also stored with your "
+    "enrollment, so the exam only runs on that computer. Why: these are signs that someone else could see or "
+    "control your exam, or that the camera or screen could be faked. They are reasons for an invigilator to "
+    "look, never proof of cheating. Who sees them: the exam staff assigned to your exam. How long: they are "
+    "kept with your exam evidence: for one year after the exam closes if a flag was not cleared, otherwise "
+    "about 90 days after the exam closes. The certificate fingerprint is deleted at the same time. These are "
+    "the default periods: your institution may set others, and may keep evidence longer for an appeal or a "
+    "legal reason.")
+INTEGRITY_CONSENT_TEXT = INTEGRITY_CONSENT_AGREEMENT + " " + INTEGRITY_CONSENT_DETAILS
+# Recording consent is required (#123): the server refuses media, checks and hints without it, so the
+# app stops and says so instead of carrying on as if it had been saved.
+CONSENT_NOT_SAVED_TEXT = ("Your answers to the notices could not be saved with the exam service, so your exam cannot start yet. "
+                          "Check your internet connection, then select Reconnect to my exam to try again. "
+                          "If this keeps happening, tell your invigilator.")
+CONSENT_ATTEMPTS = 3
+MICROPHONE_CONSENT_NOT_SAVED = ("Your microphone answer could not be saved with the exam service, so the microphone stays off. "
+                                "Check your internet connection, then select Review microphone to try again.")
 # Connect screen wording (#120): the same terms as the staff console ("laptop token", admin/DESIGN.md).
 TOKEN_LABEL = "Laptop token"
 CONNECT_EXPLANATION = "Enter the laptop token from your invigilator. When the exam page opens, it asks for your separate candidate code."
-MISSING_TOKEN_TEXT = "Enter your laptop token and agree to the camera notice to continue."
+MISSING_TOKEN_TEXT = "Enter your laptop token and agree to the camera and integrity notices to continue."
 RECONNECT_LABEL = "Reconnect to my exam"
 ADDRESS_MISMATCH_TEXT = ("This laptop's Phone-Proctor app isn't set up correctly for your institution, so it can't connect. "
                          "Ask your invigilator or IT support to check the app's settings.")
@@ -252,16 +283,50 @@ def microphone_notice_text() -> str:
     return MICROPHONE_CONSENT_TITLE + "\n\n" + MICROPHONE_CONSENT_TEXT
 
 
-def post_consent(origin: str, credentials: dict, items: list[dict], cert=None) -> bool:
-    """Record the candidate's consent answers with the exam service (device credential). Never raises."""
+def _send_consent(origin: str, credentials: dict, items: list[dict], cert=None):
+    """POST the answers; the response, or None when the service could not be reached."""
     try:
-        response = requests.post(origin + f"/api/v1/sessions/{credentials['session_id']}/consent", headers={
+        return requests.post(origin + f"/api/v1/sessions/{credentials['session_id']}/consent", headers={
             "Authorization": "Bearer " + credentials["refresh_token"],
             "X-Device-Credential-Id": credentials["device_credential_id"],
         }, json={"consents": items}, timeout=(5, 10), allow_redirects=False, cert=cert)
-        return response.status_code == 201
     except (OSError, requests.RequestException, KeyError, TypeError, ValueError):
-        return False
+        return None
+
+
+def post_consent(origin: str, credentials: dict, items: list[dict], cert=None) -> bool:
+    """Record the candidate's consent answers with the exam service (device credential). Never raises."""
+    response = _send_consent(origin, credentials, items, cert)
+    return response is not None and response.status_code == 201
+
+
+class ConsentNotRecorded(PermissionError):
+    """The answers could not be stored: the exam must not go on (#123)."""
+
+
+def record_consent(origin: str, credentials: dict, items: list[dict], cert=None,
+                   attempts: int = CONSENT_ATTEMPTS, wait=time.sleep) -> None:
+    """Store the answers or raise ConsentNotRecorded with a message for the candidate.
+
+    Network failures and server errors are retried; a refusal the candidate cannot fix by retrying
+    (for example a candidate under 18 without guardian consent) stops at once with the server's message.
+    """
+    for attempt in range(max(1, attempts)):
+        response = _send_consent(origin, credentials, items, cert)
+        if response is not None and response.status_code == 201:
+            return
+        if response is not None and response.status_code in (401, 403, 409):
+            message = ""
+            try:
+                body = response.json()
+                if body.get("code") == "GUARDIAN_CONSENT_REQUIRED":
+                    message = str(body.get("error") or body.get("message") or "")
+            except (ValueError, AttributeError):
+                pass
+            raise ConsentNotRecorded(message or CONSENT_NOT_SAVED_TEXT)
+        if attempt + 1 < attempts:
+            wait(min(4.0, 0.5 * 2 ** attempt))
+    raise ConsentNotRecorded(CONSENT_NOT_SAVED_TEXT)
 
 
 def open_desktop(origin: str, credentials: dict, cert=None) -> str:
@@ -359,6 +424,9 @@ class DesktopWindow(QMainWindow):
     proof_refreshed = Signal(str)
     microphone_consent_requested = Signal()
     screen_code_changed = Signal(str)
+    enrollment_saved = Signal(str)
+    microphone_answer_failed = Signal()
+    microphone_answer_saved = Signal(bool)
 
     def __init__(self, config: argparse.Namespace):
         super().__init__()
@@ -383,6 +451,9 @@ class DesktopWindow(QMainWindow):
         self.setWindowTitle("Phone-Proctor Exam")
         self.resize(1000, 760)
         self.connected.connect(self.show_exam)
+        self.enrollment_saved.connect(self.remember_enrollment)
+        self.microphone_answer_failed.connect(self.microphone_not_saved)
+        self.microphone_answer_saved.connect(self.apply_microphone)
         self.problem.connect(self.show_problem)
         self.finished.connect(self.worker_finished)
         self.sharing.connect(self.sharing_notice)
@@ -444,7 +515,13 @@ class DesktopWindow(QMainWindow):
         camera_details.setWordWrap(True)
         camera_details.setStyleSheet("color: palette(placeholder-text); margin-left: 24px")
         self.screen = QCheckBox(SCREEN_CONSENT_TEXT)
-        for control in (self.camera, camera_details, self.screen):
+        # Integrity checks (#123): shown and answered like the camera notice, and required to connect.
+        self.integrity = QCheckBox(INTEGRITY_CONSENT_AGREEMENT)
+        self.integrity.setAccessibleDescription(INTEGRITY_CONSENT_DETAILS)
+        integrity_details = QLabel(INTEGRITY_CONSENT_DETAILS)
+        integrity_details.setWordWrap(True)
+        integrity_details.setStyleSheet("color: palette(placeholder-text); margin-left: 24px")
+        for control in (self.camera, camera_details, self.integrity, integrity_details, self.screen):
             layout.addWidget(control)
         self.notice = QLabel("Live sharing follows the exam policy. Use one display for a screen-sharing exam.")
         self.notice.setWordWrap(True)
@@ -463,7 +540,7 @@ class DesktopWindow(QMainWindow):
         if self.live_worker and self.live_worker.is_alive():
             return
         token = self.token.text().strip()
-        if not self.camera.isChecked() or (not resume and not token):
+        if not self.camera.isChecked() or not self.integrity.isChecked() or (not resume and not token):
             self.notice.setText(MISSING_TOKEN_TEXT)
             return
         if self.screen.isChecked() and not self.screen_available():
@@ -484,6 +561,7 @@ class DesktopWindow(QMainWindow):
             mode = "local" if self.config.development else "product"
             os.environ["PHONE_PROCTOR_CONSENT_CAMERA"] = "1"
             os.environ["PHONE_PROCTOR_CONSENT_SCREEN"] = "1" if screen else "0"
+            os.environ["PHONE_PROCTOR_CONSENT_INTEGRITY"] = "1"
             for name in ("MIC", "KEYS", "NET"):
                 os.environ.pop("PHONE_PROCTOR_CONSENT_" + name, None)
             root = user_data_root() / "desktop" / str(uuid.UUID(enrollment))
@@ -502,12 +580,16 @@ class DesktopWindow(QMainWindow):
             credentials = load_credentials(runtime, self.origin, CredentialStore(root / "credentials.json"),
                                            lambda api, code, fingerprint: enroll(api, code, fingerprint, cert=cert))
             proof = open_desktop(self.origin, credentials, cert)
-            # Record what the candidate agreed to on the connect screen (best effort; retried once).
+            # The laptop is enrolled: keep it, so "Reconnect to my exam" can retry without a new token.
+            self.enrollment_saved.emit(enrollment)
+            # Record what the candidate agreed to on the connect screen. Required (#123): the server
+            # refuses media, checks and hints without these records, so the exam stops here with a
+            # retry message instead of carrying on as if consent had been saved.
             self.consent_target = (credentials, cert)
             answers = [consent_item(CAMERA_CONSENT_NOTICE, CAMERA_CONSENT_TEXT, True),
+                       consent_item(INTEGRITY_CONSENT_NOTICE, INTEGRITY_CONSENT_TEXT, True),
                        consent_item(SCREEN_CONSENT_NOTICE, SCREEN_CONSENT_TEXT, screen)]
-            if not post_consent(self.origin, credentials, answers, cert):
-                post_consent(self.origin, credentials, answers, cert)
+            record_consent(self.origin, credentials, answers, cert)
             if self.cancel.is_set():
                 return
             microphone = self.microphone_capture
@@ -523,7 +605,8 @@ class DesktopWindow(QMainWindow):
                                      microphone_consent=self.microphone_consent_requested.emit,
                                      microphone_stop=microphone.request_stop if microphone else None,
                                      beacon_fetch=partial(fetch_beacon_schedule, self.origin, credentials, cert=cert),
-                                     beacon_sink=default_sink(self.tone_sink))
+                                     beacon_sink=default_sink(self.tone_sink),
+                                     integrity_consent=True)
             self.checks_client = ChecksClient(self.origin, credentials, cert)
             self.connected.emit(proof, enrollment)
             stop_refresh = threading.Event()
@@ -627,13 +710,52 @@ class DesktopWindow(QMainWindow):
         self.microphone_box = box
         box.open()
 
+    @staticmethod
+    def consent_runner(work):
+        """Where answers are recorded: off the GUI thread (tests run it inline)."""
+        threading.Thread(target=work, daemon=True).start()
+
     def answer_microphone(self, granted: bool):
+        """Record the answer first (#123): a yes turns the microphone on only once the service has
+        stored it; a no turns it off at once and is recorded as a withdrawal."""
         self.microphone_answer = granted
         target = self.consent_target
-        if target is not None:
-            credentials, cert = target
-            threading.Thread(target=post_consent, daemon=True, args=(
-                self.origin, credentials, [consent_item(MICROPHONE_CONSENT_NOTICE, microphone_notice_text(), granted)], cert)).start()
+        if not granted:
+            self.apply_microphone(False)
+        if target is None:
+            if granted:
+                self.microphone_not_saved()
+            return
+        credentials, cert = target
+        item = consent_item(MICROPHONE_CONSENT_NOTICE, microphone_notice_text(), granted)
+
+        def record():
+            try:
+                record_consent(self.origin, credentials, [item], cert)
+            except ConsentNotRecorded:
+                self.microphone_answer_failed.emit()
+                return
+            if granted:
+                self.microphone_answer_saved.emit(True)
+        self.consent_runner(record)
+
+    @Slot()
+    def microphone_not_saved(self):
+        """The answer was not stored: the microphone stays off and the candidate can try again."""
+        self.microphone_answer = False
+        self.apply_microphone(False)
+        if hasattr(self, "microphone_review"):
+            self.microphone_review.setVisible(True)
+        if hasattr(self, "banner"):
+            self.banner.setText(MICROPHONE_CONSENT_NOT_SAVED)
+
+    @Slot(str)
+    def remember_enrollment(self, enrollment: str):
+        self.settings_store.setValue("enrollment", enrollment)
+        self.resume_button.setVisible(True)
+
+    @Slot(bool)
+    def apply_microphone(self, granted: bool):
         agent, loop = self.agent, self.loop
         if agent is not None and loop is not None:
             try:
