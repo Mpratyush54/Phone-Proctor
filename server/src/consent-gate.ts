@@ -67,6 +67,21 @@ const NAMES: Record<ConsentCapability, string> = {
   snapshot: "phone photos", live_video: "phone video",
 };
 
+/**
+ * True when the latest answer for this capability is a no and an earlier answer in the same session
+ * was a yes: the candidate withdrew it (#128), as opposed to never having agreed.
+ */
+export function consentWithdrawn(store: Store, sessionId: string, kind: ConsentDevice, capability: ConsentCapability): boolean {
+  let granted = false;
+  let latest: boolean | undefined;
+  for (const row of sessionRows(store, sessionId)) {
+    if (row.deviceKind !== kind || !(row.capabilities ?? []).includes(capability) || !store.consents.has(row.id)) continue;
+    if (row.granted) granted = true;
+    latest = row.granted;
+  }
+  return granted && latest === false;
+}
+
 /** Throws CONSENT_REQUIRED (403) unless the candidate's latest answer for this capability is a yes. */
 export function requireConsent(store: Store, sessionId: string, kind: ConsentDevice, capability: ConsentCapability) {
   if (consentGranted(store, sessionId, kind, capability)) return;

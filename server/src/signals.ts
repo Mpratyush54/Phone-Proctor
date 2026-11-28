@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Store } from "./store.js";
 import { mediaPolicy } from "./media.js";
-import { integrityAllowed } from "./consent-gate.js";
+import { consentWithdrawn, integrityAllowed, type ConsentCapability, type ConsentDevice } from "./consent-gate.js";
 import { persistItem, recordEpisode, type FindingDetails, type FindingSource, type FindingType, type TriageItem } from "./triage.js";
 
 /**
@@ -15,6 +15,12 @@ import { persistItem, recordEpisode, type FindingDetails, type FindingSource, ty
  * - Stream and device loss the server observes itself: the phone lost or unpaired, the laptop
  *   offline beyond a grace period, the webcam, screen or phone desk-view stream gone.
  * - AI worker liveness: no worker poll for 30 s while candidates are taking a live-media exam.
+ * - Consent withdrawn mid-exam for a capability the exam requires (#128): CONSENT_WITHDRAWN, queued
+ *   medium at once.
+ * - Repeated short losses (#128): a stream lost again and again, each time under its grace period,
+ *   or the exam page left again and again for under 5 s. Each short loss is an instant in the
+ *   timeline (low confidence, `reason: brief`); a frequency or cumulative rule opens an episode
+ *   (`reason: intermittent` for streams, `reason: frequent` for the exam page).
  *
  * Hints and page signals come from the candidate's own device. They are review signals, never
  * proof: a stream that stops, never starts, reports nothing or contradicts itself is noted too.
@@ -44,6 +50,24 @@ export const SIGNAL_TIMING = {
   streamGraceMs: 15_000,
   /** No AI worker poll for longer than this during a live exam raises the alarm. */
   workerSilentMs: 30_000,
+  /**
+   * Sub-grace stream toggling (#128): this many losses of one watched stream within
+   * `intermittentCountWindowMs`, or (with at least three losses, so one long loss is not counted twice) more than `intermittentShare` of the
+   * last `intermittentShareWindowMs` absent, opens STREAM_LOST with `reason: intermittent`.
+   */
+  intermittentCount: 3,
+  intermittentCountWindowMs: 2 * 60_000,
+  intermittentShare: 0.3,
+  intermittentShareWindowMs: 5 * 60_000,
+  /**
+   * Exam page left in short bursts (#128): this many leaves within `windowFrequentWindowMs`, or more
+   * than `windowAwayCumulativeMs` away in total within it over at least three leaves, opens EXAM_WINDOW_LEFT with `reason: frequent`.
+   */
+  windowFrequentCount: 5,
+  windowFrequentWindowMs: 5 * 60_000,
+  windowAwayCumulativeMs: 30_000,
+  /** A loss or leave shorter than its grace period is an instant in the timeline with this confidence (little risk on its own). */
+  briefConfidence: 0.2,
 } as const;
 
 type SessionRow = Store["sessions"] extends Map<string, infer S> ? S : never;
@@ -65,15 +89,25 @@ const SPECS: Record<string, Spec> = {
   STREAM_LOST: { type: "STREAM_LOST", source: "server", detector: "media-webhook", openAfterMs: T.streamGraceMs, closeAfterMs: 0, confidence: 1 },
   // The laptop's own report, so not full confidence; the server sees it held (lifecycle state).
   LAPTOP_DEGRADED: { type: "LAPTOP_DEGRADED", source: "laptop", detector: "laptop-lifecycle", openAfterMs: T.degradedGraceMs, closeAfterMs: 0, confidence: 0.9 },
+  // #128: repeated short losses and leaves (each under its grace period), and consent withdrawn mid-exam.
+  STREAM_INTERMITTENT: { type: "STREAM_LOST", source: "server", detector: "media-webhook", openAfterMs: 0, closeAfterMs: 0, confidence: 0.9 },
+  EXAM_WINDOW_FREQUENT: { type: "EXAM_WINDOW_LEFT", source: "exam_page", detector: "exam-page", openAfterMs: 0, closeAfterMs: 0, confidence: 0.9 },
+  // Granted again and withdrawn again within 2 minutes stays one episode (no flood of findings).
+  CONSENT_WITHDRAWN: { type: "CONSENT_WITHDRAWN", source: "server", detector: "consent", openAfterMs: 0, closeAfterMs: 2 * 60_000, confidence: 1 },
 };
 const DETECTOR_VERSION = "1";
 const specOf = (key: string) => SPECS[key.split(":")[0]];
 
 type Condition = { since: number; details: FindingDetails; episodeId?: string; clearedAt?: number };
+/** A period away (a stream lost, the exam page left): from, and to once it is over. */
+type Span = { from: number; to?: number };
 export type SignalState = {
   conditions: Record<string, Condition>;
   hints?: { lastAt: number; lastSeq: number; last: Record<string, unknown>; conflict?: { fields: string[]; at: number } };
-  window?: { hidden?: number; fullscreen?: number };
+  /** `leaves`: recent periods away from the exam page (#128), for the frequency and cumulative rule. */
+  window?: { hidden?: number; fullscreen?: number; leaves?: Span[] };
+  /** Recent losses per watched stream (#128), for the intermittent rule. */
+  streams?: Record<string, Span[]>;
   clipboard?: { episodeId: string; firstAt: number; lastAt: number; count: number };
 };
 
@@ -151,10 +185,62 @@ function release(store: Store, s: SessionRow, key: string, at: number) {
   settle(store, s, key, at);
 }
 
-function instant(store: Store, s: SessionRow, type: FindingType, source: FindingSource, detector: string, at: number, details: FindingDetails, now: number) {
+function instant(store: Store, s: SessionRow, type: FindingType, source: FindingSource, detector: string, at: number, details: FindingDetails, now: number,
+  confidence = 1, endedAt = at) {
   const episodeId = `sig-${type}-${at}-${randomUUID().slice(0, 8)}`;
-  recordEpisode(store, s, { findingKey: `${episodeId}:instant`, episodeId, type, phase: "instant", confidence: 1, startedAt: at, endedAt: at,
+  recordEpisode(store, s, { findingKey: `${episodeId}:instant`, episodeId, type, phase: "instant", confidence, startedAt: at, endedAt,
     detector, detectorVersion: DETECTOR_VERSION, details, source }, now);
+}
+
+// ---------------------------------------------------------------- repeated short periods away (#128)
+
+/** Time within [from, to] covered by the spans (an open span lasts until `to`). */
+function covered(spans: readonly Span[], from: number, to: number) {
+  let total = 0;
+  for (const span of spans) total += Math.max(0, Math.min(span.to ?? to, to) - Math.max(span.from, from));
+  return total;
+}
+
+/** Keep only spans that still matter to a window of `windowMs` ending at `now` (and at most 50). */
+function trimSpans(spans: Span[], now: number, windowMs: number) {
+  const kept = spans.filter((span) => (span.to ?? Infinity) > now - windowMs).slice(-50);
+  if (kept.length !== spans.length) spans.splice(0, spans.length, ...kept);
+}
+
+type Facts = { since: number; details: FindingDetails };
+
+/** Whether a stream's recent losses add up to toggling: the facts for its episode, or undefined. */
+function intermittentFacts(spans: readonly Span[] | undefined, now: number): Facts | undefined {
+  if (!spans?.length) return undefined;
+  const recent = spans.filter((span) => span.from <= now && (span.to ?? Infinity) > now - T.intermittentShareWindowMs);
+  const counted = recent.filter((span) => span.from > now - T.intermittentCountWindowMs);
+  const absent = covered(recent, now - T.intermittentShareWindowMs, now);
+  if (counted.length < T.intermittentCount && !(recent.length >= 3 && absent > T.intermittentShare * T.intermittentShareWindowMs)) return undefined;
+  return { since: recent[0].from, details: { reason: "intermittent", losses: recent.length, absent_s: Math.round(absent / 1000) } };
+}
+
+/** Whether the exam page was left often or long enough: the facts for its episode, or undefined. */
+function frequentFacts(spans: readonly Span[] | undefined, now: number): Facts | undefined {
+  if (!spans?.length) return undefined;
+  const recent = spans.filter((span) => span.from <= now && (span.to ?? Infinity) > now - T.windowFrequentWindowMs);
+  const away = covered(recent, now - T.windowFrequentWindowMs, now);
+  if (recent.length < T.windowFrequentCount && !(recent.length >= 3 && away > T.windowAwayCumulativeMs)) return undefined;
+  return { since: recent[0].from, details: { reason: "frequent", leaves: recent.length, away_s: Math.round(away / 1000) } };
+}
+
+/**
+ * Open or release a rule-driven condition (`key`) from its current facts, on the clock (a window
+ * moving on). Its details are refreshed by the events themselves, not here. With `apply` false only
+ * says whether something would change (signalsDue must not mutate).
+ */
+function follow(store: Store, s: SessionRow, key: string, facts: Facts | undefined, now: number, apply = true) {
+  const c = s.signals?.conditions[key];
+  if (facts ? !live(store, s) || !!c : !c) return false;
+  if (apply) {
+    if (facts) hold(store, s, key, facts.since, facts.details, now);
+    else release(store, s, key, now);
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------- laptop integrity hints
@@ -308,13 +394,32 @@ export function noteExamWindowSignal(store: Store, sessionId: string, kind: Exam
     return;
   }
   const w = st.window ??= {};
+  const wasAway = w.hidden !== undefined || w.fullscreen !== undefined;
   if (kind === "hidden") w.hidden ??= now;
   if (kind === "visible") delete w.hidden;
   if (kind === "fullscreen_left") w.fullscreen ??= now;
   if (kind === "fullscreen_entered") delete w.fullscreen;
   const how = [...(w.hidden !== undefined ? ["hidden"] : []), ...(w.fullscreen !== undefined ? ["fullscreen_left"] : [])];
-  if (how.length) hold(store, s, "EXAM_WINDOW_LEFT", Math.min(w.hidden ?? Infinity, w.fullscreen ?? Infinity), { how }, now);
-  else release(store, s, "EXAM_WINDOW_LEFT", now);
+  // Every period away is kept for the frequency and cumulative rule (#128), not only those past the grace period.
+  const leaves = w.leaves ??= [];
+  if (how.length) {
+    if (!wasAway && live(store, s)) leaves.push({ from: now });
+    hold(store, s, "EXAM_WINDOW_LEFT", Math.min(w.hidden ?? Infinity, w.fullscreen ?? Infinity), { how }, now);
+  } else if (wasAway) {
+    const open = leaves.at(-1);
+    if (open && open.to === undefined) open.to = Math.max(open.from, now);
+    const c = st.conditions.EXAM_WINDOW_LEFT;
+    // Not once the frequent episode is open: it covers them, and instants must not crowd older findings out.
+    if (c && !c.episodeId && now - c.since < T.windowGraceMs && !st.conditions.EXAM_WINDOW_FREQUENT) {
+      // Back within the grace period: no episode, but an instant in the timeline (#128).
+      instant(store, s, "EXAM_WINDOW_LEFT", "exam_page", "exam-page", c.since, { ...c.details, reason: "brief" }, now, T.briefConfidence, now);
+    }
+    release(store, s, "EXAM_WINDOW_LEFT", now);
+  }
+  trimSpans(leaves, now, T.windowFrequentWindowMs);
+  const facts = frequentFacts(leaves, now);
+  if (facts) hold(store, s, "EXAM_WINDOW_FREQUENT", facts.since, facts.details, now);
+  else release(store, s, "EXAM_WINDOW_FREQUENT", now);
 }
 
 // ---------------------------------------------------------------- server-observed loss
@@ -326,13 +431,71 @@ export function noteExamWindowSignal(store: Store, sessionId: string, kind: Exam
  * media webhook, with or without an AI worker); the AI worker reports a desk view that is expected
  * but never reached its room (never published, only the front camera, or not subscribable), and
  * stays quiet while worker state says `desk_view_lost` (ai_worker/desk_view.py).
+ *
+ * The same split holds for the laptop camera, screen share and microphone (#128): the server reports
+ * a stream that was live and went away whenever the candidate is meant to be in the exam (desired
+ * IN_EXAM, also while the laptop is DEGRADED or reconnecting), and re-checks on the way back from a
+ * pause; the worker reports a required laptop stream that never reached its room and stays quiet
+ * for streams listed in worker state `streams_lost` (ai_worker/desk_view.py `TrackPresenceWatch`).
+ * The microphone is watched only when the exam policy asks for it.
  */
-const WATCHED_STREAMS = new Set(["laptop:camera", "laptop:screen_share", "phone:camera"]);
+const WATCHED_STREAMS = new Set(["laptop:camera", "laptop:screen_share", "laptop:microphone", "phone:camera"]);
+
+/** Watched streams the exam policy requires of this session (live media only). */
+export function requiredStreams(store: Store, examId: string): string[] {
+  const policy = mediaPolicy(store, examId);
+  if (policy.transport !== "livekit") return [];
+  return [...(policy.camera ? ["laptop:camera"] : []), ...(policy.screen ? ["laptop:screen_share"] : []),
+    ...(policy.microphone ? ["laptop:microphone"] : []), ...(policy.camera && policy.phoneEvidence ? ["phone:camera"] : [])];
+}
+
+const watchedFor = (store: Store, s: SessionRow, stream: string) =>
+  WATCHED_STREAMS.has(stream) && (stream !== "laptop:microphone" || mediaPolicy(store, s.examId).microphone);
+
+/** The server has reported this stream lost and it has not come back. */
+export function streamLost(s: SessionRow, stream: string) {
+  const row = s.media?.streams[stream];
+  return !!row && !row.live && row.lostAt !== undefined;
+}
 
 /** The server has reported this session's desk view lost and it has not come back (worker state, #124). */
 export function deskViewLost(s: SessionRow) {
-  const row = s.media?.streams["phone:camera"];
-  return !!row && !row.live && row.lostAt !== undefined;
+  return streamLost(s, "phone:camera");
+}
+
+/** Required streams the server reports lost (worker state `streams_lost`, #128): the worker's missing-track checks stay quiet for them. */
+export function lostStreams(store: Store, s: SessionRow) {
+  return requiredStreams(store, s.examId).filter((stream) => streamLost(s, stream));
+}
+
+/** A watched stream went away (#128): kept for the intermittent rule while the candidate is meant to be in the exam. */
+function streamGone(store: Store, s: SessionRow, stream: string, at: number) {
+  if (!live(store, s)) return;
+  const spans = (state(s).streams ??= {})[stream] ??= [];
+  if (spans.at(-1)?.to === undefined && spans.length) return; // already away
+  spans.push({ from: at });
+  trimSpans(spans, at, T.intermittentShareWindowMs);
+  const facts = intermittentFacts(spans, at);
+  if (facts) hold(store, s, `STREAM_INTERMITTENT:${stream}`, facts.since, { stream, ...facts.details }, at);
+}
+
+/** A watched stream is back: a loss under its grace period is an instant in the timeline (#128). */
+function streamBack(store: Store, s: SessionRow, stream: string, at: number) {
+  const st = state(s);
+  const spans = st.streams?.[stream];
+  const open = spans?.at(-1);
+  if (open && open.to === undefined) open.to = Math.max(open.from, at);
+  const c = st.conditions[`STREAM_LOST:${stream}`];
+  // Not once the intermittent episode is open: it covers them, and instants must not crowd older findings out.
+  if (c && !c.episodeId && at - c.since < T.streamGraceMs && live(store, s) && !st.conditions[`STREAM_INTERMITTENT:${stream}`]) {
+    instant(store, s, "STREAM_LOST", "server", "media-webhook", c.since, { stream, reason: "brief", lost_ms: Math.max(0, at - c.since) }, at, T.briefConfidence, at);
+  }
+  release(store, s, `STREAM_LOST:${stream}`, at);
+  if (spans) {
+    trimSpans(spans, at, T.intermittentShareWindowMs);
+    const facts = intermittentFacts(spans, at);
+    if (facts) hold(store, s, `STREAM_INTERMITTENT:${stream}`, facts.since, { stream, ...facts.details }, at);
+  }
 }
 
 /** A server timeline event (store.recordServerEvent): stream, phone and laptop loss and recovery. */
@@ -346,9 +509,71 @@ export function noteServerSignal(store: Store, sessionId: string, eventType: str
     case "PHONE_LOST": return hold(store, s, "PHONE_LOST", at, typeof details?.silent_ms === "number" ? { silent_s: Math.round(details.silent_ms / 1000) } : {});
     case "PHONE_RESTORED": release(store, s, "PHONE_LOST", at); return release(store, s, "PHONE_UNPAIRED", at);
     case "PHONE_UNPAIRED": return hold(store, s, "PHONE_UNPAIRED", at, {});
-    case "STREAM_LOST": if (WATCHED_STREAMS.has(stream)) hold(store, s, `STREAM_LOST:${stream}`, at, { stream }); return;
-    case "STREAM_RESTORED": if (WATCHED_STREAMS.has(stream)) release(store, s, `STREAM_LOST:${stream}`, at); return;
+    case "STREAM_LOST":
+      if (!watchedFor(store, s, stream)) return;
+      streamGone(store, s, stream, at);
+      hold(store, s, `STREAM_LOST:${stream}`, at, { stream, ...(details?.reason === "absent_on_resume" ? { reason: "absent_on_resume" } : {}) });
+      return;
+    case "STREAM_RESTORED": if (watchedFor(store, s, stream)) streamBack(store, s, stream, at); return;
   }
+}
+
+// ---------------------------------------------------------------- consent withdrawn mid-exam (#128)
+
+/** Capabilities the exam needs while the candidate takes it. Integrity checks are part of every laptop exam that granted them. */
+function requiredCapabilities(store: Store, examId: string): [ConsentDevice, ConsentCapability][] {
+  const policy = mediaPolicy(store, examId);
+  return [
+    ...(policy.camera ? [["laptop", "camera"] as [ConsentDevice, ConsentCapability]] : []),
+    ...(policy.screen ? [["laptop", "screen"] as [ConsentDevice, ConsentCapability]] : []),
+    ...(policy.microphone ? [["laptop", "microphone"] as [ConsentDevice, ConsentCapability]] : []),
+    ["laptop", "integrity"],
+    ...(policy.phoneEvidence ? [["phone", "snapshot"] as [ConsentDevice, ConsentCapability]] : []),
+    ...(policy.phoneEvidence && policy.camera ? [["phone", "live_video"] as [ConsentDevice, ConsentCapability]] : []),
+  ];
+}
+
+/** CONSENT_WITHDRAWN conditions that should hold now: a required capability granted earlier in the session and withdrawn since. */
+function withdrawnKeys(store: Store, s: SessionRow) {
+  const keys = new Map<string, FindingDetails>();
+  if (!live(store, s)) return keys;
+  for (const [device, capability] of requiredCapabilities(store, s.examId)) {
+    if (consentWithdrawn(store, s.id, device, capability)) keys.set(`CONSENT_WITHDRAWN:${device}:${capability}`, { device, capability });
+  }
+  return keys;
+}
+
+/**
+ * Hold CONSENT_WITHDRAWN for each required capability withdrawn mid-exam, release it once granted
+ * again. Called when a consent answer is recorded (consent.ts) and on every tick, which also covers
+ * a withdrawal made while paused that is still in force when the exam resumes. With `apply` false
+ * only says whether something would change.
+ */
+export function noteConsentChange(store: Store, s: SessionRow, now: number, apply = true) {
+  const wanted = withdrawnKeys(store, s);
+  const held = Object.keys(s.signals?.conditions ?? {}).filter((key) => key.startsWith("CONSENT_WITHDRAWN:"));
+  let due = false;
+  for (const [key, details] of wanted) {
+    // Held and not being cleared (a withdrawal again within the debounce re-holds the same episode).
+    if (held.includes(key) && s.signals!.conditions[key].clearedAt === undefined) continue;
+    due = true;
+    if (apply) hold(store, s, key, now, details, now);
+  }
+  for (const key of held) {
+    if (wanted.has(key) || !live(store, s) || s.signals!.conditions[key].clearedAt !== undefined) continue;
+    due = true;
+    if (apply) release(store, s, key, now);
+  }
+  return due;
+}
+
+/** Required streams that are down while the candidate is meant to be in the exam, with no loss held (lost while paused, #128). */
+function absentOnResume(store: Store, s: SessionRow) {
+  if (!live(store, s)) return [];
+  return requiredStreams(store, s.examId).filter((stream) => {
+    const row = s.media?.streams[stream];
+    return !!row && !row.live && !s.signals?.conditions[`STREAM_LOST:${stream}`];
+  });
 }
 
 /** A phone is polling for this session again (a new pairing after an unpair). */
@@ -473,9 +698,9 @@ function sessionWork(store: Store, s: SessionRow, now: number, apply: boolean) {
         if (c.episodeId) { c.clearedAt ??= now; delete st.conditions[key]; report(store, s, key, c, "end", now); } else delete st.conditions[key];
       } else settle(store, s, key, now);
     }
-    if (ended(s) && (st.window || st.clipboard)) {
+    if (ended(s) && (st.window || st.clipboard || st.streams)) {
       due = true;
-      if (apply) { delete st.window; delete st.clipboard; }
+      if (apply) { delete st.window; delete st.clipboard; delete st.streams; }
     }
   }
   // A laptop in the exam reporting itself DEGRADED (#121): held from the first tick that sees it.
@@ -493,6 +718,24 @@ function sessionWork(store: Store, s: SessionRow, now: number, apply: boolean) {
     due = true;
     if (apply) hold(store, s, "HINTS_UNAVAILABLE", overdue.at, { reason: overdue.reason }, now);
   }
+  if (ended(s)) return due;
+  // Back in the exam with a required stream still down (lost while paused or before the exam, #128):
+  // the loss is recorded now and counts after the usual grace period.
+  for (const stream of absentOnResume(store, s)) {
+    due = true;
+    if (!apply) continue;
+    const row = s.media!.streams[stream];
+    row.lostAt ??= now;
+    const [kind, source] = stream.split(":");
+    store.recordServerEvent(s.id, "STREAM_LOST", { kind, source, stream, reason: "absent_on_resume" }, now);
+  }
+  if (noteConsentChange(store, s, now, apply)) due = true;
+  // Windows that moved on: toggling and frequent leaves open or end with the clock too (#128).
+  for (const [stream, spans] of Object.entries(s.signals?.streams ?? {})) {
+    const facts = intermittentFacts(spans, now);
+    if (follow(store, s, `STREAM_INTERMITTENT:${stream}`, facts && { since: facts.since, details: { stream, ...facts.details } }, now, apply)) due = true;
+  }
+  if (s.signals?.window?.leaves && follow(store, s, "EXAM_WINDOW_FREQUENT", frequentFacts(s.signals.window.leaves, now), now, apply)) due = true;
   return due;
 }
 

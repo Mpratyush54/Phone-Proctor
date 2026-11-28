@@ -610,9 +610,11 @@ def test_a_frozen_screen_share_is_watched():
     assert (STREAM_STALLED, "start") in found and stalled[0].evidence[0].stream == "laptop:screen_share"
 
 
-def test_a_muted_microphone_track_never_alarms():
-    found, _ = _watch("laptop", "MIC", muted=True)
-    assert found == []
+def test_a_muted_microphone_track_is_a_stall():
+    # #128: the microphone is watched like the other laptop streams (it is only published when the policy asks for audio).
+    found, stalled = _watch("laptop", "MIC", muted=True)
+    assert (STREAM_STALLED, "start") in found
+    assert stalled[0].details == {"reason": "muted"} and stalled[0].evidence[0].stream == "laptop:microphone"
 
 
 class _Frames(_Stream):

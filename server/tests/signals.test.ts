@@ -273,7 +273,8 @@ test("leaving the exam page counts only beyond a short grace period, and ends wh
   noteExamWindowSignal(f.store, f.session.id, "hidden", t);
   noteExamWindowSignal(f.store, f.session.id, "visible", t + SIGNAL_TIMING.windowGraceMs - 1_000);
   triageTick(f.store, t + 60_000);
-  assert.equal(episodes(f, "EXAM_WINDOW_LEFT").length, 0, "a glance away within the grace period is ignored");
+  assert.equal(episodes(f, "EXAM_WINDOW_LEFT").filter((e) => e.details?.reason !== "brief").length, 0, "a glance away within the grace period opens no episode");
+  assert.equal(episodes(f, "EXAM_WINDOW_LEFT").filter((e) => e.details?.reason === "brief").length, 1, "only an instant in the timeline (#128)");
 
   const u = t + 100_000;
   noteExamWindowSignal(f.store, f.session.id, "fullscreen_left", u);
@@ -287,8 +288,9 @@ test("leaving the exam page counts only beyond a short grace period, and ends wh
   assert.equal(openOf(f, "EXAM_WINDOW_LEFT").length, 1, "still hidden");
   noteExamWindowSignal(f.store, f.session.id, "visible", u + 30_000);
   triageTick(f.store, u + 30_000 + SIGNAL_TIMING.windowCloseAfterMs);
-  assert.equal(episodes(f, "EXAM_WINDOW_LEFT")[0].endedAt, u + 30_000);
-  assert.equal(episodes(f, "EXAM_WINDOW_LEFT").length, 1);
+  const away = episodes(f, "EXAM_WINDOW_LEFT").filter((e) => e.details?.reason !== "brief");
+  assert.equal(away[0].endedAt, u + 30_000);
+  assert.equal(away.length, 1);
 });
 
 test("copy and paste attempts are grouped into one CLIPBOARD_ATTEMPT episode with a count", () => {

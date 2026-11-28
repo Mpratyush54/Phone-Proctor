@@ -9,6 +9,7 @@ import { stopWithdrawnClips } from "./clips.js";
 import { consentChanged } from "./consent-gate.js";
 import { reconcileGrants } from "./media-revoke.js";
 import { dropWithdrawnBaselines } from "./worker-baselines.js";
+import { noteConsentChange } from "./signals.js";
 import { ApiError, type Store } from "./store.js";
 
 /**
@@ -157,6 +158,8 @@ export function recordConsent(store: Store, sessionId: string, deviceId: string,
     stopWithdrawnClips(store, sessionId, now);
     dropWithdrawnBaselines(store, sessionId, now);
   }
+  // A required capability withdrawn mid-exam reaches a person at once; granting it again ends that (#128, signals.ts).
+  noteConsentChange(store, session, now);
   return records.map(consentBody);
 }
 

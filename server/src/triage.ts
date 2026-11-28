@@ -9,7 +9,7 @@ import { ApiError, type StaffContext, type Store } from "./store.js";
 import { parseBody } from "./validation.js";
 import { workerChecks } from "./prechecks.js";
 import { baselineKinds } from "./worker-baselines.js";
-import { aiWorkerStatus, deskViewLost, noteWorkerPoll, signalsDue, signalsTick } from "./signals.js";
+import { aiWorkerStatus, deskViewLost, lostStreams, noteWorkerPoll, signalsDue, signalsTick } from "./signals.js";
 import { MAX_WORKER_SHARDS, shardOf } from "./shard.js";
 import { itemStills } from "./stills.js";
 import { clipsForItem, clipView } from "./clips.js";
@@ -37,7 +37,7 @@ export const WORKER_FINDING_TYPES = ["FACE_ABSENT", "MULTIPLE_FACES", "SCREEN_CO
  * server observes (#118). The AI worker can never report these.
  */
 export const SIGNAL_FINDING_TYPES = ["MULTI_MONITOR", "REMOTE_CONTROL", "VM", "VIRTUAL_CAMERA", "HIDDEN_OVERLAY", "EXAM_WINDOW_LEFT",
-  "CLIPBOARD_ATTEMPT", "HINTS_UNAVAILABLE", "HINTS_INCONSISTENT", "PHONE_LOST", "PHONE_UNPAIRED", "LAPTOP_DISCONNECTED", "STREAM_LOST", "LAPTOP_DEGRADED"] as const;
+  "CLIPBOARD_ATTEMPT", "HINTS_UNAVAILABLE", "HINTS_INCONSISTENT", "PHONE_LOST", "PHONE_UNPAIRED", "LAPTOP_DISCONNECTED", "STREAM_LOST", "LAPTOP_DEGRADED", "CONSENT_WITHDRAWN"] as const;
 export const FINDING_TYPES = [...WORKER_FINDING_TYPES, ...SIGNAL_FINDING_TYPES] as const;
 export type FindingType = typeof FINDING_TYPES[number];
 /**
@@ -71,19 +71,20 @@ export type TriageLevel = "high" | "medium" | "low";
  * | LOOKING_AWAY_PATTERN  | 1.5      | no             | ≥ 4 long glances the same way within 2 min; weak alone |
  * | PHONE_UNPAIRED        | 4        | yes (high)     | the phone was unpaired during the exam (server) |
  * | PHONE_LOST            | 3.5      | yes (high)     | the paired phone stopped responding (server)    |
- * | STREAM_LOST           | 2.5      | no; desk view: yes (high) | webcam, screen or phone desk view gone > 15 s (server) |
+ * | STREAM_LOST           | 2.5      | no; desk view: yes (high) | webcam, screen, microphone or phone desk view gone > 15 s, or toggled under that (intermittent, #128); a shorter loss is a low-confidence instant (server) |
  * | LAPTOP_DISCONNECTED   | 2        | no             | laptop offline > 30 s (server)                  |
  * | LAPTOP_DEGRADED       | 2        | yes (medium)   | laptop reports itself DEGRADED > 30 s (#121)     |
+ * | CONSENT_WITHDRAWN     | 3        | yes (medium)   | a capability the exam requires withdrawn mid-exam (#128) |
  * | HIDDEN_OVERLAY        | 3        | no             | laptop: another app's window is hidden from capture |
  * | REMOTE_CONTROL        | 3        | no             | laptop: remote session or remote-access tool    |
  * | MULTI_MONITOR         | 2        | no             | laptop: more than one display                   |
  * | VIRTUAL_CAMERA        | 2        | no             | laptop: a virtual camera device is present      |
  * | VM                    | 2        | no             | laptop: looks like a virtual machine            |
- * | EXAM_WINDOW_LEFT      | 2        | no             | exam page hidden or out of full screen > 5 s    |
+ * | EXAM_WINDOW_LEFT      | 2        | no             | exam page hidden or out of full screen > 5 s, or often or long in total in short bursts (#128) |
  * | CLIPBOARD_ATTEMPT     | 1        | no             | blocked copy/paste attempts, grouped per 2 min  |
  * | HINTS_INCONSISTENT    | 1.5      | no             | laptop hints contradict themselves              |
  * | HINTS_UNAVAILABLE     | 1        | no             | laptop hints missing, stopped or all unknown    |
- * | STREAM_STALLED        | 2        | no             | a watched camera or screen share muted or frozen |
+ * | STREAM_STALLED        | 2        | no             | a watched camera, screen share or microphone muted, silent, frozen or missing |
  *
  * Laptop and exam-page findings are reported by the candidate's own device, so they are review
  * signals: confidence is below 1, none queues at once on its own, and a missing or contradictory
@@ -132,6 +133,7 @@ export const RISK = {
     STREAM_LOST: { weight: 2.5, immediate: false },
     LAPTOP_DISCONNECTED: { weight: 2, immediate: false },
     LAPTOP_DEGRADED: { weight: 2, immediate: false },
+    CONSENT_WITHDRAWN: { weight: 3, immediate: false },
     HIDDEN_OVERLAY: { weight: 3, immediate: false },
     REMOTE_CONTROL: { weight: 3, immediate: false },
     MULTI_MONITOR: { weight: 2, immediate: false },
@@ -144,7 +146,7 @@ export const RISK = {
     STREAM_STALLED: { weight: 2, immediate: false },
   } satisfies Record<FindingType, { weight: number; immediate: boolean }>,
   /** An episode of this type open (or lasting) at least this long queues a medium item on its own. */
-  queueAfterMs: { SPEECH_DETECTED: 2 * 60_000, LAPTOP_DEGRADED: 0 } as Partial<Record<FindingType, number>>,
+  queueAfterMs: { SPEECH_DETECTED: 2 * 60_000, LAPTOP_DEGRADED: 0, CONSENT_WITHDRAWN: 0 } as Partial<Record<FindingType, number>>,
   duration: { floor: 0.5, perMinute: 1, cap: 3 },
   halfLifeMs: 10 * 60_000,
   /** Episodes that touch within this gap count as overlapping (instant findings have no length). */
@@ -182,6 +184,7 @@ export const FINDING_LABELS: Record<FindingType, string> = {
   STREAM_LOST: "Live webcam, screen or phone desk view stream stopped",
   LAPTOP_DISCONNECTED: "Laptop disconnected",
   LAPTOP_DEGRADED: "Laptop reports a problem with its exam app (DEGRADED)",
+  CONSENT_WITHDRAWN: "Candidate withdrew consent the exam requires",
   HIDDEN_OVERLAY: "Laptop reports a window hidden from screen capture",
   REMOTE_CONTROL: "Laptop reports remote access",
   MULTI_MONITOR: "Laptop reports more than one display",
@@ -390,7 +393,8 @@ export function evaluateSession(store: Store, session: SessionRow, now = Date.no
  * evidence the way losing the phone does (PHONE_LOST).
  */
 function urgentEpisode(e: Episode) {
-  return RISK.severity[e.type].immediate || (e.type === "STREAM_LOST" && e.details?.stream === "phone:camera")
+  // A desk view back within its grace period is only an instant in the timeline (#128), never urgent.
+  return RISK.severity[e.type].immediate || (e.type === "STREAM_LOST" && e.details?.stream === "phone:camera" && e.details?.reason !== "brief")
     // Another program hidden from screen capture and running under the exam app's name (#124):
     // there is no innocent reason for that, so it reaches a person at once.
     || (e.type === "HIDDEN_OVERLAY" && e.details?.impersonation === true);
@@ -1074,9 +1078,13 @@ export function installTriage(app: Express, store: Store, cfg: AppConfig, staffF
       baselines: baselineKinds(store, s.id),
       /** The server reports this session's desk view lost (STREAM_LOST): the worker's missing-desk-view check stays quiet (#124). */
       desk_view_lost: deskViewLost(s),
+      /** Required streams the server reports lost (#128): the worker's missing-track checks stay quiet for them. */
+      streams_lost: lostStreams(store, s),
     }));
     res.json({ exam_id: exam.id, status: exam.status, server_time: Date.now(), screen_code_window_ms: SCREEN_CODE_WINDOW_MS,
-      phone_camera: policy.camera && policy.phoneEvidence, microphone: policy.microphone, shard, sessions });
+      phone_camera: policy.camera && policy.phoneEvidence, microphone: policy.microphone,
+      // Laptop streams the exam requires (#128): the worker reports one that never reaches its room.
+      laptop_camera: policy.camera, screen: policy.screen, shard, sessions });
   }));
 
   // Read-only: is `code` this session's current screen code at `observed_at`?
