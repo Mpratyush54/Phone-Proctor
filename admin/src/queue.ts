@@ -1,5 +1,6 @@
 /** Invigilator queue: wording and rules shared by the Queue page (server: server/src/triage.ts). */
 import type { EvidenceClip, EvidenceStill } from "./evidence";
+import { formatDuration } from "./labels";
 
 export type QueueEvidence = { track_sid: string; stream: string; from: number; to: number };
 export type FindingDetailValue = string | number | boolean | string[];
@@ -18,6 +19,10 @@ export type QueueItem = {
   stills?: EvidenceStill[];
   /** Clips recorded from the flag onward (#107). */
   clips?: EvidenceClip[];
+  /** System items: when the automatic checks stopped, and when they came back (server: signals.ts). */
+  alarm?: { kind: "worker_silent"; since: number; recovered_at: number | null };
+  /** Clock-hold items (#118): unconfirmed offline time, or a staff pause past the time-back limit. */
+  review?: { offline_ms: number | null; paused_since: number | null; cap_ms: number | null };
 };
 /** Whether the AI checks are running for the exam (server: signals.ts aiWorkerStatus). */
 export type AiWorkerStatus = { state: "idle" | "ok" | "down"; last_seen_at: number | null; silent_s?: number };
@@ -49,6 +54,7 @@ const HINT_GAPS: Record<string, string> = {
 const STREAMS: Record<string, string> = { "laptop:camera": "Webcam", "laptop:screen_share": "Screen share", "laptop:microphone": "Microphone", "phone:camera": "Phone camera" };
 const list = (value: FindingDetailValue | undefined) => Array.isArray(value) ? value.map(String) : [];
 const plain = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+const clock = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 
 /**
  * A finding's details as one plain sentence fragment (no JSON): "2 displays", "Running: anydesk.exe",
@@ -66,7 +72,7 @@ export function describeFindingDetails(type: string, details: Record<string, Fin
     case "HINTS_UNAVAILABLE": return HINT_GAPS[String(details.reason)] ?? "";
     case "HINTS_INCONSISTENT": return list(details.fields).length ? `about ${list(details.fields).map((f) => HINT_FIELDS[f] ?? "another value").join(", ")}` : "";
     case "STREAM_LOST": return STREAMS[String(details.stream)] ?? "";
-    case "PHONE_LOST": return typeof details.silent_s === "number" ? `no contact for ${plain(details.silent_s, "second")}` : "";
+    case "PHONE_LOST": return typeof details.silent_s === "number" ? `no contact for ${formatDuration(details.silent_s * 1000)}` : "";
     case "LOOKING_AWAY_PATTERN": return details.direction
       ? `${Number(details.excursions || 0)} times ${LOOK_DIRECTIONS[String(details.direction)] || String(details.direction)} within 2 minutes` : "";
     default: return "";
@@ -75,18 +81,58 @@ export function describeFindingDetails(type: string, details: Record<string, Fin
 
 /** The exam-wide alarm shown when the automatic checks stop (server: signals.ts). */
 export function aiAlarmText(silentS?: number): string {
-  const since = silentS ? ` for ${silentS >= 120 ? `${Math.round(silentS / 60)} minutes` : plain(silentS, "second")}` : "";
+  const since = silentS ? ` for ${formatDuration(silentS * 1000)}` : "";
   return `Automatic checks have not run${since}. Nothing new will be flagged until they are back: watch candidates directly.`;
+}
+
+/** Durations the server wrote into older reason text ("(6094 s, ongoing)"): removed, the console words them from data. */
+const LEGACY_DURATION = / \(\d+ s(?:, ongoing)?\)/g;
+
+/**
+ * The sentence under an item's name, worded now from the item's facts so durations never go stale.
+ * Null when the item's flags (listed under it) already say everything.
+ */
+export function itemSummary(item: Pick<QueueItem, "kind" | "reason" | "findings" | "alarm" | "review" | "types">, now: number): string | null {
+  if (item.alarm?.kind === "worker_silent") {
+    const { since, recovered_at: back } = item.alarm;
+    return back != null
+      ? `Automatic checks are running again after ${formatDuration(back - since)} without them (from ${clock(since)}). Review what happened meanwhile, then acknowledge.`
+      : `Automatic checks have not run for ${formatDuration(now - since)} (since ${clock(since)}). Watch candidates directly until this clears.`;
+  }
+  if (item.types.includes("CLOCK_HOLD_REVIEW")) {
+    const facts = clockFacts(item);
+    const parts: string[] = [];
+    if (facts.pastCap) {
+      const limit = facts.capMs != null ? `the ${formatDuration(facts.capMs)} time-back limit` : "the time-back limit";
+      parts.push(`${facts.pausedSince != null ? `Paused since ${clock(facts.pausedSince)}` : "Paused"}, past ${limit}: the paper stays locked and no more time is added back. Resume or end the exam.`);
+    }
+    if (facts.offline) parts.push(`Laptop offline${facts.offlineMs ? ` for at least ${formatDuration(facts.offlineMs)}` : ""} with no wider outage: the time is added back only if you approve it.`);
+    return parts.join(" ") || item.reason;
+  }
+  if (item.findings?.length) return null;
+  return item.reason.replace(LEGACY_DURATION, "") || null;
+}
+
+/** What a clock-hold item asks for: approving offline time, deciding a pause past the cap, or both. */
+export function clockFacts(item: Pick<QueueItem, "reason" | "review">) {
+  const review = item.review;
+  // Items raised before the server sent facts are recognised by their wording.
+  const pastCap = review ? review.paused_since != null || review.cap_ms != null : /time-back limit/i.test(item.reason);
+  const offline = review ? review.offline_ms != null : !pastCap;
+  return { pastCap, offline, offlineMs: review?.offline_ms ?? null, pausedSince: review?.paused_since ?? null, capMs: review?.cap_ms ?? null };
 }
 
 const SOURCES: Record<string, string> ={ laptop: "reported by the candidate's laptop", exam_page: "reported by the exam page" };
 
-/** One line per finding for the queue: label, details, how long, and who reported it. */
+/** One line per flag for the queue: label, details, how long, and who reported it. */
 export function describeFinding(finding: QueueFinding, now: number): string {
   const label = FINDING_LABELS[finding.type] || "Flag";
   const detail = describeFindingDetails(finding.type, finding.details);
-  const seconds = Math.round(((finding.ended_at ?? now) - finding.started_at) / 1000);
-  const span = finding.ended_at === null ? "ongoing" : seconds >= 2 ? `for ${plain(seconds, "second")}` : "";
+  // Open flags have no end (null, or omitted by older servers): they are ongoing.
+  const open = finding.ended_at == null;
+  const ms = (open ? now : finding.ended_at!) - finding.started_at;
+  const length = ms >= 2000 ? formatDuration(ms) : "";
+  const span = open ? (length ? `ongoing for ${length}` : "ongoing") : length ? `for ${length}` : "";
   return [detail ? `${label}: ${detail}` : label, span, SOURCES[finding.source] ?? ""].filter(Boolean).join(" · ");
 }
 export type QueueAction = "dismiss" | "warned" | "redo_placement" | "placement_accepted" | "paused" | "escalated";
@@ -109,6 +155,10 @@ export type ActionSpec = {
   danger?: boolean; needsReason?: boolean; note?: boolean; message?: boolean; permission?: string;
   /** Exam-clock decision sent first (POST /sessions/:id/exam-clock, #118); the item is then resolved with `action`. */
   clock?: "approve_credit" | "deny_credit";
+  /** Session command sent first (POST /sessions/:id/commands): resume or end a pause past the time-back limit. */
+  command?: "EXAM_RESUME" | "EXAM_END";
+  /** What the success notice says after the candidate's name. */
+  done?: string;
 };
 
 /** What an invigilator can do with an item they are handling. Every action is confirmed first. */
@@ -117,7 +167,7 @@ export function canClaim(item: Pick<QueueItem, "escalated" | "claimed_by">, can:
   return can("queue.handle") && !item.claimed_by && (!item.escalated || can("session.command"));
 }
 
-export function actionsFor(item: Pick<QueueItem, "types" | "escalated"> & { kind?: QueueItem["kind"] }, can: (permission: string) => boolean): ActionSpec[] {
+export function actionsFor(item: Pick<QueueItem, "types" | "escalated"> & Partial<Pick<QueueItem, "kind" | "reason" | "review">>, can: (permission: string) => boolean): ActionSpec[] {
   if (item.kind === "system") {
     // About the whole exam: nobody to warn or pause. Acknowledge it, or hand it to a lead.
     return [
@@ -127,21 +177,35 @@ export function actionsFor(item: Pick<QueueItem, "types" | "escalated"> & { kind
         confirm: "Escalate", busy: "Escalating…", note: true }] : []),
     ];
   }
+  if (item.types.includes("CLOCK_HOLD_REVIEW")) {
+    // The exam clock waits on this decision (#118): every way out of the item is a clock decision, so
+    // nothing here can leave the candidate's time stuck (no Dismiss, no Warn).
+    const facts = clockFacts({ reason: item.reason ?? "", review: item.review });
+    const out: ActionSpec[] = [];
+    if (facts.pastCap) out.push(
+      { action: "dismiss", command: "EXAM_RESUME", button: "Resume exam", title: "Resume this candidate's exam?",
+        description: "The paper reopens and the clock runs again. Time paused beyond the time-back limit is not added back. Say why you are resuming.",
+        confirm: "Resume exam", busy: "Resuming…", needsReason: true, permission: "session.command", done: "exam resumed" },
+      { action: "dismiss", command: "EXAM_END", button: "End exam", title: "End this candidate's exam?",
+        description: "The exam ends now and the answers saved so far are submitted. This can't be undone, and you need to have verified your identity recently. Say why.",
+        confirm: "End exam", busy: "Ending…", needsReason: true, danger: true, permission: "exam.end", done: "exam ended" });
+    if (facts.offline) out.push(
+      { action: "dismiss", clock: "approve_credit", button: "Add the time back", title: "Add the offline time back?",
+        description: "The time this laptop was offline is added to the candidate's deadline, within the exam's time-back limit. Say why it was a genuine outage.",
+        confirm: "Add time back", busy: "Saving…", needsReason: true, permission: "session.command", done: "offline time added back" },
+      { action: "dismiss", clock: "deny_credit", button: "Don't add time", title: "Keep the time as used?",
+        description: "The offline time stays counted against the candidate. Say why.", confirm: "Don't add time", busy: "Saving…", needsReason: true,
+        permission: "session.command", done: "offline time not added back" });
+    if (!item.escalated) out.push({ action: "escalated", button: "Escalate", title: "Escalate to a lead invigilator?",
+      description: "The item goes back to the top of the queue for a lead invigilator to decide.", confirm: "Escalate", busy: "Escalating…", note: true });
+    return out.filter((spec) => !spec.permission || can(spec.permission));
+  }
   const out: ActionSpec[] = [
     { action: "dismiss", button: "Dismiss", title: "Dismiss this item?", description: "Nothing is sent to the candidate. Say what you saw so the decision can be reviewed later.",
       confirm: "Dismiss", busy: "Dismissing…", needsReason: true },
     { action: "warned", button: "Warn candidate", title: "Warn the candidate?", description: "Your message appears on the candidate's laptop. The laptop confirms when it is on screen.",
       confirm: "Send warning", busy: "Sending…", message: true, permission: "session.warn" },
   ];
-  if (item.types.includes("CLOCK_HOLD_REVIEW")) {
-    // Offline time the server could not confirm (#118): added back only if an invigilator approves it.
-    out.unshift(
-      { action: "dismiss", clock: "approve_credit", button: "Add the time back", title: "Add the offline time back?",
-        description: "The time this laptop was offline is added to the candidate's deadline, within the exam's time-back limit. Say why it was a genuine outage.",
-        confirm: "Add time back", busy: "Saving…", needsReason: true, permission: "session.command" },
-      { action: "dismiss", clock: "deny_credit", button: "Don't add time", title: "Keep the time as used?",
-        description: "The offline time stays counted against the candidate. Say why.", confirm: "Don't add time", busy: "Saving…", needsReason: true, permission: "session.command" });
-  }
   if (item.types.some((t) => t === "PHONE_VIEW_CHANGED" || t === "SCREEN_CODE_MISSING")) {
     out.push({ action: "redo_placement", button: "Ask to fix phone placement", title: "Ask the candidate to fix their phone?",
       description: "The candidate is asked to put the phone back so it shows their desk, hands and screen.", confirm: "Send request", busy: "Sending…", permission: "session.warn" });
@@ -189,4 +253,11 @@ export const FLAGGED_RISK = 4;
 export function flaggedFirst<T extends { risk?: number }>(rows: T[]): T[] {
   const flagged = (row: T) => ((row.risk ?? 0) >= FLAGGED_RISK ? row.risk ?? 0 : 0);
   return rows.map((row, index) => ({ row, index })).sort((a, b) => flagged(b.row) - flagged(a.row) || a.index - b.index).map(({ row }) => row);
+}
+
+/** How a handled item reads in the Handled view: clock decisions are not "Dismissed". */
+export function handledLabel(item: Pick<QueueItem, "action" | "types" | "kind">): string {
+  if (item.types.includes("CLOCK_HOLD_REVIEW") && (item.action ?? "dismiss") === "dismiss") return "Clock decision recorded";
+  if (item.kind === "system" && (item.action ?? "dismiss") === "dismiss") return "Acknowledged";
+  return ACTION_LABELS[item.action ?? "dismiss"];
 }

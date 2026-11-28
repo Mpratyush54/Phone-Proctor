@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { CLIP_STARTS_AT_FLAG, checkVideos, clipStatusText, clipTitle, duration, orderClips, playable, stillLabel, streamName, type EvidenceClip } from "./evidence";
+import { CLIP_STARTS_AT_FLAG, checkVideos, clipStatusText, clipTitle, duration, orderClips, playable, stillCaption, stillLabel, streamName, type EvidenceClip } from "./evidence";
 
 const clip = (patch: Partial<EvidenceClip>): EvidenceClip => ({ id: "c", asset_id: null, reason: "flag", step: null, stream: "laptop:camera", status: "stored",
   started_at: 1_000, ended_at: 31_000, content_type: "video/mp4", bytes: 10, url: "/api/v1/media/a/clip", starts_at_trigger: true, error: null, ...patch });
@@ -37,4 +37,9 @@ test("clips order playable first; recorded checks group by step in check order",
 test("still alt text names the flag, the camera and the time", () => {
   assert.equal(stillLabel({ stream: "phone:camera", captured_at: 5 }, "Another person in view", () => "10:00:05"), "Another person in view: phone camera frame at 10:00:05");
   assert.equal(stillLabel({ stream: null, captured_at: null }, "Flag"), "Flag: camera frame");
+});
+
+test("#125 a flag still has a visible caption: camera and time", () => {
+  assert.equal(stillCaption({ stream: "laptop:camera", captured_at: 5 }, () => "10:00:05"), "Webcam · 10:00:05");
+  assert.equal(stillCaption({ stream: null, captured_at: null }), "Camera");
 });

@@ -141,6 +141,8 @@ test("#118.2 a staff pause past the cap is never auto-submitted; staff are alert
   const items = clockItems(f.store, s.id);
   assert.equal(items.length, 1, "staff get a queue item at the cap");
   assert.equal(items[0].severity, "high");
+  // #125: the console words the decision from facts (Resume / End), not from the text.
+  assert.deepEqual(items[0].review, { pausedSince: attempt.hold!.since, capMs: 60_000 });
   // Not due every tick while it stays paused (a full checkpoint per second otherwise).
   assert.equal(tickDue(f.store, late + 5_000), false);
   // Ending the paused session finalizes it with the hold closed and its (capped) credit on record.
@@ -246,6 +248,8 @@ test("#118.5 a lone candidate's outage is not credited automatically: queued aft
   assert.equal(tickDue(f.store, t0 + 1000 + HOLD_REVIEW_AFTER_MS), true);
   settleAssessments(f.store, t0 + 1000 + HOLD_REVIEW_AFTER_MS);
   assert.equal(clockItems(f.store, s.id).length, 1, "an unapproved hold over 60 s is queued");
+  assert.equal(clockItems(f.store, s.id)[0].review?.offlineMs, HOLD_REVIEW_AFTER_MS, "the offline time is sent as a number");
+  assert.doesNotMatch(clockItems(f.store, s.id)[0].reason, /\d+ min/, "no duration in the stored text");
   s.connectivity = "online";
   accrueClock(f.store, attempt, t0 + 25 * 60_000);
   assert.equal(attempt.deadline, deadline, "25 minutes offline are not added back on their own");

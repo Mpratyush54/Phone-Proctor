@@ -222,6 +222,11 @@ export type TriageItem = {
   claimedBy?: string; claimUntil?: number; resolvedBy?: string; resolvedAt?: number; action?: TriageAction; note?: string;
   /** For `system` items: what the alarm is about, when it began and when it cleared. */
   alarm?: { kind: "worker_silent"; since: number; recoveredAt?: number };
+  /**
+   * For CLOCK_HOLD_REVIEW items: the facts behind the decision (#118), so the console words it at view time.
+   * `offlineMs`: unconfirmed offline time when raised; `pausedSince` / `capMs`: a staff hold past the time-back limit.
+   */
+  review?: { offlineMs?: number; pausedSince?: number; capMs?: number };
   /** Flag stills linked while the item was open (stills.ts). Clips are listed from store.clips (clips.ts). */
   stills?: string[];
 };
@@ -292,11 +297,8 @@ function describe(parts: RiskPart[], episodes: Map<string, Episode>, now: number
   for (const part of ordered) {
     const text = part.kind === "combo"
       ? `${FINDING_LABELS[part.types[0]]} while ${FINDING_LABELS[part.types[1]].toLowerCase()}`
-      : (() => {
-        const e = episodes.get(part.episodeIds[0])!;
-        const seconds = Math.round(((e.endedAt ?? now) - e.startedAt) / 1000);
-        return seconds >= 2 ? `${FINDING_LABELS[e.type]} (${seconds} s${e.endedAt === undefined ? ", ongoing" : ""})` : FINDING_LABELS[e.type];
-      })();
+      // Labels only: durations go stale in stored text, so the console renders them from each finding's times.
+      : FINDING_LABELS[episodes.get(part.episodeIds[0])!.type];
     if (!lines.includes(text)) lines.push(text);
     if (lines.length === 3) break;
   }
@@ -377,10 +379,12 @@ export function evaluateSession(store: Store, session: SessionRow, now = Date.no
  * Put a control-plane review item in the queue (#118), or refresh the open one of the same type
  * for the session (its reason, and a higher severity). Returns the item.
  */
-export function raiseReviewItem(store: Store, session: SessionRow, type: ReviewType, reason: string, severity: TriageLevel, now = Date.now()) {
+export function raiseReviewItem(store: Store, session: SessionRow, type: ReviewType, reason: string, severity: TriageLevel, now = Date.now(),
+  review?: TriageItem["review"]) {
   const open = [...store.triageItems.values()].find((i) => i.sessionId === session.id && i.status === "open" && i.types.includes(type));
   if (open) {
     open.reason = reason;
+    if (review) open.review = { ...open.review, ...review };
     if (LEVEL_RANK[severity] > LEVEL_RANK[open.severity]) open.severity = severity;
     open.updatedAt = now;
     persistItem(open);
@@ -389,7 +393,7 @@ export function raiseReviewItem(store: Store, session: SessionRow, type: ReviewT
   const item: TriageItem = {
     id: randomUUID(), orgId: session.orgId, examId: session.examId, sessionId: session.id, kind: "alert", severity,
     reason, types: [type], episodeIds: [], evidence: [], riskAtCreation: session.risk?.score ?? 0,
-    status: "open", createdAt: now, updatedAt: now,
+    status: "open", createdAt: now, updatedAt: now, ...(review ? { review } : {}),
   };
   store.triageItems.set(item.id, item);
   persistItem(item);
@@ -558,6 +562,9 @@ export function listQueue(store: Store, ctx: StaffContext, examId: string, statu
       claimed_by: claimed ? item.claimedBy : null, claimed_by_me: claimed && item.claimedBy === ctx.userId,
       claim_until: claimed ? item.claimUntil : null,
       lifecycle: session?.observed, placement_accepted_at: session?.placementAcceptedAt ?? null,
+      // Facts the console words at view time (durations are never baked into the reason text).
+      ...(item.alarm ? { alarm: { kind: item.alarm.kind, since: item.alarm.since, recovered_at: item.alarm.recoveredAt ?? null } } : {}),
+      ...(item.review ? { review: { offline_ms: item.review.offlineMs ?? null, paused_since: item.review.pausedSince ?? null, cap_ms: item.review.capMs ?? null } } : {}),
       ...(item.status === "resolved" ? { resolved_by: item.resolvedBy, resolved_at: item.resolvedAt, action: item.action, note: item.note } : {}),
     };
   });

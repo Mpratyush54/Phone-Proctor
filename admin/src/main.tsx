@@ -21,6 +21,7 @@ import { AssessmentSetup } from "./pages/AssessmentSetup";
 import { Queue } from "./pages/Queue";
 import { Privacy } from "./pages/Privacy";
 import { Checks } from "./pages/Checks";
+import { FindReference } from "./pages/FindReference";
 import { Results } from "./pages/Results";
 import { StudentDrawer } from "./components/StudentDrawer";
 import { CommandPalette, type PaletteItem } from "./components/CommandPalette";
@@ -203,6 +204,7 @@ function Shell() {
             <Route path="/exams/:id/results" element={<Guard perm="results.mark"><Results/></Guard>}/>
             <Route path="/exams/:id" element={<Guard perm="exam.read"><CommandCenter/></Guard>}/>
             <Route path="/sessions/:id" element={<Guard perm="session.read"><StudentDrawer/></Guard>}/>
+            <Route path="/find/:ref" element={<Guard perm="session.read"><FindReference/></Guard>}/>
             <Route path="/review" element={<Guard perm="review.annotate"><Review/></Guard>}/>
             <Route path="/appeals" element={<Guard perm="review.annotate"><Appeals/></Guard>}/>
             <Route path="/platform" element={<Guard perm="platform.ops"><PlatformHealth/></Guard>}/>

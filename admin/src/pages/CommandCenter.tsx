@@ -9,6 +9,7 @@ import { applyBatch, applyDelta, type DeltaBatch, type Snapshot } from "../strea
 import { needsRefresh, usePush, type PushEvent } from "../push";
 import { AiChecksAlarm } from "../components/AiChecksAlarm";
 import type { AiWorkerStatus, QueueList } from "../queue";
+import { attentionCount, badgesBySession } from "../attention";
 import { describeOutcome, runInBatches } from "../bulk";
 import { joinedLabel, liveIndicatorLabel, messageUnavailableReason, readinessReason, resumeUnavailableReason, startUnavailableReason } from "../desk-status";
 const isNotFound = (error: unknown) => error instanceof ApiError && error.status === 404;
@@ -36,8 +37,6 @@ export function CommandCenter() {
     && (s.checks as { ready?: boolean } | undefined)?.ready !== false);
   const interrupted = (snap?.sessions || []).filter((s) => s.desired === "IN_EXAM" && s.lifecycle === "DEGRADED" && s.connectivity === "online");
   const liveRequired = exam?.start_requires_live_viewing === true;
-  /** Candidates whose AI risk score reached the queue threshold (server triage.ts). */
-  const flagged = (snap?.sessions || []).filter((s) => Number(s.risk || 0) >= 4).length;
   /** Candidates with a check before the exam waiting for a person. */
   const checksReview = (snap?.sessions || []).filter((s) => Number((s.checks as { review?: number } | undefined)?.review || 0) > 0).length;
   const checksUsed = (snap?.sessions || []).some((s) => Number((s.checks as { required?: number } | undefined)?.required || 0) > 0);
@@ -111,12 +110,15 @@ export function CommandCenter() {
   const { live, pollNow } = usePush(id ? { topic: "exam.deltas", exam_id: id } : null, onPush,
     { poll, intervalMs: 2000, cursor: () => current.current?.stream_seq });
   React.useEffect(() => { if (revision) { current.current = null; pollNow(); } }, [revision]);
-  // Exam-wide alarm when the automatic checks stop (#118): the alarm opens a queue item, so queue pushes refresh it.
-  const [aiWorker, setAiWorker] = React.useState<AiWorkerStatus | undefined>();
-  React.useEffect(() => setAiWorker(undefined), [id]);
-  const refreshAi = () => { if (auth.can("session.live_view")) api(`/api/v1/exams/${id}/queue?status=open`).then((q: QueueList) => setAiWorker(q.ai_worker)).catch(() => undefined); };
-  usePush(id ? { topic: "exam.queue", exam_id: id } : null, (event) => { if (needsRefresh(event)) refreshAi(); }, { poll: refreshAi, intervalMs: 10_000 });
-  const aiStatus = aiWorker ?? (snap as (Snapshot & { ai_worker?: AiWorkerStatus }) | null)?.ai_worker;
+  // Open queue items: what "needs attention" means everywhere (attention.ts), the tile badges and the
+  // exam-wide alarm when the automatic checks stop (#118). Queue pushes refresh it.
+  const [queue, setQueue] = React.useState<QueueList | undefined>();
+  React.useEffect(() => setQueue(undefined), [id]);
+  const refreshQueue = () => { if (auth.can("session.live_view")) api(`/api/v1/exams/${id}/queue?status=open`).then((q: QueueList) => setQueue(q)).catch(() => undefined); };
+  usePush(id ? { topic: "exam.queue", exam_id: id } : null, (event) => { if (needsRefresh(event)) refreshQueue(); }, { poll: refreshQueue, intervalMs: 10_000 });
+  const aiStatus = queue?.ai_worker ?? (snap as (Snapshot & { ai_worker?: AiWorkerStatus }) | null)?.ai_worker;
+  const attention = queue ? attentionCount(queue) : undefined;
+  const badges = React.useMemo(() => badgesBySession(queue?.items ?? []), [queue]);
   /** Header indicator: Live while pushed, Reconnecting… while the console falls back to polling. */
   const indicator = !snap && connection === "connecting" ? "connecting" : live && connection === "connected" ? "connected" : "reconnecting";
   async function bulkWarn() {
@@ -149,17 +151,21 @@ export function CommandCenter() {
   const joined = sessions.length;
   const rosterSize = roster.data?.items.length;
   const connected = connection === "connected";
+  const active = (s: (typeof sessions)[number]) => s.desired !== "ENDED" && s.lifecycle !== "ENDED";
+  const nameOf = (s: (typeof sessions)[number]) => String(s.display_name || "Unnamed candidate");
   const reason = snap ? readinessReason({ examStatus: exam?.status, readiness: snap.readiness, joined, roster: rosterSize,
     blocked: sessions.filter((s) => s.lifecycle === "BLOCKED").length,
-    unsettled: sessions.filter((s) => s.desired !== "ENDED" && s.lifecycle !== "ENDED" && (s.connectivity !== "online" || s.lifecycle === "DEGRADED")).length }) : null;
+    unsettled: sessions.filter((s) => active(s) && (s.connectivity !== "online" || s.lifecycle === "DEGRADED")).length,
+    offlineNames: rosterOrder(sessions).filter((s) => active(s) && s.connectivity !== "online").map(nameOf),
+    interruptedNames: rosterOrder(sessions).filter((s) => active(s) && s.connectivity === "online" && s.lifecycle === "DEGRADED").map(nameOf) }) : null;
   const startReason = startUnavailableReason({ connected, examStatus: exam?.status, joined, ready: ready.length, startable: startable.length, liveRequired });
   const resumeReason = resumeUnavailableReason({ connected, interrupted: interrupted.length, recoverable: recoverable.length });
   const messageReason = messageUnavailableReason({ connected, active: eligible.length });
   const pageLinks = [{ label: "Exam setup", to: `/exams/${id}/setup` },
     ...(auth.can("exam.write") ? [{ label: "Question paper", to: `/exams/${id}/assessment` }] : []),
     ...(auth.can("results.mark") ? [{ label: "Results", to: `/exams/${id}/results` }] : [])];
-  return <main className="command-center"><PageHeader eyebrow={exam?.code} title={exam?.title || "Live desk"} actions={<><span className="connection-state" data-testid="connection-state" data-push={live ? "live" : "polling"} data-state={indicator}><span className={`live-indicator is-${indicator}`}><span aria-hidden="true"/>{liveIndicatorLabel(indicator)}</span></span><button className="icon-button" aria-label="Refresh live desk" onClick={() => setRevision((n) => n + 1)}><Icon name="refresh"/></button>{auth.can("session.live_view") && <Link className="button" to={`/exams/${id}/queue`}>Queue{flagged ? <span className="count">{flagged}</span> : null}</Link>}{checksUsed && <Link className="button" to={`/exams/${id}/checks`}>Checks{checksReview ? <span className="count">{checksReview}</span> : null}</Link>}{compact ? <MoreMenu items={pageLinks}/> : pageLinks.map((link) => <Link key={link.to} className="button" to={link.to}>{link.label}</Link>)}</>}/>
-    <div className="exam-state-rail"><div><span>Enrollment</span><Status value={exam?.status}/></div><div><span>Readiness</span><Status value={snap?.readiness}/></div><div><span>Candidates</span><strong>{snap ? joinedLabel(joined, rosterSize) : "—"}</strong></div><div><span>Need attention</span><strong>{snap ? sessions.filter((s) => s.lifecycle === "DEGRADED" || s.lifecycle === "BLOCKED").length : "—"}</strong></div></div>
+  return <main className="command-center"><PageHeader eyebrow={exam?.code} title={exam?.title || "Live desk"} actions={<><span className="connection-state" data-testid="connection-state" data-push={live ? "live" : "polling"} data-state={indicator}><span className={`live-indicator is-${indicator}`}><span aria-hidden="true"/>{liveIndicatorLabel(indicator)}</span></span><button className="icon-button" aria-label="Refresh live desk" onClick={() => setRevision((n) => n + 1)}><Icon name="refresh"/></button>{auth.can("session.live_view") && <Link className="button" to={`/exams/${id}/queue`} aria-label={attention ? `Queue, ${attention} open` : "Queue"}>Queue{attention ? <span className="count">{attention}</span> : null}</Link>}{checksUsed && <Link className="button" to={`/exams/${id}/checks`}>Checks{checksReview ? <span className="count">{checksReview}</span> : null}</Link>}{compact ? <MoreMenu items={pageLinks}/> : pageLinks.map((link) => <Link key={link.to} className="button" to={link.to}>{link.label}</Link>)}</>}/>
+    <div className="exam-state-rail"><div><span>Enrollment</span><Status value={exam?.status}/></div><div><span>Readiness</span><Status value={snap?.readiness}/></div><div><span>Candidates</span><strong>{snap ? joinedLabel(joined, rosterSize) : "—"}</strong></div><div><span>Needs attention</span><strong>{attention == null ? "—" : attention ? <Link className="text-link" to={`/exams/${id}/queue`}>{plural(attention, "open item")}</Link> : "Nothing open"}</strong></div></div>
     <p className="rail-note">{reason && <span className="rail-reason" data-testid="readiness-reason"><Icon name="alert" size={14}/>{reason}{(exam?.status === "DRAFT" || rosterSize === 0) && <Link className="text-link" to={`/exams/${id}/setup`}>Go to Exam setup</Link>}</span>}<span>Changes apply once each candidate's laptop confirms them.</span></p>
     <div className="command-center-actions">
       {auth.can("session.command") && <button disabled={busy || !!startReason} title={startReason ?? undefined} aria-describedby={startReason ? "desk-actions-help" : undefined}
@@ -172,7 +178,7 @@ export function CommandCenter() {
     {aiStatus?.state === "down" && <AiChecksAlarm silentS={aiStatus.silent_s}/>}
     <ErrorNotice error={error} retry={() => setRevision((n) => n + 1)}/>{progress && <div className="notice" role="status"><span>{progress}</span></div>}{receipt && <div className="notice notice-success" role="status"><Icon name="check"/><span>{receipt}</span></div>}
     {failures && <div className="notice notice-warning" role="alert"><Icon name="alert"/><span>{failures}</span></div>}
-    {snap ? <ProctorDesk key={id} examId={id} sessions={snap.sessions} rosterCount={rosterSize} setupLink={`/exams/${id}/setup`} canWatch={auth.can("session.live_view")} onCoverage={setCovered} mediaTransport={exam?.media_available ? exam?.media_transport : undefined}/> : <Loading label="Connecting to the live desk…"/>}
+    {snap ? <ProctorDesk key={id} examId={id} sessions={snap.sessions} badges={badges} queueLink={`/exams/${id}/queue`} rosterCount={rosterSize} setupLink={`/exams/${id}/setup`} canWatch={auth.can("session.live_view")} onCoverage={setCovered} mediaTransport={exam?.media_available ? exam?.media_transport : undefined}/> : <Loading label="Connecting to the live desk…"/>}
     {confirm && <ConfirmDialog title="Message all candidates?" description={`Your message appears on the laptops of ${plural(eligible.length, "active candidate")}. Each laptop confirms when it is on screen.`} confirmLabel="Send message" busyLabel="Sending…" busy={busy} onConfirm={() => void bulkWarn()} onCancel={() => setConfirm(false)}>
       <label className="form-stack">Message to candidates<textarea maxLength={500} rows={3} value={warningText} onChange={(e) => setWarningText(e.target.value)} placeholder="For example: Please keep your eyes on your own screen."/><span className="field-help">Leave empty to send a standard reminder to follow the exam rules.</span></label></ConfirmDialog>}
     {startBatch && <ConfirmDialog title={`Start ${plural(startBatch.ids.length, "candidate")}?`} description="Each candidate's exam opens as soon as their laptop confirms the start."

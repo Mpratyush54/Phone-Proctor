@@ -5,7 +5,7 @@ import { useAuth } from "../auth";
 import { ConfirmDialog, EmptyState, ErrorNotice, Icon, Loading, PageHeader, useResource } from "../components/ui";
 import { plural } from "../labels";
 import { needsRefresh, usePush } from "../push";
-import { ACTION_LABELS, actionsFor, ago, canClaim, describeEvidence, describeFinding, severityChip, type ActionSpec, type QueueItem, type QueueList } from "../queue";
+import { ACTION_LABELS, actionsFor, ago, canClaim, describeEvidence, describeFinding, handledLabel, itemSummary, severityChip, type ActionSpec, type QueueItem, type QueueList } from "../queue";
 import { AiChecksAlarm } from "../components/AiChecksAlarm";
 import { ClipList, StillStrip } from "../components/EvidenceMedia";
 import "./queue.css";
@@ -44,9 +44,11 @@ export function Queue() {
     setBusy(item.id + spec.button); setError(null); setNotice("");
     try {
       if (spec.clock) await api(`/api/v1/sessions/${item.session_id}/exam-clock`, { method: "POST", body: JSON.stringify({ action: spec.clock, reason: reason.trim() }) });
+      if (spec.command) await api(`/api/v1/sessions/${item.session_id}/commands`, { method: "POST",
+        body: JSON.stringify({ type: spec.command, idempotency_key: `queue:${item.id}:${spec.command}`, body: {} }) });
       await api(`/api/v1/exams/${id}/queue/${item.id}/resolve`, { method: "POST", body: JSON.stringify({
         action: spec.action, ...(reason.trim() ? { reason: reason.trim() } : {}), ...(spec.message && message.trim() ? { message: message.trim() } : {}) }) });
-      setNotice(`${item.display_name}: ${spec.clock ? (spec.clock === "approve_credit" ? "offline time added back" : "offline time not added back") : ACTION_LABELS[spec.action].toLowerCase()}.`);
+      setNotice(`${item.display_name}: ${spec.done ?? ACTION_LABELS[spec.action].toLowerCase()}.`);
       setPending(null); setReason(""); setMessage("");
       list.refresh();
     } catch (err) { setError(err); list.refresh(); } finally { setBusy(""); }
@@ -71,17 +73,18 @@ export function Queue() {
         : items.length ? <ul className="queue-list">{items.map((item) => {
           const chip = severityChip(item);
           const evidence = describeEvidence(item.evidence);
+          const summary = itemSummary(item, now);
           return <li key={item.id} className={item.claimed_by_me ? "is-mine" : ""}>
             <div className="queue-row">
               <span className={`status status-${chip.tone}`}><span aria-hidden="true"/>{chip.label}</span>
               <div className="queue-main">
                 <strong>{item.session_id ? <Link className="record-title" to={`/sessions/${item.session_id}`}>{item.display_name}</Link> : item.display_name}</strong>
-                <p>{item.reason}</p>
-                {!!item.findings?.length && <ul className="queue-findings" aria-label="What was noticed">
+                {summary && <p>{summary}</p>}
+                {!!item.findings?.length && <ul className="queue-findings" aria-label="Flags">
                   {item.findings.map((finding, index) => <li key={`${finding.type}-${finding.started_at}-${index}`}>{describeFinding(finding, now)}</li>)}
                 </ul>}
                 <small>
-                  {view === "open" ? `Raised ${ago(item.created_at, now)}` : `${ACTION_LABELS[item.action ?? "dismiss"]} ${ago(item.resolved_at ?? item.updated_at, now)}`}
+                  {view === "open" ? `Raised ${ago(item.created_at, now)}` : `${handledLabel(item)} ${ago(item.resolved_at ?? item.updated_at, now)}`}
                   {item.note ? ` · “${item.note}”` : ""}
                   {evidence.length ? ` · Evidence: ${evidence.join(", ")}` : ""}
                 </small>
@@ -92,7 +95,7 @@ export function Queue() {
                 {item.claimed_by_me ? <span className="muted">You are handling this</span>
                   : item.claimed_by ? <span className="muted">Another invigilator is handling this</span>
                   : item.escalated && !canClaim(item, auth.can) ? <span className="muted">Waiting for a lead invigilator</span> : null}
-                {canHandle && canClaim(item, auth.can) && <button className="button-small button-primary" disabled={!!busy} onClick={() => void call(item, "claim")}>{busy === item.id + "claim" ? "Claiming…" : "Claim"}</button>}
+                {canHandle && canClaim(item, auth.can) && <button className="button-small" disabled={!!busy} onClick={() => void call(item, "claim")} aria-label={`Claim ${item.display_name}`}>{busy === item.id + "claim" ? "Claiming…" : "Claim"}</button>}
                 {item.claimed_by_me && <button className="button-small" disabled={!!busy} onClick={() => void call(item, "release")}>Release</button>}
               </div>}
             </div>

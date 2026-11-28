@@ -1,10 +1,16 @@
 /** Plain-language explanations for the exam's live desk header (#120). Pure so it can be unit tested. */
-import { plural } from "./labels.ts";
+import { nameList, plural, statusLabel } from "./labels.ts";
 
 /** "0 of 3 joined" when the roster size is known, else the joined count alone. */
 export function joinedLabel(joined: number, roster?: number): string {
   if (roster == null) return plural(joined, "candidate");
   return `${joined.toLocaleString()} of ${roster.toLocaleString()} joined`;
+}
+
+/** A wall tile's footer status: an offline laptop says so first, with the last state it reported. */
+export function seatState(seat: { state: string; connection?: string }): string {
+  if (seat.connection && seat.connection !== "online") return `Laptop ${statusLabel(seat.connection).toLowerCase()} · last reported ${seat.state.toLowerCase()}`;
+  return seat.state;
 }
 
 /** Header indicator text: the desk updates itself while pushed or polled; it isn't the exam's status. */
@@ -23,7 +29,18 @@ export type DeskFacts = {
   blocked: number;
   /** Candidates whose laptop is offline or interrupted, or who haven't opened the exam page. */
   unsettled: number;
+  /** Who is offline, and whose exam is interrupted, so the sentence names them (roster order). */
+  offlineNames?: string[];
+  interruptedNames?: string[];
 };
+
+/** "Ana and Ben are offline. Cy's exam is interrupted." Empty when no names are known. */
+export function whoIsUnsettled(offline: readonly string[] = [], interrupted: readonly string[] = []): string {
+  const parts: string[] = [];
+  if (offline.length) parts.push(`${nameList(offline)} ${offline.length === 1 ? "is" : "are"} offline.`);
+  if (interrupted.length) parts.push(interrupted.length === 1 ? `${interrupted[0]}'s exam is interrupted.` : `Exams interrupted: ${nameList(interrupted)}.`);
+  return parts.join(" ");
+}
 
 /** One sentence saying why the exam isn't ready, or null when it is. */
 export function readinessReason(facts: DeskFacts): string | null {
@@ -38,11 +55,12 @@ export function readinessReason(facts: DeskFacts): string | null {
       if (facts.blocked > 0) return `${plural(facts.blocked, "candidate is", "candidates are")} blocked before starting. Open a candidate to see why.`;
       return "Candidates can't start yet.";
     case "Degraded":
+      if (facts.offlineNames?.length || facts.interruptedNames?.length) return whoIsUnsettled(facts.offlineNames, facts.interruptedNames);
       return facts.unsettled > 0
         ? `${plural(facts.unsettled, "candidate is", "candidates are")} offline, interrupted or not yet on the exam page.`
         : "Some candidates are offline, interrupted or not yet on the exam page.";
     case "Incident":
-      return "A finding is open for at least one candidate. Review it from the queue.";
+      return "A flag is open for at least one candidate. Review it from the queue.";
     default:
       return null;
   }

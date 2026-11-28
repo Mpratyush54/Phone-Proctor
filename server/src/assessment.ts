@@ -218,7 +218,7 @@ function closeHold(store: Store, attempt: ExamAttempt, now: number, opts: { fina
   if (opts.finalizing) return;
   // Repeated short unconfirmed outages add up: staff see them once they reach a minute.
   if (pendingMs > 0 && pendingTotal(attempt) >= HOLD_REVIEW_AFTER_MS) {
-    raiseReviewItem(store, session, "CLOCK_HOLD_REVIEW", clockReviewReason(attempt, now), "medium", now);
+    raiseReviewItem(store, session, "CLOCK_HOLD_REVIEW", CLOCK_REVIEW_REASON, "medium", now, { offlineMs: clockReviewOfflineMs(attempt, now) });
   }
   // A long outage: the room and the phone's placement are checked again before the paper reopens.
   const rescanAfter = rescanAfterMs(store, session.examId);
@@ -337,11 +337,12 @@ function reviewsDue(store: Store, attempt: ExamAttempt, now: number) {
   return out;
 }
 
-function clockReviewReason(attempt: ExamAttempt, now: number) {
+/** Unconfirmed offline time waiting for staff, for the queue item's facts (the console words the duration). */
+function clockReviewOfflineMs(attempt: ExamAttempt, now: number) {
   const open = attempt.hold && !automaticCredit(attempt.hold) ? now - attempt.hold.since : 0;
-  const minutes = Math.max(1, Math.round((pendingTotal(attempt) + open) / 60_000));
-  return `Laptop offline for about ${minutes} min with no wider outage: the time is added back only if you approve it`;
+  return pendingTotal(attempt) + open;
 }
+const CLOCK_REVIEW_REASON = "Laptop offline with no wider outage: the time is added back only if you approve it";
 
 function raiseReviews(store: Store, attempt: ExamAttempt, now: number) {
   const session = store.sessions.get(attempt.sessionId);
@@ -349,12 +350,13 @@ function raiseReviews(store: Store, attempt: ExamAttempt, now: number) {
   for (const due of reviewsDue(store, attempt, now)) {
     if (due === "offline") {
       attempt.hold!.reviewAt = now;
-      raiseReviewItem(store, session, "CLOCK_HOLD_REVIEW", clockReviewReason(attempt, now), "medium", now);
+      raiseReviewItem(store, session, "CLOCK_HOLD_REVIEW", CLOCK_REVIEW_REASON, "medium", now, { offlineMs: clockReviewOfflineMs(attempt, now) });
     } else {
       attempt.hold!.capAt = now;
       const cap = Math.round(extensionCapMs(store, session.examId) / 60_000);
       raiseReviewItem(store, session, "CLOCK_HOLD_REVIEW",
-        `Paused past the ${cap}-minute time-back limit: the paper stays locked and no more time is added back. Resume or end the exam`, "high", now);
+        `Paused past the ${cap}-minute time-back limit: the paper stays locked and no more time is added back. Resume or end the exam`, "high", now,
+        { pausedSince: attempt.hold!.since, capMs: extensionCapMs(store, session.examId) });
     }
   }
 }

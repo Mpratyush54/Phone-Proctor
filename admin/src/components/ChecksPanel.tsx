@@ -3,7 +3,7 @@ import { Link } from "react-router-dom";
 import { api } from "../api/client";
 import { useAuth } from "../auth";
 import { canApprove, canRedo, checkState, describeReasons, MAX_ATTEMPTS, stepName, windowText, type CheckStep, type ExamChecks } from "../checks";
-import { ConfirmDialog, EmptyState, ErrorNotice, Icon, Loading, useResource } from "./ui";
+import { ConfirmDialog, ErrorNotice, Icon, Loading, useResource } from "./ui";
 import { needsRefresh, usePush } from "../push";
 import "./checks.css";
 
@@ -79,14 +79,17 @@ export function ChecksPanel({ sessionId, examId, terminal }: { sessionId: string
   const decisions = useCheckDecisions(sessionId, checks.retry);
   const item = checks.data?.items[0];
   const canDecide = auth.can("checks.review") && !terminal;
+  // An exam whose policy asks for no checks says so once, with no claim that checks passed and no link to an empty page.
+  const none = !!checks.data && (!checks.data.required?.length || !item?.steps.length);
   return <section className="panel checks-panel" aria-labelledby="checks-heading">
     <div className="panel-heading"><div><h2 id="checks-heading">Before the exam</h2>
-      <p>{!item ? "Checks the candidate does before the exam starts." : item.ready ? "Every required check has passed. The exam can start." : "The exam can start once every required check has passed."}</p></div>
-      <Link className="button button-small" to={`/exams/${examId}/checks`}>All checks</Link></div>
+      <p>{none ? "This exam has no checks before the exam." : !item ? "Checks the candidate does before the exam starts."
+        : item.ready ? "Every required check has passed. The exam can start." : "The exam can start once every required check has passed."}</p></div>
+      {!none && checks.data && <Link className="button button-small" to={`/exams/${examId}/checks`}>All checks</Link>}</div>
     <ErrorNotice error={checks.error} retry={checks.retry}/><ErrorNotice error={decisions.error}/>
     {decisions.notice && <div className="notice notice-success" role="status"><Icon name="check"/><span>{decisions.notice}</span></div>}
     {checks.loading && !checks.data ? <Loading label="Loading checks…"/>
-      : !item || !item.steps.length ? <EmptyState title="No checks for this exam" description="This exam's policy does not ask for checks before the exam."/>
+      : none || !item ? null
       : <ul className="check-list">{item.steps.map((step) => <CheckRow key={step.step} step={step} canDecide={canDecide} busy={decisions.busy} onDecide={decisions.open}/>)}</ul>}
     {decisions.dialog}
   </section>;

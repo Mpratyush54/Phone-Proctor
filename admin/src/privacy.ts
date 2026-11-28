@@ -23,7 +23,7 @@ export type RetentionView = {
 };
 
 export const RETENTION_FIELDS: { key: RetentionKey; label: string; help: string }[] = [
-  { key: "flagged_evidence_days", label: "Flagged evidence", help: "Stills, clips, AI findings and queue items of a candidate who was flagged, counted from the exam's close." },
+  { key: "flagged_evidence_days", label: "Flagged evidence", help: "Stills, clips, automatic flags and queue items of a candidate who was flagged, counted from the exam's close." },
   { key: "cleared_evidence_days", label: "Cleared candidates' evidence", help: "Check evidence of candidates who were never flagged. At most the flagged period." },
   { key: "audit_log_days", label: "Access log", help: "Who viewed, exported or deleted what. Never shorter than the longest evidence period." },
   { key: "exam_override_min_days", label: "Shortest per-exam period", help: "If an exam sets its own retention period, it is raised to at least this." },

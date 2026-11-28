@@ -439,6 +439,9 @@ test("no AI worker poll for 30 s during a live exam raises an exam-wide alarm an
   assert.equal(system.length, 1, "one item for the exam, not one per candidate");
   assert.equal(system[0].severity, "high");
   assert.match(system[0].reason, /automatic checks/i);
+  // #125: no duration frozen into the text; the console words it from the alarm's start.
+  assert.doesNotMatch(system[0].reason, /\d+ s\b/);
+  assert.deepEqual(system[0].alarm, { kind: "worker_silent", since: t + 10_000, recovered_at: null });
   triageTick(f.store, t + 60_000);
   assert.equal([...f.store.triageItems.values()].filter((i) => i.kind === "system").length, 1, "no duplicate while still down");
   assert.ok((f.store.snapshot(f.exam.id) as { ai_worker?: { state: string } }).ai_worker?.state === "down", "the live wall sees the alarm");
@@ -450,6 +453,7 @@ test("no AI worker poll for 30 s during a live exam raises an exam-wide alarm an
   const item = [...f.store.triageItems.values()].find((i) => i.kind === "system")!;
   assert.equal(item.status, "open");
   assert.match(item.reason, /running again/i);
+  assert.equal(listQueue(f.store, f.invigilator.ctx, f.exam.id, "open", t + 70_000).items.find((i) => i.kind === "system")?.alarm?.recovered_at, t + 70_000);
   claimItem(f.store, f.invigilator.ctx, f.exam.id, item.id, t + 71_000);
   resolveItem(f.store, f.invigilator.ctx, f.exam.id, item.id, { action: "dismiss" }, t + 72_000);
   assert.equal(item.status, "resolved", "acknowledging an exam-wide alarm needs no reason");

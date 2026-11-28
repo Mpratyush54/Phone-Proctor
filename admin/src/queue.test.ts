@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
-import { FINDING_LABELS, actionsFor, ago, canClaim, describeEvidence, describeFinding, describeFindingDetails, flaggedFirst, severityChip } from "./queue";
+import { FINDING_LABELS, actionsFor, ago, aiAlarmText, canClaim, describeEvidence, describeFinding, describeFindingDetails, flaggedFirst, handledLabel, itemSummary, severityChip } from "./queue";
 
 test("#118 a clock-hold review item lets a lead add the offline time back or keep it, with a reason", () => {
   const lead = (p: string) => ["session.warn", "session.command", "queue.handle"].includes(p);
@@ -76,9 +76,9 @@ test("findings read as plain sentences with their details, never raw JSON", () =
   const now = 1_000_000;
   const overlay = describeFinding({ type: "HIDDEN_OVERLAY", source: "laptop", started_at: now - 90_000, ended_at: null,
     details: { windows: ["overlay.exe: Notes", "helper.exe"] } }, now);
-  assert.equal(overlay, "Laptop reports a window hidden from screen capture: windows: overlay.exe: Notes; helper.exe · ongoing · reported by the candidate's laptop");
+  assert.equal(overlay, "Laptop reports a window hidden from screen capture: windows: overlay.exe: Notes; helper.exe · ongoing for 2 min · reported by the candidate's laptop");
   assert.equal(describeFinding({ type: "MULTI_MONITOR", source: "laptop", started_at: now - 30_000, ended_at: now, details: { monitors: 2 } }, now),
-    "Laptop reports more than one display: 2 displays connected · for 30 seconds · reported by the candidate's laptop");
+    "Laptop reports more than one display: 2 displays connected · for 30 s · reported by the candidate's laptop");
   assert.equal(describeFindingDetails("REMOTE_CONTROL", { tools: ["anydesk.exe"], remote_session: true }), "remote desktop session; running: anydesk.exe");
   assert.equal(describeFindingDetails("EXAM_WINDOW_LEFT", { how: ["hidden", "fullscreen_left"] }), "page hidden or another window in front and left full screen");
   assert.equal(describeFindingDetails("CLIPBOARD_ATTEMPT", { attempts: 3 }), "3 attempts");
@@ -98,4 +98,58 @@ test("an exam-wide item can only be acknowledged or escalated, and says it is ab
   assert.deepEqual(actionsFor({ kind: "system", types: [], escalated: false }, lead).map((a) => [a.action, a.button, !!a.needsReason]),
     [["dismiss", "Acknowledge", false], ["escalated", "Escalate", false]]);
   assert.deepEqual(severityChip({ severity: "high", kind: "system", escalated: false }), { label: "Whole exam", tone: "bad" });
+});
+
+test("#125 an open flag is ongoing whether the server sends null or omits the end, with a readable duration", () => {
+  const now = 10_000_000;
+  const omitted = { type: "FACE_ABSENT", source: "worker", started_at: now - 6_094_000 } as unknown as Parameters<typeof describeFinding>[0];
+  assert.equal(describeFinding(omitted, now), "Face not visible · ongoing for 1 h 42 min");
+  assert.equal(describeFinding({ type: "FACE_ABSENT", source: "worker", started_at: now - 45_000, ended_at: null }, now), "Face not visible · ongoing for 45 s");
+  assert.equal(describeFinding({ type: "FACE_ABSENT", source: "worker", started_at: now - 600_000, ended_at: now - 300_000 }, now), "Face not visible · for 5 min");
+  assert.doesNotMatch(describeFinding(omitted, now), /\d{3,} s/, "never raw seconds");
+});
+
+test("#125 item summaries are worded from data at view time; flag lists are not repeated in the reason", () => {
+  const now = Date.UTC(2026, 10, 28, 10, 0, 0);
+  const base = { kind: "alert" as const, types: [] as string[], findings: [], reason: "" };
+  // The worker alarm counts from its start, like the banner, instead of freezing at "30 s".
+  const alarm = itemSummary({ ...base, kind: "system", reason: "Automatic checks have stopped.", alarm: { kind: "worker_silent", since: now - 101 * 60_000, recovered_at: null } }, now)!;
+  assert.match(alarm, /have not run for 1 h 41 min/);
+  assert.equal(aiAlarmText(101 * 60), "Automatic checks have not run for 1 h 41 min. Nothing new will be flagged until they are back: watch candidates directly.");
+  const back = itemSummary({ ...base, kind: "system", reason: "", alarm: { kind: "worker_silent", since: now - 600_000, recovered_at: now - 300_000 } }, now)!;
+  assert.match(back, /running again after 5 min without them/);
+  // Flags are listed under the item, so the old "(6094 s, ongoing)" reason line is not shown.
+  const flagged = { ...base, reason: "More than one face visible (6094 s, ongoing)", findings: [{ type: "MULTIPLE_FACES", source: "worker" as const, started_at: now - 6_094_000, ended_at: null }] };
+  assert.equal(itemSummary(flagged, now), null);
+  // Without flags, legacy durations are stripped from older stored text.
+  assert.equal(itemSummary({ ...base, reason: "Face not visible (61 s, ongoing) · Speech detected" }, now), "Face not visible · Speech detected");
+  assert.equal(itemSummary({ ...base, kind: "spot_check", reason: "Random spot check: watch this candidate for a minute" }, now), "Random spot check: watch this candidate for a minute");
+  const offline = itemSummary({ ...base, types: ["CLOCK_HOLD_REVIEW"], reason: "x", review: { offline_ms: 125_000, paused_since: null, cap_ms: null } }, now)!;
+  assert.match(offline, /^Laptop offline for at least 2 min with no wider outage/);
+  const cap = itemSummary({ ...base, types: ["CLOCK_HOLD_REVIEW"], reason: "x", review: { offline_ms: null, paused_since: now - 20 * 60_000, cap_ms: 10 * 60_000 } }, now)!;
+  assert.match(cap, /past the 10 min time-back limit/);
+  assert.match(cap, /Resume or end the exam/);
+});
+
+test("#125 a pause past the time-back limit offers Resume and End; clock items can't be dismissed or warned", () => {
+  const lead = (p: string) => ["session.warn", "session.command", "queue.handle", "exam.end"].includes(p);
+  const capItem = { types: ["CLOCK_HOLD_REVIEW"], escalated: false, reason: "", review: { offline_ms: null, paused_since: 1, cap_ms: 600_000 } };
+  const cap = actionsFor(capItem, lead);
+  assert.deepEqual(cap.map((s) => s.button), ["Resume exam", "End exam", "Escalate"]);
+  assert.equal(cap[0].command, "EXAM_RESUME");
+  assert.equal(cap[1].command, "EXAM_END");
+  assert.equal(cap[1].danger, true);
+  assert.ok(cap.filter((s) => s.command).every((s) => s.needsReason));
+  const offline = actionsFor({ types: ["CLOCK_HOLD_REVIEW"], escalated: false, reason: "", review: { offline_ms: 90_000, paused_since: null, cap_ms: null } }, lead);
+  assert.deepEqual(offline.map((s) => s.button), ["Add the time back", "Don't add time", "Escalate"]);
+  for (const specs of [cap, offline]) {
+    assert.ok(!specs.some((s) => s.button === "Dismiss" || s.action === "warned"), "every way out is a clock decision");
+  }
+  // Older items without facts are recognised by their wording.
+  assert.equal(actionsFor({ types: ["CLOCK_HOLD_REVIEW"], escalated: false, reason: "Paused past the 10-minute time-back limit: ..." }, lead)[0].command, "EXAM_RESUME");
+  // Without the end permission, End is not offered.
+  const noEnd = (p: string) => ["session.command", "queue.handle"].includes(p);
+  assert.deepEqual(actionsFor(capItem, noEnd).map((s) => s.button), ["Resume exam", "Escalate"]);
+  assert.equal(handledLabel({ types: ["CLOCK_HOLD_REVIEW"], action: "dismiss", kind: "alert" }), "Clock decision recorded");
+  assert.equal(handledLabel({ types: [], action: "dismiss", kind: "system" }), "Acknowledged");
 });

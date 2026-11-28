@@ -93,6 +93,10 @@ SCREEN_CONSENT_TEXT = "I agree to share the whole display with authorized invigi
 TOKEN_LABEL = "Laptop token"
 CONNECT_EXPLANATION = "Enter the laptop token from your invigilator. When the exam page opens, it asks for your separate candidate code."
 MISSING_TOKEN_TEXT = "Enter your laptop token and agree to the camera notice to continue."
+TOKEN_HELP = "It's on the slip or message from your invigilator. Letters and numbers only; spaces don't matter."
+SHOW_TOKEN_LABEL = "Show"
+HIDE_TOKEN_LABEL = "Hide"
+NETWORK_TROUBLE_TEXT = "The exam service could not connect. Check your network and contact your invigilator."
 RECONNECT_LABEL = "Reconnect to my exam"
 ADDRESS_MISMATCH_TEXT = ("This laptop's Phone-Proctor app isn't set up correctly for your institution, so it can't connect. "
                          "Ask your invigilator or IT support to check the app's settings.")
@@ -433,11 +437,30 @@ class DesktopWindow(QMainWindow):
         explanation = QLabel(CONNECT_EXPLANATION)
         explanation.setWordWrap(True)
         layout.addWidget(explanation)
+        # A visible label tied to the field (#125), not a placeholder that disappears while typing.
+        token_label = QLabel(TOKEN_LABEL)
+        token_label.setStyleSheet("font-weight: 600")
         self.token = QLineEdit()
         self.token.setEchoMode(QLineEdit.EchoMode.Password)
-        self.token.setPlaceholderText(TOKEN_LABEL)
         self.token.setAccessibleName(TOKEN_LABEL)
-        layout.addWidget(self.token)
+        self.token.setAccessibleDescription(TOKEN_HELP)
+        token_label.setBuddy(self.token)
+        self.token.returnPressed.connect(self.start)
+        # Show/hide toggle so the candidate can check what they typed.
+        self.token_toggle = QPushButton(SHOW_TOKEN_LABEL)
+        self.token_toggle.setCheckable(True)
+        self.token_toggle.setAccessibleName("Show laptop token")
+        self.token_toggle.toggled.connect(self.toggle_token_visibility)
+        token_row = QHBoxLayout()
+        token_row.setSpacing(8)
+        token_row.addWidget(self.token, 1)
+        token_row.addWidget(self.token_toggle)
+        token_help = QLabel(TOKEN_HELP)
+        token_help.setWordWrap(True)
+        token_help.setStyleSheet("color: palette(placeholder-text)")
+        layout.addWidget(token_label)
+        layout.addLayout(token_row)
+        layout.addWidget(token_help)
         self.camera = QCheckBox(CAMERA_CONSENT_AGREEMENT)
         self.camera.setAccessibleDescription(CAMERA_CONSENT_DETAILS)
         camera_details = QLabel(CAMERA_CONSENT_DETAILS)
@@ -459,10 +482,16 @@ class DesktopWindow(QMainWindow):
         layout.addStretch()
         self.setCentralWidget(form)
 
+    @Slot(bool)
+    def toggle_token_visibility(self, shown: bool):
+        self.token.setEchoMode(QLineEdit.EchoMode.Normal if shown else QLineEdit.EchoMode.Password)
+        self.token_toggle.setText(HIDE_TOKEN_LABEL if shown else SHOW_TOKEN_LABEL)
+        self.token_toggle.setAccessibleName("Hide laptop token" if shown else "Show laptop token")
+
     def start(self, resume: bool = False):
         if self.live_worker and self.live_worker.is_alive():
             return
-        token = self.token.text().strip()
+        token = "".join(self.token.text().split())
         if not self.camera.isChecked() or (not resume and not token):
             self.notice.setText(MISSING_TOKEN_TEXT)
             return
@@ -470,7 +499,7 @@ class DesktopWindow(QMainWindow):
             self.notice.setText("Use one display and grant Phone-Proctor screen recording permission before connecting.")
             return
         enrollment = str(self.settings_store.value("enrollment")) if resume else str(uuid.uuid4())
-        self.token.clear()
+        # The typed token stays in the field until the exam opens, so a refusal can be corrected, not retyped (#125).
         self.notice.setText("Connecting to your institution…")
         self.connect_button.setEnabled(False)
         self.resume_button.setEnabled(False)
@@ -544,7 +573,7 @@ class DesktopWindow(QMainWindow):
         except PermissionError as error:
             self.problem.emit(str(error))
         except (OSError, requests.RequestException, RuntimeError, ValueError, KeyError):
-            self.problem.emit("The exam service could not connect. Check your network and contact your invigilator.")
+            self.problem.emit(NETWORK_TROUBLE_TEXT)
         finally:
             if runtime:
                 runtime.close()

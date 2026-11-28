@@ -77,3 +77,8 @@ export function checkVideos(clips: EvidenceClip[]): { step: string; title: strin
 export function stillLabel(still: Pick<EvidenceStill, "stream" | "captured_at">, flag: string, format: (ms: number) => string = (ms) => new Date(ms).toLocaleTimeString()) {
   return `${flag}: ${streamName(still.stream).toLowerCase()} frame${still.captured_at ? ` at ${format(still.captured_at)}` : ""}`;
 }
+
+/** Visible caption under a flag still: "Webcam · 10:02:03". */
+export function stillCaption(still: Pick<EvidenceStill, "stream" | "captured_at">, format: (ms: number) => string = (ms) => new Date(ms).toLocaleTimeString()) {
+  return [streamName(still.stream), still.captured_at ? format(still.captured_at) : ""].filter(Boolean).join(" · ");
+}
