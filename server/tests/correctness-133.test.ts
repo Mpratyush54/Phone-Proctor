@@ -165,7 +165,10 @@ test("#133 window focus: focus_lost / focus_returned are signals treated like th
   const { store, s } = examFixture();
   const t0 = Date.now() - 10 * 60_000;
   noteExamWindowSignal(store, s.id, "focus_lost", t0);
+  // #139 J7-2: a focus-only leave also waits for a return the page may still hold.
   signalsTick(store, t0 + SIGNAL_TIMING.windowGraceMs + 1);
+  assert.equal(windowEpisodes(s).length, 0, "the page may still hold its return");
+  signalsTick(store, t0 + SIGNAL_TIMING.windowGraceMs + SIGNAL_TIMING.focusReturnWaitMs + 1);
   const open = windowEpisodes(s);
   assert.equal(open.length, 1, "another window in front for longer than the grace period opens an episode");
   assert.deepEqual(open[0].details?.how, ["focus_lost"]);

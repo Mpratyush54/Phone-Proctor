@@ -253,7 +253,8 @@ test("#136 the candidate signal route accepts state reports, brief batches and o
     assert.ok(focus <= Date.now() - 1_400 && focus >= sent - 1_600, "dated from the blur");
     assert.equal((await c.candidate("signal", "POST", { kind: "state", state: { visible: true, focused: true, fullscreen: true } })).status, 204);
     assert.equal(c.session.signals?.window?.focus, undefined);
-    assert.equal((await c.candidate("signal", "POST", { kind: "focus_brief", leaves: [{ at: sent, ms: 800 }], sent_at: sent + 1_000 })).status, 204);
+    // A glance before the reported loss (#139: one inside it would be counted twice and is dropped).
+    assert.equal((await c.candidate("signal", "POST", { kind: "focus_brief", leaves: [{ at: sent - 4_000, ms: 800 }], sent_at: sent })).status, 204);
     assert.equal(c.session.signals?.window?.total?.leaves, 2);
     assert.equal((await c.candidate("signal", "POST", { kind: "focus_brief", leaves: "lots" })).status, 400);
     assert.equal((await c.candidate("signal", "POST", { kind: "state", state: [] })).status, 400);

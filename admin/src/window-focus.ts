@@ -40,8 +40,12 @@ const defaultTimers: Timers = { set: (fn, ms) => setTimeout(fn, ms), clear: (han
  */
 const reported = new WeakMap<object, { lost: boolean }>();
 
-/** The watcher's cleanup, which can also send the brief leaves waiting now (`flush`). */
-export type FocusWatch = (() => void) & { flush: () => void };
+/**
+ * The watcher's cleanup, which can also send the brief leaves waiting now (`flush`). `away` tells it
+ * whether the page is reported away by other means (hidden, out of full screen, #139): a blur that
+ * report covers is part of that leave, not a brief one as well.
+ */
+export type FocusWatch = (() => void) & { flush: () => void; away: (isAway: boolean) => void };
 
 /**
  * Report the exam window losing focus to another window (#133): an always-on-top window over the
@@ -52,6 +56,8 @@ export type FocusWatch = (() => void) & { flush: () => void };
  *   unfocused time counts, and more than FOCUS_BUDGET_MS within FOCUS_BUDGET_WINDOW_MS is reported
  *   however short each blur is. `focus_returned` follows only a reported loss.
  * - A blur shorter than the grace is a brief leave: sent in batches (`focus_brief`), never on its own.
+ *   Not when the page reported itself hidden or out of full screen during it, or was so when it began
+ *   (#139 J7-1, `away`): a short minimise is that one leave, not a leave and a glance.
  * - Every report says when it happened (`occurred_at`): a loss is dated from its blur.
  * - Starting again (after a pause) with focus back ends a loss reported before (#135).
  * - A return is reported once focus has stayed back RETURN_MERGE_MS (#137 F4), dated from the return:
@@ -73,6 +79,9 @@ export function watchWindowFocus(target: FocusTarget, report: (kind: ExamPageSig
   /** Unfocused periods within the budget window. */
   const history: Array<{ from: number; to: number }> = [];
   let brief: Array<{ at: number; ms: number }> = [];
+  /** Reported away by other means now (`away`), and whether that covered the current blur. */
+  let awayNow = false;
+  let covered = false;
 
   const cancel = () => { if (pending !== undefined) { timers.clear(pending); pending = undefined; } };
   const cancelReturn = () => { if (returnTimer !== undefined) { timers.clear(returnTimer); returnTimer = undefined; } };
@@ -108,6 +117,7 @@ export function watchWindowFocus(target: FocusTarget, report: (kind: ExamPageSig
     if (memo.lost) return;
     const at = now();
     blurAt = at;
+    covered = awayNow;
     pending = timers.set(() => {
       pending = undefined;
       if (target.document.hasFocus()) return;
@@ -119,7 +129,7 @@ export function watchWindowFocus(target: FocusTarget, report: (kind: ExamPageSig
     const at = now();
     if (blurAt !== undefined) {
       history.push({ from: blurAt, to: at });
-      if (!memo.lost && at > blurAt) {
+      if (!memo.lost && at > blurAt && !covered) {
         brief.push({ at: blurAt, ms: at - blurAt });
         if (brief.length >= BRIEF_BATCH_MAX) flush();
         else flushTimer ??= timers.set(() => { flushTimer = undefined; flush(); }, BRIEF_FLUSH_MS);
@@ -144,21 +154,30 @@ export function watchWindowFocus(target: FocusTarget, report: (kind: ExamPageSig
     target.removeEventListener("blur", blur);
     target.removeEventListener("focus", focus);
   };
-  return Object.assign(stop, { flush });
+  const away = (isAway: boolean) => {
+    awayNow = isAway;
+    if (isAway && blurAt !== undefined) covered = true;
+  };
+  return Object.assign(stop, { flush, away });
 }
 
 /**
  * The page's visibility and full-screen reports (Candidate.tsx). Going away sends the brief leaves
  * waiting in the focus watcher first (#137): the server then has them before it learns the page is away.
  */
-export function reportPageAway(focus: Pick<FocusWatch, "flush">, report: (kind: ExamPageSignal, extra?: SignalExtra) => void) {
+export function reportPageAway(focus: Pick<FocusWatch, "flush" | "away">, report: (kind: ExamPageSignal, extra?: SignalExtra) => void) {
+  const st = { hidden: false, outOfFullscreen: false };
   return {
     visibility(hidden: boolean, at: number) {
       if (hidden) focus.flush();
+      st.hidden = hidden;
+      focus.away(st.hidden || st.outOfFullscreen);
       report(hidden ? "hidden" : "visible", { occurred_at: at });
     },
     fullscreen(inFullscreen: boolean, at: number) {
       if (!inFullscreen) focus.flush();
+      st.outOfFullscreen = !inFullscreen;
+      focus.away(st.hidden || st.outOfFullscreen);
       report(inFullscreen ? "fullscreen_entered" : "fullscreen_left", { occurred_at: at });
     },
   };

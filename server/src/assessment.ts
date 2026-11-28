@@ -8,7 +8,7 @@ import { describeIssues } from "./validation.js";
 import { answerEntryHash, answerGenesis, answerValueHash, computeReceipt, walkAnswerChain, type AnswerRevision } from "./integrity.js";
 import { listAnswerRevisions } from "./db/persist.js";
 import { releasedResult } from "./results.js";
-import { EXAM_WINDOW_SIGNALS, noteExamWindowSignal, parseExamWindowExtra, type ExamWindowSignal } from "./signals.js";
+import { EXAM_WINDOW_SIGNALS, noteExamWindowSignal, pageReportOwed, parseExamWindowExtra, type ExamWindowSignal } from "./signals.js";
 import { checkPassedSince, requireRescan, rescanSteps, waiveRecheck } from "./prechecks.js";
 import { raiseReviewItem } from "./triage.js";
 import { noteSupervision, supervisionLapsedAt } from "./supervision.js";
@@ -766,6 +766,8 @@ function viewAttempt(store: Store, enrollmentId: string, requested: number | und
       clockCapReached: !!attempt && !attempt.receipt && !!attempt.hold && openCredit(store, attempt, now) >= roomLeft(store, attempt) && now > attempt.hold.since,
       pendingCreditMinutes: attempt ? Math.floor(((attempt.pendingCredits ?? []).reduce((sum, row) => sum + row.ms, 0)) / 60_000) : 0,
       ...(state === "paused" ? { pauseReason: staffPaused ? "staff" : gate } : {}),
+      // Active again, the server waits for the page to say where it stands (#139 G4): it reports on this poll.
+      ...(state === "active" && session && pageReportOwed(session) ? { reportState: true } : {}),
       warnings,
       total: paper.questions.length, completed: attempt?.order.flatMap((id, index) => attempt.answers[id] ? [index] : []) || [],
       receipt: attempt?.receipt, restrictClipboard: paper.restrictClipboard,
