@@ -7,7 +7,13 @@ server can link it to a stored episode; a refused or duplicate finding drops its
 
 Limits: at most one still per session every ``min_gap_s`` (the server enforces its own limits as
 well), a bounded set of stills waiting for their finding's result, and a bounded upload queue.
-Frames never touch the disk and still contents are never logged.
+Still contents are never logged.
+
+Persistence (#121): with a persistent finding outbox (``attach``), each still is also stored in
+the outbox's SQLite file, so a finding restored after a crash or restart still delivers its still.
+The stored set is bounded (rows and bytes, oldest evicted) and expires after ``ttl_s``. A still is
+deleted from disk once uploaded, refused for good, no longer wanted (its finding was not accepted,
+eviction) or expired, and all of them when the exam closes. Raw frames never touch the disk.
 """
 
 from __future__ import annotations
@@ -37,6 +43,10 @@ STILL_MAX_SIDE = 640
 _QUALITIES = (80, 70, 60, 50, 40)
 #: Streams a still may come from (the server's still schema): cameras only, never the screen.
 STILL_STREAMS = {"laptop:camera", "phone:camera"}
+#: Stored stills older than this are deleted (a finding that old is past any review of the moment).
+STILL_TTL_S = 3600.0
+#: Bound on the bytes of stills stored on disk.
+STILL_STORE_MAX_BYTES = 16_000_000
 
 
 def encode_still(frame: np.ndarray, max_side: int = STILL_MAX_SIDE, max_bytes: int = STILL_MAX_BYTES) -> bytes | None:
@@ -70,6 +80,10 @@ class PendingStill:
     jpeg: bytes
     tries: int = 0
 
+    def meta(self) -> dict[str, Any]:
+        return {"session_id": self.session_id, "episode_id": self.episode_id, "stream": self.stream,
+                "track_sid": self.track_sid, "captured_at": self.captured_at}
+
     def body(self) -> dict[str, Any]:
         return {"session_id": self.session_id, "episode_id": self.episode_id, "finding_id": self.finding_id, "stream": self.stream,
                 "track_sid": self.track_sid, "captured_at": self.captured_at, "content_type": "image/jpeg",
@@ -83,9 +97,17 @@ class StillSink:
     (event-loop thread); ``run`` uploads in the background.
     """
 
+    encode = staticmethod(encode_still)
+
     def __init__(self, send: Callable[[dict[str, Any]], Any] | None, counters: Any = None, min_gap_s: float = 5.0,
-                 pending_limit: int = 64, queue_limit: int = 32, max_tries: int = 3, clock: Callable[[], float] = time.monotonic) -> None:
+                 pending_limit: int = 64, queue_limit: int = 32, max_tries: int = 3, clock: Callable[[], float] = time.monotonic,
+                 ttl_s: float = STILL_TTL_S, store_max_bytes: int = STILL_STORE_MAX_BYTES, wall: Callable[[], float] = time.time) -> None:
         self._send = send
+        self.ttl_s = ttl_s
+        self.store_max_bytes = store_max_bytes
+        self._wall = wall
+        #: The persistent outbox's SQLite store (control.OutboxStore), or None (memory only).
+        self._store: Any = None
         self.counters = counters if counters is not None else {}
         self.min_gap_s = min_gap_s
         self.pending_limit = pending_limit
@@ -106,6 +128,55 @@ class StillSink:
 
     def _count(self, key: str, n: int = 1) -> None:
         self.counters[key] = self.counters.get(key, 0) + n
+
+    # ------------------------------------------------------------ persistence (#121)
+
+    def _db(self, method: str, *args: Any) -> Any:
+        """Call the store; a failing (or already closed) store never costs a finding or an upload."""
+        store = self._store
+        if store is None:
+            return None
+        try:
+            return getattr(store, method)(*args)
+        except Exception as error:
+            self._count("stills.store_errors")
+            log.debug("still store failed", extra={"error": type(error).__name__})
+            return None
+
+    def attach(self, store: Any) -> int:
+        """Persist stills in the outbox's store and restore those a previous worker left: stills of
+        findings still in the outbox wait for their result, accepted ones are queued for upload.
+        Expired ones are deleted. Returns how many were restored."""
+        self._store = store
+        rows = self._db("load_stills", int((self._wall() - self.ttl_s) * 1000)) or []
+        restored = 0
+        for finding_id, state, _created, meta, jpeg in rows:
+            try:
+                still = PendingStill(meta["session_id"], meta["episode_id"], finding_id, meta["stream"], meta["track_sid"],
+                                     int(meta["captured_at"]), jpeg)
+            except (KeyError, TypeError, ValueError):
+                self._db("remove_stills", [finding_id])
+                continue
+            with self._lock:
+                if state == "queued":
+                    self._queue.append(still)
+                else:
+                    self._pending[still.finding_id] = still
+            restored += 1
+        if restored:
+            self._count("stills.restored", restored)
+            log.info("restored stored flag stills", extra={"stills": restored})
+        return restored
+
+    def _persist(self, still: PendingStill, state: str) -> None:
+        evicted = self._db("put_still", still.finding_id, state, int(self._wall() * 1000), still.meta(), still.jpeg,
+                           self.pending_limit + self.queue_limit, self.store_max_bytes)
+        if evicted:
+            self._count("stills.store_evicted", len(evicted))
+
+    def _forget(self, *finding_ids: str) -> None:
+        if finding_ids:
+            self._db("remove_stills", list(finding_ids))
 
     def capture(self, findings: list[Finding], frame: np.ndarray, stream: str, track_sid: str) -> int:
         """Keep a still for each raised finding of this frame (rate-limited per session). Returns how many."""
@@ -129,12 +200,15 @@ class StillSink:
                     self._count("stills.unencodable")
                     return kept
             still = PendingStill(finding.session_id, finding.episode_id, finding.finding_id, stream, track_sid, now_ms(), jpeg)
+            evicted: list[str] = []
             with self._lock:
                 self._last[finding.session_id] = now
                 self._pending[finding.finding_id] = still
                 while len(self._pending) > self.pending_limit:
-                    self._pending.popitem(last=False)
+                    evicted.append(self._pending.popitem(last=False)[0])
                     self._count("stills.evicted")
+            self._persist(still, "pending")
+            self._forget(*evicted)
             kept += 1
             self._count("stills.captured")
         return kept
@@ -150,23 +224,38 @@ class StillSink:
             return
         if row.get("status") != "accepted":
             self._count("stills.dropped_finding_not_accepted")
+            self._forget(still.finding_id)
             return
         self._enqueue(still)
 
     def _enqueue(self, still: PendingStill) -> None:
+        dropped: PendingStill | None = None
         with self._lock:
             if len(self._queue) >= self.queue_limit:
-                self._queue.popleft()
+                dropped = self._queue.popleft()
                 self._count("stills.dropped_queue_full")
             self._queue.append(still)
+        self._db("still_state", still.finding_id, "queued")
+        if dropped is not None:
+            self._forget(dropped.finding_id)
         if self._wake is not None and self._loop is not None:
             self._loop.call_soon_threadsafe(self._wake.set)
 
     def __len__(self) -> int:
         return len(self._queue)
 
+    def release(self) -> None:
+        """The worker stops: forget every frame in memory and detach from the store. Stored stills stay
+        on disk for the next worker (call before the outbox closes its store)."""
+        with self._lock:
+            self._pending.clear()
+            self._queue.clear()
+            self._last.clear()
+        self._store = None
+
     def clear(self) -> None:
-        """The exam closed or the worker stops: forget every frame."""
+        """The exam closed: forget every frame, in memory and on disk."""
+        self._db("clear_stills")
         with self._lock:
             self._pending.clear()
             self._queue.clear()
@@ -175,7 +264,7 @@ class StillSink:
     def close(self) -> None:
         self.closed = True
         self.clear()
-        if self._wake is not None and self._loop is not None:
+        if self._wake is not None and self._loop is not None and not self._loop.is_closed():
             self._loop.call_soon_threadsafe(self._wake.set)
 
     async def run(self, stop: asyncio.Event) -> None:
@@ -198,6 +287,7 @@ class StillSink:
             try:
                 await asyncio.to_thread(self._send, still.body())
                 self._count("stills.sent")
+                self._forget(still.finding_id)
             except ExamClosed:
                 self.close()
                 return
@@ -208,14 +298,18 @@ class StillSink:
                     await self._pause(stop, 0.5 * 2 ** still.tries)
                 else:
                     # Refused for good: rate limit (429), unknown finding (404), validation (400), closed (409).
+                    # A server still failing (5xx) after the retries keeps the stored copy for the next worker.
                     self._count(f"stills.refused.{error.status}")
                     log.debug("still refused", extra={"status": error.status})
+                    if error.status < 500:
+                        self._forget(still.finding_id)
             except Exception as error:  # network
                 if still.tries + 1 < self.max_tries and not stop.is_set():
                     still.tries += 1
                     self._requeue(still)
                     await self._pause(stop, 0.5 * 2 ** still.tries)
                 else:
+                    # Unreachable: the stored copy (if any) is sent by the next worker, until it expires.
                     self._count("stills.failed")
                     log.debug("still upload failed", extra={"error": type(error).__name__})
 

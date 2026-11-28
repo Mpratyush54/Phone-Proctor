@@ -179,6 +179,9 @@ class AiWorker:
         #: Findings persist in SQLite (outbox_path, #117) until the control plane settles them.
         self.outbox = Outbox(self.control.post_findings, limit=config.outbox_limit, on_result=self.stills.accepted,
                              path=config.outbox_path)
+        if self.outbox.store is not None:
+            # Stills persist with their findings (#121), so findings restored after a restart keep their still.
+            self.stills.attach(self.outbox.store)
         self.placements: dict[str, int] = {}
         self.tasks: dict[str, TrackWork] = {}
         self.cleanups: set[asyncio.Task] = set()
@@ -283,7 +286,9 @@ class AiWorker:
                 await asyncio.wait_for(stills, timeout=5.0)
             except asyncio.TimeoutError:
                 log.warning("stills not sent at shutdown", extra={"pending": len(self.stills)})
-            self.stills.clear()
+            # Frames leave memory; stored stills, like undelivered findings, stay for the next start
+            # (both were already deleted if the exam closed).
+            self.stills.release()
             # Undelivered findings stay in the persistent outbox for the next start.
             self.outbox.shutdown()
             if not self.exam_closed and self.baselines.pending:
