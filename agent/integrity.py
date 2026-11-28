@@ -139,11 +139,21 @@ def windows_monitor_count() -> int:
     return max(count, attached)
 
 
+#: Screen count published by the GUI thread (QGuiApplication screenAdded/screenRemoved).
+#: The probe runs on a worker thread, where Qt objects must not be touched.
+_qt_screens: int | None = None
+
+
+def set_qt_screen_count(count: int) -> None:
+    """Called on the GUI thread whenever the set of screens changes."""
+    global _qt_screens
+    _qt_screens = int(count)
+
+
 def qt_monitor_count() -> int:
-    from PySide6.QtGui import QGuiApplication
-    if QGuiApplication.instance() is None:
-        raise OSError("No Qt application")
-    count = len(QGuiApplication.screens())
+    count = _qt_screens
+    if count is None:
+        raise OSError("No Qt screen count published")
     if not count:
         raise OSError("No Qt screens")
     return count
