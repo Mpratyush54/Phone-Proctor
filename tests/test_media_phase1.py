@@ -526,6 +526,82 @@ def test_microphone_consent_prompt_explains_who_hears_it_and_relays_the_answer(q
     window.agent = window.loop = None
 
 
+def _mic_harness(desktop, window, monkeypatch, record=None):
+    """#130: answers recorded by deferred work (`works`), run in whatever order a test chooses."""
+    relayed, recorded, works = [], [], []
+
+    class Loop:
+        def call_soon_threadsafe(self, fn, *args):
+            relayed.append(args)
+    window.agent, window.loop = SimpleNamespace(set_microphone_consent=lambda granted: None), Loop()
+    window.consent_target = ({"session_id": "s"}, None)
+    window.consent_runner = works.append
+
+    def store(origin, credentials, items, cert=None):
+        recorded.append(items[0]["granted"])
+        if record is not None:
+            record(len(recorded))
+    monkeypatch.setattr(desktop, "record_consent", store)
+    return relayed, recorded, works
+
+
+@pytest.mark.parametrize("order", [(1, 0), (0, 1)])
+def test_a_stale_yes_never_turns_the_microphone_on_after_a_later_no(qt, window, monkeypatch, order):
+    """Judge repro (j3/test_mic_race.py): a slow 'yes' finished after a later 'no' and turned the microphone
+    on, with the server's last record a grant. Answers are numbered and recorded one at a time; only the
+    latest is applied, so the server record and the microphone both follow the candidate's last answer."""
+    desktop, application = qt
+    relayed, recorded, works = _mic_harness(desktop, window, monkeypatch)
+    window.answer_microphone(True)
+    window.answer_microphone(False)
+    assert relayed == [(False,)]
+    for index in order:
+        works[index]()
+    application.processEvents()
+    assert window.microphone_answer is False
+    assert recorded[-1] is False, "the server's last record is the candidate's last answer"
+    assert (True,) not in relayed, "microphone turned on although the latest answer is no"
+    window.agent = window.loop = None
+
+
+def test_a_no_given_while_a_yes_is_being_stored_wins(qt, window, monkeypatch):
+    """The candidate says no while the yes is on the wire: the yes is not applied once stored, and the
+    no is recorded after it (one record at a time), so the server's last record is the withdrawal."""
+    desktop, application = qt
+    relayed, recorded, works = _mic_harness(
+        desktop, window, monkeypatch, record=lambda count: count == 1 and window.answer_microphone(False))
+    saved = []
+    window.microphone_answer_saved.connect(saved.append)
+    window.answer_microphone(True)
+    works[0]()
+    for work in works[1:]:
+        work()
+    application.processEvents()
+    assert saved == [], "a replaced yes is not even reported as saved"
+    assert recorded == [True, False]
+    assert relayed == [(False,)] and window.microphone_answer is False
+    window.agent = window.loop = None
+
+
+def test_the_latest_yes_is_applied_and_a_stale_saved_signal_is_ignored(qt, window, monkeypatch):
+    desktop, application = qt
+    relayed, recorded, works = _mic_harness(desktop, window, monkeypatch)
+    window.answer_microphone(False)
+    window.answer_microphone(True)
+    for work in reversed(works):
+        work()
+    application.processEvents()
+    assert recorded[-1] is True and relayed[-1] == (True,) and window.microphone_answer is True
+    # A 'saved' notice for an answer the candidate has since replaced is ignored on the GUI thread.
+    relayed.clear()
+    stale = window.microphone_sequence
+    window.answer_microphone(False)
+    window.microphone_answer_saved.emit(stale)
+    application.processEvents()
+    assert relayed == [(False,)] and window.microphone_answer is False
+    window.agent = window.loop = None
+
+
 def test_connect_stops_with_a_retry_message_when_consent_cannot_be_recorded(qt, window, monkeypatch, tmp_path):
     """#123: the server refuses media, checks and hints without consent records, so the laptop app
     must not carry on "best effort" when posting them fails. It shows a retry message, keeps the

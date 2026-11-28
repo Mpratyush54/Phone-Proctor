@@ -277,8 +277,61 @@ def test_a_check_on_several_faces_embeds_each_and_an_unknown_face_is_rechecked_s
     track.identity.next_at = T0
     clock.t += 1
     out, _live = track.frame(np.zeros((480, 640, 3), np.uint8), T0, authorized=True, steps=set())
-    assert out == [], "the candidate is in view: no mismatch"
+    # One check: someone may just be leaning in behind the candidate, so a single main-face miss is
+    # no finding, but the unknown face brings the next check forward.
+    assert out == [], "one check with the candidate in view: no mismatch yet"
     assert track.identity.next_at - T0 <= 60_000, "an unknown face in view: checked again within a minute"
+    # #130: the best match alone let an impostor at the keyboard pass for as long as the candidate stood
+    # behind them. The main (largest, keyboard-position) face failing again on the next check opens
+    # IDENTITY_MISMATCH at review confidence, although the candidate's face is still in view.
+    second = track.identity.next_at
+    clock.t += 1
+    out, _live = track.frame(np.zeros((480, 640, 3), np.uint8), second, authorized=True, steps=set())
+    assert [(f.type, f.phase) for f in out] == [("IDENTITY_MISMATCH", "start")]
+    assert out[0].confidence <= 0.6 and out[0].details["confirmed"] == 0 and out[0].details["main_face"] == 1
+    assert out[0].started_at == T0, "the episode starts at the first main-face miss"
+    # The candidate back at the keyboard (the largest face again) ends it.
+    track._analyzer._faces = [_row(100, 100, 150, 180), _row(400, 120, 220, 260)]
+    clock.t += 1
+    third = track.identity.next_at
+    out, _live = track.frame(np.zeros((480, 640, 3), np.uint8), third, authorized=True, steps=set())
+    assert [(f.type, f.phase) for f in out] == [("IDENTITY_MISMATCH", "end")]
+
+
+def test_a_main_face_miss_between_matches_is_not_a_run():
+    monitor = IdentityMonitor(S, "T", "laptop:camera", rng=random.Random(2))
+    assert monitor.observe(T0, 0.9, unknown_face=True, main_similarity=0.1) == []
+    assert monitor.observe(T0 + 40_000, 0.9, main_similarity=0.9) == []
+    assert monitor.observe(T0 + 80_000, 0.9, unknown_face=True, main_similarity=0.1) == []
+    out = monitor.observe(T0 + 120_000, 0.9, unknown_face=True, main_similarity=0.2)
+    assert [(f.phase, f.started_at) for f in out] == [("start", T0 + 80_000)]
+    assert out[0].details["similarity"] == 0.1
+    # Still open while the main face fails; a full miss (nobody matches) then confirms as before.
+    assert monitor.observe(T0 + 160_000, 0.9, unknown_face=True, main_similarity=0.1) == []
+    assert monitor.episode.open
+
+
+def test_an_honest_candidate_holding_up_the_id_card_is_not_a_main_face_mismatch():
+    """During id_face the card held to the camera can be the largest face and its printed photo may
+    score low; the main-face rule is not applied while that step is open, so no mismatch."""
+    clock = _Clock()
+    runtime = Tier1Runtime(Tier1Config(audit_rate=0.0, fps_budget=100, pose_fps_budget=100, track_fps=100), clock=clock)
+    enrolled = np.zeros(128, np.float32)
+    enrolled[0] = 1.0
+    printed = np.zeros(128, np.float32)
+    printed[0], printed[1] = 0.2, 1.0  # the card's photo: the candidate, badly
+    runtime.templates.enroll(S, enrolled)
+    track = _laptop(runtime, faces=[_row(100, 100, 220, 260), _row(400, 120, 200, 240)], embeddings={100: printed, 400: enrolled})
+    blank = np.zeros((480, 640, 3), np.uint8)
+    out = []
+    at = T0
+    for _ in range(3):
+        track.identity.next_at = at
+        clock.t += 1
+        found, _live = track.frame(blank, at, authorized=True, steps={"id_face"})
+        out += found
+        at += 40_000
+    assert [f for f in out if f.type == "IDENTITY_MISMATCH"] == []
 
 
 # ---------------------------------------------------------------- 5. pose budget and calibration

@@ -225,13 +225,15 @@ def test_capture_exclusion_parent_chain_rejects_a_reused_parent_pid(monkeypatch)
     assert [(row["process"], row.get("impersonation")) for row in found] == [("QtWebEngineProcess.exe", True)]
 
 
-def test_capture_exclusion_native_table_without_paths_trusts_the_parent_chain(monkeypatch):
-    """Without psutil (no image paths), descendants of the agent are still left out; others are not."""
+def test_capture_exclusion_rows_without_paths_fail_closed(monkeypatch):
+    """#130: when a row's image path and start time are unknown, the parent PID alone (cheap to spoof)
+    no longer proves it is the agent's: the child is reported. The agent's own PID is always left out."""
     table = {100: _proc(100, "python.exe", 4), 101: _proc(101, "QtWebEngineProcess.exe", 100),
              200: _proc(200, "python.exe", 4), 201: _proc(201, "phone-proctor.exe", 4)}
     found = _windows_by_pid(monkeypatch, [100, 101, 200, 201], table, executable=r"C:\Python\python.exe", frozen=False)
     # Unfrozen (development): python.exe is not the exam app's name; another python.exe is just another app.
-    assert [(row["process"], row.get("impersonation")) for row in found] == [("phone-proctor.exe", True), ("python.exe", None)]
+    assert [(row["process"], row.get("impersonation")) for row in found] == [
+        ("QtWebEngineProcess.exe", True), ("phone-proctor.exe", True), ("python.exe", None)]
 
 
 def test_process_table_from_psutil_and_native_fallback(monkeypatch):
@@ -239,12 +241,14 @@ def test_process_table_from_psutil_and_native_fallback(monkeypatch):
             SimpleNamespace(info={"pid": 8, "name": None, "ppid": 7, "exe": None, "create_time": None})]
     monkeypatch.setitem(sys.modules, "psutil", SimpleNamespace(process_iter=lambda fields: rows))
     monkeypatch.setattr(integrity, "_windows", lambda: None)
+    monkeypatch.setattr(integrity, "process_details", lambda pid: (None, None))
     table = integrity.process_table()
     assert table[7] == {"pid": 7, "name": "a.exe", "ppid": 1, "exe": r"C:\a.exe", "created": 3.0}
     assert table[8]["name"] == "unknown" and table[8]["ppid"] == 7
     monkeypatch.setitem(sys.modules, "psutil", None)
     monkeypatch.setattr(integrity, "windows_process_entries", lambda: [(9, 1, "b.exe")])
-    assert integrity.process_table() == {9: {"pid": 9, "name": "b.exe", "ppid": 1, "exe": None, "created": None}}
+    assert integrity.process_table() == {9: {"pid": 9, "name": "b.exe", "ppid": 1, "exe": None, "created": None,
+                                             "native": True}}
 
 
 def test_native_process_handles_close_on_failure(monkeypatch):
@@ -456,3 +460,105 @@ def test_integrity_wal_failure_does_not_change_lifecycle(tmp_path, monkeypatch):
         assert agent.runtime.supervisor.desired_lifecycle_state is LifecycleState.IN_EXAM
     finally:
         agent.runtime.wal.close()
+
+
+# --- #130 item 1: the packaged agent has no psutil; the native table must still prove a child is ours ---
+
+QT_DIR = APP_DIR + r"\PySide6"
+
+
+def _own(monkeypatch, table, executable=APP_EXE, qt=None):
+    monkeypatch.setattr(integrity.os, "getpid", lambda: 100)
+    monkeypatch.setattr(integrity.sys, "executable", executable)
+    monkeypatch.setitem(sys.modules, "PySide6", SimpleNamespace(__file__=(qt or QT_DIR) + r"\__init__.py"))
+    return integrity.own_process_tree(table)
+
+
+def _native(pid, name, ppid, exe=None, created=None):
+    return {**_proc(pid, name, ppid, exe, created), "native": True}
+
+
+def test_own_tree_fails_closed_when_a_path_or_start_time_is_unknown(monkeypatch):
+    """A process whose image path or start time could not be read is never the agent's own, even when its
+    recorded parent PID is the agent's (PPID spoofing is cheap; the details are what prove the link)."""
+    helper = APP_DIR + r"\QtWebEngineProcess.exe"
+    table = {
+        100: _proc(100, "Phone-Proctor.exe", 4, APP_EXE, 10.0),
+        101: _proc(101, "QtWebEngineProcess.exe", 100, helper, None),   # start time unknown
+        102: _proc(102, "QtWebEngineProcess.exe", 100, None, 12.0),     # path unknown
+        103: _proc(103, "QtWebEngineProcess.exe", 100, None, None),     # neither (the old native table)
+        104: _proc(104, "QtWebEngineProcess.exe", 100, helper, 13.0),   # proven
+    }
+    assert _own(monkeypatch, table) == {100, 104}
+
+
+def test_own_tree_needs_the_agent_start_time_and_every_link_proven(monkeypatch):
+    helper = APP_DIR + r"\QtWebEngineProcess.exe"
+    no_birth = {100: _proc(100, "Phone-Proctor.exe", 4, APP_EXE, None),
+                101: _proc(101, "QtWebEngineProcess.exe", 100, helper, 11.0)}
+    assert _own(monkeypatch, no_birth) == {100}
+    # A grandchild whose middle link is a stranger (path outside the install) is not ours either.
+    table = {100: _proc(100, "Phone-Proctor.exe", 4, APP_EXE, 10.0),
+             101: _proc(101, "overlay.exe", 100, r"C:\Temp\overlay.exe", 11.0),
+             102: _proc(102, "QtWebEngineProcess.exe", 101, helper, 12.0)}
+    assert _own(monkeypatch, table) == {100}
+
+
+def test_native_fallback_accepts_only_qt_webengine_helpers_inside_the_install_or_qt(monkeypatch):
+    """Without psutil (or when it is denied), only qtwebengineprocess.exe from the agent's install or Qt
+    folder counts as a helper; any other image, even one inside the install directory, is reported."""
+    table = {
+        100: _native(100, "Phone-Proctor.exe", 4, APP_EXE, 10.0),
+        101: _native(101, "QtWebEngineProcess.exe", 100, APP_DIR + r"\QtWebEngineProcess.exe", 11.0),
+        102: _native(102, "QtWebEngineProcess.exe", 101, QT_DIR + r"\QtWebEngineProcess.exe", 12.0),
+        103: _native(103, "overlay.exe", 100, APP_DIR + r"\overlay.exe", 13.0),
+        104: _native(104, "QtWebEngineProcess.exe", 100, r"C:\Temp\QtWebEngineProcess.exe", 14.0),
+        105: _native(105, "QtWebEngineProcess.exe", 100, APP_DIR + r"\..\Temp\QtWebEngineProcess.exe", 15.0),
+    }
+    assert _own(monkeypatch, table) == {100, 101, 102}
+    # psutil rows (not the fallback) keep the install-directory rule.
+    table[103] = _proc(103, "helper.exe", 100, APP_DIR + r"\helper.exe", 13.0)
+    assert _own(monkeypatch, table) == {100, 101, 102, 103}
+
+
+def test_process_table_reads_native_details_without_psutil_and_when_psutil_is_denied(monkeypatch):
+    details = {9: (r"C:\b.exe", 5.0), 8: (r"C:\c.exe", 6.0)}
+    monkeypatch.setattr(integrity, "_windows", lambda: None)
+    monkeypatch.setattr(integrity, "process_details", lambda pid: details.get(pid, (None, None)))
+    monkeypatch.setitem(sys.modules, "psutil", None)
+    monkeypatch.setattr(integrity, "windows_process_entries", lambda: [(9, 1, "b.exe"), (10, 1, "d.exe")])
+    assert integrity.process_table() == {
+        9: {"pid": 9, "name": "b.exe", "ppid": 1, "exe": r"C:\b.exe", "created": 5.0, "native": True},
+        10: {"pid": 10, "name": "d.exe", "ppid": 1, "exe": None, "created": None, "native": True}}
+    rows = [SimpleNamespace(info={"pid": 7, "name": "a.exe", "ppid": 1, "exe": r"C:\a.exe", "create_time": 3.0}),
+            SimpleNamespace(info={"pid": 8, "name": "c.exe", "ppid": 7, "exe": None, "create_time": None})]
+    monkeypatch.setitem(sys.modules, "psutil", SimpleNamespace(process_iter=lambda fields: rows))
+    table = integrity.process_table()
+    assert table[7] == {"pid": 7, "name": "a.exe", "ppid": 1, "exe": r"C:\a.exe", "created": 3.0}
+    assert table[8] == {"pid": 8, "name": "c.exe", "ppid": 7, "exe": r"C:\c.exe", "created": 6.0, "native": True}
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows process APIs")
+def test_a_foreign_child_is_not_own_without_psutil(monkeypatch):
+    """Judge repro (j3/test_tree.py): a child of the agent running a foreign image (a PPID-spoofed overlay
+    stand-in) was trusted when psutil was absent. The native table now carries its path and start time."""
+    import subprocess
+    import time
+    monkeypatch.setitem(sys.modules, "psutil", None)
+    child = subprocess.Popen([r"C:\Windows\System32\PING.EXE", "-n", "5", "127.0.0.1"], stdout=subprocess.DEVNULL)
+    try:
+        time.sleep(0.3)
+        table = integrity.process_table()
+        row = table[child.pid]
+        assert row["native"] and row["exe"].lower().endswith(r"\system32\ping.exe")
+        assert abs(row["created"] - time.time()) < 60
+        assert table[integrity.os.getpid()]["created"] <= row["created"]
+        assert child.pid not in integrity.own_process_tree(table)
+    finally:
+        child.kill()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows process APIs")
+def test_native_process_details_of_an_inaccessible_or_missing_process_are_unknown():
+    assert integrity.process_details(0) == (None, None)            # System Idle: no handle
+    assert integrity.process_details(0x7FFFFFF0) == (None, None)   # no such process
