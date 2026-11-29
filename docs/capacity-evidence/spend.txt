@@ -1,0 +1,27 @@
+# captured 2026-11-29T10:18:17Z
+## aws ce get-cost-and-usage --region us-east-1 --time-period Start=2026-11-27,End=2026-11-30 --granularity DAILY --metrics UnblendedCost --group-by Type=DIMENSION,Key=SERVICE
+2026-11-27 estimated [('AWS Data Transfer', '-0.0011768489'), ('AWS Glue', '0'), ('AWS Secrets Manager', '0'), ('Amazon EC2 Container Registry (ECR)', '-0.0000000002'), ('EC2 - Other', '0.0011731105'), ('Amazon Elastic Compute Cloud - Compute', '0'), ('Amazon Lightsail', '0'), ('Amazon Simple Storage Service', '0.0000037373'), ('Amazon Virtual Private Cloud', '0'), ('AmazonCloudWatch', '0')]
+2026-11-28 estimated [('AWS Data Transfer', '-0.0152482164'), ('AWS Glue', '0'), ('AWS Key Management Service', '0'), ('AWS Secrets Manager', '0'), ('Amazon EC2 Container Registry (ECR)', '-0.0000000019'), ('EC2 - Other', '0.0152482147'), ('Amazon Elastic Compute Cloud - Compute', '0'), ('Amazon Lightsail', '0'), ('Amazon Simple Queue Service', '0'), ('Amazon Simple Storage Service', '-0.0000000002'), ('Amazon Virtual Private Cloud', '0'), ('AmazonCloudWatch', '0'), ('Tax', '0')]
+2026-11-29 estimated []
+## aws ec2 describe-instances --region ap-south-1 --filters Name=tag:Project,Values=phone-proctor-test (name, id, type, market, launch, state, transition)
+pptest-cp	i-0257e703245144b95	c7i.large	on-demand	2026-11-29T08:16:52+00:00	terminated	User initiated (2026-11-29 10:16:59 GMT)
+pptest-gen1	i-090963436df8aca5e	c7i.xlarge	spot	2026-11-29T08:17:03+00:00	terminated	User initiated (2026-11-29 10:16:59 GMT)
+pptest-gen2	i-0ca22596170884fb2	c7i.large	on-demand	2026-11-29T08:17:09+00:00	terminated	User initiated (2026-11-29 10:16:59 GMT)
+pptest-lk	i-0b87eb91322cbca2f	c7i.xlarge	spot	2026-11-29T08:16:56+00:00	terminated	User initiated (2026-11-29 10:16:59 GMT)
+pptest-wk	i-0e2f6415921e58533	c7i.xlarge	on-demand	2026-11-29T08:17:00+00:00	terminated	User initiated (2026-11-29 10:16:59 GMT)
+## spot price paid (describe-spot-price-history, ap-south-1b, c7i.xlarge, during the run)
+2026-11-29T10:00:00+00:00	0.064100
+2026-11-29T02:00:00+00:00	0.064000
+## loadtest/aws/pp.sh verify after pp.sh down (2026-11-29T10:20:19Z)
+--- instances tagged Project=phone-proctor-test (any state):
+i-0ca22596170884fb2	terminated	c7i.large
+i-0257e703245144b95	terminated	c7i.large
+i-0e2f6415921e58533	terminated	c7i.xlarge
+i-090963436df8aca5e	terminated	c7i.xlarge
+i-0b87eb91322cbca2f	terminated	c7i.xlarge
+--- volumes:
+--- elastic IPs:
+--- snapshots:
+--- security groups:
+--- key pairs:
+--- network interfaces:

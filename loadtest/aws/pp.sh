@@ -107,7 +107,8 @@ secrets() {
 }
 
 cmd_stopgen() {
-  for r in gen1 gen2; do on "$r" "pkill -f '^node --import tsx (agents|latency)' ; pkill -f '^/opt/venv/bin/python loadtest/media'; pkill -f '^lk load-test'; true"; done
+  for r in gen1 gen2; do on "$r" "pkill -f '^node --import tsx (agents|latency)' ; pkill -f '[l]oadtest/media[.]py'; pkill -f '^lk load-test'; true"; done
+  # media.py children run as "/opt/venv/bin/python /opt/pp/loadtest/media.py"; the [l] keeps pkill off its own shell.
   on wk "for u in \$(systemctl list-units 'pp-worker-*' --plain --no-legend | awk '{print \$1}'); do sudo systemctl stop \$u; done; true"
 }
 

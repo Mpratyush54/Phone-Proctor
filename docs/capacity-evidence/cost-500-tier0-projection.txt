@@ -1,0 +1,18 @@
+Inputs: 500 candidates, 3.0 h exam + 1.0 h setup = 4.0 h billed; utilisation target 80%.
+AI worker figure overridden: 60.0 ms per candidate-second (projection, not measured in c500)
+AI worker (c500, 20 watched, not saturated): 60.0 ms CPU per candidate-second => 16.67 candidates per vCPU; 500 x 60.0 ms / 1000 / 0.8 = 37.5 vCPU => 5 x c7i.2xlarge (8 vCPU)
+LiveKit (c500): 0.00506 cores per candidate x 500 x 1.25 (simulcast) / 0.8 = 3.95 cores, ingest 500 x 1.258 x 1.25 = 786 Mbit/s => c7i.2xlarge
+Compute per hour:
+  control plane + PostgreSQL (one host, as measured): 1 x c7i.large x $0.08925 on-demand = $0.0892
+  LiveKit: 1 x c7i.2xlarge x $0.357 on-demand = $0.3570
+  AI workers: 5 x c7i.2xlarge x $0.357 on-demand = $1.7850; spot 5 x $0.1346 = $0.6730
+  public IPv4: 7 x $0.005 = $0.035
+  total per hour: on-demand $2.266; mixed (spot workers) $1.154
+Compute per exam: x 4.0 h = on-demand $9.06; mixed $4.62
+Proctor egress: 500 x 0.075 Mbit/s x 3.0 h x 3600 / 8 / 1000 = 50.6 GB x $0.1093 = $5.53
+Candidate downlink: 500 x 2.1 MB/h x 3.0 h / 1000 = 3.15 GB x $0.1093 = $0.34
+Evidence: check 500 x 2.3 MB = 1.15 GB x $0.025 x 3 months + flagged 500 x 20% x 6.3 MB = 0.63 GB x $0.025 x 12 = $0.28
+EBS: 7 x 16 GB x $0.0912 x 4.0 h / 730 h = $0.056
+Per exam, mixed (spot workers): $4.62 + $6.21 = $10.83 (INR 1,011); per candidate-hour $0.0072 (INR 0.67)
+Per exam, all on-demand: $9.06 + $6.21 = $15.27 (INR 1,426); per candidate-hour $0.0102 (INR 0.95)
+Monthly (20 exams): compute 20 x $4.62 = $92.3; egress 20 x $5.88 = $117.6; evidence steady state $5.5; always-on control plane c7i.large x 730 h + 50 GB gp3 = $69.7; total $285 (INR 26,615)

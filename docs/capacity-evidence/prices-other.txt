@@ -1,0 +1,17 @@
+# captured 2026-11-29T08:29:40Z; all: aws pricing get-products --region us-east-1
+## AWSDataTransfer fromLocation='Asia Pacific (Mumbai)' transferType='AWS Outbound' (internet egress)
+{"sku": "UKQ34C8EAAJUUK8Q", "usagetype": "APS3-DataTransfer-Out-Bytes", "desc": "$0.1093 per GB - first 10 TB / month data transfer out beyond the global free tier", "unit": "GB", "usd": "0.1093000000", "beginRange": "0", "endRange": "10240", "effectiveDate": "2026-11-01T00:00:00Z"}
+{"sku": "UKQ34C8EAAJUUK8Q", "usagetype": "APS3-DataTransfer-Out-Bytes", "desc": "$0.085 per GB - next 40 TB / month data transfer out", "unit": "GB", "usd": "0.0850000000", "beginRange": "10240", "endRange": "51200", "effectiveDate": "2026-11-01T00:00:00Z"}
+{"sku": "UKQ34C8EAAJUUK8Q", "usagetype": "APS3-DataTransfer-Out-Bytes", "desc": "$0.082 per GB - next 100 TB / month data transfer out", "unit": "GB", "usd": "0.0820000000", "beginRange": "51200", "endRange": "153600", "effectiveDate": "2026-11-01T00:00:00Z"}
+{"sku": "UKQ34C8EAAJUUK8Q", "usagetype": "APS3-DataTransfer-Out-Bytes", "desc": "$0.080 per GB - greater than 150 TB / month data transfer out", "unit": "GB", "usd": "0.0800000000", "beginRange": "153600", "endRange": "Inf", "effectiveDate": "2026-11-01T00:00:00Z"}
+## AWSDataTransfer fromLocation='Asia Pacific (Mumbai)' toLocation='Asia Pacific (Mumbai)' transferType='IntraRegion' (inter-AZ)
+{"sku": "RKVEBKR3WT3XFXXW", "usagetype": "APS3-DataTransfer-Regional-Bytes", "desc": "$0.010 per GB - regional data transfer - in/out/between EC2 AZs or using elastic IPs or ELB", "unit": "GB", "usd": "0.0100000000", "beginRange": "0", "endRange": "Inf", "effectiveDate": "2026-11-01T00:00:00Z"}
+## AmazonEC2 productFamily=Storage volumeApiName=gp3 location=Mumbai
+{"sku": "D7RMW443YWTMZ4V5", "usagetype": "APS3-EBS:VolumeUsage.gp3", "desc": "$0.0912 per GB-month of General Purpose (gp3) provisioned storage - Asia Pacific (Mumbai)", "unit": "GB-Mo", "usd": "0.0912000000", "beginRange": "0", "endRange": "Inf", "effectiveDate": "2026-11-01T00:00:00Z"}
+## AmazonVPC group=VPCPublicIPv4Address location=Mumbai
+{"sku": "CSRJTKHMAVNJSJAK", "usagetype": "APS3-PublicIPv4:IdleAddress", "desc": "$0.005 per Idle public IPv4 address per hour", "unit": "Hrs", "usd": "0.0050000000", "beginRange": "0", "endRange": "Inf", "effectiveDate": "2026-11-17T00:00:00Z"}
+{"sku": "H6SHSM3KDNNZRM9E", "usagetype": "APS3-PublicIPv4:InUseAddress", "desc": "$0.005 per In-use public IPv4 address per hour", "unit": "Hrs", "usd": "0.0050000000", "beginRange": "0", "endRange": "Inf", "effectiveDate": "2026-11-17T00:00:00Z"}
+## AmazonS3 storageClass='General Purpose' volumeType=Standard location=Mumbai
+{"sku": "USGUTP2JY23N9GH2", "usagetype": "APS3-TimedStorage-ByteHrs", "desc": "$0.024 per GB - next 450 TB / month of storage used", "unit": "GB-Mo", "usd": "0.0240000000", "beginRange": "51200", "endRange": "512000", "effectiveDate": "2026-11-01T00:00:00Z"}
+{"sku": "USGUTP2JY23N9GH2", "usagetype": "APS3-TimedStorage-ByteHrs", "desc": "$0.023 per GB - storage used / month over 500 TB", "unit": "GB-Mo", "usd": "0.0230000000", "beginRange": "512000", "endRange": "Inf", "effectiveDate": "2026-11-01T00:00:00Z"}
+{"sku": "USGUTP2JY23N9GH2", "usagetype": "APS3-TimedStorage-ByteHrs", "desc": "$0.025 per GB - first 50 TB / month of storage used", "unit": "GB-Mo", "usd": "0.0250000000", "beginRange": "0", "endRange": "51200", "effectiveDate": "2026-11-01T00:00:00Z"}

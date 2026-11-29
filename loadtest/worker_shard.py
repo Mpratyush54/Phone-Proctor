@@ -51,8 +51,10 @@ def timed(owner, name: str, label: str) -> None:
 
 
 def instrument() -> None:
-    from ai_worker import faces, identity, objects, placement, screen_code, vad, headpose, tier1
+    from ai_worker import faces, identity, objects, placement, screen_code, vad, headpose, stall, tier1
     timed(faces.FaceCounter, "count", "tier0_face_count")
+    # Frozen-content check on camera tracks (#121, photometric match #148, registration #151, gating #152).
+    timed(stall.ContentMonitor, "observe", "frozen_check")
     timed(screen_code.QrReader, "read", "qr_read")
     timed(placement.ViewComparator, "changed", "placement_compare")
     timed(vad.SpeechMonitor, "feed", "vad_feed")
