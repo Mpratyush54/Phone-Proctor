@@ -7,8 +7,19 @@ The marketing page for Phone-Proctor, published to GitHub Pages by `.github/work
 | `index.html` | Landing page |
 | `privacy.html` | Summary of `docs/privacy.md` |
 | `404.html` | Not-found page (sets its own base path, so it works at any depth) |
-| `static/site.css`, `static/site.js` | Styles (light and dark) and the theme toggle |
-| `favicon.svg`, `favicon.png`, `static/apple-touch-icon.png`, `static/og-image.png` | Icons and the social preview image |
+| `static/site.css`, `static/site.js` | Styles (light only: white surfaces, hairline borders, one blue for actions) and the sticky-header shadow |
+| `static/img/` | Console screenshots: `<name>-1x.webp`, `<name>-2x.webp` and a `<name>.png` fallback |
+| `favicon.svg`, `favicon.png`, `static/apple-touch-icon.png`, `static/og-image.png` | Icons and the social preview image (rendered from the live desk screenshot) |
+
+## Images
+
+Every product image is a real screenshot of the staff console (`admin/`) running against a mocked API with synthetic data: a fictional institution (Lakeview Institute), exams and candidates. Camera tiles have no real feed when mocked, so they show drawn, neutral placeholders (an exam page, a head-and-shoulders silhouette, a laptop on a desk), never photos of people. The page's footer credits say so.
+
+To retake them: start the console (`npm --prefix admin run dev -- --port 5199`), capture at 2x device pixel ratio with Playwright, serving the API from fixtures, then resize to WebP at 1x and 2x and a 256-colour PNG fallback. Keep the file names so the `srcset`s in `index.html` still match, and update each `<img>`'s `width` and `height` if the aspect ratio changes.
+
+## Capacity
+
+The page does not state a concurrent-candidate number. Two `CAPACITY` comments in `index.html` (the hosting section and the FAQ) mark where to add the measured figure once the current build's load test is published.
 
 Preview locally with any static server from the repository root, for example `npx serve site`.
 
