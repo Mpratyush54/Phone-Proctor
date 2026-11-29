@@ -378,14 +378,17 @@ class SilenceMonitor:
 # is fitted to them by their information. When it explains every tile, the earlier thumbnail is warped onto the newer one
 # before it is judged: a still shaken or rotated on every sample (a virtual camera's shake filter, a printed photo held up)
 # is static. A person moves against a fixed background, so the tiles that see the background disagree with the person's:
-# nothing is warped. Tiles left moving by REG_GATE or more are change outright, and so is a comparison the global tone
-# curve alone leaves PHOTO_GATE changed (tone_fit()): neither is matched photometrically (#152 F1: the match cost a third
-# more worker CPU on honest moving content). For the centre while the whole picture moved, the centre's own tiles decide
-# (REG_CENTRE_GRID, strict). Misses: a shaken still with strong colour or tone jitter on top (the tiles seem to disagree);
-# a shake with an animated patch elsewhere. On a wall with no texture at all only the person's tiles can tell, so a person
-# moving exactly like a rigid photo would be warped too; a real person's head, shoulders, breathing and blinks disagree.
-# The match still absorbs part of a sub-pixel head shift in a low-texture scene (#151 item 4: the smallest counted shift is
-# back to 1 px sideways, 1 px vertically against 0.5 px before #148); a clear move of the tiles is change before matching.
+# nothing is warped. Tiles whose shift is too uncertain (REG_SE_EVIDENCE: a nearly flat wall, where noise and JPEG blocks,
+# which do not move with the picture, pull the estimate) are left out of the warp; the whole picture may then be warped
+# (a photo of a face on a plain wall, shaken), but the centre only when those tiles agree too (at REG_SIGMAS_WEAK). Tiles
+# left moving by REG_GATE or more are change outright, and so is a comparison the global tone curve alone leaves
+# PHOTO_GATE changed (tone_fit()): neither is matched photometrically (#152 F1: the match cost a third more worker CPU on
+# honest moving content). For the centre when the picture moved in a way no warp explains, the centre's own tiles decide
+# (REG_CENTRE_GRID, strict: a centre tile moved by REG_GATE is the candidate's move, #151 item 4). Misses: a shaken still
+# with strong colour or tone jitter on top (the tiles seem to disagree); a shake with an animated patch elsewhere. On a
+# wall with no texture at all only the person's tiles can tell, so a person moving exactly like a rigid photo would be
+# warped as a whole picture; a real person's head, shoulders, breathing and blinks disagree. The match still absorbs part
+# of a sub-pixel head shift in a low-texture scene: the smallest counted shift there is 1-1.5 px (0.5-1.5 px before #148).
 #
 # Looped (#128, #133, #134): the central area of each sample's blurred thumbnail (LOOP_REGION, where the
 # candidate sits), reduced to LOOP_SIZE without its brightness, is kept for LOOP_HISTORY_MS and compared
@@ -524,9 +527,10 @@ PHOTO_NOISE_RATIO = 3.5
 PHOTO_FINE_BLUR = 1.0
 #: Registration (#151, register()): a translation per tile of REG_GRID (columns, rows) over the thumbnail less REG_MARGIN
 #: pixels (REG_CENTRE_GRID over the central area), in THUMB_WIDTH pixels (scaled on the canonical thumbnail). A tile moved
-#: when its shift exceeds REG_TOL and REG_SIGMAS of its uncertainty; only tiles whose uncertainty is under REG_SE_MAX
-#: count, and at least REG_MIN_TILES of them must. The warp is a shift of at most REG_MAX_SHIFT and a rotation of at most
-#: REG_MAX_ROTATION degrees (a shake; more is a moved camera, change), fitted in REG_ITERATIONS steps.
+#: when its shift exceeds REG_TOL (plus REG_REL of its predicted shift, after a warp) and REG_SIGMAS of its uncertainty.
+#: Tiles uncertain by more than REG_SE_EVIDENCE are left out (and need only REG_SIGMAS_WEAK to stop the centre's warp);
+#: at least REG_MIN_TILES must be under REG_SE_MAX for any warp. The warp is a shift of at most REG_MAX_SHIFT and a
+#: rotation of at most REG_MAX_ROTATION degrees (a shake; more is a moved camera, change), fitted in REG_ITERATIONS steps.
 REG_GRID = (4, 3)
 REG_CENTRE_GRID = (2, 3)
 REG_MARGIN = 5
@@ -534,6 +538,8 @@ REG_TOL = 0.05
 REG_REL = 0.25
 REG_SIGMAS = 4.0
 REG_SE_MAX = 0.03
+REG_SE_EVIDENCE = 0.05
+REG_SIGMAS_WEAK = 2.5
 REG_MIN_TILES = 3
 REG_MAX_SHIFT = 1.5
 REG_MAX_ROTATION = 1.5
@@ -876,11 +882,11 @@ def _rigid(params, origin) -> np.ndarray:
     return np.float32([[c, -s, ox - c * ox + s * oy + tx], [s, c, oy - s * ox - c * oy + ty]])
 
 
-def _significant(shifts, info, tolerance=REG_TOL) -> np.ndarray:
-    """Per tile: whether its shift is both over `tolerance` (one per tile or for all) and over REG_SIGMAS of its own
+def _significant(shifts, info, tolerance=REG_TOL, sigmas: float = REG_SIGMAS) -> np.ndarray:
+    """Per tile: whether its shift is both over `tolerance` (one per tile or for all) and over `sigmas` of its own
     uncertainty (`info`: the inverse covariances)."""
     chi = shifts[:, 0] * (info[:, 0, 0] * shifts[:, 0] + 2 * info[:, 0, 1] * shifts[:, 1]) + info[:, 1, 1] * shifts[:, 1] ** 2
-    return (np.hypot(shifts[:, 0], shifts[:, 1]) > tolerance) & (chi > REG_SIGMAS ** 2)
+    return (np.hypot(shifts[:, 0], shifts[:, 1]) > tolerance) & (chi > sigmas ** 2)
 
 
 def register(a, b, grid: tuple[int, int] = REG_GRID, scale: float = 1.0, strict: bool = False):
@@ -889,28 +895,35 @@ def register(a, b, grid: tuple[int, int] = REG_GRID, scale: float = 1.0, strict:
     thumbnails, a translation per tile of `grid` (_tile_shifts()), and one warp fitted to them by their information.
 
     A still shaken or rotated by a virtual camera, or a printed photo held up, moves every tile by one warp; a person moves
-    against a fixed background, so the tiles that see the background stay where they are while the person's move. `scale`:
-    the thumbnail's width relative to THUMB_WIDTH (the tolerances are in THUMB_WIDTH pixels). `strict`: any tile moved by
-    REG_GATE or more is MOVED, warp or not (the central area while the rest of the picture moved: a warp of the centre alone
-    is the candidate's own move)."""
+    against a fixed background, so the tiles that see the background stay where they are while the person's move. Tiles
+    whose shift is uncertain by more than REG_SE_EVIDENCE (a nearly flat wall, where JPEG blocks and noise, which do not move
+    with the picture, pull the estimate) are left out. `scale`: the thumbnail's width relative to THUMB_WIDTH (the
+    tolerances are in THUMB_WIDTH pixels). `strict`: any tile moved by REG_GATE or more is MOVED, warp or not (the central
+    area while the rest of the picture moved: a warp of the centre alone is the candidate's own move)."""
+    return _register(a, b, grid, scale, strict)[0]
+
+
+def _register(a, b, grid: tuple[int, int], scale: float, strict: bool = False):
+    """register(), and the largest move its warp leaves on the tiles it left out (0 when they agree, or without a warp)."""
     import cv2
     margin = max(2, round(REG_MARGIN * scale))
     a, b = _normalised(a, cache=True), _normalised(b)
     first = _tile_shifts(a, b, grid, margin)
     if first is None:
-        return STILL
+        return STILL, 0.0
     shifts, info, centres = first  # in pixels of this thumbnail: / scale for THUMB_WIDTH pixels
-    moved = _significant(shifts / scale, info * scale ** 2)
-    if not moved.any():
-        return STILL
-    if strict and float(np.hypot(shifts[moved, 0], shifts[moved, 1]).max()) / scale >= REG_GATE:
-        return MOVED
-    # Something moved. A warp needs tiles that can pin it down (texture, and little change besides the move).
     # The largest standard error of a tile's shift: 1 / sqrt(the smallest eigenvalue of its information).
     trace, det = info[:, 0, 0] + info[:, 1, 1], info[:, 0, 0] * info[:, 1, 1] - info[:, 0, 1] ** 2
     weakest = 0.5 * (trace - np.sqrt(np.maximum(trace * trace - 4 * det, 0.0)))
+    sound = weakest > (REG_SE_EVIDENCE * scale) ** -2
+    moved = _significant(shifts / scale, info * scale ** 2) & sound
+    if not moved.any():
+        return STILL, 0.0
+    if strict and float(np.hypot(shifts[moved, 0], shifts[moved, 1]).max()) / scale >= REG_GATE:
+        return MOVED, 0.0
+    # Something moved. A warp needs tiles that can pin it down (texture, and little change besides the move).
     if (weakest > (REG_SE_MAX * scale) ** -2).sum() < REG_MIN_TILES:
-        return UNEXPLAINED
+        return UNEXPLAINED, 0.0
     height, width = a.shape[:2]
     origin = ((width - 1) / 2, (height - 1) / 2)
     x, y = centres[:, 0] - origin[0], centres[:, 1] - origin[1]
@@ -922,38 +935,43 @@ def register(a, b, grid: tuple[int, int] = REG_GRID, scale: float = 1.0, strict:
     def leftover(shifts, info, params, relative=REG_REL):
         # What the warp leaves: within REG_TOL plus REG_REL of the tile's own predicted shift (resampling the warped
         # thumbnail leaves a little in proportion). A person moving against a fixed background leaves about the whole warp
-        # on the tiles that see the background, or the whole move on their own. Returns the tiles left moving and the largest
-        # move left.
+        # on the tiles that see the background, or the whole move on their own. Returns the tiles left moving (all of
+        # them, the weak ones too) and the largest move left among the others.
         predicted = np.hypot(params[0] - params[2] * y, params[1] + params[2] * x) / scale
         left = _significant(shifts / scale, info * scale ** 2, REG_TOL + relative * predicted)
-        return left, float(np.hypot(shifts[left, 0], shifts[left, 1]).max()) / scale if left.any() else 0.0
+        return left, float(np.hypot(shifts[left & sound, 0], shifts[left & sound, 1]).max()) / scale if (left & sound).any() else 0.0
 
+    weights = info * sound[:, None, None]
     params = np.zeros(3)
     for n in range(REG_ITERATIONS):
         # The rigid fit, weighted by each tile's information: tile i moves by (tx - angle * y_i, ty + angle * x_i).
-        weighted = jt @ info
+        weighted = jt @ weights
         step = np.linalg.solve((weighted @ jac).sum(axis=0) + np.eye(3) * 1e-9, (weighted @ shifts[:, :, None]).sum(axis=0))[:, 0]
-        if n == 0 and float(np.abs(shifts).max()) < 0.5 * scale and leftover(shifts - (jac @ step[:, None])[:, :, 0], info, step,
-                                                                              2 * REG_REL)[1] >= REG_GATE:
+        if n == 0 and float(np.abs(shifts[sound]).max()) < 0.5 * scale and leftover(shifts - (jac @ step[:, None])[:, :, 0], info,
+                                                                                     step, 2 * REG_REL)[1] >= REG_GATE:
             # The first fit already leaves too much (#152 F1: no warp needed to tell). Only for moves of under half a pixel,
             # which one step measures well (a corner of a still rotated by 1 degree moves about a pixel).
-            return MOVED
+            return MOVED, 0.0
         params = params + step
         if np.hypot(params[0], params[1]) > 2 * REG_MAX_SHIFT * scale or abs(params[2]) > 2 * np.radians(REG_MAX_ROTATION):
-            return MOVED
+            return MOVED, 0.0
         matrix = _rigid(params, origin)
         shifts, info, _ = _tile_shifts(a, cv2.warpAffine(b, matrix, (width, height), flags=cv2.INTER_LINEAR,
                                                          borderMode=cv2.BORDER_REPLICATE), grid, margin)
+        weights = info * sound[:, None, None]
         left, worst = leftover(shifts, info, params)
         if worst >= 2 * REG_GATE:
-            return MOVED  # far from any one warp: further steps will not explain it
+            return MOVED, 0.0  # far from any one warp: further steps will not explain it
         if np.hypot(step[0], step[1]) < 0.01 * scale and abs(step[2]) < 1e-4:
             break
     if np.hypot(params[0], params[1]) > REG_MAX_SHIFT * scale or abs(params[2]) > np.radians(REG_MAX_ROTATION):
-        return MOVED  # the whole picture moved by more than a shake: change
-    if not left.any():
-        return matrix
-    return MOVED if worst >= REG_GATE else UNEXPLAINED
+        return MOVED, 0.0  # the whole picture moved by more than a shake: change
+    if not (left & sound).any():
+        # The weak tiles' estimates are pulled toward zero (noise in their derivatives), so they need only REG_SIGMAS_WEAK.
+        predicted = np.hypot(params[0] - params[2] * y, params[1] + params[2] * x) / scale
+        weak = _significant(shifts / scale, info * scale ** 2, REG_TOL + REG_REL * predicted, REG_SIGMAS_WEAK) & ~sound
+        return matrix, float(np.hypot(shifts[weak, 0], shifts[weak, 1]).max()) / scale if weak.any() else 0.0
+    return (MOVED if worst >= REG_GATE else UNEXPLAINED), 0.0
 
 
 def _crop(image, margin: int) -> np.ndarray:
@@ -1002,12 +1020,14 @@ def judge(a, b, block: int = PHOTO_BLOCK, needed: tuple[bool, bool] = (True, Tru
         if middle == needed[1]:
             return whole, middle, None
     scale = a.shape[1] / THUMB_WIDTH
-    verdict = register(a, b, REG_GRID, scale)
+    verdict, disagree = _register(a, b, REG_GRID, scale)
     kind = verdict if isinstance(verdict, str) else "warp"
     if not gate and kind == MOVED:
         kind = UNEXPLAINED
     centre_moved = False
-    if kind == MOVED:
+    if kind == MOVED or (kind == UNEXPLAINED and gate):
+        # The centre's own tiles decide whether the candidate moved there (#136: a still face with an animated patch
+        # elsewhere; #151 item 4: a head moving a pixel on a plain wall is not matched away).
         if needed[1] and middle is None:
             inside = register(centre(a), centre(b), REG_CENTRE_GRID, scale, strict=True)
             centre_moved = isinstance(inside, str) and inside == MOVED
@@ -1022,7 +1042,7 @@ def judge(a, b, block: int = PHOTO_BLOCK, needed: tuple[bool, bool] = (True, Tru
         margin = max(2, round(REG_MARGIN * scale))  # the warp's border is not compared
         if whole_open and static(_crop(a, margin), _crop(earlier, margin)):
             whole, whole_open = True, False
-        if middle_open and static(centre(a), centre(earlier)):
+        if middle_open and not disagree and static(centre(a), centre(earlier)):
             middle, middle_open = True, False
     if gate and (kind == UNEXPLAINED or (kind == MOVED and middle_open)):
         # Moved a little in a way no warp explains: the photometric match decides, unless even the global tone curve leaves
@@ -1030,13 +1050,22 @@ def judge(a, b, block: int = PHOTO_BLOCK, needed: tuple[bool, bool] = (True, Tru
         toned = tone_fit(a, b)
         whole_open = whole_open and _tone_explains(a, toned, lambda v: v, PHOTO_GATE)
         middle_open = middle_open and _tone_explains(a, toned, centre, PHOTO_GATE_CENTRE)
+    # The centre is warped only when the weak tiles agree too (#151 item 4: on a nearly flat wall the person's own tiles are
+    # all that can tell, and a head moving a pixel must not be warped away); otherwise it is judged as it came.
+    unwarped = kind == "warp" and middle_open and disagree > 0
+    if unwarped and gate:
+        # The centre's own tiles moved: the candidate's own move; otherwise the tone gate and the match decide.
+        inside = register(centre(a), centre(b), REG_CENTRE_GRID, scale, strict=True)
+        middle_open = not (isinstance(inside, str) and inside == MOVED) and _tone_explains(a, tone_fit(a, b), centre, PHOTO_GATE_CENTRE)
     if not (whole_open or middle_open):
         return whole, middle, None if earlier is b else earlier
-    matched = photometric_match(a, earlier, block)
+    matched = photometric_match(a, earlier, block) if whole_open or not unwarped else None
     if whole_open:
         whole = static(_crop(a, margin), _crop(matched, margin), True)
     if middle_open:
-        middle = static(centre(a), centre(matched), True)
+        plain = photometric_match(a, b, block) if unwarped else matched
+        middle = static(centre(a), centre(plain), True)
+        matched = plain if matched is None else matched
     return whole, middle, matched
 
 

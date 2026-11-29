@@ -115,8 +115,8 @@ loop like a recording ("looped"), and one that stays dark for 10 s. Known misses
   on every sample (or every few seconds, or at random) is flagged frozen, also when it cycles
   through resolutions. A candidate's small movements mostly still count, but not all of them: in a
   plain, low-texture scene the tone curve and the light field can partly explain a head shift of
-  about a pixel, so the smallest movement that counts there is about 1 pixel sideways and 1 pixel up
-  or down (half a pixel without this matching). So a candidate who sways by less than a pixel in
+  about a pixel, so the smallest movement that counts there is about 1 to 1.5 pixels sideways and 1
+  pixel up or down (0.5 to 1.5 pixels without this matching). So a candidate who sways by less than a pixel in
   front of a plain, low-texture wall, otherwise sitting completely still, can be flagged frozen: in
   our synthetic tests a person swaying by 0.3 pixels (drifting by up to 0.9) in front of such a wall
   was flagged in 1 of 16 runs (0 of 16 without the matching). The matching is not weakened for it,
@@ -142,11 +142,13 @@ loop like a recording ("looped"), and one that stays dark for 10 s. Known misses
   fixed background, so the parts of the picture do not agree and nothing is lined up. What
   remains: a shaken still with a strong colour or tone change on every sample on top (white
   balance or gamma swinging by about 20 %) can look like movement to this step, and so can a
-  shaken still with a moving patch elsewhere; a still whose background has no texture at all is
-  lined up only by the person in it, which also means a candidate who moved exactly like a rigid
-  photo in front of a completely plain wall would be lined up too (real people breathe, blink and
-  move their head and shoulders separately, which no single shift explains). Face detection, the
-  identity re-checks and the loop check remain;
+  shaken still with a moving patch elsewhere. On a plain wall (no texture, or only camera noise and
+  compression) the wall cannot say whether it moved, so the picture is lined up by its textured
+  parts: a shaken photo of a face against a plain wall is flagged frozen as a whole picture, but
+  its central area is lined up only when the wall agrees too. The other side of this: a candidate
+  who moved exactly like a rigid photo in front of a completely plain wall would be lined up as
+  well (real people breathe, blink and move their head and shoulders separately, which no single
+  shift explains). Face detection, the identity re-checks and the loop check remain;
 - a candidate who sits very still for a long time can be flagged frozen. Steady rocking or leaning
   is rarely flagged looped, but a movement as regular as a metronome can be; reviewers should check
   the clip. Neither is misconduct, and both must be reviewed by a person.
