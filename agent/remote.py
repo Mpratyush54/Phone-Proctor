@@ -550,6 +550,10 @@ class RemoteAgent:
         self.media_publisher_factory = media_publisher_factory
         self.microphone = microphone
         self.microphone_enabled = False
+        # Windows exam lockdown (agent/lockdown_windows.py): the exam policy's `lockdown` and the
+        # assistive technology it allows, from the gateway's resumed message. Off until the server says.
+        self.lockdown_enabled = False
+        self.lockdown_assistive: tuple[str, ...] = ()
         self.microphone_available = microphone_available or (lambda: True)
         # Asks the candidate (GUI) for microphone consent when the policy requests audio;
         # the answer arrives through set_microphone_consent on the agent's loop.
@@ -908,6 +912,9 @@ class RemoteAgent:
         policy = [cap for cap in (Capability.CAMERA, Capability.SCREEN) if server_state.get(cap.value + "_enabled") is True]
         self.runtime.supervisor.apply_consent(policy)
         self.microphone_enabled = server_state.get("microphone_enabled") is True
+        self.lockdown_enabled = server_state.get("lockdown_enabled") is True
+        assistive = server_state.get("lockdown_assistive")
+        self.lockdown_assistive = tuple(name for name in assistive if isinstance(name, str)) if isinstance(assistive, list) else ()
         self.media_transport = server_state.get("media_transport")
         if (self.microphone_enabled and self.media_transport == MEDIA_TRANSPORT_LIVEKIT and self.microphone_consent is not None
                 and not self.microphone_asked and not self.runtime.supervisor.consent.granted(Capability.MICROPHONE)):
