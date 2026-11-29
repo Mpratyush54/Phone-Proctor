@@ -8,13 +8,24 @@ import { plural, shortDigest, shortReference } from "../labels";
 import { classifySaveFailure, clearDraft, loadDraft, saveLabel, saveRetryDelay, savedNote, storeDraft } from "../autosave";
 import { submitWithRetry, SUBMITTING_SLOWLY } from "../submit-retry";
 import { reportPageAway, watchWindowFocus, type ExamPageSignal, type SignalExtra } from "../window-focus";
+import { QuestionRenderer, type QuestionView } from "../questions";
 import "./candidate.css";
+
+/** Local draft copies are strings: a v2 answer (an object) is kept as JSON behind this marker. */
+const JSON_DRAFT = "\u0000json:";
+const encodeDraft = (value: unknown) => typeof value === "string" ? value : JSON_DRAFT + JSON.stringify(value);
+const decodeDraft = (value: string): unknown => value.startsWith(JSON_DRAFT) ? JSON.parse(value.slice(JSON_DRAFT.length)) : value;
 
 type View = {
   title: string; instructions: string; durationMinutes: number; state: string; sessionId?: string;
   serverTime: number; deadline?: number; version?: number; csrf?: string; restrictClipboard: boolean;
   total: number; completed: number[];
-  question?: { number: number; type: "written" | "choice"; prompt: string; answer: string; options?: { id: string; text: string }[] };
+  /** v1 papers: choice/written with string answers. v2 papers (schemaVersion 2): question-view.schema.json. */
+  question?: QuestionView;
+  /** schemaVersion 2 papers: sections, the current one, and whether its time just ran out. */
+  schemaVersion?: 2; section?: number; sectionClosing?: boolean;
+  sections?: { index: number; title: string; start: number; count: number; status: "not_started" | "current" | "open" | "closing" | "closed";
+    timeLimitMinutes?: number; noGoingBack?: boolean; instructions?: string; deadline?: number }[];
   receipt?: { id: string; at: number; reason: ReceiptReason; digest?: string; chainHead?: string };
   /** Present only after staff release results, and only for this candidate (#88). */
   result?: { points: number; total: number };
@@ -83,7 +94,11 @@ export function Candidate() {
   const [view, setView] = React.useState<View>();
   const [booting, setBooting] = React.useState(true);
   const [code, setCode] = React.useState("");
-  const [draft, setDraft] = React.useState<string | undefined>();
+  const [draft, setDraftState] = React.useState<unknown>();
+  /** The latest draft, for a save that returns while the candidate kept typing (it must not drop the newer text). */
+  const draftRef = React.useRef<unknown>();
+  const setDraft = (value: unknown) => { draftRef.current = value; setDraftState(value); };
+  const [leaveSection, setLeaveSection] = React.useState<number | undefined>();
   const [error, setError] = React.useState("");
   const [connectionLost, setConnectionLost] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
@@ -113,6 +128,8 @@ export function Candidate() {
 
   function receive(next: View) {
     if (next.csrf) current.current.csrf = next.csrf;
+    // The server may serve another question than asked (a v2 section moved on by itself): follow it.
+    if (next.question && draftRef.current === undefined) current.current.number = next.question.number;
     current.current.offset = next.serverTime - Date.now();
     loaded.current = !next.receipt && next.state !== "ended";
     setView(next);
@@ -175,7 +192,7 @@ export function Candidate() {
         receive(next);
       }
       draftTarget.current = { number: kept.number, version: kept.version };
-      setDraft(kept.value);
+      setDraft(decodeDraft(kept.value));
     })().catch(() => undefined);
   }, [view?.sessionId, view?.state]);
   React.useEffect(() => { if (view?.receipt) clearDraft(storage, view.sessionId); }, [view?.receipt, view?.sessionId]);
@@ -328,9 +345,16 @@ export function Candidate() {
   async function save(): Promise<View | undefined> {
     if (draft === undefined) return view;
     const target = draftTarget.current ?? { number: current.current.number, version: view?.version };
-    const next = await request<View>("answer", "PATCH", { number: target.number, value: draft, version: target.version }, current.current.csrf);
-    receive(next);
+    const sent = draftRef.current;
+    const next = await request<View>("answer", "PATCH", { number: target.number, value: sent, version: target.version }, current.current.csrf);
+    if (draftRef.current !== sent) {
+      // Typed while the save was in flight: keep the newer draft, aimed at the new version.
+      draftTarget.current = { number: target.number, version: next.version };
+      receive(next);
+      return next;
+    }
     setDraft(undefined);
+    receive(next);
     draftTarget.current = undefined;
     clearDraft(storage, next.sessionId ?? view?.sessionId);
     setRetry(0);
@@ -383,12 +407,28 @@ export function Candidate() {
     : view.state === "awaiting_supervision" ? supervisionMessage({ ...view, started: view.deadline !== undefined })
     : guidance[view.state]);
   const done = view?.receipt && receiptMessage(view.receipt.reason, view.completed.length, view.total);
-  function editAnswer(value: string) {
+  function editAnswer(value: unknown) {
     if (draft === undefined) draftTarget.current = { number: current.current.number, version: view?.version };
-    setDraft(value);
+    // v2 answers clear with null (v1 with "").
+    setDraft(value === null && view?.schemaVersion !== 2 ? "" : value);
     // Kept on this laptop until the server confirms it, so a reload or crash does not lose it.
-    storeDraft(storage, view?.sessionId, { number: draftTarget.current!.number, version: draftTarget.current!.version, value });
+    storeDraft(storage, view?.sessionId, { number: draftTarget.current!.number, version: draftTarget.current!.version, value: encodeDraft(value) });
   }
+  /** v2: move to another section (saving first). Leaving a no-going-back section asks first. */
+  function changeSection(index: number) {
+    void act(async () => {
+      const saved = await save();
+      const next = await request<View>("section", "POST", { index, version: saved?.version }, current.current.csrf);
+      current.current.number = next.question?.number ?? current.current.number;
+      receive(next);
+      setLeaveSection(undefined);
+    });
+  }
+  const codeActions = (number: number) => ({
+    run: (answer: unknown, stdin?: string) => request<never>("run", "POST", { number, answer, ...(stdin !== undefined ? { stdin } : {}) }, current.current.csrf, 90_000),
+    terminal: () => request<{ url: string }>("terminal", "POST", { number }, current.current.csrf),
+  });
+  const sectionNow = view?.sections?.find((s) => s.index === view.section);
   const codeForm = <form className={signedInPage ? undefined : "candidate-card"} onSubmit={join}><label htmlFor="candidate-code">Candidate code</label>
     <input id="candidate-code" value={code} type="password" autoComplete="off" onChange={(event) => setCode(event.target.value)} required maxLength={64}/>
     <button className="button-primary" disabled={busy || !code.trim()}>{busy ? "Joining…" : "Join exam"}</button>
@@ -405,6 +445,16 @@ export function Candidate() {
         {warnings.map((w) => <div key={w.id} className="notice notice-warning" role="alert"><span><strong>Message from your invigilator</strong> · {new Date(w.at).toLocaleTimeString()}<br/>{w.message}</span><button onClick={() => setDismissed((list) => [...list, w.id])}>I understand</button></div>)}
         <section className="candidate-intro"><h1>{view.title}</h1>
           {view.instructions && view.state !== "submitted" && <p className="candidate-instructions">{view.instructions}</p>}</section>
+        {sectionNow && !view.receipt && <section className="candidate-card candidate-section" aria-label="Current section">
+          <strong>{sectionNow.title || `Section ${sectionNow.index + 1}`}</strong>
+          {sectionNow.deadline !== undefined && <span className="candidate-clock" role="timer"> · section time left {(() => {
+            const left = Math.max(0, Math.ceil((sectionNow.deadline - now - current.current.offset) / 1000));
+            return `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
+          })()}</span>}
+          {sectionNow.noGoingBack && <span className="field-help"> · You can't come back to this section after you leave it.</span>}
+          {sectionNow.instructions && <p className="candidate-instructions">{sectionNow.instructions}</p>}
+          {view.sectionClosing && <p role="status">This section's time is up. Your saved answers are kept; the next section opens in a moment.</p>}
+        </section>}
         {(time && !view.receipt) && <div className="candidate-meter"><span>{view.completed.length} of {plural(view.total, "question")} answered</span>
           {writable && <span className="candidate-observation"><Icon name="shield" size={14}/> Your laptop is being observed</span>}
           {!!view.creditedMinutes && <span>{plural(view.creditedMinutes, "minute")} added back for interruptions</span>}
@@ -426,25 +476,38 @@ export function Candidate() {
             : q && writable ? <section className="candidate-card">
               <div className="candidate-question-head"><span>Question {q.number + 1} of {view.total}</span>
                 {document.fullscreenEnabled && <button className="button-small" onClick={() => void document.documentElement.requestFullscreen().catch(() => setError("Full screen isn't available in this browser."))}>Full screen</button>}</div>
-              <h2 data-assessment-copy>{q.prompt}</h2>
-              {q.type === "choice" ? <fieldset className="candidate-options"><legend className="candidate-sr">Choose one answer</legend>
-                {q.options?.map((option) => <label key={option.id}><input type="radio" name="choice" disabled={busy} checked={(draft ?? q.answer) === option.id} onChange={() => editAnswer(option.id)}/><span data-assessment-copy>{option.text}</span></label>)}</fieldset>
-                : <label>Your answer<textarea value={draft ?? q.answer} disabled={busy} maxLength={8000} rows={7} onChange={(event) => editAnswer(event.target.value)}/></label>}
+              {view.schemaVersion === 2
+                // Every v2 question type renders through admin/src/questions (the desktop renderer ports these).
+                ? <QuestionRenderer question={q} value={draft !== undefined ? draft : q.answer} disabled={!writable} onChange={editAnswer}
+                  actions={q.type === "coding" || q.type === "sql" ? codeActions(q.number) : undefined}/>
+                : <><h2 data-assessment-copy>{q.prompt}</h2>
+                {q.type === "choice" ? <fieldset className="candidate-options"><legend className="candidate-sr">Choose one answer</legend>
+                  {q.options?.map((option) => <label key={option.id}><input type="radio" name="choice" disabled={busy} checked={((draft as string | undefined) ?? q.answer) === option.id} onChange={() => editAnswer(option.id)}/><span data-assessment-copy>{option.text}</span></label>)}</fieldset>
+                  : <label>Your answer<textarea value={(draft as string | undefined) ?? (q.answer as string)} disabled={busy} maxLength={8000} rows={7} onChange={(event) => editAnswer(event.target.value)}/></label>}</>}
               <div className="candidate-question-head"><span role="status" className="candidate-save-state">{(() => {
                 const label = saveLabel({ saving: busy && draft !== undefined, hasDraft: draft !== undefined, retrying: retry > 0, conflict, answered: !!q.answer });
                 return label === "Saved" ? <><Icon name="check" size={14}/> Saved</> : label;
               })()}</span>
-              {q.answer && q.type === "choice" && <button disabled={busy} onClick={() => editAnswer("")}>Clear answer</button>}</div>
-              {draft !== undefined && draftTarget.current?.number === q.number && draftTarget.current.version !== view.version && <div className="notice notice-warning" role="alert"><span>A newer answer to this question was saved from another window.</span><button onClick={() => { setError(""); setDraft(undefined); draftTarget.current = undefined; setConflict(false); clearDraft(storage, view.sessionId); }}>Use saved answer</button><button onClick={() => { draftTarget.current = { number: q.number, version: view.version }; setError(""); setConflict(false); storeDraft(storage, view.sessionId, { number: q.number, version: view.version, value: draft }); }}>Keep this answer</button></div>}
-              <div className="candidate-buttons"><button disabled={busy || q.number === 0} onClick={() => changeQuestion(q.number - 1)}>Previous</button>
+              {!!q.answer && q.type === "choice" && <button disabled={busy} onClick={() => editAnswer("")}>Clear answer</button>}</div>
+              {draft !== undefined && draftTarget.current?.number === q.number && draftTarget.current.version !== view.version && <div className="notice notice-warning" role="alert"><span>A newer answer to this question was saved from another window.</span><button onClick={() => { setError(""); setDraft(undefined); draftTarget.current = undefined; setConflict(false); clearDraft(storage, view.sessionId); }}>Use saved answer</button><button onClick={() => { draftTarget.current = { number: q.number, version: view.version }; setError(""); setConflict(false); storeDraft(storage, view.sessionId, { number: q.number, version: view.version, value: encodeDraft(draft) }); }}>Keep this answer</button></div>}
+              <div className="candidate-buttons"><button disabled={busy || q.number === (sectionNow?.start ?? 0)} onClick={() => changeQuestion(q.number - 1)}>Previous</button>
                 <button disabled={busy || draft === undefined} onClick={() => void act(async () => { await save(); })}>Save answer</button>
-                <button className="button-primary" disabled={busy || q.number + 1 >= view.total} onClick={() => changeQuestion(q.number + 1)}>Next question</button></div>
+                {sectionNow && q.number + 1 >= sectionNow.start + sectionNow.count
+                  ? view.sections!.some((s) => s.index > sectionNow.index) && <button className="button-primary" disabled={busy}
+                    onClick={() => sectionNow.noGoingBack ? setLeaveSection(sectionNow.index + 1) : changeSection(sectionNow.index + 1)}>{sectionNow.noGoingBack ? "Submit section" : "Next section"}</button>
+                  : <button className="button-primary" disabled={busy || q.number + 1 >= view.total} onClick={() => changeQuestion(q.number + 1)}>Next question</button>}</div>
+              {view.sections && <nav className="candidate-sections" aria-label="Sections">{view.sections.map((s) => <button key={s.index} className={s.index === view.section ? "tab active" : "tab"}
+                disabled={busy || s.index === view.section || s.status === "closed" || s.status === "closing" || (s.status === "not_started" && s.index !== view.section! + 1)}
+                onClick={() => s.status === "not_started" && sectionNow?.noGoingBack ? setLeaveSection(s.index) : changeSection(s.index)}>
+                {s.title || `Section ${s.index + 1}`}{s.status === "closed" ? " (done)" : ""}{s.noGoingBack ? " · no going back" : ""}</button>)}</nav>}
               {clipboard && <p className="field-help" role="status">Copying question text isn't allowed in this exam.</p>}
             </section> : !connectionLost && <p role="status" className="candidate-status">Checking your exam status…</p>}
         {!view.receipt && view.deadline && <div className="candidate-buttons candidate-submit"><button disabled={busy || connectionLost || (!writable && draft !== undefined)} onClick={() => setConfirm(true)}>Submit exam</button></div>}
       </>}
       {error && <div className="notice notice-warning" role="alert"><span>{error}</span>{view && <button onClick={() => { setError(""); void load(); }}>Try again</button>}</div>}
       {!view && connectionLost && <div className="notice notice-warning" role="alert"><span>Can't reach the exam service. Check your internet connection.</span><button onClick={() => void load()}>Try again</button></div>}
+      {leaveSection !== undefined && <ConfirmDialog title="Submit this section?" description="You can't come back to this section after you leave it. Your saved answers in it are final."
+        confirmLabel="Submit section" busyLabel="Submitting…" busy={busy} onCancel={() => setLeaveSection(undefined)} onConfirm={() => changeSection(leaveSection)}/>}
       {confirm && <ConfirmDialog title="Submit your exam?" description={`You have answered ${view?.completed.length ?? 0} of ${plural(view?.total ?? 0, "question")}. After submitting you can't change your answers.`} confirmLabel="Submit exam" busyLabel="Submitting…" busy={busy} onCancel={() => setConfirm(false)} onConfirm={finish}>
         {submitRetrying && <p className="field-help" role="status">{SUBMITTING_SLOWLY}</p>}</ConfirmDialog>}
     </main>
