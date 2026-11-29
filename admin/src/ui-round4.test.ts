@@ -143,7 +143,7 @@ test("#134 exam-wide alarms rank first everywhere", () => {
     item({ id: "spot", kind: "spot_check", severity: "low", created_at: 0 })];
   assert.deepEqual(queueOrder(items).map((i) => i.id), ["sys", "esc", "high", "low", "spot"]);
   assert.match(read("./pages/Queue.tsx"), /queueOrder\(/);
-  assert.match(read("./home-attention.ts"), /queueOrder\(/);
+  assert.match(read("./pages/CommandCenter.tsx"), /queueOrder\(/, "the Live tab alerts rail");
 });
 
 test("#134 the automatic resume says the interrupted time waits for approval and links to the item", () => {
@@ -171,9 +171,14 @@ test("#134 the Live desk exam list shows each exam's open items and an alarm mar
   assert.equal(examAttention({ items: [item({ session_id: null, kind: "system", alarm: { kind: "worker_silent", since: 1, recovered_at: null } })], total: 1 }).alarm, true);
   assert.equal(examAttention({ items: [item({ session_id: null, kind: "system", alarm: { kind: "worker_silent", since: 1, recovered_at: 5 } })], total: 1 }).alarm, false,
     "a recovered alarm still counts as an open item but is no longer an alarm");
-  const page = read("./pages/LiveDesk.tsx");
-  assert.match(page, /examAttention\(/);
+  // The Live desk exam list became the Exams list (console redesign): open items per exam and the alarm markers,
+  // the server reading alarms the way examAttention does (system items not recovered, or the worker down or behind).
+  const page = read("./pages/Exams.tsx");
+  assert.match(page, /flags_waiting/);
   assert.match(page, /ALARM_MARKERS\[kind\]\.label/);
+  const server = read("../../server/src/console-views.ts");
+  assert.match(server, /worker === "down"/);
+  assert.match(server, /alarm!\.kind === "media_outage"/);
   assert.match(read("./attention.ts"), /Checks stopped/);
 });
 

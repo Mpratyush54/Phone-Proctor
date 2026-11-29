@@ -47,15 +47,20 @@ function liveFeed(desk: LiveKitDesk, row: Candidate, slot: Slot): WallFeed {
   const health = slotHealth(slot, { room: desk.state, published: tile.published, layer: tile.layer, hasTrack: !!tile.track, muted: tile.muted,
     lostSignal: signal?.kind === "STREAM_LOST" && signal.stream === streamKey(slot) });
   const shown = healthBadge[health];
-  return { label, message: shown.message, badge: shown.badge, tone: shown.tone,
+  return { label, message: shown.message, badge: shown.badge, tone: shown.tone, track: health === "live" ? tile.track : undefined,
     preview: <LiveTile desk={desk} tileId={tileKey(row.session_id, slot)} track={health === "live" ? tile.track : undefined} label={label} message={shown.message}/> };
 }
 
-export function ProctorDesk({ examId, sessions, canWatch, onCoverage, mediaTransport, rosterCount, setupLink, badges, queueLink, attention, systemAlerts }: { examId: string; sessions: Candidate[]; canWatch: boolean; onCoverage?: (sessionIds: string[]) => void; mediaTransport?: string; rosterCount?: number; setupLink?: string;
-  /** Open queue items per candidate (attention.ts): the tile's badge. */ badges?: Map<string, TileBadge>; queueLink?: string;
-  /** "Needs attention" and the exam-wide items, for the Alerts list (#134). */ attention?: number; systemAlerts?: WallSystemAlert[] }) {
+type WallProps = Omit<React.ComponentProps<typeof ProctorWall>, "seats" | "status" | "referenceTime" | "actions" | "renderPanel">;
+export function ProctorDesk({ examId, sessions, canWatch, onCoverage, mediaTransport, badges, attention, wall, renderPanel, autoWatch }: { examId: string; /** "Needs attention" (attention.ts), the Alerts count (#134). */ attention?: number; sessions: Candidate[]; canWatch: boolean; onCoverage?: (sessionIds: string[]) => void; mediaTransport?: string;
+  /** Open queue items per candidate (attention.ts): the tile's badge. */ badges?: Map<string, TileBadge>;
+  /** Everything the wall shows besides the seats: chips, alerts ("Needs attention", #134), size, filter, rail, selection. */ wall: WallProps;
+  /** The selected candidate's panel, with the viewing state so it can offer to start viewing. */
+  renderPanel?: (seat: WallSeat | undefined, view: { watching: boolean; startViewing: () => void }) => React.ReactNode;
+  /** Start viewing as soon as the desk opens (a "Start ready candidates" request that needs supervision). */ autoWatch?: boolean }) {
   const [watching, setWatching] = React.useState(false);
-  const [focused, setFocused] = React.useState<string>();
+  const focused = wall.selected;
+  React.useEffect(() => { if (autoWatch && canWatch) setWatching(true); }, [autoWatch, canWatch]);
   // LiveKit falls back to JPEG previews for this viewing after repeated connection failures.
   const [fallback, setFallback] = React.useState(false);
   const [feeds, setFeeds] = React.useState<Record<string, Feeds>>({});
@@ -199,7 +204,7 @@ export function ProctorDesk({ examId, sessions, canWatch, onCoverage, mediaTrans
       phone: !isActive ? placeholder : desk && desk.tile(row.session_id, "phone").published ? liveFeed(desk, row, "phone") : phoneSnapshot(phone, serverTime),
       phoneFront: isActive && desk && desk.tile(row.session_id, "phoneFront").published ? liveFeed(desk, row, "phoneFront") : undefined,
       observations,
-      details: `/sessions/${row.session_id}`,
+      details: `/exams/${examId}/candidates/${row.session_id}`,
       risk: Number(row.risk || 0),
       checks: row.checks as WallSeat["checks"],
       badge: badges?.get(row.session_id),
@@ -208,9 +213,8 @@ export function ProctorDesk({ examId, sessions, canWatch, onCoverage, mediaTrans
   return <><ErrorNotice error={error}/>
     {sorted.length > LIVE_ROOM_LIMIT && <div className="notice notice-warning" role="status"><Icon name="alert"/><span>Live previews cover the first {LIVE_ROOM_LIMIT} candidates in roster order.</span></div>}
     {mediaTransport === "livekit" && fallback && watching && <div className="notice notice-warning" role="status"><Icon name="alert"/><span>The live video server is unreachable. Showing still previews instead.</span></div>}
-    <ProctorWall seats={seats} status={canWatch ? desk && desk.state !== "connected" && watching ? "Connecting live video…" : status : "Invigilator access required"} referenceTime={serverTime}
-      onFocusChange={setFocused} rosterCount={rosterCount} setupLink={setupLink} queueLink={queueLink} attention={attention} systemAlerts={systemAlerts}
-      description={livekit ? "Live screen, webcam and phone video for each candidate." : "Screen, webcam and the latest phone snapshot for each candidate."}
-      actions={canWatch && !!ids && <button className={watching ? "button-danger-quiet" : "button-primary"} onClick={() => setWatching(!watching)}>{watching ? "Stop live viewing" : "Start live viewing"}</button>}/>
+    <ProctorWall {...wall} attention={attention ?? wall.attention} seats={seats} status={canWatch ? desk && desk.state !== "connected" && watching ? "Connecting live video…" : status : "Invigilator access required"} referenceTime={serverTime}
+      renderPanel={renderPanel && ((seat) => renderPanel(seat, { watching, startViewing: () => setWatching(true) }))}
+      actions={canWatch && !!ids && <button className={`button-small ${watching ? "button-danger-quiet" : "button-primary"}`} onClick={() => setWatching(!watching)} title={livekit ? "Live screen, webcam and phone video for each candidate" : "Screen, webcam and the latest phone snapshot for each candidate"}>{watching ? "Stop live viewing" : "Start live viewing"}</button>}/>
   </>;
 }

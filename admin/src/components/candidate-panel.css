@@ -1,0 +1,39 @@
+/* Candidate panel: the right side of the Live and Candidates tabs. Tokens only, see DESIGN.md. */
+.candidate-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  overflow: hidden;
+}
+.candidate-panel:focus { outline: none; }
+.candidate-panel:focus-visible { box-shadow: 0 0 0 2px var(--focus-ring); }
+.candidate-panel-header { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); border-bottom: 1px solid var(--border); }
+.candidate-panel-title { flex: 1; min-width: 0; }
+.candidate-panel-title h2 { overflow: hidden; font-size: var(--text-md); font-weight: var(--weight-semibold); text-overflow: ellipsis; white-space: nowrap; }
+.candidate-panel-title small { color: var(--text-muted); font-size: var(--text-xs); }
+.candidate-panel-body { flex: 1; min-height: 0; padding: var(--space-3); overflow-y: auto; }
+.candidate-panel-body > * + * { margin-top: var(--space-3); }
+.candidate-panel-body .notice { margin: 0; }
+.candidate-panel-body > .notice + * { margin-top: var(--space-3); }
+.panel-feeds { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2); }
+.panel-feed { margin: 0; border-radius: var(--radius-md); background: var(--feed-bg); color: var(--feed-text); overflow: hidden; }
+.panel-feed figcaption { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding: 4px var(--space-2); font-size: var(--text-xs); font-weight: var(--weight-medium); }
+.panel-feed-scene { position: relative; aspect-ratio: 16 / 10; display: grid; place-items: center; background: var(--feed-bg); }
+.panel-feed-scene video, .panel-feed-scene img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
+.panel-feed-scene .wall-feed-empty { color: var(--feed-muted); font-size: var(--text-xs); text-align: center; padding: var(--space-2); }
+.panel-states { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-2); margin: 0; }
+.panel-states > div { padding: var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-md); }
+.panel-states dt { color: var(--text-muted); font-size: var(--text-xs); }
+.panel-states dd { margin: 2px 0 0; }
+.panel-section h3 { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-2); margin-bottom: var(--space-2); font-size: var(--text-sm); font-weight: var(--weight-semibold); }
+.panel-section h3 .text-link { font-size: var(--text-xs); font-weight: var(--weight-regular); }
+.candidate-panel .control-actions { padding: 0; }
+.candidate-panel .panel-caption { padding: var(--space-1) 0 0; }
+.candidate-panel .timeline { padding: 0; }
+.timeline.is-compact .timeline-event { padding-bottom: var(--space-3); }
+.timeline.is-compact .timeline-event p { font-size: var(--text-xs); color: var(--text-muted); }
+.candidate-controls .control-actions + .panel-caption { margin-top: var(--space-2); }

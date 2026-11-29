@@ -2,6 +2,7 @@ import React from "react";
 import { Link } from "react-router-dom";
 import { Icon } from "../components/ui";
 import { ProctorWall, type WallSeat } from "../components/ProctorWall";
+import type { TileSize } from "../navigation";
 import "./observation-demo.css";
 
 const sampleNames = ["Amira Rao", "Jamie Chen", "Sam Morgan", "Noah Hassan", "Maya Patel", "Alex Rivera"];
@@ -20,6 +21,8 @@ function sampleScreen(index: number) {
 
 export function ObservationDemo() {
   const [signal, setSignal] = React.useState(() => Date.now());
+  const [size, setSize] = React.useState<TileSize>("m"); const [attentionOnly, setAttentionOnly] = React.useState(false);
+  const [rail, setRail] = React.useState(true); const [selected, setSelected] = React.useState<string>();
   React.useEffect(() => {
     const previous = document.title;
     document.title = "Observation wall demo · Phone-Proctor";
@@ -43,8 +46,8 @@ export function ObservationDemo() {
     <main id="obs-content" className="obs-demo-main obs-demo-width">
       <Link className="back-link" to="/"><Icon name="back" size={14}/>Product</Link>
       <div className="obs-demo-title"><div><h1>Observation wall demo</h1><p>Six simulated candidates. All three views stay together when you open a review alert.</p></div><span>Simulated data</span></div>
-      <ProctorWall seats={seats} status="Practice room" description="Screens, webcams, and phone snapshots in roster order." referenceTime={Date.now()}
-        actions={<button onClick={() => setSignal((current) => Math.max(Date.now(), current + 1))}>Replay sample alert</button>}/>
+      <ProctorWall seats={seats} status="Practice room" referenceTime={Date.now()} size={size} onSize={setSize} attentionOnly={attentionOnly} onAttentionOnly={setAttentionOnly} railOpen={rail} onRail={setRail} selected={selected} onSelect={setSelected}
+        actions={<button className="button-small" onClick={() => setSignal((current) => Math.max(Date.now(), current + 1))}>Replay sample alert</button>}/>
     </main>
   </div>;
 }

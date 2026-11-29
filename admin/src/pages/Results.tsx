@@ -40,7 +40,7 @@ function ResultStatusPill({ status }: { status: ResultStatus }) {
 
 const filters: [ResultFilter, string][] = [["all", "All"], ["to_mark", "To mark"], ["marked", "Marked"], ["released", "Released"], ["not_submitted", "Not submitted"]];
 
-export function Results() {
+export function Results({ embedded = false }: { embedded?: boolean }) {
   const { id = "" } = useParams(); const auth = useAuth();
   const [params, setParams] = useSearchParams();
   const selected = params.get("candidate");
@@ -83,14 +83,14 @@ export function Results() {
   }
 
   const stepUpNeeded = error instanceof ApiError && error.code === "STEP_UP_REQUIRED";
-  return <main className="results-page">
-    <PageHeader eyebrow={exam?.code} title={exam ? `Results · ${exam.title}` : "Results"} crumb="Results"
-      description="Mark written answers, check scores and release results to candidates."
-      actions={<>
-        <Link className="button" to={`/exams/${id}`}>Live desk</Link>
-        {auth.can("results.export") && <button disabled={!results.data} onClick={() => setConfirm("export")}>Export CSV</button>}
-        {auth.can("results.release") && <button className="button-primary" disabled={!results.data || !plan.possible || busy} onClick={() => setConfirm("release")}>Release results</button>}
-      </>}/>
+  const actions = <>
+    {auth.can("results.export") && <button disabled={!results.data} onClick={() => setConfirm("export")}>Export CSV</button>}
+    {auth.can("results.release") && <button className="button-primary" disabled={!results.data || !plan.possible || busy} title={plan.possible ? undefined : "Nothing is ready to release yet: mark the submitted answers first."} onClick={() => setConfirm("release")}>Release results</button>}
+  </>;
+  return <main className={`results-page ${embedded ? "is-embedded" : ""}`}>
+    {embedded ? <div className="tab-toolbar"><p className="muted">Mark written answers, check scores and release results to candidates.</p><div className="heading-actions">{actions}</div></div>
+      : <PageHeader eyebrow={exam?.code} title={exam ? `Results · ${exam.title}` : "Results"} crumb="Results"
+      description="Mark written answers, check scores and release results to candidates." actions={actions}/>}
     <ErrorNotice error={error}/>
     {stepUpNeeded && <div className="notice notice-warning" role="status"><Icon name="lock"/><span>Releasing results needs a recent identity check.</span><button className="button-small" disabled={busy} onClick={() => void stepUp()}>{busy ? "Verifying…" : "Verify identity"}</button></div>}
     {notice && <div className="notice notice-success" role="status"><Icon name="check"/><span>{notice}</span></div>}

@@ -5,45 +5,22 @@ import { createBrowserRouter, RouterProvider, Link, NavLink, Navigate, Route, Ro
 import { api } from "./api/client";
 import { AuthProvider, useAuth } from "./auth";
 import { Login } from "./pages/Login";
-import { Home } from "./pages/Home";
 import { Exams } from "./pages/Exams";
-import { ExamSetup } from "./pages/ExamSetup";
 import { safeLogoutUrl } from "./logout";
-import { CommandCenter } from "./pages/CommandCenter";
-import { LiveDesk } from "./pages/LiveDesk";
-import { Review } from "./pages/Review";
-import { Appeals } from "./pages/Appeals";
-import { PlatformHealth } from "./pages/PlatformHealth";
+import { ReviewHub } from "./pages/ReviewHub";
+import { Settings } from "./pages/Settings";
+import { ExamWorkspace, LegacyRedirect, SessionRedirect } from "./pages/ExamWorkspace";
 import { Candidate } from "./pages/Candidate";
 import { ProductHome } from "./pages/ProductHome";
 import { ObservationDemo } from "./pages/ObservationDemo";
-import { AssessmentSetup } from "./pages/AssessmentSetup";
-import { Queue } from "./pages/Queue";
-import { Privacy } from "./pages/Privacy";
-import { Checks } from "./pages/Checks";
 import { FindReference } from "./pages/FindReference";
-import { Results } from "./pages/Results";
-import { StudentDrawer } from "./components/StudentDrawer";
 import { CommandPalette, type PaletteItem } from "./components/CommandPalette";
-import { EmptyState, ErrorNotice, Icon, Loading, ShellContext, SquareIcon, useMediaQuery, useResource } from "./components/ui";
+import { EmptyState, ErrorNotice, Icon, Loading, ShellContext, useMediaQuery, useResource } from "./components/ui";
 import { initials, roleLabel } from "./labels";
 import { ExamsContext, isOpen, loadAllExams, type Exam } from "./exams";
 import "./styles.css";
 import { UnsavedGuard, UnsavedProvider } from "./unsaved";
-import { examCrumb, isExamsSection, isLiveDeskSection } from "./navigation";
-
-type NavItem = { path: string; label: string; icon: string; permission?: string; match?: (path: string) => boolean };
-const navigation: NavItem[] = [
-  { path: "/home", label: "Home", icon: "home" },
-  { path: "/exams", label: "Exams", icon: "exams", permission: "exam.read", match: isExamsSection },
-  { path: "/live", label: "Live desk", icon: "live", permission: "exam.read", match: isLiveDeskSection },
-  { path: "/review", label: "Review", icon: "review", permission: "review.annotate" },
-  { path: "/appeals", label: "Appeals", icon: "appeals", permission: "review.annotate" },
-  { path: "/platform", label: "Platform health", icon: "health", permission: "platform.ops" },
-  { path: "/settings/privacy", label: "Privacy", icon: "shield", permission: "privacy.read" },
-];
-const isActive = (item: NavItem, path: string) => item.match ? item.match(path) : path.startsWith(item.path);
-
+import { navSection, visibleNavigation, workspaceOf } from "./navigation";
 
 function Guard({ children, perm }: { children: React.ReactNode; perm?: string }) {
   const auth = useAuth(); const location = useLocation();
@@ -80,17 +57,18 @@ function Shell() {
   const [palette, setPalette] = React.useState(false);
   const [help, setHelp] = React.useState(false);
   const [popover, setPopover] = React.useState<"workspace" | "user" | null>(null);
-  const [groupOpen, setGroupOpen] = React.useState(() => { try { return localStorage.getItem("pp.activeExamsOpen") !== "0"; } catch { return true; } });
   const [actionsSlot, setActionsSlot] = React.useState<HTMLElement | null>(null);
+  const [crumbSlot, setCrumbSlot] = React.useState<HTMLElement | null>(null);
   const [pageTitle, setPageTitle] = React.useState<string | null>(null);
   const authenticated = auth.status === "authenticated";
   const exams = useResource<Exam[]>(() => authenticated && auth.can("exam.read") ? loadAllExams() : Promise.resolve([]), [authenticated]);
-  const openExams = (exams.data || []).filter(isOpen);
-  const visibleNav = navigation.filter((n) => !n.permission || !authenticated || auth.can(n.permission));
-  const active = visibleNav.find((n) => isActive(n, location.pathname));
+  const visibleNav = visibleNavigation(auth.can);
+  const section = navSection(location.pathname);
+  const active = visibleNav.find((n) => n.path === section);
+  const inWorkspace = !!workspaceOf(location.pathname) && location.pathname !== "/exams";
   const workspaceName = auth.staff?.org_name || "Phone-Proctor";
   const person = auth.staff?.name || auth.staff?.email || "Signed-in staff";
-  const shell = React.useMemo(() => ({ actions: mobile ? null : actionsSlot, setTitle: setPageTitle }), [mobile, actionsSlot]);
+  const shell = React.useMemo(() => ({ actions: mobile ? null : actionsSlot, setTitle: setPageTitle, crumb: crumbSlot }), [mobile, actionsSlot, crumbSlot]);
   const mac = /Mac|iPhone|iPad/.test(navigator.platform);
 
   React.useEffect(() => { setMenuOpen(false); setPopover(null); document.querySelector(".workspace-content")?.scrollTo(0, 0); }, [location.pathname]);
@@ -108,7 +86,6 @@ function Shell() {
     window.addEventListener("mousedown", close); window.addEventListener("keydown", close);
     return () => { window.removeEventListener("mousedown", close); window.removeEventListener("keydown", close); };
   }, [popover]);
-  React.useEffect(() => { try { localStorage.setItem("pp.activeExamsOpen", groupOpen ? "1" : "0"); } catch { /* preference only */ } }, [groupOpen]);
 
   async function logout() {
     setLoggingOut(true); setLogoutError(null);
@@ -128,13 +105,14 @@ function Shell() {
 
   const paletteItems: PaletteItem[] = [
     ...visibleNav.map((n) => ({ id: n.path, label: n.label, to: n.path, group: "Go to", icon: n.icon })),
-    ...openExams.map((e) => ({ id: "live-" + e.id, label: e.title, to: `/exams/${e.id}`, group: "Active exams", hint: e.code, seed: e.id })),
-    ...(exams.data || []).filter((e) => !isOpen(e)).map((e) => ({ id: "setup-" + e.id, label: e.title, to: `/exams/${e.id}/setup`, group: "Other exams", hint: e.code, seed: e.id })),
+    ...(exams.data || []).filter(isOpen).map((e) => ({ id: "open-" + e.id, label: e.title, to: `/exams/${e.id}`, group: "Open exams", hint: e.code, seed: e.id })),
+    ...(exams.data || []).filter((e) => !isOpen(e)).map((e) => ({ id: "exam-" + e.id, label: e.title, to: `/exams/${e.id}`, group: "Other exams", hint: e.code, seed: e.id })),
   ];
 
   if (location.pathname === "/login") return <><UnsavedGuard/><Login/></>;
-  const showTitle = pageTitle && pageTitle !== active?.label;
-  const examLink = examCrumb(location.pathname, exams.data || []);
+  // In an exam workspace the exam itself is the crumb (its header portals into the slot); page titles are not shown.
+  const showTitle = !inWorkspace && pageTitle && pageTitle !== active?.label;
+  const linkSection = showTitle || inWorkspace;
   return <ExamsContext.Provider value={{ exams: exams.data || [], reload: exams.refresh }}><ShellContext.Provider value={shell}>
     <UnsavedGuard/><a className="skip-link" href="#main-content">Skip to content</a>
     <div className="workspace">
@@ -158,13 +136,7 @@ function Shell() {
           </div>}
         </div>
         <button className="sidebar-search" onClick={() => setPalette(true)} aria-keyshortcuts={mac ? "Meta+K" : "Control+K"}><Icon name="search" size={16}/><span>Search</span><span className="kbd" aria-hidden="true">{mac ? "⌘K" : "Ctrl K"}</span></button>
-        <nav aria-label="Main">{visibleNav.map((n) => <NavLink key={n.path} to={n.path} className={() => `nav-link ${isActive(n, location.pathname) ? "active" : ""}`} aria-current={isActive(n, location.pathname) ? "page" : undefined}><Icon name={n.icon} size={17}/><span className="nav-label">{n.label}</span></NavLink>)}</nav>
-        {authenticated && auth.can("exam.read") && <div className="sidebar-group">
-          <button className="sidebar-group-toggle" aria-expanded={groupOpen} aria-controls="active-exams" onClick={() => setGroupOpen(!groupOpen)}><Icon name="chevron" size={14}/>Active exams{openExams.length > 0 && <span className="count">{openExams.length}</span>}</button>
-          {groupOpen && <div id="active-exams">{openExams.length ? openExams.slice(0, 12).map((e) => <NavLink key={e.id} to={`/exams/${e.id}`} title={`${e.title} (${e.code})`} className={({ isActive: on }) => `nav-link ${on ? "active" : ""}`}><SquareIcon seed={e.id} label={e.title}/><span className="nav-label">{e.title}</span></NavLink>)
-            : <p className="sidebar-group-empty">{exams.loading ? "Loading…" : "No exams are open right now."}</p>}
-            {openExams.length > 12 && <Link className="nav-link" to="/live"><span className="nav-label muted">View all {openExams.length}</span></Link>}</div>}
-        </div>}
+        <nav aria-label="Main">{visibleNav.map((n) => <NavLink key={n.path} to={n.path} className={() => `nav-link ${n.path === section ? "active" : ""}`} aria-current={n.path === section ? "page" : undefined}><Icon name={n.icon} size={17}/><span className="nav-label">{n.label}</span></NavLink>)}</nav>
         <div className="sidebar-bottom" style={{ position: "relative" }}>
           <button onClick={() => setHelp(true)}><Icon name="help" size={17}/>Help</button>
           {authenticated && <button className="user-row" data-popover-trigger aria-haspopup="menu" aria-expanded={popover === "user"} onClick={() => setPopover(popover === "user" ? null : "user")}>
@@ -181,8 +153,8 @@ function Shell() {
           <button className="icon-button mobile-menu" aria-label="Open navigation" aria-controls="workspace-sidebar" aria-expanded={menuOpen} onClick={() => setMenuOpen(true)}><Icon name="menu"/></button>
           <nav aria-label="Breadcrumb" style={{ minWidth: 0, flex: 1 }}><ol className="breadcrumb">
             {/* "⌂ Home": the section's icon and name first, no workspace crumb (the sidebar names the workspace). */}
-            {active && (showTitle ? <li><Link className="crumb-section" to={active.path}><Icon name={active.icon} size={16}/>{active.label}</Link></li> : <li><span aria-current="page"><Icon name={active.icon} size={16}/>{active.label}</span></li>)}
-            {examLink && <li className="crumb-exam"><Link to={examLink.to} title={examLink.label}>{examLink.label}</Link></li>}
+            {active && (linkSection ? <li><Link className="crumb-section" to={active.path}><Icon name={active.icon} size={16}/>{active.label}</Link></li> : <li><span aria-current="page"><Icon name={active.icon} size={16}/>{active.label}</span></li>)}
+            {inWorkspace && <li className="crumb-exam crumb-workspace" ref={setCrumbSlot}/>}
             {showTitle && <li><span aria-current="page" className="crumb-page" title={pageTitle!}>{pageTitle}</span></li>}
           </ol></nav>
           <div className="topbar-actions">
@@ -190,26 +162,18 @@ function Shell() {
             <div className="topbar-actions" ref={setActionsSlot}/>
           </div>
         </header>
-        <div className="workspace-content" id="main-content" tabIndex={-1}>
+        <div className={`workspace-content ${inWorkspace ? "is-exam-workspace" : ""}`} id="main-content" tabIndex={-1}>
           {!online && <div className="notice notice-warning" role="status"><Icon name="alert"/><span>You're offline. Updates and actions resume when your connection returns.</span></div>}
           <ErrorNotice error={logoutError}/>
           <Routes>
-            <Route path="/home" element={<Guard><Home/></Guard>}/>
+            {["/home", "/live", "/appeals", "/platform"].map((path) => <Route key={path} path={path} element={<LegacyRedirect/>}/>)}
             <Route path="/exams" element={<Guard perm="exam.read"><Exams/></Guard>}/>
-            <Route path="/live" element={<Guard perm="exam.read"><LiveDesk/></Guard>}/>
-            <Route path="/exams/:id/setup" element={<Guard perm="exam.read"><ExamSetup/></Guard>}/>
-            <Route path="/exams/:id/assessment" element={<Guard perm="exam.write"><AssessmentSetup/></Guard>}/>
-            <Route path="/exams/:id/checks" element={<Guard perm="session.read"><Checks/></Guard>}/>
-            <Route path="/exams/:id/queue" element={<Guard perm="session.live_view"><Queue/></Guard>}/>
-            <Route path="/exams/:id/results" element={<Guard perm="results.mark"><Results/></Guard>}/>
-            <Route path="/exams/:id" element={<Guard perm="exam.read"><CommandCenter/></Guard>}/>
-            <Route path="/sessions/:id" element={<Guard perm="session.read"><StudentDrawer/></Guard>}/>
+            <Route path="/exams/:id/*" element={<Guard perm="exam.read"><ExamWorkspace/></Guard>}/>
+            <Route path="/sessions/:id" element={<Guard perm="session.read"><SessionRedirect/></Guard>}/>
             <Route path="/find/:ref" element={<Guard perm="session.read"><FindReference/></Guard>}/>
-            <Route path="/review" element={<Guard perm="review.annotate"><Review/></Guard>}/>
-            <Route path="/appeals" element={<Guard perm="review.annotate"><Appeals/></Guard>}/>
-            <Route path="/platform" element={<Guard perm="platform.ops"><PlatformHealth/></Guard>}/>
-            <Route path="/settings/privacy" element={<Guard perm="privacy.read"><Privacy/></Guard>}/>
-            <Route path="*" element={<main><EmptyState large title="Page not found" description="This address doesn't match a page in your workspace." action={<Link className="button" to="/home">Go to Home</Link>}/></main>}/>
+            <Route path="/review/*" element={<Guard perm="review.annotate"><ReviewHub/></Guard>}/>
+            <Route path="/settings/*" element={<Guard><Settings/></Guard>}/>
+            <Route path="*" element={<main><EmptyState large title="Page not found" description="This address doesn't match a page in your workspace." action={<Link className="button" to="/exams">Go to Exams</Link>}/></main>}/>
           </Routes>
         </div>
       </div>

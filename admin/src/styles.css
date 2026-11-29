@@ -592,8 +592,9 @@ legend { font-size: var(--text-sm); font-weight: var(--weight-medium); padding: 
 .topbar-actions { display: flex; align-items: center; gap: var(--space-2); flex-shrink: 0; }
 .connection-label { display: inline-flex; align-items: center; gap: 6px; color: var(--warning); font-size: var(--text-xs); font-weight: var(--weight-medium); }
 .connection-label > span { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-.workspace-content { padding: 0 var(--space-6); }
-main { max-width: 1120px; margin: 0 auto; padding: var(--space-6) 0 var(--space-7); }
+.workspace-content { padding: 0 var(--space-5); }
+/* Pages use the full width (console redesign): tables and the live wall are never squeezed into a column. */
+main { max-width: none; margin: 0; padding: var(--space-5) 0 var(--space-6); }
 .mobile-menu, .sidebar-scrim, .sidebar-close { display: none; }
 
 /* ---------- Command palette ---------- */
@@ -645,8 +646,6 @@ main { max-width: 1120px; margin: 0 auto; padding: var(--space-6) 0 var(--space-
 .heading-actions { display: flex; align-items: center; gap: var(--space-2); flex-shrink: 0; flex-wrap: wrap; }
 .back-link { display: inline-flex; align-items: center; gap: 6px; color: var(--text-muted); font-size: var(--text-sm); margin-bottom: var(--space-4); }
 .back-link:hover { color: var(--text); }
-/* Home is one centred column, like the reference workspace home (#145). */
-main.home { max-width: 700px; padding-top: 40px; }
 .greeting { font-size: var(--text-greeting); font-weight: var(--weight-semibold); letter-spacing: -0.015em; margin-bottom: var(--space-6); }
 
 .section { margin-bottom: var(--space-6); }
