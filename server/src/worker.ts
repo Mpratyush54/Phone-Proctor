@@ -3,7 +3,7 @@ import { loadConfig, mediaEnabled } from "./config.js";
 import { createLogger } from "./log.js";
 import { globalStore, type Store } from "./store.js";
 import { isMain } from "./entrypoint.js";
-import { OUTAGE_GAP_MS, settleAssessments, settleDue } from "./assessment.js";
+import { gatewayDropEnded, OUTAGE_GAP_MS, settleAssessments, settleDue } from "./assessment.js";
 import { triageDue, triageTick } from "./triage.js";
 import { evidenceStorage, retentionDue, runRetention } from "./retention.js";
 import { checksDue, checksTick } from "./prechecks.js";
@@ -32,6 +32,8 @@ export interface WorkerOptions {
 
 /** A tick still waiting in the write queue after this long counts as stalled for readiness. */
 export const TICK_STALL_MS = 60_000;
+/** A tick that credited a stall but took this long to commit credits the rest of the stall in the next tick (#147). */
+const STALL_TAIL_MS = 1_000;
 
 /** How often the durable liveness heartbeat is written. */
 export const ALIVE_INTERVAL_MS = 5_000;
@@ -52,6 +54,8 @@ export function tickDue(store: Store, now = Date.now(), spotCheckMs = 0, clips?:
   // not yet reflected in the exam clock, or a clock queue item owed to staff (assessment.ts).
   // A paused attempt past its deadline is not due every tick: staff hold it (#118).
   for (const attempt of store.examAttempts.values()) if (settleDue(store, attempt, now)) return true;
+  // A gateway-wide drop that confirmed outages is over: the laptops still down get the reconnect window (#148).
+  if (gatewayDropEnded(store)) return true;
   if (store.presenceExpired(now)) return true;
   for (const m of store.media.values()) if (m.status === "pending_verification") return true;
   // A paired phone that stopped polling must be flagged even when nothing else is due.
@@ -72,13 +76,23 @@ export function startWorker(store = globalStore, opts?: WorkerOptions) {
    * is stalled); without one, any completed tick. It is not reset by a failure, so the first durable
    * success after a stall sees the whole gap. A gap of at least OUTAGE_GAP_MS is `stalledSince`
    * until a tick has credited it, from the last good tick, as after a restart.
+   *
+   * #147 item 1: a tick that starts at least OUTAGE_GAP_MS after the last good tick credits that gap
+   * itself, inside its own write (a failed write rolls the credit back with it): due work (a deadline
+   * or a review in the stall) may be what ends the stall, before any durable success has revealed it.
+   * `store.lastDurableAt` publishes the same point to every other clock check (API and gateway
+   * mutations, accrueClock), so none of them accrues past an uncredited gap either.
    */
   let lastGoodTick = 0;
   let stalledSince: number | undefined;
+  const publish = () => { if (lastGoodTick > 0) store.lastDurableAt = stalledSince ?? lastGoodTick; };
   const durableSuccess = (at: number) => {
     if (lastGoodTick > 0 && at - lastGoodTick >= OUTAGE_GAP_MS) stalledSince ??= lastGoodTick;
     lastGoodTick = Math.max(lastGoodTick, at);
+    publish();
   };
+  /** The start of a gap of at least OUTAGE_GAP_MS with no durable work, credited or not yet known, at `now`. */
+  const gapSince = (now: number) => stalledSince ?? (lastGoodTick > 0 && now - lastGoodTick >= OUTAGE_GAP_MS ? lastGoodTick : undefined);
   let failed = false;
   let workingSince = 0;
   /**
@@ -107,14 +121,18 @@ export function startWorker(store = globalStore, opts?: WorkerOptions) {
 
   let working = false;
   let aliveAt = 0;
-  /** The stall the running tick credits (cleared once its write commits). */
+  /** The stall the running tick credits (cleared once its write commits), up to `creditedAt`. */
   let crediting: number | undefined;
+  let creditedAt = 0;
   const tick = () => {
     // Heartbeat timeouts first, so the exam clock stops in this same mutation.
     store.expirePresence();
-    // A gap with no durable work (a stalled database, no restart) is the server's outage (#144 C3).
-    crediting = stalledSince;
-    settleAssessments(store, Date.now(), crediting);
+    // A gap with no durable work (a stalled database, no restart) is the server's outage (#144 C3),
+    // credited in this tick even when this tick is the first durable work after it (#147 item 1).
+    const now = Date.now();
+    crediting = gapSince(now);
+    creditedAt = now;
+    settleAssessments(store, now, crediting);
     store.expireStaleCommands();
     store.pruneSettledCommands();
     store.pruneStaffSessions();
@@ -155,7 +173,13 @@ export function startWorker(store = globalStore, opts?: WorkerOptions) {
         store.serverAliveAt = now;
         // The stall this tick credited is committed; then this write (or, without a durable store, the
         // tick) is the proof the store works again, which reveals any new gap.
-        if (wrote && crediting !== undefined && stalledSince === crediting) stalledSince = undefined;
+        if (wrote && crediting !== undefined && (stalledSince === undefined || stalledSince === crediting)) {
+          // Credited up to when the tick ran. If its write then waited out the rest of the stall, the
+          // stall goes on to the next tick, which credits that tail (#147 item 1); else it is over.
+          stalledSince = now - creditedAt >= STALL_TAIL_MS ? crediting : undefined;
+          if (stalledSince === undefined) lastGoodTick = Math.max(lastGoodTick, creditedAt);
+          publish();
+        }
         if (wrote || !opts?.alive) durableSuccess(now);
         if (opts?.alive && now - aliveAt >= ALIVE_INTERVAL_MS) { aliveAt = now; await opts.alive(now); durableSuccess(Date.now()); }
       })

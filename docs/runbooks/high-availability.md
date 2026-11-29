@@ -93,7 +93,10 @@ restart must not cost anyone exam time.
 - **Stalled database.** A database that stalls without a restart is an outage for the exam clock
   (#144). Answer saves fail while it lasts. The worker's next successful durable write (a committed
   tick or heartbeat) that comes 10 s or more after the last one credits the gap to every running
-  attempt from that last good tick, as a restart does.
+  attempt from that last good tick, as a restart does. No clock check accrues past an uncredited
+  gap (#147): the tick that ends the stall credits it inside its own write even when it carries due
+  work (a deadline in the stall is enforced only after the credit), and API or gateway changes that
+  touch the clock do the same (`store.lastDurableAt`, set by the worker).
 - **Agent events.** Event messages queued on one agent socket are ingested in one transaction; if
   that fails, each is retried on its own so every event still gets its own ACK or NACK.
 - **Readiness.** The worker counts as ready while its tick is waiting its turn in the queue (up to
