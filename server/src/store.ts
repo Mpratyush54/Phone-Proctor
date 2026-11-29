@@ -360,7 +360,9 @@ export class Store {
      * Sharded AI workers (#127): per exam, one generation per shard count, with when it began (its
      * first poll, #144 S1) and each shard's last poll.
      */
-    workerShards: new Map<string, Map<number, { since: number; seen: Map<number, number> }>>() };
+    workerShards: new Map<string, Map<number, { since: number; seen: Map<number, number> }>>(),
+    /** Per exam, when a LiveKit room listing last failed (#146 item 1): server-side evidence of a media outage. */
+    mediaFaults: new Map<string, number>() };
   agentCapabilities = new Map<string, { allowed: string[]; observationMode: string; deviceId?: string }>();
   assessments = new Map<string, Assessment>();
   candidateAccess = new Map<string, CandidateAccess>();

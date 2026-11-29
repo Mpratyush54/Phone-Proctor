@@ -83,6 +83,11 @@ export type ExamAttempt = {
     deniedUntil?: number;
     /** Confirmed by a server outage: only up to here, the end of the reconnect window (#144 C2). */
     confirmedUntil?: number;
+    /**
+     * Confirmed from here on (#146 item 2): the gateway drop's start, or when the server went down.
+     * The laptop's offline time before it is the candidate's own (signals.ts splits LAPTOP_DISCONNECTED there).
+     */
+    confirmedFrom?: number;
     /** The outage stopped being confirmed here (end of the reconnect window): its review counts from then (#144 C2). */
     reviewFrom?: number };
   lastAccruedAt?: number;
@@ -345,10 +350,17 @@ function confirmGatewayOutage(store: Store, orgId: string, now: number) {
     // staff approval (the hold is split at the drop); only the time from the drop on is confirmed.
     const hold = attempt.hold;
     if (hold && (isDeviceHold(hold.reason) || offlineHold(hold)) && hold.since < dropStart) splitHold(store, attempt, dropStart);
-    if (attempt.offline) { attempt.offline.confirmed = true; delete attempt.offline.confirmedUntil; }
+    if (attempt.offline) {
+      attempt.offline.confirmed = true;
+      delete attempt.offline.confirmedUntil;
+      attempt.offline.confirmedFrom = Math.max(attempt.offline.since, dropStart);
+    }
     if (isDeviceHold(attempt.hold?.reason)) { attempt.hold!.confirmed = true; delete attempt.hold!.confirmedUntil; }
     const reason = attempt.offline ? "device_offline" : attempt.hold!.reason;
-    store.recordServerEvent(attempt.sessionId, "EXAM_OUTAGE_CONFIRMED", { reason, offline: scope.down.length, active: scope.active,
+    // #146 item 4: the session timeline reaches staff and the candidate's export, so a server-wide drop
+    // records no counts (they would cover other organisations' candidates); an org drop records its own.
+    store.recordServerEvent(attempt.sessionId, "EXAM_OUTAGE_CONFIRMED", { reason,
+      ...(scope === org ? { offline: scope.down.length, active: scope.active } : {}),
       scope: scope === server ? "server" : "org", since: Math.max(downSince(attempt), dropStart) }, now);
   }
 }
@@ -392,6 +404,7 @@ function endReconnectWindow(store: Store, attempt: ExamAttempt, now: number) {
     delete offline.confirmed;
     offline.reviewFrom = at;
     delete offline.confirmedUntil;
+    delete offline.confirmedFrom;
     ended = true;
   }
   const hold = attempt.hold;
@@ -487,6 +500,7 @@ export function accrueClock(store: Store, attempt: ExamAttempt, now = Date.now()
       // for the reconnect window only (#144 C2). The time before the server went down was settled above
       // by the rule of the hold it was under. An outage a gateway-wide drop confirmed stays confirmed.
       if (attempt.offline && (!attempt.offline.confirmed || attempt.offline.confirmedUntil !== undefined)) {
+        if (!attempt.offline.confirmed) attempt.offline.confirmedFrom = Math.max(attempt.offline.since, lastAlive);
         attempt.offline.confirmed = true;
         attempt.offline.confirmedUntil = Math.max(attempt.offline.confirmedUntil ?? 0, now + RECONNECT_WINDOW_MS);
       }
@@ -511,6 +525,7 @@ export function accrueClock(store: Store, attempt: ExamAttempt, now = Date.now()
     // Still offline when the server comes back: part of the server's own outage.
     attempt.offline = { since: attempt.hold?.reason === "device_offline" ? attempt.hold.since : now,
       ...(closed === "server_unavailable" ? { confirmed: true, confirmedUntil: now + RECONNECT_WINDOW_MS } : {}) };
+    if (attempt.offline.confirmed) attempt.offline.confirmedFrom = attempt.offline.since;
     newlyDown = true;
   } else if (!offlineNow && attempt.offline) {
     endOffline(store, attempt, now);

@@ -122,8 +122,10 @@ test("#144 L1 a few candidates dropping together in a large room stay individual
   assert.equal(mediaAlarms(store).length, 0);
 });
 
-test("#144 L1 an outage declared after some episodes opened closes them with no risk", () => {
-  const { store, exam, sessions, t } = liveRoom(10);
+// #146 item 1: an episode that opened before the alarm is never zeroed (it ends there with its risk), and
+// the alarm needs server-side evidence: 25 candidates (over the scope floor) instead of 10.
+test("#144 L1 an outage declared after some episodes opened ends them with their risk; the rest are not flagged", () => {
+  const { store, exam, sessions, t } = liveRoom(25);
   const at = t + 60_000;
   // The first three lose their desk view; the others follow 20 s later (past the 15 s grace).
   const drop = (from: number, to: number, when: number) => {
@@ -134,13 +136,13 @@ test("#144 L1 an outage declared after some episodes opened closes them with no 
   drop(0, 3, at);
   for (let now = at; now < at + 20_000; now += 1_000) triageTick(store, now);
   assert.equal(perCandidate(store, at).length, 3, "three individual losses are flagged");
-  drop(3, 10, at + 20_000);
+  drop(3, 25, at + 20_000);
   for (let now = at + 20_000; now <= at + 50_000; now += 1_000) triageTick(store, now);
   assert.equal(mediaAlarms(store).length, 1);
   for (const { session } of sessions.slice(0, 3)) {
     const lost = session.ai!.episodes.filter((e) => e.type === "STREAM_LOST");
-    assert.ok(lost.length && lost.every((e) => e.endedAt !== undefined && e.details?.outage === "media"), "closed as part of the outage");
-    assert.equal(riskScore(session.ai!.episodes, at + 50_000).score, 0);
+    assert.ok(lost.length && lost.every((e) => e.endedAt !== undefined && e.details?.outage === undefined), "ended at the alarm, not marked as the outage");
+    assert.ok(riskScore(session.ai!.episodes, at + 50_000).score > 0, "the time before the alarm keeps its risk (#146)");
   }
   assert.equal(perCandidate(store, at + 20_000).length, 0, "the rest are not flagged");
 });
@@ -193,14 +195,16 @@ test("#144 G1 an outage confirmed after the episode opened closes it with reason
   first.session.connectivity = "offline";
   store.recordServerEvent(first.session.id, "DISCONNECTED", { reason: "heartbeat_timeout" }, drop);
   settleAssessments(store, drop);
-  for (let t = drop; t <= drop + 40_000; t += 5_000) triageTick(store, t);
+  for (let t = drop; t <= drop + 30_000; t += 5_000) triageTick(store, t);
   assert.equal(disconnected(first).length, 1, "alone, the drop is flagged after the grace period");
   assert.ok(!first.attempt.offline?.confirmed, "not confirmed alone");
-  // The rest of the gateway follows: now it is a confirmed outage, back to the first drop.
-  for (const r of rest) { r.session.connectivity = "offline"; store.recordServerEvent(r.session.id, "DISCONNECTED", { reason: "heartbeat_timeout" }, drop + 41_000); }
-  settleAssessments(store, drop + 41_000);
+  // The rest of the gateway follows within a heartbeat timeout: now it is a confirmed outage, back to the
+  // first drop. (#146 item 2: a drop that starts later leaves the first candidate's own time before it
+  // with its risk, security-146.test.ts; so the rest go down 30 s after the first here, not 41 s.)
+  for (const r of rest) { r.session.connectivity = "offline"; store.recordServerEvent(r.session.id, "DISCONNECTED", { reason: "heartbeat_timeout" }, drop + 30_000); }
+  settleAssessments(store, drop + 30_000);
   assert.ok(first.attempt.offline?.confirmed, "confirmed now");
-  triageTick(store, drop + 42_000);
+  triageTick(store, drop + 31_000);
   const [episode] = disconnected(first) as { endedAt?: number; details?: Record<string, unknown> }[];
   assert.ok(episode.endedAt !== undefined, "closed");
   assert.equal(episode.details?.outage, "gateway");

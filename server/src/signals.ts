@@ -102,7 +102,26 @@ export const SIGNAL_TIMING = {
  * episodes while it lasts. A stream still lost when it ends counts from then, after `settleMs` more
  * (clients republish) plus the usual grace.
  */
-export const MEDIA_OUTAGE = { minSessions: 5, fraction: 0.5, windowMs: 60_000, settleMs: 30_000 } as const;
+export const MEDIA_OUTAGE = { minSessions: 5, fraction: 0.5, windowMs: 60_000, settleMs: 30_000,
+  /**
+   * #146 item 1: the candidates' own losses are never enough. The alarm is raised only on server-side
+   * evidence: a room listing of this exam that failed (LiveKit API error, noteMediaFault) within
+   * `faultMs`, or a drop across the organisation or the whole server of at least `scopeMinSessions`
+   * live-media sessions and `fraction` of them (as MASS_OUTAGE in assessment.ts), which a few
+   * colluding candidates in one exam cannot reach.
+   */
+  faultMs: 2 * 60_000, scopeMinSessions: 20,
+  /** A loss is held back at most this long (#146 item 1); after that it counts on its own, from then. */
+  maxHoldMs: 3 * 60_000 } as const;
+
+/**
+ * The server could not list this exam's LiveKit room (#146 item 1): server-side evidence of a
+ * media-server outage. Kept in memory (liveSignals), beside the reconcile pass that saw it.
+ */
+export function noteMediaFault(store: Store, examId: string, at = Date.now()) {
+  const faults = store.liveSignals.mediaFaults;
+  faults.set(examId, Math.max(faults.get(examId) ?? 0, at));
+}
 
 type SessionRow = Store["sessions"] extends Map<string, infer S> ? S : never;
 
@@ -135,8 +154,14 @@ const DETECTOR_VERSION = "1";
 const specOf = (key: string) => SPECS[key.split(":")[0]];
 
 /** `waitMs`: opens this much later than its grace period (a leave resumed before the page could report, #137 F2). */
-/** `outage`: a STREAM_LOST held back by a media-server outage (#144 L1, mediaWork); it opens only once the outage is over. */
-type Condition = { since: number; details: FindingDetails; episodeId?: string; clearedAt?: number; waitMs?: number; outage?: true };
+/**
+ * `outage`: a STREAM_LOST held back by a media-server outage (#144 L1, mediaWork), from `heldAt`; it opens only
+ * once the outage is over or MEDIA_OUTAGE.maxHoldMs passed (then `capped`: never held back again, #146).
+ * Also a LAPTOP_DISCONNECTED held while the server confirms the laptop's outage (#147 item 3): it opens
+ * only once the confirmation lapses (end of the reconnect window, or a gateway drop no longer confirmed).
+ */
+type Condition = { since: number; details: FindingDetails; episodeId?: string; clearedAt?: number; waitMs?: number; outage?: true;
+  heldAt?: number; capped?: true };
 /**
  * A period away (a stream lost, the exam page left): from, and to once it is over. `resumed`: the
  * live clock of a leave that lasted through a pause, restarted on resume (#135); not a new leave.
@@ -182,8 +207,12 @@ const live = (store: Store, s: SessionRow) => s.desired === "IN_EXAM" && !ended(
  * gateway-wide drop or the server's own outage (assessment.ts MASS_OUTAGE, accrueClock).
  */
 function gatewayOutage(store: Store, s: SessionRow) {
+  return confirmedOffline(store, s) !== undefined;
+}
+/** The attempt's confirmed offline record, if the laptop's outage is server-confirmed now. */
+function confirmedOffline(store: Store, s: SessionRow) {
   const attempt = store.examAttempts.get(s.enrollmentId);
-  return !!attempt && attempt.sessionId === s.id && !attempt.receipt && attempt.offline?.confirmed === true;
+  return attempt && attempt.sessionId === s.id && !attempt.receipt && attempt.offline?.confirmed === true ? attempt.offline : undefined;
 }
 /** When a phone or re-scan gate began on the session's attempt: the candidate page then shows "paused" (assessment.ts viewAttempt). */
 function gatedSince(store: Store, s: SessionRow): number | undefined {
@@ -244,7 +273,8 @@ function settle(store: Store, s: SessionRow, key: string, now: number, clock = t
   if (!c.episodeId && c.clearedAt === undefined && !c.outage && now - c.since >= openAfter(key, c, clock)) {
     if (!live(store, s)) { delete st.conditions[key]; return; }
     // Offline in a gateway-wide outage the server confirmed (#144 G1): not the candidate's doing, no episode.
-    if (key === "LAPTOP_DISCONNECTED" && gatewayOutage(store, s)) { delete st.conditions[key]; return; }
+    // Held (#147 item 3): if the confirmation lapses while the laptop is still offline, it counts from then.
+    if (key === "LAPTOP_DISCONNECTED" && gatewayOutage(store, s)) { c.outage = true; return; }
     c.episodeId = `sig-${key.replace(/[^A-Za-z0-9_-]/g, "_")}-${c.since}-${randomUUID().slice(0, 8)}`;
     report(store, s, key, c, "start", now);
     // A silent span now counted (#140 R8-2), or a resumed span confirmed (#141 J9-1): the frequent and
@@ -1195,10 +1225,12 @@ const lostConditions = (s: SessionRow) =>
 
 /**
  * One exam-wide item when most of a live-media exam's candidates lose a required stream together
- * (MEDIA_OUTAGE): a LiveKit restart, or the room failing. Their STREAM_LOST conditions are held back
- * (`outage`) while it lasts; one already open is closed as part of it (`outage: media`, no risk). When
- * the outage ends, a stream still lost counts from then after MEDIA_OUTAGE.settleMs, so a candidate
- * who stays dark is still flagged on their own. With `apply` false only says whether something would change.
+ * (MEDIA_OUTAGE) and the server has its own evidence of a media-server outage (#146 item 1: a failed
+ * room listing, or a drop across the organisation or the server): a LiveKit restart, or the room
+ * failing. Their STREAM_LOST conditions are held back (`outage`) while it lasts, at most
+ * MEDIA_OUTAGE.maxHoldMs each; one already open ends there with its risk. When the outage ends, a
+ * stream still lost counts from then after MEDIA_OUTAGE.settleMs, so a candidate who stays dark is
+ * still flagged on their own. With `apply` false only says whether something would change.
  */
 function mediaWork(store: Store, now: number, apply: boolean) {
   const rooms = new Map<string, SessionRow[]>();
@@ -1215,21 +1247,57 @@ function mediaWork(store: Store, now: number, apply: boolean) {
     if (item.kind === "system" && item.status === "open" && item.alarm?.kind === "media_outage" && !rooms.has(item.examId)) rooms.set(item.examId, []);
   }
   let due = false;
-  for (const [examId, sessions] of rooms) {
-    // Sessions whose loss is part of the outage (held back) or recent enough to be (lost together).
-    let held = 0;
-    const down: SessionRow[] = [];
+  // A loss held back too long counts on its own from now (#146 item 1), whatever the alarm.
+  for (const sessions of rooms.values()) {
     for (const s of sessions) {
-      const lost = lostConditions(s);
-      const outage = lost.some(([, c]) => c.outage);
-      if (outage) held++;
-      if (outage || lost.some(([, c]) => c.since >= now - MEDIA_OUTAGE.windowMs)) down.push(s);
+      for (const [, c] of lostConditions(s)) {
+        if (!c.outage || now - (c.heldAt ?? now) < MEDIA_OUTAGE.maxHoldMs) continue;
+        due = true;
+        if (!apply) continue;
+        delete c.outage;
+        delete c.heldAt;
+        delete c.waitMs;
+        c.capped = true;
+        c.since = now;
+      }
     }
-    const holds = down.length >= MEDIA_OUTAGE.minSessions && down.length >= MEDIA_OUTAGE.fraction * sessions.length;
+  }
+  // Per room, the sessions whose loss is part of the outage (held back) or recent enough to be (lost
+  // together); per organisation and for the server, how many live-media sessions are down (evidence).
+  const downIn = new Map<string, SessionRow[]>();
+  const scopes = new Map<string, { active: number; down: number }>();
+  const count = (key: string, down: boolean) => {
+    const scope = scopes.get(key) ?? { active: 0, down: 0 };
+    scope.active++;
+    if (down) scope.down++;
+    scopes.set(key, scope);
+  };
+  const orgOf = (examId: string) => "org:" + (store.exams.get(examId)?.orgId ?? "");
+  for (const [examId, sessions] of rooms) {
+    const down = sessions.filter((s) => lostConditions(s).some(([, c]) => c.outage || (!c.capped && c.since >= now - MEDIA_OUTAGE.windowMs)));
+    downIn.set(examId, down);
+    for (const s of sessions) { const d = down.includes(s); count("server", d); count(orgOf(examId), d); }
+  }
+  const dropped = (key: string) => {
+    const scope = scopes.get(key);
+    return !!scope && scope.down >= MEDIA_OUTAGE.scopeMinSessions && scope.down >= MEDIA_OUTAGE.fraction * scope.active;
+  };
+  const evidence = (examId: string) => {
+    const fault = store.liveSignals.mediaFaults.get(examId);
+    return (fault !== undefined && fault >= now - MEDIA_OUTAGE.faultMs) || dropped("server") || dropped(orgOf(examId));
+  };
+  for (const [examId, sessions] of rooms) {
+    const down = downIn.get(examId)!;
+    const held = down.filter((s) => lostConditions(s).some(([, c]) => c.outage)).length;
     const item = mediaItem(store, examId);
     const alarmOn = !!item && item.alarm!.recoveredAt === undefined;
+    // Raised only on server-side evidence (#146 item 1). It lasts while losses are held back
+    // together; once every hold has run out (maxHoldMs) the losses count one by one and it ends.
+    const together = down.length >= MEDIA_OUTAGE.minSessions && down.length >= MEDIA_OUTAGE.fraction * sessions.length;
+    const holds = together && (alarmOn || evidence(examId));
     if (holds) {
-      const fresh = down.flatMap((s) => lostConditions(s).filter(([, c]) => !c.outage && c.since >= now - MEDIA_OUTAGE.windowMs).map(([key]) => [s, key] as const));
+      const fresh = down.flatMap((s) => lostConditions(s).filter(([, c]) => !c.outage && !c.capped && c.since >= now - MEDIA_OUTAGE.windowMs)
+        .map(([key]) => [s, key] as const));
       if (!fresh.length && alarmOn) continue;
       due = true;
       if (!apply) continue;
@@ -1245,38 +1313,45 @@ function mediaWork(store: Store, now: number, apply: boolean) {
         for (const [, c] of lostConditions(s)) {
           if (!c.outage) continue;
           delete c.outage;
+          delete c.heldAt;
           c.since = now;
           c.waitMs = MEDIA_OUTAGE.settleMs;
         }
       }
       if (alarmOn) {
         item!.alarm!.recoveredAt = now;
-        item!.reason = "Live video is back. Review what happened meanwhile, then acknowledge.";
+        // Held too long (maxHoldMs): the streams still lost are flagged one by one from here.
+        const capped = sessions.some((s) => lostConditions(s).some(([, c]) => c.capped));
+        item!.reason = capped ? "Streams still lost are now flagged one by one. Review what happened meanwhile, then acknowledge."
+          : "Live video is back. Review what happened meanwhile, then acknowledge.";
         item!.updatedAt = now;
         persistItem(item!);
       }
     }
   }
+  if (apply) for (const [examId, at] of store.liveSignals.mediaFaults) if (at < now - MEDIA_OUTAGE.faultMs) store.liveSignals.mediaFaults.delete(examId);
   return due;
 }
 
-/** Hold one stream loss back as part of the outage; close its episode if it already opened (no risk). */
+/**
+ * Hold one stream loss back as part of the outage. An episode that already opened, before the alarm,
+ * is never zeroed (#146 item 1): it ends here with its risk, and the loss from here on is held back.
+ */
 function holdBack(store: Store, s: SessionRow, key: string, now: number) {
   const st = state(s);
   const c = st.conditions[key];
   const stream = key.slice("STREAM_LOST:".length);
   const span = st.streams?.[stream]?.at(-1);
   if (span && span.to === undefined) span.outage = true;
-  if (!c.episodeId) { c.outage = true; return; }
-  hold(store, s, key, c.since, { ...c.details, outage: "media" }, now);
+  if (!c.episodeId) { c.outage = true; c.heldAt = now; return; }
   release(store, s, key, now);
   // Still lost: held back like the others, so it counts again if it stays lost after the outage.
-  if (!st.conditions[key] && streamLost(s, stream)) st.conditions[key] = { since: now, details: { stream }, outage: true };
+  if (!st.conditions[key] && streamLost(s, stream)) st.conditions[key] = { since: now, details: { stream }, outage: true, heldAt: now };
 }
 
 function raiseMediaAlarm(store: Store, examId: string, item: TriageItem | undefined, since: number, now: number) {
   // No duration in the text: the console words it from `alarm.since` at view time.
-  const reason = "Live video stopped for most candidates at once (media server). Their streams are not flagged one by one: watch candidates directly until it is back.";
+  const reason = "Live video stopped for most candidates at once (media server). For the first few minutes their streams are not flagged one by one: watch candidates directly until it is back.";
   if (item) {
     item.alarm = { kind: "media_outage", since };
     item.reason = reason;
@@ -1344,13 +1419,40 @@ function sessionWork(store: Store, s: SessionRow, now: number, apply: boolean) {
     if (apply) hold(store, s, "HINTS_UNAVAILABLE", overdue.at, { reason: overdue.reason }, now);
   }
   if (ended(s)) return due;
-  // Already open when the outage was confirmed (#144 G1): closed as part of it, with no risk.
+  // Already open when the outage was confirmed (#144 G1): the outage part is closed with no risk. The
+  // candidate's own time before it (offline before the drop started, or before the server went down)
+  // keeps its risk (#146 item 2): the episode is split there, as the clock splits its hold.
   const offline = s.signals?.conditions.LAPTOP_DISCONNECTED;
-  if (offline?.episodeId && offline.clearedAt === undefined && offline.details.outage === undefined && gatewayOutage(store, s)) {
+  const confirmed = confirmedOffline(store, s);
+  if (offline?.episodeId && offline.clearedAt === undefined && offline.details.outage === undefined && confirmed) {
     due = true;
     if (apply) {
-      hold(store, s, "LAPTOP_DISCONNECTED", offline.since, { ...offline.details, outage: "gateway" }, now);
-      release(store, s, "LAPTOP_DISCONNECTED", now);
+      const from = Math.min(now, confirmed.confirmedFrom ?? offline.since);
+      const details = offline.details;
+      if (from > offline.since) {
+        offline.clearedAt = from;
+        delete state(s).conditions.LAPTOP_DISCONNECTED;
+        report(store, s, "LAPTOP_DISCONNECTED", offline, "end", now);
+        instant(store, s, "LAPTOP_DISCONNECTED", "server", SPECS.LAPTOP_DISCONNECTED.detector, from, { ...details, outage: "gateway" }, now, 1, now);
+      } else {
+        hold(store, s, "LAPTOP_DISCONNECTED", offline.since, { ...details, outage: "gateway" }, now);
+        release(store, s, "LAPTOP_DISCONNECTED", now);
+      }
+      // Still offline: held while confirmed, so it counts again if the confirmation lapses (#147 item 3).
+      const st = state(s);
+      if (s.connectivity !== "online" && !st.conditions.LAPTOP_DISCONNECTED) st.conditions.LAPTOP_DISCONNECTED = { since: now, details, outage: true };
+    }
+  } else if (offline?.outage && !offline.episodeId && !confirmed) {
+    // The confirmation lapsed (#147 item 3, #148 item 2: the reconnect window after a restart or stall
+    // ended, or a gateway drop is no longer confirmed) and the laptop is still offline: its own outage
+    // from then, after the usual grace.
+    due = true;
+    if (apply) {
+      const attempt = store.examAttempts.get(s.enrollmentId);
+      const lapsed = attempt?.sessionId === s.id ? attempt.offline?.reviewFrom : undefined;
+      delete offline.outage;
+      offline.since = lapsed !== undefined && lapsed >= offline.since && lapsed <= now ? lapsed : now;
+      settle(store, s, "LAPTOP_DISCONNECTED", now);
     }
   }
   // A leave's live clock stops while the exam is not live and restarts on resume (#135).

@@ -542,6 +542,7 @@ export function findingProblem(store: Store, examId: string, input: FindingInput
   if (!takesFindings(store.exams.get(examId), now)) return new ApiError("EXAM_CLOSED", "The exam is not open.", 409);
   const session = store.sessions.get(input.session_id);
   if (!session || session.examId !== examId) return new ApiError("NOT_FOUND", "session not found in this exam", 404);
+  if (sessionErased(store, session)) return erasedError();
   for (const at of [input.started_at, input.ended_at ?? input.started_at, ...input.evidence.flatMap((e) => [e.from, e.to])]) {
     if (at < now - MAX_PAST_MS || at > now + MAX_FUTURE_MS) return new ApiError("VALIDATION", "finding timestamps are outside the accepted window", 400);
   }
@@ -554,6 +555,17 @@ export function findingProblem(store: Store, examId: string, input: FindingInput
   }
   return undefined;
 }
+
+/**
+ * The candidate was erased, or the session's evidence purged (#146 item 3): a late finding or still
+ * would recreate AI data, risk and an ai_finding row for them. Refused for good, whatever the spans.
+ */
+export function sessionErased(store: Store, session: SessionRow) {
+  return store.enrollments.get(session.enrollmentId)?.erasedAt !== undefined || session.evidencePurgedAt !== undefined
+    || store.privacy.purged[session.id] !== undefined;
+}
+/** The refusal for an erased or purged session: final (`retryable: false` in a batch; 409 on its own, which the worker drops for good). */
+export const erasedError = () => new ApiError("SESSION_ERASED", "This candidate's data was erased or purged: nothing more is stored for them.", 409);
 
 /** Allowance at the edges of an in-exam span for the worker's frame clock (#144 F1). */
 const SPAN_SKEW_MS = 2_000;

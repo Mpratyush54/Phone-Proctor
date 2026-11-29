@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { AppConfig } from "./config.js";
 import { evidenceServices, validateSnapshot } from "./evidence.js";
 import { ApiError, type Store } from "./store.js";
-import { workerCredentialFor, type FindingDetails, type TriageItem } from "./triage.js";
+import { erasedError, sessionErased, workerCredentialFor, type FindingDetails, type TriageItem } from "./triage.js";
 import { parseBody } from "./validation.js";
 import { streamConsentedAt } from "./consent-gate.js";
 
@@ -111,6 +111,8 @@ export function installStills(app: Express, store: Store, cfg: AppConfig, limite
     const body = parseBody(stillSchema, req.body, "still");
     const session = store.sessions.get(body.session_id);
     if (!session || session.examId !== exam.id) throw new ApiError("NOT_FOUND", "session not found in this exam", 404);
+    // An erased or purged candidate gets no new evidence (#146 item 3).
+    if (sessionErased(store, session)) throw erasedError();
     const episode = session.ai?.episodes.find((e) => e.id === body.episode_id);
     if (!episode) throw new ApiError("NOT_FOUND", "the finding for this still is not stored", 404);
     const now = Date.now();
