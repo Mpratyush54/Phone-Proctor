@@ -362,14 +362,33 @@ class SilenceMonitor:
 # Every comparison (same shape or canonical) first matches the earlier thumbnail to the newer one photometrically (#148,
 # photometric_match(), judge()): a global tone curve, its effect on edges the averaging mixed and a quadratic light field,
 # fitted on the images' derivatives, then a smooth light field from the flat part of the picture. A still whose gamma,
-# gain, white balance or light changes on every sample is static; a person's movements move edges, which neither explains.
-# What the match leaves is change, not noise (PHOTO_NOISE_RATIO caps the noise level by its fine-grained part), so light it
-# misses, such as rolling bands over a person, never raises the change level over their movements. Light patterns redrawn
-# on every sample at about an eighth of the frame or finer, by more than a few grey levels, gamma swings of 0.4 and strong
-# rolling bands over a still still beat it. The low-contrast skip takes the matched change out of its noise. On the canonical
+# gain, white balance or light changes on every sample is static; a person's movements move edges, which neither explains
+# well (in a low-texture scene they partly explain a sub-pixel head shift, see register() below). What the match leaves is
+# change, not noise (PHOTO_NOISE_RATIO caps the noise level by its fine-grained part), so light it misses, such as rolling
+# bands over a person, never raises the change level over their movements. Light patterns redrawn on every sample at about
+# an eighth of the frame or finer, by more than a few grey levels, gamma swings of 0.4 and strong rolling bands over a still
+# still beat it. The low-contrast skip takes the matched change out of its noise. On the canonical
 # path (#149) the skip takes its noise from the area-averaged canonicals, scaled (CANONICAL_NOISE_SCALE), the largest of
 # the last CANONICAL_NOISE_SAMPLES; a grainy or finely patterned still aliases differently at each size on nearest-pixel
 # canonicals. Skipped there means not judged, never a reset of the frozen time.
+#
+# Before matching, every comparison registers the two thumbnails (#151, register()): on _normalised() thumbnails (less
+# their local mean, over their local contrast, so tone and light changes barely move anything) a translation is measured
+# per tile of REG_GRID, and one small rigid warp (a shift of up to REG_MAX_SHIFT and a rotation of up to REG_MAX_ROTATION)
+# is fitted to them by their information. When it explains every tile, the earlier thumbnail is warped onto the newer one
+# before it is judged: a still shaken or rotated on every sample (a virtual camera's shake filter, a printed photo held up)
+# is static. A person moves against a fixed background, so the tiles that see the background disagree with the person's:
+# nothing is warped. Tiles whose shift is too uncertain (REG_SE_EVIDENCE: a nearly flat wall, where noise and JPEG blocks,
+# which do not move with the picture, pull the estimate) are left out of the warp; the whole picture may then be warped
+# (a photo of a face on a plain wall, shaken), but the centre only when those tiles agree too (at REG_SIGMAS_WEAK). Tiles
+# left moving by REG_GATE or more are change outright, and so is a comparison the global tone curve alone leaves
+# PHOTO_GATE changed (tone_fit()): neither is matched photometrically (#152 F1: the match cost a third more worker CPU on
+# honest moving content). For the centre when the picture moved in a way no warp explains, the centre's own tiles decide
+# (REG_CENTRE_GRID, strict: a centre tile moved by REG_GATE is the candidate's move, #151 item 4). Misses: a shaken still
+# with strong colour or tone jitter on top (the tiles seem to disagree); a shake with an animated patch elsewhere. On a
+# wall with no texture at all only the person's tiles can tell, so a person moving exactly like a rigid photo would be
+# warped as a whole picture; a real person's head, shoulders, breathing and blinks disagree. The match still absorbs part
+# of a sub-pixel head shift in a low-texture scene: the smallest counted shift there is 1-1.5 px (0.5-1.5 px before #148).
 #
 # Looped (#128, #133, #134): the central area of each sample's blurred thumbnail (LOOP_REGION, where the
 # candidate sits), reduced to LOOP_SIZE without its brightness, is kept for LOOP_HISTORY_MS and compared
@@ -506,6 +525,41 @@ PHOTO_STEP = 2
 #: of tone or light up to about 3.4; a light field the match missed (rolling light bands, fine light patches) 8-25.
 PHOTO_NOISE_RATIO = 3.5
 PHOTO_FINE_BLUR = 1.0
+#: Registration (#151, register()): a translation per tile of REG_GRID (columns, rows) over the thumbnail less REG_MARGIN
+#: pixels (REG_CENTRE_GRID over the central area), in THUMB_WIDTH pixels (scaled on the canonical thumbnail). A tile moved
+#: when its shift exceeds REG_TOL (plus REG_REL of its predicted shift, after a warp) and REG_SIGMAS of its uncertainty.
+#: Tiles uncertain by more than REG_SE_EVIDENCE are left out (and need only REG_SIGMAS_WEAK to stop the centre's warp);
+#: at least REG_MIN_TILES must be under REG_SE_MAX for any warp. The warp is a shift of at most REG_MAX_SHIFT and a
+#: rotation of at most REG_MAX_ROTATION degrees (a shake; more is a moved camera, change), fitted in REG_ITERATIONS steps.
+REG_GRID = (4, 3)
+REG_CENTRE_GRID = (2, 3)
+REG_MARGIN = 5
+REG_TOL = 0.05
+REG_REL = 0.25
+REG_SIGMAS = 4.0
+REG_SE_MAX = 0.03
+REG_SE_EVIDENCE = 0.05
+REG_SIGMAS_WEAK = 2.5
+REG_MIN_TILES = 3
+REG_MAX_SHIFT = 1.5
+REG_MAX_ROTATION = 1.5
+REG_ITERATIONS = 3
+#: Tiles left moving by this much (THUMB_WIDTH pixels) after the best warp: change, not tried further (#152 F1). Tone,
+#: colour and light changes make tiles seem to move by up to about 0.2 (white balance by 20 %).
+REG_GATE = 0.3
+#: ... and short of that, a comparison that moved in a way no warp explains is not matched photometrically when the global
+#: tone curve alone (tone_fit()) leaves at least PHOTO_GATE of the picture (PHOTO_GATE_CENTRE of the centre) changed:
+#: tone and colour changes leave up to about 0.018 (0.044 in the centre; gamma swinging by 0.3), a person moving by a pixel
+#: or so 0.025-0.06 (0.07-0.15). Light fields leave all of it changed (the noise cap) and are matched.
+PHOTO_GATE = 0.025
+PHOTO_GATE_CENTRE = 0.06
+#: The noise floor of a tile's residual (normalised levels): quantisation and compression.
+REG_NOISE_FLOOR = 0.05
+#: _normalised(): the local mean and contrast are Gaussian averages REG_NORM_BLUR thumbnail pixels wide; the contrast never
+#: below sqrt(REG_NORM_FLOOR) grey levels (flat areas keep their small values); the result is in units of REG_NORM_SCALE.
+REG_NORM_BLUR = 2.0
+REG_NORM_FLOOR = 4.0
+REG_NORM_SCALE = 20.0
 #: More than this between two samples: start over (#133). Shorter gaps are unchanged time: a camera that
 #: sends one frame every 5-14 s, or a worker whose sampling backed off to MAX_INTERVAL_S (5 s, service.py),
 #: must not reset the check at every sample. Leaving the exam starts over at once (service.watch_tick).
@@ -746,14 +800,273 @@ def photometric_match(a, b, block: int = PHOTO_BLOCK):
     return model + cv2.resize(field, (width, height), interpolation=cv2.INTER_LINEAR)
 
 
-def judge(a, b, block: int = PHOTO_BLOCK) -> tuple[bool, bool, np.ndarray | None]:
-    """Whether blurred thumbnail `a` is static against an earlier one `b`, as a whole and in its centre, once `b` is matched
-    to it photometrically (#148); and the matched `b` (None when it was not needed: static without it)."""
-    whole, middle = static(a, b), static(centre(a), centre(b))
-    if whole and middle:
-        return True, True, None
-    matched = photometric_match(a, b, block)
-    return whole or static(a, matched, True), middle or static(centre(a), centre(matched), True), matched
+#: register()'s verdicts besides a warp: nothing moved; something moved that no single small warp explains, but by little
+#: (so little that a strong tone or colour change could look like it: the photometric match decides); or the tiles moved
+#: against each other by more than any tone or light change makes them seem to (change, #152 F1: nothing else is tried).
+STILL, UNEXPLAINED, MOVED = "still", "unexplained", "moved"
+
+#: Per newer thumbnail and grid: its tiled, centred derivatives and their inverse structure tensors for _tile_shifts() (a newer
+#: thumbnail is registered against the latest sample and the reference, so they are computed once, #152 F1).
+_TILE_CACHE: dict[tuple, tuple] = {}
+
+
+def _tile_shifts(a, b, grid: tuple[int, int], margin: int):
+    """Per tile of `grid` (columns, rows) over `a` less `margin` pixels: the translation (dx, dy) that takes `b` onto `a`,
+    by one Lucas-Kanade step on `a`'s derivatives (each tile's offset removed), and its covariance from the tile's residual.
+    Returns (shifts (n, 2), their information matrices (inverse covariances, n x 2 x 2), tile centres (n, 2) in pixels of
+    `a`), or None when the tiles would be
+    too small. Compares _normalised() thumbnails (register()), where tone and light changes do not move tiles."""
+    height, width = a.shape[:2]
+    columns, rows = grid
+    th, tw = (height - 2 * margin) // rows, (width - 2 * margin) // columns
+    if th < 4 or tw < 4:
+        return None
+    key = (id(a), grid, margin)
+    cached = _TILE_CACHE.get(key)
+    if cached is None or cached[0] is not a:
+        def tiles(v):
+            v = v[margin:margin + rows * th, margin:margin + columns * tw]
+            v = v.reshape(rows, th, columns, tw).transpose(0, 2, 1, 3).reshape(rows * columns, th * tw)
+            return v - v.mean(axis=1, keepdims=True)
+        ax, ay = _sobel(a)
+        gx, gy = tiles(ax), tiles(ay)
+        sxx, sxy, syy = (gx * gx).sum(axis=1), (gx * gy).sum(axis=1), (gy * gy).sum(axis=1)
+        det = sxx * syy - sxy * sxy + 1e-9 * (sxx + syy) ** 2 + 1e-12
+        inverse = np.stack([np.stack([syy, -sxy], 1), np.stack([-sxy, sxx], 1)], 1) / det[:, None, None]
+        tensor = np.stack([np.stack([sxx, sxy], 1), np.stack([sxy, syy], 1)], 1).astype(np.float64)
+        n = rows * columns
+        centres = np.stack(np.meshgrid(margin + (np.arange(columns) + 0.5) * tw, margin + (np.arange(rows) + 0.5) * th), -1).reshape(n, 2)
+        cached = (a, gx, gy, inverse.astype(np.float64), tensor, centres, tiles)
+        if len(_TILE_CACHE) >= 4:
+            del _TILE_CACHE[next(iter(_TILE_CACHE))]
+        _TILE_CACHE[key] = cached
+    _, gx, gy, inverse, tensor, centres, tiles = cached
+    d = tiles((a - b).astype(np.float32, copy=False))
+    # b(x) is a(x + s): a - b = -(ax, ay) . s, so the shift is -(structure tensor)^-1 (sum ax d, sum ay d).
+    projections = np.stack([(gx * d).sum(axis=1), (gy * d).sum(axis=1)], 1).astype(np.float64)
+    shifts = -(inverse @ projections[:, :, None])[:, :, 0]
+    # The residual's sum of squares, without the residual (least squares: |d|^2 - s . projection, signs included).
+    rss = np.maximum((d * d).sum(axis=1, dtype=np.float64) + (shifts * projections).sum(axis=1), 0.0)
+    sigma2 = np.maximum(rss / max(1, d.shape[1] - 3), REG_NOISE_FLOOR ** 2)
+    return shifts, tensor / sigma2[:, None, None], centres
+
+
+_NORMALISED: dict[int, tuple] = {}
+
+
+def _normalised(image, cache: bool = False) -> np.ndarray:
+    """`image` less its local mean, over its local contrast (both Gaussian, REG_NORM_BLUR wide; #151): what register()
+    compares. Light fields, gains and most tone changes leave it alone (a light blob or a white-balance change would
+    otherwise move tiles); an edge stays where it is. With `cache`, kept for the same `image` object (a newer thumbnail is
+    registered against the latest sample and the reference)."""
+    import cv2
+    if cache:
+        hit = _NORMALISED.get(id(image))
+        if hit is not None and hit[0] is image:
+            return hit[1]
+    image = image.astype(np.float32, copy=False)
+    detail = image - cv2.GaussianBlur(image, (0, 0), REG_NORM_BLUR)
+    result = (detail * (REG_NORM_SCALE / np.sqrt(cv2.GaussianBlur(detail * detail, (0, 0), REG_NORM_BLUR) + REG_NORM_FLOOR))).astype(np.float32)
+    if cache:
+        if len(_NORMALISED) >= 4:
+            del _NORMALISED[next(iter(_NORMALISED))]
+        _NORMALISED[id(image)] = (image, result)
+    return result
+
+
+def _rigid(params, origin) -> np.ndarray:
+    """The affine matrix (cv2.warpAffine) of a rotation by params[2] radians about `origin`, then a shift params[:2]."""
+    tx, ty, angle = params
+    c, s = np.cos(angle), np.sin(angle)
+    ox, oy = origin
+    return np.float32([[c, -s, ox - c * ox + s * oy + tx], [s, c, oy - s * ox - c * oy + ty]])
+
+
+def _significant(shifts, info, tolerance=REG_TOL, sigmas: float = REG_SIGMAS) -> np.ndarray:
+    """Per tile: whether its shift is both over `tolerance` (one per tile or for all) and over `sigmas` of its own
+    uncertainty (`info`: the inverse covariances)."""
+    chi = shifts[:, 0] * (info[:, 0, 0] * shifts[:, 0] + 2 * info[:, 0, 1] * shifts[:, 1]) + info[:, 1, 1] * shifts[:, 1] ** 2
+    return (np.hypot(shifts[:, 0], shifts[:, 1]) > tolerance) & (chi > sigmas ** 2)
+
+
+def register(a, b, grid: tuple[int, int] = REG_GRID, scale: float = 1.0, strict: bool = False):
+    """One small rigid warp (a shift and a rotation) that takes blurred thumbnail `b` onto a later one `a` (#151): the
+    affine matrix for cv2.warpAffine of `b`, or STILL, UNEXPLAINED or MOVED (see there). Compared on _normalised()
+    thumbnails, a translation per tile of `grid` (_tile_shifts()), and one warp fitted to them by their information.
+
+    A still shaken or rotated by a virtual camera, or a printed photo held up, moves every tile by one warp; a person moves
+    against a fixed background, so the tiles that see the background stay where they are while the person's move. Tiles
+    whose shift is uncertain by more than REG_SE_EVIDENCE (a nearly flat wall, where JPEG blocks and noise, which do not move
+    with the picture, pull the estimate) are left out. `scale`: the thumbnail's width relative to THUMB_WIDTH (the
+    tolerances are in THUMB_WIDTH pixels). `strict`: any tile moved by REG_GATE or more is MOVED, warp or not (the central
+    area while the rest of the picture moved: a warp of the centre alone is the candidate's own move)."""
+    return _register(a, b, grid, scale, strict)[0]
+
+
+def _register(a, b, grid: tuple[int, int], scale: float, strict: bool = False):
+    """register(), and the largest move its warp leaves on the tiles it left out (0 when they agree, or without a warp)."""
+    import cv2
+    margin = max(2, round(REG_MARGIN * scale))
+    a, b = _normalised(a, cache=True), _normalised(b)
+    first = _tile_shifts(a, b, grid, margin)
+    if first is None:
+        return STILL, 0.0
+    shifts, info, centres = first  # in pixels of this thumbnail: / scale for THUMB_WIDTH pixels
+    # The largest standard error of a tile's shift: 1 / sqrt(the smallest eigenvalue of its information).
+    trace, det = info[:, 0, 0] + info[:, 1, 1], info[:, 0, 0] * info[:, 1, 1] - info[:, 0, 1] ** 2
+    weakest = 0.5 * (trace - np.sqrt(np.maximum(trace * trace - 4 * det, 0.0)))
+    sound = weakest > (REG_SE_EVIDENCE * scale) ** -2
+    moved = _significant(shifts / scale, info * scale ** 2) & sound
+    if not moved.any():
+        return STILL, 0.0
+    if strict and float(np.hypot(shifts[moved, 0], shifts[moved, 1]).max()) / scale >= REG_GATE:
+        return MOVED, 0.0
+    # Something moved. A warp needs tiles that can pin it down (texture, and little change besides the move).
+    if (weakest > (REG_SE_MAX * scale) ** -2).sum() < REG_MIN_TILES:
+        return UNEXPLAINED, 0.0
+    height, width = a.shape[:2]
+    origin = ((width - 1) / 2, (height - 1) / 2)
+    x, y = centres[:, 0] - origin[0], centres[:, 1] - origin[1]
+    jac = np.zeros((len(x), 2, 3))
+    jac[:, 0, 0] = jac[:, 1, 1] = 1.0
+    jac[:, 0, 2], jac[:, 1, 2] = -y, x
+    jt = jac.transpose(0, 2, 1)
+
+    def leftover(shifts, info, params, relative=REG_REL):
+        # What the warp leaves: within REG_TOL plus REG_REL of the tile's own predicted shift (resampling the warped
+        # thumbnail leaves a little in proportion). A person moving against a fixed background leaves about the whole warp
+        # on the tiles that see the background, or the whole move on their own. Returns the tiles left moving (all of
+        # them, the weak ones too) and the largest move left among the others.
+        predicted = np.hypot(params[0] - params[2] * y, params[1] + params[2] * x) / scale
+        left = _significant(shifts / scale, info * scale ** 2, REG_TOL + relative * predicted)
+        return left, float(np.hypot(shifts[left & sound, 0], shifts[left & sound, 1]).max()) / scale if (left & sound).any() else 0.0
+
+    weights = info * sound[:, None, None]
+    params = np.zeros(3)
+    for n in range(REG_ITERATIONS):
+        # The rigid fit, weighted by each tile's information: tile i moves by (tx - angle * y_i, ty + angle * x_i).
+        weighted = jt @ weights
+        step = np.linalg.solve((weighted @ jac).sum(axis=0) + np.eye(3) * 1e-9, (weighted @ shifts[:, :, None]).sum(axis=0))[:, 0]
+        if n == 0 and float(np.abs(shifts[sound]).max()) < 0.5 * scale and leftover(shifts - (jac @ step[:, None])[:, :, 0], info,
+                                                                                     step, 2 * REG_REL)[1] >= REG_GATE:
+            # The first fit already leaves too much (#152 F1: no warp needed to tell). Only for moves of under half a pixel,
+            # which one step measures well (a corner of a still rotated by 1 degree moves about a pixel).
+            return MOVED, 0.0
+        params = params + step
+        if np.hypot(params[0], params[1]) > 2 * REG_MAX_SHIFT * scale or abs(params[2]) > 2 * np.radians(REG_MAX_ROTATION):
+            return MOVED, 0.0
+        matrix = _rigid(params, origin)
+        shifts, info, _ = _tile_shifts(a, cv2.warpAffine(b, matrix, (width, height), flags=cv2.INTER_LINEAR,
+                                                         borderMode=cv2.BORDER_REPLICATE), grid, margin)
+        weights = info * sound[:, None, None]
+        left, worst = leftover(shifts, info, params)
+        if worst >= 2 * REG_GATE:
+            return MOVED, 0.0  # far from any one warp: further steps will not explain it
+        if np.hypot(step[0], step[1]) < 0.01 * scale and abs(step[2]) < 1e-4:
+            break
+    if np.hypot(params[0], params[1]) > REG_MAX_SHIFT * scale or abs(params[2]) > np.radians(REG_MAX_ROTATION):
+        return MOVED, 0.0  # the whole picture moved by more than a shake: change
+    if not (left & sound).any():
+        # The weak tiles' estimates are pulled toward zero (noise in their derivatives), so they need only REG_SIGMAS_WEAK.
+        predicted = np.hypot(params[0] - params[2] * y, params[1] + params[2] * x) / scale
+        weak = _significant(shifts / scale, info * scale ** 2, REG_TOL + REG_REL * predicted, REG_SIGMAS_WEAK) & ~sound
+        return matrix, float(np.hypot(shifts[weak, 0], shifts[weak, 1]).max()) / scale if weak.any() else 0.0
+    return (MOVED if worst >= REG_GATE else UNEXPLAINED), 0.0
+
+
+def _crop(image, margin: int) -> np.ndarray:
+    return image[margin:image.shape[0] - margin, margin:image.shape[1] - margin]
+
+
+def tone_fit(a, b) -> np.ndarray:
+    """`b` through the global tone curve (cubic) that best maps it onto `a`, fitted on every PHOTO_STEP-th pixel's values:
+    a cheap first look at whether tone explains a difference (#152 F1, judge())."""
+    s = (slice(None, None, PHOTO_STEP), slice(None, None, PHOTO_STEP))
+    t = (b[s].astype(np.float64) * (1 / 128.0) - 1.0).ravel()
+    basis = np.stack([np.ones_like(t), t, t * t, t * t * t], 1)
+    try:
+        c = np.linalg.solve(basis.T @ basis + 1e-9 * np.eye(4), basis.T @ a[s].astype(np.float64).ravel()).astype(np.float32)
+    except np.linalg.LinAlgError:
+        return b
+    tone = b * np.float32(1 / 128.0) - np.float32(1.0)
+    return c[0] + tone * (c[1] + tone * (c[2] + tone * c[3]))
+
+
+def _tone_explains(a, b, part, gate: float) -> bool:
+    """Whether a tone or light change could still explain the difference of `part` (whole or centre) between `a` and `b`
+    (#152 F1): after the cheap tone_fit() less than `gate` of it changed, or the rest is so large it is light (a light field
+    or a gradient the tone curve cannot follow: the photometric match must decide)."""
+    fraction = changed_fraction(part(a), part(b))
+    return fraction < gate or fraction >= 1.0
+
+
+def judge(a, b, block: int = PHOTO_BLOCK, needed: tuple[bool, bool] = (True, True),
+          gate: bool = True) -> tuple[bool, bool, np.ndarray | None]:
+    """Whether blurred thumbnail `a` is static against an earlier one `b`, as a whole and in its centre, once `b` is
+    registered to it (#151, register(): warped when one small rigid warp explains every tile) and matched to it
+    photometrically (#148); and the matched (or warped) `b` (None when neither was needed). `needed` (whole, centre): a
+    part not needed is reported not static without being judged (#152 F1: the caller already knows its answer).
+
+    Tiles that moved against each other by more than REG_GATE are change: neither a warp nor the photometric match is
+    tried (a person moving against a fixed background). For the centre (#136: a still face with an animated patch
+    elsewhere) the centre's own tiles then decide. Without `gate` (the canonical path, #143: rare on an honest camera, and
+    its small, heavily blurred thumbnails make tone and light changes look like moves) nothing is ruled out before the
+    photometric match."""
+    import cv2
+    whole = needed[0] and static(a, b)
+    middle = None  # judged when needed (#152 F1: not when the centre's own tiles moved)
+    if whole or not needed[0]:
+        middle = needed[1] and static(centre(a), centre(b))
+        if middle == needed[1]:
+            return whole, middle, None
+    scale = a.shape[1] / THUMB_WIDTH
+    verdict, disagree = _register(a, b, REG_GRID, scale)
+    kind = verdict if isinstance(verdict, str) else "warp"
+    if not gate and kind == MOVED:
+        kind = UNEXPLAINED
+    centre_moved = False
+    if kind == MOVED or (kind == UNEXPLAINED and gate):
+        # The centre's own tiles decide whether the candidate moved there (#136: a still face with an animated patch
+        # elsewhere; #151 item 4: a head moving a pixel on a plain wall is not matched away).
+        if needed[1] and middle is None:
+            inside = register(centre(a), centre(b), REG_CENTRE_GRID, scale, strict=True)
+            centre_moved = isinstance(inside, str) and inside == MOVED
+    if middle is None:
+        middle = needed[1] and not centre_moved and static(centre(a), centre(b))
+    whole_open = needed[0] and not whole and kind != MOVED
+    middle_open = needed[1] and not middle and not centre_moved
+    earlier, margin = b, 0
+    if kind == "warp":
+        height, width = b.shape[:2]
+        earlier = cv2.warpAffine(b, verdict, (width, height), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        margin = max(2, round(REG_MARGIN * scale))  # the warp's border is not compared
+        if whole_open and static(_crop(a, margin), _crop(earlier, margin)):
+            whole, whole_open = True, False
+        if middle_open and not disagree and static(centre(a), centre(earlier)):
+            middle, middle_open = True, False
+    if gate and (kind == UNEXPLAINED or (kind == MOVED and middle_open)):
+        # Moved a little in a way no warp explains: the photometric match decides, unless even the global tone curve leaves
+        # far more change than any tone or colour change does (#152 F1: a person moving a pixel or so).
+        toned = tone_fit(a, b)
+        whole_open = whole_open and _tone_explains(a, toned, lambda v: v, PHOTO_GATE)
+        middle_open = middle_open and _tone_explains(a, toned, centre, PHOTO_GATE_CENTRE)
+    # The centre is warped only when the weak tiles agree too (#151 item 4: on a nearly flat wall the person's own tiles are
+    # all that can tell, and a head moving a pixel must not be warped away); otherwise it is judged as it came.
+    unwarped = kind == "warp" and middle_open and disagree > 0
+    if unwarped and gate:
+        # The centre's own tiles moved: the candidate's own move; otherwise the tone gate and the match decide.
+        inside = register(centre(a), centre(b), REG_CENTRE_GRID, scale, strict=True)
+        middle_open = not (isinstance(inside, str) and inside == MOVED) and _tone_explains(a, tone_fit(a, b), centre, PHOTO_GATE_CENTRE)
+    if not (whole_open or middle_open):
+        return whole, middle, None if earlier is b else earlier
+    matched = photometric_match(a, earlier, block) if whole_open or not unwarped else None
+    if whole_open:
+        whole = static(_crop(a, margin), _crop(matched, margin), True)
+    if middle_open:
+        plain = photometric_match(a, b, block) if unwarped else matched
+        middle = static(centre(a), centre(plain), True)
+        matched = plain if matched is None else matched
+    return whole, middle, matched
 
 
 def centre(blurred) -> np.ndarray:
@@ -988,7 +1301,11 @@ class ContentMonitor:
                 if earlier is not None:
                     # Matched photometrically first (#148): a change of exposure, gamma, white balance or light alone is static.
                     # The central area alone (#136): an animated patch elsewhere must not hide a still face.
-                    whole, middle, matched = judge(averaged, earlier)
+                    # Only what can still change the outcome is judged (#152 F1): once one comparison changed, all() is False.
+                    needed = (all(comparisons), all(central))
+                    if not any(needed) and not (n == 0 and dim_and_flat(blurred)):
+                        continue
+                    whole, middle, matched = judge(averaged, earlier, needed=needed)
                     comparisons.append(whole)
                     central.append(middle)
                     if n == 0 and dim_and_flat(blurred):
@@ -1007,7 +1324,7 @@ class ContentMonitor:
                 # differences in a still that no blur removes, and a change of resolution alone is no movement. Only a
                 # comparison of the same shape resets the time, and an honest camera, which changes resolution now and
                 # then, has one on nearly every sample.
-                whole, middle, matched = judge(canonical, self.previous_canonical, CANONICAL_PHOTO_BLOCK)
+                whole, middle, matched = judge(canonical, self.previous_canonical, CANONICAL_PHOTO_BLOCK, gate=False)
                 # The low-contrast skip (#149): its noise from the area-averaged canonicals (scaled to the nearest-pixel
                 # thumbnail's), where a grainy or finely patterned still does not alias into noise; the largest of the
                 # last CANONICAL_NOISE_SAMPLES (it varies with the pair of sizes, and a dark noisy room must be skipped on

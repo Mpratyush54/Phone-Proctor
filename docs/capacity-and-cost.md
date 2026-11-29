@@ -394,7 +394,7 @@ restarts recover by themselves.
 | Tier 1 budget | `AI_WORKER_TIER1_FPS` (4) | 4 per process | Fixed ≈ 0.3–0.5 core per process. |
 | Tier 1 object model | `AI_WORKER_OBJECT_MODEL` | nanodet | YOLOX is 13× slower. |
 | OpenCV threads | `AI_WORKER_CV_THREADS` (1, #127) | 1 | F6. |
-| Worker shards | `AI_WORKER_SHARD=i/n` (#127) | one process per core, ~12 candidates each (§12) | F6. Start every shard; one silent shard raises the exam's worker alarm. |
+| Worker shards | `AI_WORKER_SHARD=i/n` (#127) | one process per core, ~11 candidates each (§12, after #152 F1) | F6. Start every shard; one silent shard raises the exam's worker alarm. |
 | Worker subscription layer | screen share LOW (#127); webcam/phone top layer | screen LOW; webcam/phone MEDIUM only after checking QR reads at 320×240 | F5. |
 | Simulcast / bitrates | `agent/live_publisher.py:36` `VIDEO_ENCODING` | camera 700 kbit/s @ 15 fps top with simulcast (≈ 175 / 45 kbit/s lower layers); screen cap 900 kbit/s @ 5 fps (real 100–250); phone 500 kbit/s @ 15 fps with simulcast | Grid tiles take the lowest layer, the focused candidate the top, the worker the middle. Camera at 10 fps would cut ingest ~30 % without hurting detection. |
 | Group commit | `CHECKPOINT_GROUP_COMMIT_MS` (100), `MAX_BATCH` 32 | 100 ms; raise the batch to 64 above 200 candidates | Fewer checkpoint bodies per job; latency cost ≤ 100 ms. The per-job capture (F1) is the real limit. |
@@ -597,6 +597,40 @@ with Tier 1 and the 720p screen share also decoded; the screen share now arrives
 layer). Decoding is now ~half of the per-candidate cost; the next step is subscribing the webcam at
 the middle simulcast layer once QR reading at 320×240 is validated on the phone desk view. With
 sharding a 1000-seat exam needs ~80 worker cores at 1 sample/s (one process per core, `i/n` each).
+These figures predate #148; the current ones follow.
+
+### AI worker after the frozen-check changes (#148, #151, #152 F1)
+
+#148 matched each frozen-check comparison photometrically (tone curve and light field), and on
+honest moving content it ran on nearly every sample, twice (against the latest sample and the
+reference). The round-11 judge measured `observe` on an honest moving 640×480 clip at 22.4–22.9 ms
+mean (5.9 ms before #148) and worker_bench at 57 → 79 ms per candidate-second. #151 added a
+registration step (a shift and rotation per tile, so a shaken still is caught), and #152 F1 cut the
+matching back: tiles that moved against each other are change without matching, the global tone
+curve alone rules out most small moves, the reference comparison is skipped once the latest one
+changed, and the centre is not judged when its own tiles moved.
+
+Same machine, one OpenCV thread, idle, `loadtest/worker_bench.py --candidates 12 --seconds 30
+--cv-threads 1` (two runs each, YuNet models present) and `ContentMonitor.observe` on
+`gen_clips.webcam(1, 60)` (a face moving about a pixel per sample; mean / p95):
+
+| Code | observe, moving (ms) | observe, still (ms) | CPU ms per candidate-second | Candidates per core (worker) | Incl. VP8 decode (≈ 40 ms) |
+|---|---|---|---|---|---|
+| before #148 | 2.4 / 3.0 | 2.2 | 45.4–46.7 | 21.7 | ≈ 11.6 |
+| #148 (phase0/hardening) | 7.8–8.1 / 9.1–9.9 | 2.1–2.2 | 61.8–65.1 | 15.7 | ≈ 9.7 |
+| #151 + #152 F1 | 4.2–4.4 / 7.2–7.8 | 2.2 | 45.8–49.9 | 20.9 | ≈ 11.4 |
+
+All runs kept up (23.1–23.5 of 24 samples/s). Per candidate-second the worker is back within about
+4 % of its cost before #148, although `observe` on a moving face still costs about 2 ms more than
+before #148 (the registration, and the match on samples whose move is too small to rule out). The
+absolute numbers are lower than §12's first table and the judge's (another day, another load on
+the machine); compare within a table, not across.
+
+**Cost model.** Worker ≈ 48 ms CPU per candidate-second plus ≈ 40 ms of VP8 decoding (two
+640×480 streams at 15 fps, 1.30–1.35 ms per frame) ≈ **88 ms per candidate-second**, so about
+**11 candidates per core** including decoding, and about **88 worker cores per 1000 seats** at
+1 sample/s (one shard per core). Before this change (#148 as merged) it was ≈ 103 ms, ≈ 9.7 per
+core and ≈ 103 cores per 1000 seats.
 
 ### State growth with the incremental checkpoint (harness, 50 seats, 15 minutes)
 

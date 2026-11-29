@@ -113,8 +113,17 @@ loop like a recording ("looped"), and one that stays dark for 10 s. Known misses
   change alters edges that the picture's averaging blurred. A difference explained by these alone
   counts as no change, so a still photo whose brightness, gamma, white balance or light is changed
   on every sample (or every few seconds, or at random) is flagged frozen, also when it cycles
-  through resolutions. A candidate's small movements move edges, which no tone curve or smooth
-  light explains, and still count. A real lighting change while the candidate sits completely
+  through resolutions. A candidate's small movements mostly still count, but not all of them: in a
+  plain, low-texture scene the tone curve and the light field can partly explain a head shift of
+  about a pixel, so the smallest movement that counts there is about 1 to 1.5 pixels sideways and 1
+  pixel up or down (0.5 to 1.5 pixels without this matching). So a candidate who sways by less than a pixel in
+  front of a plain, low-texture wall, otherwise sitting completely still, can be flagged frozen: in
+  our synthetic tests a person swaying by 0.3 pixels (drifting by up to 0.9) in front of such a wall
+  was flagged in 1 of 16 runs (0 of 16 without the matching). The matching is not weakened for it,
+  because it is what catches a still photo with its gamma or white balance changed on every sample,
+  and the two look alike to it. Reviewers must check the clip of every "frozen" flag. A movement
+  the picture's tiles show clearly (a pixel or two against the background) counts as change without
+  any matching. A real lighting change while the candidate sits completely
   still also counts as no change: the candidate is still. Whatever the match cannot explain counts
   as change, never as noise, so light it misses (rolling bands from a flickering light, say) never
   hides a candidate's movements. What remains: a pattern of light patches redrawn on every sample,
@@ -125,6 +134,21 @@ loop like a recording ("looped"), and one that stays dark for 10 s. Known misses
   still under strong rolling light bands. Face detection, the identity re-checks
   and the loop check remain. A dim, grainy or finely patterned still that changes resolution on
   every sample is judged like any other: its grain is not mistaken for camera noise;
+- before that, the frozen check registers each earlier picture to the newer one: it measures how
+  far each part of the picture moved, and when one small shift and rotation (up to about 6 pixels
+  and 1.5 degrees) explains every part, it lines the pictures up first. So a still photo shaken or
+  rotated a little on every sample (a virtual camera's "shake" effect, a printed photo held up) is
+  flagged frozen, also through JPEG and when it changes resolution. A candidate moves against a
+  fixed background, so the parts of the picture do not agree and nothing is lined up. What
+  remains: a shaken still with a strong colour or tone change on every sample on top (white
+  balance or gamma swinging by about 20 %) can look like movement to this step, and so can a
+  shaken still with a moving patch elsewhere. On a plain wall (no texture, or only camera noise and
+  compression) the wall cannot say whether it moved, so the picture is lined up by its textured
+  parts: a shaken photo of a face against a plain wall is flagged frozen as a whole picture, but
+  its central area is lined up only when the wall agrees too. The other side of this: a candidate
+  who moved exactly like a rigid photo in front of a completely plain wall would be lined up as
+  well (real people breathe, blink and move their head and shoulders separately, which no single
+  shift explains). Face detection, the identity re-checks and the loop check remain;
 - a candidate who sits very still for a long time can be flagged frozen. Steady rocking or leaning
   is rarely flagged looped, but a movement as regular as a metronome can be; reviewers should check
   the clip. Neither is misconduct, and both must be reviewed by a person.
