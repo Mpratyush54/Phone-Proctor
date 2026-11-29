@@ -24,6 +24,7 @@ import { installMedia } from "./media.js";
 import { installTriage } from "./triage.js";
 import { installPrivacy } from "./privacy.js";
 import { installPrechecks } from "./prechecks.js";
+import { installConsoleViews } from "./console-views.js";
 import { installNetwork, networkSummary } from "./network.js";
 import { installWorkerBaselines } from "./worker-baselines.js";
 import { ping as pingPostgres, listSessionEvents } from "./db/persist.js";
@@ -101,6 +102,9 @@ const OPENAPI = {
     "/api/v1/sessions/{id}/evidence": { get: { summary: "Flag stills, flag clips and recorded pre-exam checks of one session" } },
     "/api/v1/exams/{id}/worker/baselines": { get: { summary: "AI worker reads a session's baselines after a restart (audited)" },
       put: { summary: "AI worker stores a baseline derived from pre-exam checks (encrypted at rest)" } },
+    "/api/v1/console/exams": { get: { summary: "Exams list for the console: candidate counts, flags waiting and exam-wide alarms per exam" } },
+    "/api/v1/exams/{id}/workspace": { get: { summary: "Exam workspace header: status, tab counts, the caller's permissions on the exam and setup progress" } },
+    "/api/v1/exams/{id}/candidates": { get: { summary: "Candidates tab: one row per enrolled candidate (status, phone, checks, flags), filtered and paged" } },
     "/api/v1/exams/{id}/queue": { get: { summary: "Invigilator triage queue, with each item's findings and the AI worker's status" } },
     "/api/v1/candidate/signal": { post: { summary: "Exam-page signal (hidden, visible, fullscreen_left, fullscreen_entered, focus_lost, focus_returned, clipboard_blocked, state, focus_brief; optional occurred_at and sent_at)" } },
     "/api/v1/candidate/open": { post: { summary: "Open a question (Next question): a checkpointed write recording the furthest question reached" } },
@@ -438,6 +442,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   installTriage(app, store, cfg, staffFrom);
   installPrivacy(app, store, cfg, staffFrom, { mutate, inspect: opts.inspect });
   installPrechecks(app, store, cfg, staffFrom);
+  installConsoleViews(app, store, staffFrom);
   installWorkerBaselines(app, store);
   installStills(app, store, cfg);
   installClips(app, store, cfg, staffFrom, () => evidenceServices(cfg, store));
