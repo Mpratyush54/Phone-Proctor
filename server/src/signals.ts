@@ -95,6 +95,15 @@ export const SIGNAL_TIMING = {
   focusReturnWaitMs: 2_000,
 } as const;
 
+/**
+ * A media-server outage (#144 L1): at least `minSessions` of an exam's candidates, and `fraction` of
+ * those taking it, with a required stream lost within `windowMs` of now (a LiveKit restart, or most
+ * of a room dropping together). One exam-wide system item replaces their per-candidate STREAM_LOST
+ * episodes while it lasts. A stream still lost when it ends counts from then, after `settleMs` more
+ * (clients republish) plus the usual grace.
+ */
+export const MEDIA_OUTAGE = { minSessions: 5, fraction: 0.5, windowMs: 60_000, settleMs: 30_000 } as const;
+
 type SessionRow = Store["sessions"] extends Map<string, infer S> ? S : never;
 
 type Spec = { type: FindingType; source: FindingSource; detector: string; openAfterMs: number; closeAfterMs: number; confidence: number };
@@ -126,12 +135,15 @@ const DETECTOR_VERSION = "1";
 const specOf = (key: string) => SPECS[key.split(":")[0]];
 
 /** `waitMs`: opens this much later than its grace period (a leave resumed before the page could report, #137 F2). */
-type Condition = { since: number; details: FindingDetails; episodeId?: string; clearedAt?: number; waitMs?: number };
+/** `outage`: a STREAM_LOST held back by a media-server outage (#144 L1, mediaWork); it opens only once the outage is over. */
+type Condition = { since: number; details: FindingDetails; episodeId?: string; clearedAt?: number; waitMs?: number; outage?: true };
 /**
  * A period away (a stream lost, the exam page left): from, and to once it is over. `resumed`: the
  * live clock of a leave that lasted through a pause, restarted on resume (#135); not a new leave.
  */
-type Span = { from: number; to?: number; resumed?: boolean };
+type Span = { from: number; to?: number; resumed?: boolean;
+  /** A stream loss that was part of a media-server outage (#144 L1): not counted by the intermittent rule. */
+  outage?: true };
 /**
  * `unreported`: a leave restarted on resume that the page has not reported on since (#137 F2).
  * `silent`: the page was not away when it stopped being active, and has not reported since it became
@@ -165,6 +177,14 @@ const examOpen = (store: Store, s: SessionRow) => store.exams.get(s.examId)?.sta
 const ended = (s: SessionRow) => s.desired === "ENDED" || s.observed === "ENDED";
 /** The candidate is meant to be taking the exam (the laptop may be offline or degraded). */
 const live = (store: Store, s: SessionRow) => s.desired === "IN_EXAM" && !ended(s) && examOpen(store, s);
+/**
+ * The laptop's offline time is server-confirmed (#144 G1): its attempt is offline as part of a
+ * gateway-wide drop or the server's own outage (assessment.ts MASS_OUTAGE, accrueClock).
+ */
+function gatewayOutage(store: Store, s: SessionRow) {
+  const attempt = store.examAttempts.get(s.enrollmentId);
+  return !!attempt && attempt.sessionId === s.id && !attempt.receipt && attempt.offline?.confirmed === true;
+}
 /** When a phone or re-scan gate began on the session's attempt: the candidate page then shows "paused" (assessment.ts viewAttempt). */
 function gatedSince(store: Store, s: SessionRow): number | undefined {
   const attempt = store.examAttempts.get(s.enrollmentId);
@@ -219,8 +239,12 @@ function settle(store: Store, s: SessionRow, key: string, now: number, clock = t
   const c = st.conditions[key];
   if (!c) return;
   const spec = specOf(key);
-  if (!c.episodeId && c.clearedAt === undefined && now - c.since >= openAfter(key, c, clock)) {
+  // Held back by a media outage while the candidate left the exam (paused, ended): it never opens.
+  if (c.outage && !c.episodeId && !live(store, s)) { delete st.conditions[key]; return; }
+  if (!c.episodeId && c.clearedAt === undefined && !c.outage && now - c.since >= openAfter(key, c, clock)) {
     if (!live(store, s)) { delete st.conditions[key]; return; }
+    // Offline in a gateway-wide outage the server confirmed (#144 G1): not the candidate's doing, no episode.
+    if (key === "LAPTOP_DISCONNECTED" && gatewayOutage(store, s)) { delete st.conditions[key]; return; }
     c.episodeId = `sig-${key.replace(/[^A-Za-z0-9_-]/g, "_")}-${c.since}-${randomUUID().slice(0, 8)}`;
     report(store, s, key, c, "start", now);
     // A silent span now counted (#140 R8-2), or a resumed span confirmed (#141 J9-1): the frequent and
@@ -235,7 +259,7 @@ function settle(store: Store, s: SessionRow, key: string, now: number, clock = t
 
 function settleDue(store: Store, s: SessionRow, key: string, c: Condition, now: number) {
   const spec = specOf(key);
-  return (!c.episodeId && c.clearedAt === undefined && now - c.since >= openAfter(key, c))
+  return (!c.episodeId && c.clearedAt === undefined && !c.outage && now - c.since >= openAfter(key, c))
     || (!!c.episodeId && c.clearedAt !== undefined && now - c.clearedAt >= spec.closeAfterMs)
     || ended(s) || (!c.episodeId && !live(store, s));
 }
@@ -300,7 +324,7 @@ type Facts = { since: number; details: FindingDetails };
 /** Whether a stream's recent losses add up to toggling: the facts for its episode, or undefined. */
 function intermittentFacts(spans: readonly Span[] | undefined, now: number): Facts | undefined {
   if (!spans?.length) return undefined;
-  const recent = spans.filter((span) => span.from <= now && (span.to ?? Infinity) > now - T.intermittentShareWindowMs);
+  const recent = spans.filter((span) => !span.outage && span.from <= now && (span.to ?? Infinity) > now - T.intermittentShareWindowMs);
   const counted = recent.filter((span) => span.from > now - T.intermittentCountWindowMs);
   const absent = covered(recent, now - T.intermittentShareWindowMs, now);
   if (counted.length < T.intermittentCount && !(recent.length >= 3 && absent > T.intermittentShare * T.intermittentShareWindowMs)) return undefined;
@@ -955,7 +979,7 @@ function streamBack(store: Store, s: SessionRow, stream: string, at: number) {
   if (open && open.to === undefined) open.to = Math.max(open.from, at);
   const c = st.conditions[`STREAM_LOST:${stream}`];
   // Not once the intermittent episode is open: it covers them, and instants must not crowd older findings out.
-  if (c && !c.episodeId && at - c.since < T.streamGraceMs && live(store, s) && !st.conditions[`STREAM_INTERMITTENT:${stream}`]) {
+  if (c && !c.episodeId && !c.outage && at - c.since < T.streamGraceMs && live(store, s) && !st.conditions[`STREAM_INTERMITTENT:${stream}`]) {
     instant(store, s, "STREAM_LOST", "server", "media-webhook", c.since, { stream, reason: "brief", lost_ms: Math.max(0, at - c.since) }, at, T.briefConfidence, at);
   }
   release(store, s, `STREAM_LOST:${stream}`, at);
@@ -1054,25 +1078,47 @@ export function notePhoneBack(store: Store, sessionId: string, at: number) {
 
 /**
  * The AI worker polled /worker/state for this exam (its heartbeat). In memory only: a restart
- * restarts the clock. A sharded worker (#127) reports its shard: every shard of the latest count
- * must keep polling, because each one alone watches its sessions.
+ * restarts the clock. A sharded worker (#127) reports its shard: every shard of the current
+ * generation must keep polling, because each one alone watches its sessions.
+ *
+ * Resharding (#144 S1): each shard count is a generation, begun at its first poll (or its first
+ * poll after it fell silent). The newest generation still polling is the current one; a shard of
+ * it that has not polled yet counts from the generation's start, so the other new shards get the
+ * usual silence allowance to start, and one that never starts still raises the alarm. Old
+ * shards still polling during a rollout neither hide a missing new shard nor raise an alarm, and
+ * a rollout abandoned before every new shard started falls back to the old generation.
  */
 export function noteWorkerPoll(store: Store, examId: string, now = Date.now(), shard?: { index: number; count: number }) {
   store.liveSignals.workerSeen.set(examId, now);
   const shards = store.liveSignals.workerShards;
   if (!shard || shard.count <= 1) { shards.delete(examId); return; }
-  let row = shards.get(examId);
-  if (!row || row.count !== shard.count) shards.set(examId, row = { count: shard.count, seen: new Map() });
+  let generations = shards.get(examId);
+  if (!generations) shards.set(examId, generations = new Map());
+  let row = generations.get(shard.count);
+  if (!row || newestPoll(row) < now - T.workerSilentMs) generations.set(shard.count, row = { since: now, seen: new Map() });
   row.seen.set(shard.index, now);
+  // Generations silent for long are forgotten (a reshard back to their count begins anew).
+  for (const [count, other] of generations) if (other !== row && newestPoll(other) < now - 10 * T.workerSilentMs) generations.delete(count);
 }
 
-/** The poll time that decides liveness: the oldest across shards (a shard never seen counts as missing). */
-function oldestShardPoll(store: Store, examId: string): number | undefined {
-  const row = store.liveSignals.workerShards.get(examId);
-  if (!row) return store.liveSignals.workerSeen.get(examId);
+type ShardGeneration = { since: number; seen: Map<number, number> };
+const newestPoll = (row: ShardGeneration) => Math.max(row.since, ...row.seen.values());
+
+/** The generation that decides liveness: the newest one still polling, else the newest one. */
+function currentGeneration(generations: Map<number, ShardGeneration>, now: number): [number, ShardGeneration] | undefined {
+  const rows = [...generations].sort((a, b) => b[1].since - a[1].since);
+  return rows.find(([, row]) => newestPoll(row) >= now - T.workerSilentMs) ?? rows[0];
+}
+
+/** The poll time that decides liveness: the oldest across the current generation's shards (one not seen yet: its start). */
+function oldestShardPoll(store: Store, examId: string, now: number): number | undefined {
+  const generations = store.liveSignals.workerShards.get(examId);
+  const current = generations && currentGeneration(generations, now);
+  if (!current) return store.liveSignals.workerSeen.get(examId);
+  const [count, row] = current;
   let oldest = Infinity;
-  for (let index = 0; index < row.count; index++) oldest = Math.min(oldest, row.seen.get(index) ?? -Infinity);
-  return Number.isFinite(oldest) ? oldest : undefined;
+  for (let index = 0; index < count; index++) oldest = Math.min(oldest, row.seen.get(index) ?? row.since);
+  return oldest;
 }
 
 function watchedExams(store: Store) {
@@ -1086,7 +1132,7 @@ function watchedExams(store: Store) {
 export function aiWorkerStatus(store: Store, examId: string, now = Date.now(), watched = watchedExams(store)) {
   const seen = store.liveSignals.workerSeen.get(examId);
   if (!watched.has(examId)) return { state: "idle" as const, last_seen_at: seen ?? null };
-  const since = Math.max(oldestShardPoll(store, examId) ?? 0, store.liveSignals.workerWatch.get(examId) ?? now);
+  const since = Math.max(oldestShardPoll(store, examId, now) ?? 0, store.liveSignals.workerWatch.get(examId) ?? now);
   const silent = now - since;
   return silent > T.workerSilentMs
     ? { state: "down" as const, last_seen_at: seen ?? null, silent_s: Math.round(silent / 1000), since }
@@ -1138,6 +1184,117 @@ function workerWork(store: Store, now: number, apply: boolean) {
   return due;
 }
 
+// ---------------------------------------------------------------- media-server outage (#144 L1)
+
+const mediaItem = (store: Store, examId: string) =>
+  [...store.triageItems.values()].find((i) => i.examId === examId && i.kind === "system" && i.status === "open" && i.alarm?.kind === "media_outage");
+
+/** The session's STREAM_LOST conditions that still hold (not the intermittent rule's). */
+const lostConditions = (s: SessionRow) =>
+  Object.entries(s.signals?.conditions ?? {}).filter(([key, c]) => key.startsWith("STREAM_LOST:") && c.clearedAt === undefined);
+
+/**
+ * One exam-wide item when most of a live-media exam's candidates lose a required stream together
+ * (MEDIA_OUTAGE): a LiveKit restart, or the room failing. Their STREAM_LOST conditions are held back
+ * (`outage`) while it lasts; one already open is closed as part of it (`outage: media`, no risk). When
+ * the outage ends, a stream still lost counts from then after MEDIA_OUTAGE.settleMs, so a candidate
+ * who stays dark is still flagged on their own. With `apply` false only says whether something would change.
+ */
+function mediaWork(store: Store, now: number, apply: boolean) {
+  const rooms = new Map<string, SessionRow[]>();
+  for (const s of store.sessions.values()) {
+    if (!live(store, s)) continue;
+    let room = rooms.get(s.examId);
+    if (!room) {
+      if (!requiredStreams(store, s.examId).length) continue;
+      rooms.set(s.examId, room = []);
+    }
+    room.push(s);
+  }
+  for (const item of store.triageItems.values()) {
+    if (item.kind === "system" && item.status === "open" && item.alarm?.kind === "media_outage" && !rooms.has(item.examId)) rooms.set(item.examId, []);
+  }
+  let due = false;
+  for (const [examId, sessions] of rooms) {
+    // Sessions whose loss is part of the outage (held back) or recent enough to be (lost together).
+    let held = 0;
+    const down: SessionRow[] = [];
+    for (const s of sessions) {
+      const lost = lostConditions(s);
+      const outage = lost.some(([, c]) => c.outage);
+      if (outage) held++;
+      if (outage || lost.some(([, c]) => c.since >= now - MEDIA_OUTAGE.windowMs)) down.push(s);
+    }
+    const holds = down.length >= MEDIA_OUTAGE.minSessions && down.length >= MEDIA_OUTAGE.fraction * sessions.length;
+    const item = mediaItem(store, examId);
+    const alarmOn = !!item && item.alarm!.recoveredAt === undefined;
+    if (holds) {
+      const fresh = down.flatMap((s) => lostConditions(s).filter(([, c]) => !c.outage && c.since >= now - MEDIA_OUTAGE.windowMs).map(([key]) => [s, key] as const));
+      if (!fresh.length && alarmOn) continue;
+      due = true;
+      if (!apply) continue;
+      // Dated from the first loss that is part of it.
+      const since = Math.min(now, ...down.flatMap((s) => lostConditions(s).filter(([, c]) => c.outage || c.since >= now - MEDIA_OUTAGE.windowMs).map(([, c]) => c.since)));
+      for (const [s, key] of fresh) holdBack(store, s, key, now);
+      if (!alarmOn) raiseMediaAlarm(store, examId, item, since, now);
+    } else if (held || alarmOn) {
+      due = true;
+      if (!apply) continue;
+      // Over: a stream still lost counts from now, once clients had time to publish again.
+      for (const s of sessions) {
+        for (const [, c] of lostConditions(s)) {
+          if (!c.outage) continue;
+          delete c.outage;
+          c.since = now;
+          c.waitMs = MEDIA_OUTAGE.settleMs;
+        }
+      }
+      if (alarmOn) {
+        item!.alarm!.recoveredAt = now;
+        item!.reason = "Live video is back. Review what happened meanwhile, then acknowledge.";
+        item!.updatedAt = now;
+        persistItem(item!);
+      }
+    }
+  }
+  return due;
+}
+
+/** Hold one stream loss back as part of the outage; close its episode if it already opened (no risk). */
+function holdBack(store: Store, s: SessionRow, key: string, now: number) {
+  const st = state(s);
+  const c = st.conditions[key];
+  const stream = key.slice("STREAM_LOST:".length);
+  const span = st.streams?.[stream]?.at(-1);
+  if (span && span.to === undefined) span.outage = true;
+  if (!c.episodeId) { c.outage = true; return; }
+  hold(store, s, key, c.since, { ...c.details, outage: "media" }, now);
+  release(store, s, key, now);
+  // Still lost: held back like the others, so it counts again if it stays lost after the outage.
+  if (!st.conditions[key] && streamLost(s, stream)) st.conditions[key] = { since: now, details: { stream }, outage: true };
+}
+
+function raiseMediaAlarm(store: Store, examId: string, item: TriageItem | undefined, since: number, now: number) {
+  // No duration in the text: the console words it from `alarm.since` at view time.
+  const reason = "Live video stopped for most candidates at once (media server). Their streams are not flagged one by one: watch candidates directly until it is back.";
+  if (item) {
+    item.alarm = { kind: "media_outage", since };
+    item.reason = reason;
+    item.severity = "high";
+    item.updatedAt = now;
+    persistItem(item);
+    return;
+  }
+  const exam = store.exams.get(examId)!;
+  const created: TriageItem = {
+    id: randomUUID(), orgId: exam.orgId, examId, sessionId: "", kind: "system", severity: "high", reason, types: [], episodeIds: [], evidence: [],
+    riskAtCreation: 0, status: "open", createdAt: now, updatedAt: now, alarm: { kind: "media_outage", since },
+  };
+  store.triageItems.set(created.id, created);
+  store.audit.push({ orgId: exam.orgId, action: "media.outage", payload: { examId, itemId: created.id, since } });
+  persistItem(created);
+}
+
 // ---------------------------------------------------------------- periodic work
 
 /** Time a live session's hint stream became overdue, if it has. */
@@ -1187,6 +1344,15 @@ function sessionWork(store: Store, s: SessionRow, now: number, apply: boolean) {
     if (apply) hold(store, s, "HINTS_UNAVAILABLE", overdue.at, { reason: overdue.reason }, now);
   }
   if (ended(s)) return due;
+  // Already open when the outage was confirmed (#144 G1): closed as part of it, with no risk.
+  const offline = s.signals?.conditions.LAPTOP_DISCONNECTED;
+  if (offline?.episodeId && offline.clearedAt === undefined && offline.details.outage === undefined && gatewayOutage(store, s)) {
+    due = true;
+    if (apply) {
+      hold(store, s, "LAPTOP_DISCONNECTED", offline.since, { ...offline.details, outage: "gateway" }, now);
+      release(store, s, "LAPTOP_DISCONNECTED", now);
+    }
+  }
   // A leave's live clock stops while the exam is not live and restarts on resume (#135).
   if (leaveClockDue(store, s, now)) {
     due = true;
@@ -1217,12 +1383,15 @@ function sessionWork(store: Store, s: SessionRow, now: number, apply: boolean) {
 
 /** True when signalsTick would change something. Only in-memory clocks (never checkpointed) are touched. */
 export function signalsDue(store: Store, now = Date.now()) {
+  if (mediaWork(store, now, false)) return true;
   for (const s of store.sessions.values()) if (sessionWork(store, s, now, false)) return true;
   return workerWork(store, now, false);
 }
 
-/** Open and close signal episodes whose time has come, note overdue hint streams, and watch the AI worker. */
+/** Open and close signal episodes whose time has come, note overdue hint streams, and watch the media server and the AI worker. */
 export function signalsTick(store: Store, now = Date.now()) {
+  // First: a media outage holds stream losses back before their grace runs out (#144 L1).
+  mediaWork(store, now, true);
   for (const s of store.sessions.values()) sessionWork(store, s, now, true);
   workerWork(store, now, true);
 }

@@ -9,7 +9,7 @@ import { Store, type Role } from "../src/store.js";
 import { applyWebhook, verifyJwt, type WebhookEvent } from "../src/media.js";
 import { grantsDue, liveKitRoomService, processRevocations, reconcileGrants, revocationsDue } from "../src/media-revoke.js";
 import { tickDue } from "../src/worker.js";
-import { ingestFinding, mintWorkerCredential, WORKER_CREDENTIAL_TTL_S, type FindingInput } from "../src/triage.js";
+import { FINDING_LATE_MS, ingestFinding, mintWorkerCredential, WORKER_CREDENTIAL_TTL_S, type FindingInput } from "../src/triage.js";
 import { LiveDesk } from "../src/live-desk.js";
 import { startedCandidate } from "./helpers/candidate.js";
 import { grantConsent } from "./helpers/consent.js";
@@ -382,9 +382,14 @@ test("#111-9/10 findings: per-item batch results, nothing recorded for refused i
     const state = await (await fetch(`${base}/exams/${f.exam.id}/worker/state`, { headers: headers() })).json();
     assert.deepEqual(state.sessions.map((s: any) => [s.lifecycle, s.desired, s.in_exam]), [["READY", "READY", false]]);
 
-    // A closed exam takes no findings at all.
+    // A just-closed exam takes only findings observed while the session was in it (#144 F1), one by
+    // one; once FINDING_LATE_MS has passed it takes no findings at all.
     f.session.desired = f.session.observed = "IN_EXAM";
     f.store.closeExam({ ...f.ctx, stepUpUntil: Date.now() + 60_000 }, f.exam.id, true);
+    const late = await post({ findings: [finding(f.session.id)] });
+    assert.equal(late.status, 200);
+    assert.equal((await late.json()).results[0].code, "SESSION_NOT_IN_EXAM", "this session's in-exam time was not recorded: judged on its state now (ended)");
+    f.store.exams.get(f.exam.id)!.closedAt = Date.now() - FINDING_LATE_MS - 1_000;
     const closed = await post({ findings: [finding(f.session.id)] });
     assert.equal(closed.status, 409);
     assert.equal((await closed.json()).code, "EXAM_CLOSED");

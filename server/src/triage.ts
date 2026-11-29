@@ -207,6 +207,11 @@ const SEEN_KEPT = 500;
 const RESOLVED_KEPT = 5_000;
 const MAX_PAST_MS = 12 * 3600_000;
 const MAX_FUTURE_MS = 60_000;
+/**
+ * A closed exam still takes findings this long after it closed (#144 F1): the worker's outbox may
+ * deliver late after a control-plane outage. Each must be dated in a span the session was in the exam.
+ */
+export const FINDING_LATE_MS = 15 * 60_000;
 
 export type Evidence = { track_sid: string; stream: string; from: number; to: number };
 /** Plain facts shown to staff with a finding (counts, names, reasons). Never biometric data. */
@@ -230,7 +235,8 @@ export type TriageItem = {
   status: "open" | "resolved"; escalated?: boolean; createdAt: number; updatedAt: number;
   claimedBy?: string; claimUntil?: number; resolvedBy?: string; resolvedAt?: number; action?: TriageAction; note?: string;
   /** For `system` items: what the alarm is about, when it began and when it cleared. */
-  alarm?: { kind: "worker_silent"; since: number; recoveredAt?: number };
+  /** `worker_silent`: the AI worker stopped polling (#118); `media_outage`: most of the room's streams dropped together (#144 L1). */
+  alarm?: { kind: "worker_silent" | "media_outage"; since: number; recoveredAt?: number };
   /**
    * For CLOCK_HOLD_REVIEW items: the facts behind the decision (#118), so the console words it at view time.
    * `offlineMs`: unconfirmed offline time when raised (under any hold, #121); `interruptedMs`: unconfirmed
@@ -252,10 +258,17 @@ const decay = (ageMs: number) => Math.pow(0.5, Math.max(0, ageMs) / RISK.halfLif
 
 export type RiskPart = { kind: "episode" | "combo"; types: FindingType[]; value: number; episodeIds: string[] };
 
+/**
+ * A server episode closed as part of a wider outage (#144): a gateway-wide outage the server confirmed
+ * (LAPTOP_DISCONNECTED, `outage: gateway`) or a media-server outage (STREAM_LOST, `outage: media`). It
+ * stays on the timeline but carries no risk. Only the server's own episodes: worker details cannot set it.
+ */
+export const outageEpisode = (e: Pick<Episode, "source" | "details">) => e.source === "server" && typeof e.details?.outage === "string";
+
 /** Risk of a set of episodes at `now`, with each contribution (for the queue's reason text). */
 export function riskScore(episodes: readonly Episode[], now: number): { score: number; parts: RiskPart[] } {
   const parts: RiskPart[] = [];
-  const live = episodes.filter((e) => decay(now - (e.endedAt ?? now)) > 0.01);
+  const live = episodes.filter((e) => !outageEpisode(e) && decay(now - (e.endedAt ?? now)) > 0.01);
   for (const e of live) {
     const end = e.endedAt ?? now;
     const value = RISK.severity[e.type].weight * e.confidence * durationWeight(end - e.startedAt) * decay(now - end);
@@ -393,6 +406,7 @@ export function evaluateSession(store: Store, session: SessionRow, now = Date.no
  * evidence the way losing the phone does (PHONE_LOST).
  */
 function urgentEpisode(e: Episode) {
+  if (outageEpisode(e)) return false;
   // A desk view back within its grace period is only an instant in the timeline (#128), never urgent.
   return RISK.severity[e.type].immediate || (e.type === "STREAM_LOST" && e.details?.stream === "phone:camera" && e.details?.reason !== "brief")
     // Another program hidden from screen capture and running under the exam app's name (#124):
@@ -519,11 +533,13 @@ const inExam = (s: SessionRow) => s.desired === "IN_EXAM" && (s.observed === "IN
 /**
  * Why one finding cannot be stored, or undefined. Never mutates: a refused finding leaves no
  * trace (not even its id in the dedup window), so a corrected retry is not mistaken for a replay.
- * Findings count only for an open exam and a session taking it: a start or instant report needs
- * the session in the exam now; an end report is accepted for an episode opened while it was.
+ * Findings count only for an exam that takes them (open, or just closed: takesFindings) and a
+ * session that was in it when the finding was observed (#144 F1: `started_at` in one of its
+ * in-exam spans, whatever its state now); an end report is accepted for an episode already stored.
+ * A refusal for a session not in the exam is final (`retryable: false`): its spans never grow back.
  */
 export function findingProblem(store: Store, examId: string, input: FindingInput, now = Date.now()): ApiError | undefined {
-  if (store.exams.get(examId)?.status !== "OPEN") return new ApiError("EXAM_CLOSED", "The exam is not open.", 409);
+  if (!takesFindings(store.exams.get(examId), now)) return new ApiError("EXAM_CLOSED", "The exam is not open.", 409);
   const session = store.sessions.get(input.session_id);
   if (!session || session.examId !== examId) return new ApiError("NOT_FOUND", "session not found in this exam", 404);
   for (const at of [input.started_at, input.ended_at ?? input.started_at, ...input.evidence.flatMap((e) => [e.from, e.to])]) {
@@ -532,10 +548,40 @@ export function findingProblem(store: Store, examId: string, input: FindingInput
   if (session.ai?.seen.includes(input.finding_id)) return undefined;
   const episode = session.ai?.episodes.find((e) => e.id === input.episode_id);
   if (episode && episode.type !== input.type) return new ApiError("CONFLICT", "episode_id belongs to another finding type", 409);
-  if (!inExam(session) && !(input.phase === "end" && episode)) {
+  if (input.phase === "end" && episode) return undefined;
+  if (!observedInExam(session, input.started_at)) {
     return new ApiError("SESSION_NOT_IN_EXAM", "Findings count only while the session is in the exam.", 409);
   }
   return undefined;
+}
+
+/** Allowance at the edges of an in-exam span for the worker's frame clock (#144 F1). */
+const SPAN_SKEW_MS = 2_000;
+
+/**
+ * Whether a finding observed at `at` falls in a span when the session was in the exam (#144 F1).
+ * Judged on the recorded lifecycle spans (store.ts examSpans), so a finding delivered late (the
+ * control plane was unavailable, the outbox caught up) still counts once the candidate is paused or
+ * has ended, and one dated before the exam, in a pause or after the end never does, whatever the
+ * session's state now. A session with no recorded span (in the exam since before spans were kept)
+ * falls back to its state now.
+ */
+function observedInExam(session: SessionRow, at: number) {
+  const spans = session.examSpans;
+  if (!spans?.length) return inExam(session);
+  // The open span runs on (the timestamp window already bounds how far ahead a finding may be dated).
+  return spans.some((span) => at >= span.from - SPAN_SKEW_MS && (span.to === undefined || at <= span.to + SPAN_SKEW_MS));
+}
+
+/**
+ * The exam takes worker findings: open, or closed less than FINDING_LATE_MS ago (#144 F1). After
+ * that the whole request is refused with EXAM_CLOSED, which tells the worker to drop its outbox; a
+ * single finding is never refused with EXAM_CLOSED within the allowance (only SESSION_NOT_IN_EXAM).
+ */
+export function takesFindings(exam: { status: string; closedAt?: number } | undefined, now = Date.now()) {
+  if (!exam) return false;
+  if (exam.status === "OPEN") return true;
+  return exam.status === "CLOSED" && exam.closedAt !== undefined && now - exam.closedAt <= FINDING_LATE_MS;
 }
 
 /** Store one worker finding. Replays (same finding_id) change nothing; refused findings change nothing. */
@@ -1137,8 +1183,9 @@ export function installTriage(app: Express, store: Store, cfg: AppConfig, staffF
    */
   app.post("/api/v1/exams/:id/worker/findings", handle((req, res) => {
     const { exam } = worker(req);
-    openOnly(exam);
     const now = Date.now();
+    // A just-closed exam still takes findings observed while it ran (#144 F1); after that, EXAM_CLOSED.
+    if (!takesFindings(exam, now)) openOnly({ status: "CLOSED" });
     const accepted = (finding: FindingInput) => {
       const result = ingestFinding(store, exam.id, finding, now);
       return { finding_id: finding.finding_id, status: result.duplicate ? "duplicate" : "accepted", duplicate: result.duplicate,

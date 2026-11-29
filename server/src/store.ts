@@ -237,6 +237,22 @@ export const STREAM_EVENTS = new Set(["STREAM_LOST", "STREAM_RESTORED"]);
 /** A laptop that sends no heartbeat for this long is treated as disconnected. */
 export const HEARTBEAT_TIMEOUT_MS = 30_000;
 const TIMELINE_LIMIT = 500;
+/** Lifecycle spans kept per session (#144 F1); a pause-resume cycle adds one. */
+const EXAM_SPANS_KEPT = 50;
+
+/** In the exam for the AI worker and its findings (triage.ts inExam): desired IN_EXAM, laptop in it or DEGRADED. */
+export const inExamForFindings = (s: { desired: string; observed: string }) => s.desired === "IN_EXAM" && (s.observed === "IN_EXAM" || s.observed === "DEGRADED");
+
+/** Open or close the session's current in-exam span (#144 F1). Called on every lifecycle change (syncExamClock). */
+function noteExamSpan(session: { desired: string; observed: string; examSpans?: { from: number; to?: number }[] }, at: number) {
+  const open = session.examSpans?.at(-1);
+  const inside = open !== undefined && open.to === undefined;
+  if (inExamForFindings(session) === inside) return;
+  if (inside) { open.to = Math.max(open.from, at); return; }
+  const spans = session.examSpans ??= [];
+  spans.push({ from: at });
+  if (spans.length > EXAM_SPANS_KEPT) spans.splice(0, spans.length - EXAM_SPANS_KEPT);
+}
 
 export class Store {
   pepper: string;
@@ -295,6 +311,12 @@ export class Store {
      * through `walThrough`, the agent healthy) resumes it without an invigilator (autoResume()).
      */
     autoResume?: { deviceId: string; since: number; walThrough?: number };
+    /**
+     * #144 F1: when the session was in the exam for the AI (desired IN_EXAM, laptop IN_EXAM or
+     * DEGRADED), from the lifecycle transitions (syncExamClock); the last span is open while it still
+     * is. A finding delivered late counts if it was observed in one of them (triage.ts findingProblem).
+     */
+    examSpans?: { from: number; to?: number }[];
   }>();
   /** LiveKit grants issued, keyed by `${room}|${identity}` (media.ts, media-revoke.ts). */
   mediaGrants = new Map<string, MediaGrantRow>();
@@ -334,8 +356,11 @@ export class Store {
   presence = new Map<string, { online: boolean; ts: number }>();
   /** In-memory signal clocks (signals.ts): AI worker polls and when watching began. Never checkpointed. */
   liveSignals = { workerSeen: new Map<string, number>(), workerWatch: new Map<string, number>(), hintWatch: new Map<string, number>(),
-    /** Sharded AI workers (#127): per exam, the shard count of the latest poll and each shard's last poll. */
-    workerShards: new Map<string, { count: number; seen: Map<number, number> }>() };
+    /**
+     * Sharded AI workers (#127): per exam, one generation per shard count, with when it began (its
+     * first poll, #144 S1) and each shard's last poll.
+     */
+    workerShards: new Map<string, Map<number, { since: number; seen: Map<number, number> }>>() };
   agentCapabilities = new Map<string, { allowed: string[]; observationMode: string; deviceId?: string }>();
   assessments = new Map<string, Assessment>();
   candidateAccess = new Map<string, CandidateAccess>();
@@ -436,6 +461,7 @@ export class Store {
   /** Stop or restart the exam clock at the moment the session's state changed. */
   syncExamClock(sessionId: string, at = Date.now()) {
     const session = this.sessions.get(sessionId);
+    if (session) noteExamSpan(session, at);
     const attempt = session && this.examAttempts.get(session.enrollmentId);
     if (attempt && attempt.sessionId === sessionId && !attempt.receipt) accrueClock(this, attempt, at);
   }
