@@ -8,7 +8,8 @@ import { plural } from "../labels";
 import { applyBatch, applyDelta, type DeltaBatch, type Snapshot } from "../stream";
 import { needsRefresh, usePush, type PushEvent } from "../push";
 import { AiChecksAlarm } from "../components/AiChecksAlarm";
-import { itemHeadline, itemSummary, type AiWorkerStatus, type QueueList } from "../queue";
+import { MediaOutageAlarm } from "../components/MediaOutageAlarm";
+import { activeMediaOutage, itemHeadline, itemSummary, type AiWorkerStatus, type QueueList } from "../queue";
 import { attentionCount, badgesBySession, openItems, queueOrder } from "../attention";
 import { describeOutcome, runInBatches } from "../bulk";
 import { LatestOnly } from "../refresh-gate";
@@ -126,6 +127,7 @@ export function CommandCenter() {
   usePush(id ? { topic: "exam.queue", exam_id: id } : null, (event) => { if (needsRefresh(event)) refreshQueue(); }, { poll: refreshQueue, intervalMs: 10_000 });
   const aiStatus = queue?.ai_worker ?? (snap as (Snapshot & { ai_worker?: AiWorkerStatus }) | null)?.ai_worker;
   const attention = queue ? attentionCount(queue) : undefined;
+  const mediaOutage = activeMediaOutage(queue?.items);
   const badges = React.useMemo(() => badgesBySession(queue?.items ?? [], queue?.server_time), [queue]);
   // Exam-wide open items head the Alerts list (#134).
   const systemAlerts = React.useMemo(() => queueOrder(openItems(queue?.items ?? []).filter((item) => item.kind === "system"))
@@ -187,6 +189,7 @@ export function CommandCenter() {
       {auth.can("session.command") && startReason && <span className="field-help" id="desk-actions-help">{startReason}</span>}</div>
     {liveRequired && auth.can("session.command") && (ready.length > startable.length || interrupted.length > recoverable.length) && <div className="notice notice-warning" role="status"><Icon name="alert"/><span>Candidates can only start or resume while an invigilator watches them live. Select “Start live viewing” below first.</span></div>}
     {aiStatus?.state === "down" && <AiChecksAlarm silentS={aiStatus.silent_s}/>}
+    {mediaOutage?.alarm && <MediaOutageAlarm since={mediaOutage.alarm.since} now={queue!.server_time}/>}
     <ErrorNotice error={error} retry={() => setRevision((n) => n + 1)}/>{progress && <div className="notice" role="status"><span>{progress}</span></div>}{receipt && <div className="notice notice-success" role="status"><Icon name="check"/><span>{receipt}</span></div>}
     {failures && <div className="notice notice-warning" role="alert"><Icon name="alert"/><span>{failures}</span></div>}
     {snap ? <ProctorDesk key={id} examId={id} sessions={snap.sessions} badges={badges} attention={attention} systemAlerts={systemAlerts} queueLink={`/exams/${id}/queue`} rosterCount={rosterSize} setupLink={`/exams/${id}/setup`} canWatch={auth.can("session.live_view")} onCoverage={setCovered} mediaTransport={exam?.media_available ? exam?.media_transport : undefined}/> : <Loading label="Connecting to the live desk…"/>}

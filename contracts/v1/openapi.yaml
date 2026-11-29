@@ -415,6 +415,9 @@ paths:
                 properties:
                   id: { type: string }
                   token: { type: string }
+        "409":
+          description: "ENROLLMENT_ERASED: the candidate's data was erased (re-add them to the roster to admit them again); CONFLICT: the exam is closed or the candidate's session ended"
+          $ref: "#/components/responses/Error"
   /api/v1/enroll:
     post:
       tags: [Enrollments]
@@ -446,6 +449,7 @@ paths:
         "401":
           $ref: "#/components/responses/Error"
         "409":
+          description: "ENROLLMENT_ERASED: the candidate's data was erased (re-add them to the roster to admit them again); CONFLICT: the code was already used, enrollment is not open, or the session ended"
           $ref: "#/components/responses/Error"
   /api/v1/sessions/{id}:
     get:
@@ -551,6 +555,9 @@ paths:
                   token: { type: string }
                   expires_s: { type: integer }
                   can_register_agent: { type: boolean, const: false }
+        "409":
+          description: "ENROLLMENT_ERASED: the candidate's data was erased (re-add them to the roster to admit them again); CONFLICT: the exam is closed or the session ended; GUARDIAN_CONSENT_REQUIRED"
+          $ref: "#/components/responses/Error"
   /api/v1/sessions/{id}/phone-pair:
     post:
       tags: [Sessions]
@@ -569,6 +576,9 @@ paths:
       responses:
         "200":
           description: Phone device credential
+        "409":
+          description: "ENROLLMENT_ERASED: the candidate's data was erased (re-add them to the roster to admit them again); CONFLICT: the code was already used, the exam is closed or the session ended; GUARDIAN_CONSENT_REQUIRED"
+          $ref: "#/components/responses/Error"
         default:
           $ref: "#/components/responses/Error"
   /api/v1/sessions/{id}/phone-pair/revoke:
@@ -665,6 +675,9 @@ paths:
                   object_key: { type: string }
                   url: { type: string }
                   expires_s: { type: integer }
+        "409":
+          description: "SESSION_ERASED: the candidate was erased or the session's evidence purged; nothing more is stored for it"
+          $ref: "#/components/responses/Error"
   /api/v1/media/{id}/verify:
     post:
       tags: [Media]
@@ -806,6 +819,9 @@ paths:
       responses:
         "200":
           description: Provisional finding
+        "409":
+          description: "SESSION_ERASED: the candidate was erased or the session's evidence purged; nothing more is stored for it"
+          $ref: "#/components/responses/Error"
   /api/v1/findings/{id}/reviewers:
     post:
       tags: [Findings]
@@ -852,6 +868,9 @@ paths:
       responses:
         "200":
           description: Appeal created
+        "409":
+          description: "SESSION_ERASED: the candidate was erased or the session's evidence purged; nothing more is stored for it; CONFLICT: the finding is not appealable or already has an appeal"
+          $ref: "#/components/responses/Error"
   /api/v1/models/{alias}:
     put:
       tags: [Platform]
@@ -1379,6 +1398,9 @@ paths:
       responses:
         "200":
           description: OK
+        "409":
+          description: "ENROLLMENT_ERASED: the candidate's data was erased (re-add them to the roster to admit them again)"
+          $ref: "#/components/responses/Error"
         default:
           $ref: "#/components/responses/Error"
   /api/v1/exams/{id}/submissions:
@@ -1611,6 +1633,9 @@ paths:
       responses:
         "200":
           description: OK
+        "409":
+          description: "ENROLLMENT_ERASED: the candidate's data was erased (re-add them to the roster to admit them again)"
+          $ref: "#/components/responses/Error"
         default:
           $ref: "#/components/responses/Error"
   /api/v1/candidate/assessment:
@@ -3007,6 +3032,21 @@ components:
             paused_since: { type: [integer, "null"] }
             cap_ms: { type: [integer, "null"] }
             hold_reason: { type: [string, "null"] }
+        alarm:
+          type: object
+          description: |
+            Exam-wide (system) alarms only, worded by the console at view time. `worker_silent`: the
+            automatic checks stopped; `media_outage`: live video stopped for most candidates at once.
+            `ended` (#152 F2, media_outage only): null while the alarm is on; `recovered` when it cleared; `capped`
+            (media_outage) when the holds ran out, or the server's own evidence of an outage stopped,
+            while streams were still lost: those are now flagged one by one, and the media server may
+            still be down.
+          required: [kind, since, recovered_at]
+          properties:
+            kind: { type: string, enum: [worker_silent, media_outage] }
+            since: { type: integer }
+            recovered_at: { type: [integer, "null"] }
+            ended: { type: [string, "null"], enum: [recovered, capped, null] }
     TriageQueue:
       type: object
       required: [exam_id, server_time, items, total, ai_worker]

@@ -218,6 +218,15 @@ Exam admins handle requests on **Settings → Privacy** (recent identity verific
   results, events (memory, `event` table and the raw export outbox), check records, signals and the
   managed-computer fingerprint, and commands; the roster keeps an anonymous entry and the access log
   keeps id-only entries.
+- **After erasure (#150):** an erased candidate is never admitted again under the same roster entry:
+  issuing an enrollment token, a candidate access code or a phone pairing code, redeeming an
+  enrollment token or a pairing code, and joining the candidate page answer 409
+  `ENROLLMENT_ERASED` (to admit the person again, add them to the roster as a new entry). So an
+  erased candidate's pre-exam session can never be reused, and its data is never recreated where
+  retention would skip it. Nothing more is stored for an erased session, or one whose evidence the
+  retention job purged: AI findings and stills, human review findings, appeals and evidence uploads
+  answer 409 `SESSION_ERASED`, and LiveKit webhooks and room listings for it are ignored (its media
+  state is not recreated).
 - **Erasure of append-only history (#112, #123):** `answer_revision`, `answer_mark`,
   `result_release`, `result_withdrawal`, `ai_finding` and `consent_record` refuse edits and deletes
   from the application. The right to erasure takes precedence: erasure deletes the candidate's rows

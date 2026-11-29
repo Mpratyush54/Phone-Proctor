@@ -182,6 +182,24 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * The candidate was erased, or the session's evidence purged (#146 item 3, #150 items 3-4): a late
+ * finding, still, upload, human finding, appeal or media webhook would recreate data for them that
+ * nothing deletes again. Refused for good, whatever the session's state.
+ */
+export function sessionErased(store: Store, session: { id: string; enrollmentId: string; evidencePurgedAt?: number }) {
+  return store.enrollments.get(session.enrollmentId)?.erasedAt !== undefined || session.evidencePurgedAt !== undefined
+    || store.privacy.purged[session.id] !== undefined;
+}
+/** The refusal for an erased or purged session: final (`retryable: false` in a batch; 409 on its own, which the worker drops for good). */
+export const erasedError = () => new ApiError("SESSION_ERASED", "This candidate's data was erased or purged: nothing more is stored for them.", 409);
+/**
+ * The refusal for an erased enrollment (#150 item 2): no token, candidate code, pairing code or
+ * device credential is issued or redeemed for it, so an erased candidate is never re-admitted.
+ */
+export const enrollmentErasedError = () =>
+  new ApiError("ENROLLMENT_ERASED", "This candidate's data was erased. Add them to the roster again to admit them.", 409);
+
 export interface StaffContext {
   userId: string;
   orgId: string;
@@ -978,6 +996,7 @@ export class Store {
     if (!en) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, en.orgId);
     this.requireOnExam(ctx, "roster.import", en.examId);
+    if (en.erasedAt !== undefined) throw enrollmentErasedError();
     if (this.exams.get(en.examId)?.status === "CLOSED") throw new ApiError("CONFLICT", "This exam is closed.", 409);
     const session = [...this.sessions.values()].find((s) => s.enrollmentId === en.id);
     if (session?.desired === "ENDED" || session?.observed === "ENDED") throw new ApiError("CONFLICT", "ended enrollment cannot issue new credentials", 409);
@@ -1052,6 +1071,7 @@ export class Store {
     if (!tok || tok.revoked || Date.now() > tok.expires) throw new ApiError("AUTH_DENIED", "The enrollment code is invalid or expired.", 401);
     if (tok.redeemed) throw new ApiError("CONFLICT", "The enrollment code was already used.", 409);
     const en = this.enrollments.get(tok.enrollmentId)!;
+    if (en.erasedAt !== undefined) throw enrollmentErasedError();
     if (this.exams.get(en.examId)?.status !== "OPEN") throw new ApiError("CONFLICT", "Enrollment for this exam is not open.", 409);
     const previous = [...this.sessions.values()].find((s) => s.enrollmentId === en.id);
     if (previous?.desired === "ENDED" || previous?.observed === "ENDED") throw new ApiError("CONFLICT", "ended enrollment cannot be resumed", 409);
@@ -1098,6 +1118,7 @@ export class Store {
     if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, session.orgId);
     this.requireOnExam(ctx, "session.command", session.examId);
+    if (this.enrollments.get(session.enrollmentId)?.erasedAt !== undefined) throw enrollmentErasedError();
     if (session.desired === "ENDED" || session.observed === "ENDED") throw new ApiError("CONFLICT", "ended sessions cannot pair devices", 409);
     if (this.exams.get(session.examId)?.status === "CLOSED") throw new ApiError("CONFLICT", "This exam is closed.", 409);
     this.requireGuardianConsent(session.enrollmentId);
@@ -1144,6 +1165,7 @@ export class Store {
     if (tok.redeemed) throw new ApiError("CONFLICT", "The pairing code was already used.", 409);
     const session = this.sessions.get(sessionId);
     if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
+    if (this.enrollments.get(session.enrollmentId)?.erasedAt !== undefined) throw enrollmentErasedError();
     if (session.desired === "ENDED" || session.observed === "ENDED") throw new ApiError("CONFLICT", "ended sessions cannot pair devices", 409);
     if (this.exams.get(session.examId)?.status === "CLOSED") throw new ApiError("CONFLICT", "This exam is closed.", 409);
     this.requireGuardianConsent(session.enrollmentId);
@@ -1586,6 +1608,8 @@ export class Store {
     if (bytes <= 0 || bytes > 5_000_000) throw new ApiError("VALIDATION", "size", 400);
     const session = this.sessions.get(sessionId);
     if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
+    // Nothing is stored for an erased or purged session (#150 item 3): retention never selects it again.
+    if (sessionErased(this, session)) throw erasedError();
     const id = uuid();
     const key = `${session.orgId}/${sessionId}/${id}`;
     this.media.set(id, { id, orgId: session.orgId, sessionId, key, type: contentType, bytes, sha256, status: "pending_verification", attempts: 0 });
@@ -1636,6 +1660,8 @@ export class Store {
     if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, session.orgId);
     this.requireOnExam(ctx, "review.annotate", session.examId);
+    // A human finding about an erased or purged session would be kept forever (#150 item 3).
+    if (sessionErased(this, session)) throw erasedError();
     if (typeof label !== "string" || !label.trim() || label.length > 2000) throw new ApiError("VALIDATION", "finding note is required", 400);
     const id = uuid();
     this.findings.set(id, { id, sessionId, orgId: session.orgId, label, status: "provisional", actorId: ctx.userId, createdAt: Date.now() });
@@ -1743,6 +1769,7 @@ export class Store {
   appeal(findingId: string, original: string | undefined, appealReviewer: string) {
     const f = this.findings.get(findingId);
     if (!f) throw new ApiError("NOT_FOUND", "not found", 404);
+    this.assertNotErased(f.sessionId);
     if (typeof appealReviewer !== "string" || !appealReviewer) throw new ApiError("VALIDATION", "Choose an appeal reviewer.", 400);
     const excluded = this.findingDecisionMakers(findingId);
     if (original !== undefined && original !== null && !excluded.has(original)) {
@@ -1762,6 +1789,12 @@ export class Store {
     this.appeals.set(id, { id, findingId, original: f.actorId ?? [...excluded][0] ?? "", appealReviewer, requestedAt: Date.now(),
       excluded: [...excluded], findingRevision: revision, findingStatus: f.status });
     return this.appeals.get(id)!;
+  }
+
+  /** Throws SESSION_ERASED (409) when the session's candidate was erased or its evidence purged (#150 item 3). */
+  assertNotErased(sessionId: string) {
+    const session = this.sessions.get(sessionId);
+    if (session ? sessionErased(this, session) : this.privacy.purged[sessionId] !== undefined) throw erasedError();
   }
 
   /** The exam a finding belongs to, through its session. */
@@ -1819,6 +1852,8 @@ export class Store {
     this.assertOrg(ctx, finding.orgId);
     const examId = this.findingExam(findingId);
     this.requireReviewLead(ctx, examId);
+    // An appeal would block retention and erasure of a session that is already gone (#150 item 3).
+    this.assertNotErased(finding.sessionId);
     if (original !== undefined && typeof original !== "string") throw new ApiError("VALIDATION", "invalid original reviewer", 400);
     if (typeof appealReviewer !== "string" || !appealReviewer) throw new ApiError("VALIDATION", "Choose an appeal reviewer.", 400);
     if (appealReviewer === ctx.userId) throw new ApiError("TENANT_DENIED", "You cannot name yourself as the appeal reviewer.", 403);

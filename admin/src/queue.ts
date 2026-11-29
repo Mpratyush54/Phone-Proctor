@@ -24,8 +24,11 @@ export type QueueItem = {
   /**
    * System items (server: signals.ts): the automatic checks stopped (`worker_silent`), or live video
    * stopped for most of the exam's candidates at once (`media_outage`, #144); when, and when it came back.
+   * `ended` (#152 F2): `capped` when a media alarm ended with streams still lost (the holds ran out, or
+   * the server's evidence of an outage stopped): they are flagged one by one and the media server may
+   * still be down. Older servers omit it (read as `recovered` once `recovered_at` is set).
    */
-  alarm?: { kind: "worker_silent" | "media_outage"; since: number; recovered_at: number | null };
+  alarm?: { kind: "worker_silent" | "media_outage"; since: number; recovered_at: number | null; ended?: "recovered" | "capped" | null };
   /**
    * Clock-hold items (#118): unconfirmed offline or interrupted time (#121), or a hold past the time-back
    * limit (`hold_reason`: a staff pause, or lost supervision, #121). Older servers omit the newer fields.
@@ -220,6 +223,19 @@ export function describeFindingDetails(type: string, details: Record<string, Fin
   }
 }
 
+/**
+ * The open media-outage alarm, if any (#152 F3): live video stopped for most candidates at once and
+ * their streams are not flagged one by one, so staff must watch directly.
+ */
+export function activeMediaOutage(items: readonly Pick<QueueItem, "kind" | "status" | "alarm">[] | undefined) {
+  return (items ?? []).find((item) => item.kind === "system" && item.status === "open" && item.alarm?.kind === "media_outage" && item.alarm.recovered_at == null);
+}
+
+/** The banner text for an open media-outage alarm (#152 F3), its duration worded at view time. */
+export function mediaAlarmText(since: number, now: number): string {
+  return `Live video stopped for most candidates at once ${formatDuration(Math.max(0, now - since))} ago, a media server problem. Their lost streams are not flagged one by one: watch candidates directly until it is back.`;
+}
+
 /** The exam-wide alarm shown when the automatic checks stop (server: signals.ts). */
 export function aiAlarmText(silentS?: number): string {
   const since = silentS ? ` for ${formatDuration(silentS * 1000)}` : "";
@@ -241,7 +257,10 @@ export function itemSummary(item: Pick<QueueItem, "kind" | "reason" | "findings"
       : `Automatic checks have not run for ${formatDuration(now - since)} (since ${clock(since)}). Watch candidates directly until this clears.`;
   }
   if (item.alarm?.kind === "media_outage") {
-    const { since, recovered_at: back } = item.alarm;
+    const { since, recovered_at: back, ended } = item.alarm;
+    if (back != null && ended === "capped") {
+      return `Live video has not come back after ${formatDuration(back - since)} (from ${clock(since)}); streams still lost are now flagged one by one. The media server may still be down: keep watching candidates directly, then acknowledge.`;
+    }
     return back != null
       ? `Live video is back after ${formatDuration(back - since)} (from ${clock(since)}). Review what happened meanwhile, then acknowledge. Anyone whose video is still missing is flagged on their own.`
       : `Live video stopped for most candidates at once ${formatDuration(now - since)} ago (since ${clock(since)}), a media server problem. Their streams are not flagged one by one: watch candidates directly until it is back.`;
