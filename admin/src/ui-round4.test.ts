@@ -143,7 +143,7 @@ test("#134 exam-wide alarms rank first everywhere", () => {
     item({ id: "spot", kind: "spot_check", severity: "low", created_at: 0 })];
   assert.deepEqual(queueOrder(items).map((i) => i.id), ["sys", "esc", "high", "low", "spot"]);
   assert.match(read("./pages/Queue.tsx"), /queueOrder\(/);
-  assert.match(read("./pages/Home.tsx"), /queueOrder\(/);
+  assert.match(read("./home-attention.ts"), /queueOrder\(/);
 });
 
 test("#134 the automatic resume says the interrupted time waits for approval and links to the item", () => {

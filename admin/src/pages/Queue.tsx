@@ -3,7 +3,7 @@ import { Link, useLocation, useParams } from "react-router-dom";
 import { api } from "../api/client";
 import { useAuth } from "../auth";
 import { ConfirmDialog, EmptyState, ErrorNotice, Icon, Loading, PageHeader, useResource } from "../components/ui";
-import { plural } from "../labels";
+import { QUEUE_PAGE_SIZE, queueWindow } from "../queue-page";
 import { needsRefresh, usePush } from "../push";
 import { queueOrder } from "../attention";
 import { ACTION_LABELS, actionsFor, ago, canClaim, collapseFindings, describeEvidence, describeFinding, handledLabel, itemSummary, severityChip, type ActionSpec, type QueueItem, type QueueList } from "../queue";
@@ -22,7 +22,13 @@ export function Queue() {
   const auth = useAuth();
   const [view, setView] = React.useState<"open" | "resolved">("open");
   const exam = useResource<{ title?: string; code?: string }>(() => api(`/api/v1/exams/${id}`), [id]);
-  const list = useResource<QueueList>(() => api(`/api/v1/exams/${id}/queue?status=${view}`), [id, view]);
+  // The server lists 500 items per page; longer queues page with ?offset= (queue-page.ts, #145).
+  const [offset, setOffset] = React.useState(0);
+  React.useEffect(() => setOffset(0), [id, view]);
+  const list = useResource<QueueList & { offset?: number }>(() => api(`/api/v1/exams/${id}/queue?status=${view}&offset=${offset}`), [id, view, offset]);
+  const page = list.data ? queueWindow(list.data) : undefined;
+  // A later page emptied by handling its items steps back a page.
+  React.useEffect(() => { if (list.data && !list.loading && !list.data.items.length && page?.previousOffset != null) setOffset(page.previousOffset); }, [list.data, list.loading]);
   // Queue changes are pushed (exam.queue); polling every 4 s resumes while push is down.
   usePush(id ? { topic: "exam.queue", exam_id: id } : null, (event) => { if (needsRefresh(event)) list.refresh(); },
     { poll: list.refresh, intervalMs: POLL_MS, immediate: false });
@@ -73,8 +79,13 @@ export function Queue() {
           <button role="tab" className={`tab ${view === "open" ? "active" : ""}`} aria-selected={view === "open"} onClick={() => setView("open")}>Waiting</button>
           <button role="tab" className={`tab ${view === "resolved" ? "active" : ""}`} aria-selected={view === "resolved"} onClick={() => setView("resolved")}>Handled</button>
         </div>
-        {list.data && <span className="muted queue-total">{plural(list.data.total, "item")}</span>}
+        {page && <span className="muted queue-total">{page.text}</span>}
       </div>
+      {page?.truncated && <div className="notice queue-more" role="status"><Icon name="alert"/>
+        <span>{view === "open" ? "This queue is longer than one page: the most urgent items come first." : "Only part of the handled items is shown, newest first."}</span>
+        {page.previousOffset != null && <button className="button-small" disabled={list.loading} onClick={() => setOffset(page.previousOffset!)}>Show the previous {QUEUE_PAGE_SIZE}</button>}
+        {page.nextOffset != null && <button className="button-small" disabled={list.loading} onClick={() => setOffset(page.nextOffset!)}>Show the next {QUEUE_PAGE_SIZE}</button>}
+      </div>}
       <ErrorNotice error={list.error} retry={list.retry}/>
       {list.data?.ai_worker?.state === "down" && <AiChecksAlarm silentS={list.data.ai_worker.silent_s}/>}
       <ErrorNotice error={error}/>

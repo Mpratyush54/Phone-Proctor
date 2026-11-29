@@ -9,7 +9,7 @@ Calm, quiet, and dense where it matters. The visual references are modern CRM wo
 - **Hairlines, not shadows.** Panels, tables and cards use `--border`. Shadows (`--shadow-popover`, `--shadow-dialog`) are only for menus, the command palette and dialogs.
 - **One accent.** `--accent` marks the single primary action in a view, links (`--accent-text`) and focus (`--focus-ring`). Everything else is grey.
 - **Colour means attention.** Status colours (success/warning/danger/info) appear only in status pills, notices and candidate tiles that need attention. The live desk wall is neutral until a candidate has an alert.
-- **Small, medium-weight section headings** (`--text-md`, 500, muted) with a count pill and a "View all" link on the right, like the Home sections.
+- **Small, medium-weight section headings** (`--text-md`, 500, muted) with the count as a plain muted number (`--text-subtle`, no pill) and a "View all" link on the right, like the Home sections.
 - **Empty states** are centred: one short title, one line of help, and at most one outlined button.
 
 ## Tokens
@@ -26,10 +26,10 @@ Calm, quiet, and dense where it matters. The visual references are modern CRM wo
 | QR | `--qr-light`, `--qr-dark`, `--qr-caption` (always dark-on-light so codes scan) |
 | Radius | `--radius-sm` 6, `--radius-md` 8, `--radius-lg` 12, `--radius-xl` 16, `--radius-full` |
 | Spacing | `--space-1..7` = 4, 8, 12, 16, 24, 32, 48 px |
-| Type | `--font-sans` (Inter, then system UI), `--font-mono`; sizes `--text-xs` 12, `--text-sm` 13, `--text-base` 14, `--text-md` 15, `--text-lg` 18, `--text-xl` 22, `--text-2xl` 26; weights 400/500/600 |
+| Type | `--font-sans` (Inter, then system UI), `--font-mono`; sizes `--text-xs` 12, `--text-sm` 13, `--text-base` 14, `--text-md` 15, `--text-lg` 18, `--text-xl` 22, `--text-2xl` 26, `--text-greeting` 20 (the Home greeting); weights 400/500/600 |
 | Elevation | `--shadow-popover`, `--shadow-dialog` |
 
-No interface text is smaller than 12px. The candidate exam page uses a 16px base. The decorative sample room on the product page may go to 10px and drops detail on small screens.
+No interface text is smaller than 12px (`--text-xs`), record-icon initials and avatars included. The candidate exam page uses a 16px base. The decorative sample rooms (the product page and the sample exam screens on the observation demo) may go to 10px and drop detail on small screens.
 
 **Contrast.** `node scripts/contrast.mjs` checks every text/background token pair in both themes against WCAG AA (4.5:1). All pairs pass; `--text-muted` is 5.3–6.2:1 in light and 5.8–7.8:1 in dark.
 
@@ -37,8 +37,9 @@ No interface text is smaller than 12px. The candidate exam page uses a 16px base
 
 ## Shell
 
-- **Sidebar** (`--sidebar`, 248px): workspace switcher (name + menu with sign out), a search button with the ⌘K / Ctrl+K hint that opens the command palette, plain nav (Home, Exams, Live desk, Review, Appeals, Platform health), a collapsible "Active exams" group with coloured square icons, and Help plus the signed-in person (initials avatar from name, else email) at the bottom.
-- **Top bar**: breadcrumb `Workspace / Section / Page` on the left; page actions (rendered by `PageHeader` through a portal) on the right.
+- **Sidebar** (`--sidebar`, 248px): workspace switcher (name + menu with sign out), a search button with the ⌘K / Ctrl+K hint that opens the command palette, plain nav rows 28px high (Home, Exams, Live desk, Review, Appeals, Platform health, Privacy), a collapsible "Active exams" group with coloured square icons, and Help plus the signed-in person (initials avatar from name, else email) at the bottom.
+- **Top bar** (`--topbar-height`, 48px): breadcrumb on the left that starts with the section's icon and name, "⌂ Home", then the exam and page ("Live desk / Biology midterm / Queue"); no workspace crumb, the sidebar names the workspace. Page actions (rendered by `PageHeader` through a portal) on the right.
+- **Home** is one centred column (700px) with a 20px semibold greeting; other pages use the full 1120px width.
 - **Mobile (< 650px)**: the sidebar becomes a modal drawer with a focus trap, Esc to close and focus returned to the menu button. Page actions render under the heading.
 - **Command palette**: dialog with a combobox and listbox; arrows move, Enter opens, Esc closes.
 
@@ -71,7 +72,9 @@ Raw server statuses never reach the screen: `statusLabel()` in `src/labels.ts` m
 | Lists | Loading, empty, no search results, loaded, failed with retry — via `Loading`, `EmptyState`, `ErrorNotice` in `components/ui.tsx`. |
 | Background refresh | `useResource().refresh()` is coalesced while a request is outstanding; the current request always clears loading. |
 | Connectivity | Offline is shown in the top bar and as a notice. The live desk shows Live / Reconnecting. |
-| Phone cameras | Two slots, on the wall tile and the candidate page: "Phone – desk view" (back camera, screen code) and "Phone – room view" (front camera, only when the phone publishes one). A muted room view reads "Room view: glances only", a neutral state, not an alert: most phones show it in short glances. Only a lost desk view is "Stream lost". |
+| Phone cameras | Two slots, on the wall tile and the candidate page: "Phone – desk view" (back camera, screen code) and "Phone – room view" (front camera, only when the phone publishes one). The desk-view label is the same with or without live video: without it the tile shows the latest phone snapshot, aged with `formatDuration()` ("45 s ago", "Stale · 3 min ago"). A muted room view reads "Room view: glances only", a neutral state, not an alert: most phones show it in short glances. Of the phone's two slots only the desk view is ever "Stream lost" (`slotHealth()`); a room view that goes away reads "Waiting for stream". Screen and webcam tiles read "Stream lost" too. A flag from the room view names it: "More than one face visible (Phone – room view)" (`findingLabel()`), in the queue, on tiles and in the timeline. |
+| Live desk Alerts | The popup and "Recent live signals" show the same set (`wallSignals()`): problems from the last two minutes that the invigilator has not dismissed. Recoveries ("restored", "reconnected", "responding again") are never alerts; the tile footer shows them as recovered. |
+| Long lists | The Review pager shows whenever there is a previous or next page, and an emptied later page steps back. The Queue lists 500 items a page; a longer queue says "Showing 1–500 of N items" and offers the next and previous pages. Home's "Needs attention" reads every open exam's queue and refreshes every 15 s. |
 | Draft forms | Unsaved, saving, saved, conflict, validation failure. Leaving requires an explicit discard (`ConfirmDialog`, never `window.confirm`). |
 | Commands | Confirmation precedes session changes. Request status (Sent, Delivered to device, Confirmed by device, Rejected, Expired) is separate from what the laptop reports. |
 | Phone pairing | Single-use code with a five-minute countdown, a locally rendered QR code and copyable fallback fields. QR contract: `phoneproctor://pair?v=1&o=<urlencoded https origin>&s=<session uuid lowercase>&c=<pairing code>`. The origin is `VITE_PUBLIC_API_ORIGIN` or the page origin. |

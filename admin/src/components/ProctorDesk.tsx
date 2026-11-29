@@ -9,12 +9,12 @@ import { LiveTile, useLiveKitDesk, type LiveKitDesk } from "./LiveKitView";
 import { coveredSessions, mediaHeader, newlyReceiving, receivingNow, type MediaReport } from "../live-desk-media";
 import { SLOT_LABELS, healthBadge, slotHealth, streamKey, tileKey, type Slot } from "../livekit-view";
 import type { TileBadge } from "../attention";
+import { phoneSnapshot, seatPlaceholder, type PhoneFeed as Phone } from "../desk-status";
 
 export const LIVE_ROOM_LIMIT = 100;
 /** Live desk read cadence while push is down; the lease heartbeat while it is live; the minimum spacing of pushed wake-ups. */
 const POLL_MS = 1250, HEARTBEAT_MS = 2500, WAKE_SPACING_MS = 1000;
 type Feed = { state: "unavailable" | "waiting" | "live"; at?: number; data?: string };
-type Phone = { state: "disabled" | "unavailable" | "not_paired" | "waiting" | "snapshot" | "stale"; url?: string; at?: number; stale_after_s?: number };
 type Feeds = { sessionId: string; covered?: boolean; screen: Feed; camera: Feed; phone?: Phone };
 type Candidate = Snapshot["sessions"][number];
 const observationLabels: Record<string, string> = {
@@ -36,16 +36,6 @@ export function rosterOrder(sessions: Candidate[]) {
 function frame(feed?: Feed): WallFeed {
   if (feed?.state === "live" && feed.data) return { image: `data:image/jpeg;base64,${feed.data}`, message: "Frame unavailable", badge: "Preview", tone: "good" };
   return { message: feed?.state === "unavailable" ? "Unavailable" : "Waiting for preview" };
-}
-
-function phoneSnapshot(feed: Phone | undefined, now?: number): WallFeed {
-  const messages = { disabled: "Disabled by policy", unavailable: "Unavailable", not_paired: "Phone unpaired", waiting: "Waiting for snapshot", snapshot: "Waiting for snapshot", stale: "Snapshot stale" };
-  if ((feed?.state === "snapshot" || feed?.state === "stale") && feed.url) {
-    const age = now != null && feed.at != null ? Math.max(0, Math.floor((now - feed.at) / 1000)) : 0;
-    const time = age < 60 ? `${age}s ago` : `${Math.floor(age / 60)}m ago`;
-    return { image: feed.url, message: "Snapshot unavailable", badge: feed.state === "stale" ? `Stale · ${time}` : time, tone: feed.state === "stale" ? "attention" : undefined };
-  }
-  return { message: feed ? messages[feed.state] : "Waiting for snapshot" };
 }
 
 /** A wall tile filled from LiveKit, with its stream health as the badge. The phone's room view
@@ -197,7 +187,7 @@ export function ProctorDesk({ examId, sessions, canWatch, onCoverage, mediaTrans
     const streamText = streamSignal && streamLabel(streamSignal);
     if (streamSignal && streamText) observations.push({ label: streamText, at: streamSignal.at });
     if (staleAt != null) observations.push({ label: "Phone snapshot has stopped updating", at: staleAt });
-    const placeholder = { message: !canWatch ? "Invigilator access required" : !watching ? "Viewing off" : index >= LIVE_ROOM_LIMIT ? "Outside live coverage" : row.connectivity !== "online" ? "Offline" : row.desired === "PAUSED" || row.lifecycle === "PAUSED" ? "Paused" : row.desired === "ENDED" || row.lifecycle === "ENDED" ? "Session ended" : "Waiting for session" };
+    const placeholder: WallFeed = { message: seatPlaceholder(row, { canWatch, watching, index, limit: LIVE_ROOM_LIMIT }) };
     return {
       id: row.session_id, name: String(row.display_name || "Candidate"), connection: String(row.connectivity || "unknown"),
       state: statusLabel(row.lifecycle || "waiting"),

@@ -11,6 +11,7 @@ import { AiChecksAlarm } from "../components/AiChecksAlarm";
 import { itemHeadline, itemSummary, type AiWorkerStatus, type QueueList } from "../queue";
 import { attentionCount, badgesBySession, openItems, queueOrder } from "../attention";
 import { describeOutcome, runInBatches } from "../bulk";
+import { LatestOnly } from "../refresh-gate";
 import { joinedLabel, liveIndicatorLabel, messageUnavailableReason, readinessReason, resumeUnavailableReason, startUnavailableReason } from "../desk-status";
 const isNotFound = (error: unknown) => error instanceof ApiError && error.status === 404;
 
@@ -113,8 +114,15 @@ export function CommandCenter() {
   // Open queue items: what "needs attention" means everywhere (attention.ts), the tile badges and the
   // exam-wide alarm when the automatic checks stop (#118). Queue pushes refresh it.
   const [queue, setQueue] = React.useState<QueueList | undefined>();
-  React.useEffect(() => setQueue(undefined), [id]);
-  const refreshQueue = () => { if (auth.can("session.live_view")) api(`/api/v1/exams/${id}/queue?status=open`).then((q: QueueList) => setQueue(q)).catch(() => undefined); };
+  // A late answer for the previous exam is aborted and ignored; an older answer never replaces a newer one (#145).
+  const queueGate = React.useRef(new LatestOnly());
+  React.useEffect(() => { queueGate.current.reset(id); setQueue(undefined); return () => queueGate.current.reset(); }, [id]);
+  const refreshQueue = () => {
+    if (!auth.can("session.live_view")) return;
+    const request = queueGate.current.begin(id);
+    api(`/api/v1/exams/${id}/queue?status=open`, { signal: request.signal })
+      .then((q: QueueList) => { if (request.accept()) setQueue(q); }).catch(() => request.settle());
+  };
   usePush(id ? { topic: "exam.queue", exam_id: id } : null, (event) => { if (needsRefresh(event)) refreshQueue(); }, { poll: refreshQueue, intervalMs: 10_000 });
   const aiStatus = queue?.ai_worker ?? (snap as (Snapshot & { ai_worker?: AiWorkerStatus }) | null)?.ai_worker;
   const attention = queue ? attentionCount(queue) : undefined;

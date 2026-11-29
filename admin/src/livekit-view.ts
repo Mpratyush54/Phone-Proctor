@@ -100,9 +100,13 @@ export function tileHealth(input: { room: RoomState; published: boolean; layer: 
   return input.hasTrack ? "live" : "waiting";
 }
 
-/** tileHealth for one slot: only the room view mutes by design. */
+/**
+ * tileHealth for one slot: only the room view mutes by design, and it is never "Stream lost" (DESIGN.md,
+ * #145): the server never reports it lost, and a phone without it is not a problem. It waits instead.
+ */
 export function slotHealth(slot: Slot, input: Omit<Parameters<typeof tileHealth>[0], "glances">): Health {
-  return tileHealth({ ...input, glances: slot === "phoneFront" });
+  const health = tileHealth({ ...input, glances: slot === "phoneFront" });
+  return slot === "phoneFront" && health === "lost" ? "waiting" : health;
 }
 
 export const healthBadge: Record<Health, { badge?: string; tone?: "good" | "attention"; message: string }> = {

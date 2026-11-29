@@ -35,7 +35,9 @@ test("#125 each candidate's tile badge shows the most urgent open item and how m
 test("#125 Home, the live desk and the Queue button all use the shared definition", () => {
   const home = readFileSync(new URL("./pages/Home.tsx", import.meta.url), "utf8");
   const desk = readFileSync(new URL("./pages/CommandCenter.tsx", import.meta.url), "utf8");
-  assert.match(home, /attentionCount\(queue\)/);
+  // Home loads every open exam through home-attention.ts (#145), which counts with attentionCount.
+  assert.match(home, /loadAttention\(/);
+  assert.match(readFileSync(new URL("./home-attention.ts", import.meta.url), "utf8"), /attentionCount\(queue\)/);
   assert.match(desk, /attentionCount\(queue\)/);
   assert.doesNotMatch(desk, /risk \|\| 0\) >= 4/, "the Queue button no longer counts risk scores");
   assert.match(desk, /Needs attention/);

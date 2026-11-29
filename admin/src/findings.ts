@@ -1,4 +1,5 @@
 import { api } from "./api/client";
+import { statusLabel } from "./labels";
 
 /** Review queue filters understood by GET /api/v1/findings. */
 export const FINDING_STATUSES = ["provisional", "confirmed", "cleared", "appealed"] as const;
@@ -61,4 +62,21 @@ export async function loadAllFindings<T extends { id: string }>(filters: { examI
     cursor = next;
   }
   return [...items.values()];
+}
+
+/**
+ * The Review pager (#145): shown whenever there is a page before or after this one, not only when the
+ * total exceeds a page (deciding the 51st finding leaves page 2 with nothing on it). A later page that
+ * comes back empty steps back a page instead of stranding the reviewer on "No matching findings".
+ */
+export function pagerState(page: FindingsPage<unknown> | null | undefined, cursor: string) {
+  const hasPrevious = !!cursor || (page?.offset ?? 0) > 0;
+  const hasNext = typeof page?.next_cursor === "string" && page.next_cursor !== "";
+  return { show: !!page && (hasPrevious || hasNext), hasPrevious, hasNext, stepBack: !!page && page.items.length === 0 && hasPrevious };
+}
+
+/** Review's page search (#145): the words on screen (label, status label, candidate), not raw status values. */
+export function findingMatches(finding: { label: string; status: string; candidate_name?: string; appealed?: boolean }, query: string): boolean {
+  const text = [finding.label, statusLabel(finding.status), finding.appealed ? "Appealed" : "", finding.candidate_name ?? ""].join(" ").toLowerCase();
+  return text.includes(query.trim().toLowerCase());
 }

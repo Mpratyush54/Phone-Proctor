@@ -6,7 +6,7 @@ import { statusLabel } from "../labels";
 import { ConfirmDialog, EmptyState, ErrorNotice, Icon, Loading, PageHeader, Status, Truncated, useResource } from "../components/ui";
 import "../components/exam-tools.css";
 import { ExamsContext } from "../exams";
-import { examReviewersPath, FINDING_STATUSES, FINDINGS_PAGE_SIZE, findingsPath, pageRange, reviewerChoices, type FindingsPage } from "../findings";
+import { examReviewersPath, FINDING_STATUSES, findingMatches, findingsPath, pageRange, pagerState, reviewerChoices, type FindingsPage } from "../findings";
 /** `can_*` are the server's answer for the signed-in staff member (exam roles, assignment, authorship). */
 export type Finding = { id: string; sessionId: string; label: string; status: string; actorId?: string; candidate_name?: string;
   original_reviewer_id?: string; reviewer_ids?: string[]; decidedBy?: string; decidedAt?: number; decisionNote?: string;
@@ -65,7 +65,12 @@ export function Review() {
   const [decision, setDecision] = React.useState<{ finding: Finding; value: "confirmed" | "cleared" } | null>(null);
   const [note, setNote] = React.useState(""); const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState<unknown>(null); const [notice, setNotice] = React.useState("");
-  const items = (findings.data?.items || []).filter((f) => (f.label + " " + f.status + " " + (f.candidate_name || "")).toLowerCase().includes(query.toLowerCase()));
+  const items = (findings.data?.items || []).filter((f) => findingMatches(f, query));
+  const pager = pagerState(findings.data, cursor);
+  const back = () => filter({ from: trail.at(-1) ?? "" }, trail.slice(0, -1));
+  // A later page that is now empty (its last finding was decided) steps back a page (#145).
+  const stepBack = pager.stepBack && !findings.loading;
+  React.useEffect(() => { if (stepBack) back(); }, [stepBack]);
   const me = auth.staff?.user_id;
   async function decide() {
     if (!decision) return;
@@ -102,10 +107,10 @@ export function Review() {
           {open === f.id && <AssignReviewers finding={f} me={me} onDone={(message) => { setNotice(message); setOpen(null); findings.refresh(); }}/>}
         </div><Status value={f.status}/><Link className="icon-link" aria-label={`Open session for ${f.candidate_name || "candidate"}`} to={`/sessions/${f.sessionId}`}><Icon name="arrow"/></Link></article>;
       })}</div> : !findings.error && <EmptyState large title={query || filtered ? "No matching findings" : "No findings to review"} description={query ? "Try a different search." : filtered ? "No findings match these filters. Try another exam or status." : "Findings that invigilators record on a session appear here."}/>}
-      {!!findings.data && total > FINDINGS_PAGE_SIZE && <nav className="review-pager" aria-label="Findings pages">
-        <button disabled={!cursor || findings.loading} onClick={() => filter({ from: trail.at(-1) ?? "" }, trail.slice(0, -1))}>Previous</button>
+      {pager.show && findings.data && <nav className="review-pager" aria-label="Findings pages">
+        <button disabled={!pager.hasPrevious || findings.loading} onClick={back}>Previous</button>
         <span aria-live="polite">{pageRange(findings.data.offset ?? 0, findings.data.items.length, total)}</span>
-        <button disabled={typeof findings.data.next_cursor !== "string" || findings.loading} onClick={() => filter({ from: findings.data!.next_cursor! }, [...trail, cursor])}>Next</button>
+        <button disabled={!pager.hasNext || findings.loading} onClick={() => filter({ from: findings.data!.next_cursor! }, [...trail, cursor])}>Next</button>
       </nav>}
     </section>
     {decision && <ConfirmDialog title={decision.value === "confirmed" ? "Confirm this finding?" : "Clear this finding?"} description={decision.value === "confirmed" ? "Confirming records that the evidence supports this finding. Your name and the time are recorded." : "Clearing records that the evidence does not support this finding. Your name and the time are recorded."}
