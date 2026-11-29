@@ -124,6 +124,31 @@ pub fn open(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the foreground window belongs to this app (the exam window, or one of its own dialogs
+/// such as an invigilator warning). The Qt app counted the app as present the same way
+/// (application state Active); a warning dialog must not count as leaving the exam.
+#[cfg(windows)]
+fn app_in_foreground(exam_focused: bool) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    if exam_focused {
+        return true;
+    }
+    unsafe {
+        let window = GetForegroundWindow();
+        if window.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(window, Some(&mut pid));
+        pid == std::process::id()
+    }
+}
+
+#[cfg(not(windows))]
+fn app_in_foreground(exam_focused: bool) -> bool {
+    exam_focused
+}
+
 /// The GUI heartbeat (250 ms): workspace presence, monitor count, lockdown rules, clipboard.
 pub fn start_monitor(app: AppHandle) {
     std::thread::Builder::new()
@@ -147,6 +172,9 @@ pub fn start_monitor(app: AppHandle) {
                     Some(w) => (true, w.is_visible().unwrap_or(false), w.is_minimized().unwrap_or(true), w.is_fullscreen().unwrap_or(false), w.is_focused().unwrap_or(false)),
                     None => (false, false, false, false, false),
                 };
+                // The main window in front is a leave; the exam window or one of its dialogs is not.
+                let main_focused = app.get_webview_window("main").and_then(|w| w.is_focused().ok()).unwrap_or(false);
+                let focused = focused || (!main_focused && exists && app_in_foreground(false));
                 let present = exists && visible && !minimized && fullscreen && focused;
                 session.workspace.update(present);
                 controller.workspace_ready.store(session.workspace.ready(), Ordering::Relaxed);
