@@ -189,14 +189,14 @@ export class EvidenceQuota {
   }
 }
 
-export async function validateSnapshot(body: unknown): Promise<{ blob: Buffer; hash: string }> {
+export async function validateSnapshot(body: unknown, maxBytes = MAX_BYTES): Promise<{ blob: Buffer; hash: string }> {
   const value = body as { content_type?: unknown; data_base64?: unknown; sha256?: unknown } | undefined;
   if (!value || value.content_type !== "image/jpeg" || typeof value.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(value.sha256)
     || typeof value.data_base64 !== "string" || !value.data_base64.length || value.data_base64.length % 4 !== 0
     || !/^[A-Za-z0-9+/]*={0,2}$/.test(value.data_base64)) throw new ApiError("VALIDATION", "a JPEG snapshot, base64 data and SHA-256 digest are required", 400);
-  if (value.data_base64.length > Math.ceil(MAX_BYTES / 3) * 4) throw new ApiError("VALIDATION", "snapshot exceeds 300 KB", 413);
+  if (value.data_base64.length > Math.ceil(maxBytes / 3) * 4) throw new ApiError("VALIDATION", `snapshot exceeds ${Math.round(maxBytes / 1000)} KB`, 413);
   const blob = Buffer.from(value.data_base64, "base64");
-  if (!blob.length || blob.length > MAX_BYTES || blob.toString("base64") !== value.data_base64) throw new ApiError("VALIDATION", "invalid snapshot encoding", 400);
+  if (!blob.length || blob.length > maxBytes || blob.toString("base64") !== value.data_base64) throw new ApiError("VALIDATION", "invalid snapshot encoding", 400);
   const hash = createHash("sha256").update(blob).digest("hex");
   if (hash !== value.sha256) throw new ApiError("HASH_MISMATCH", "snapshot digest does not match its bytes", 400);
   try {

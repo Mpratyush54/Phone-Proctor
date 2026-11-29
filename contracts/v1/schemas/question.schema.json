@@ -1,0 +1,141 @@
+{
+  "$id": "https://phone-proctor.local/contracts/v1/question.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Question (authoring)",
+  "description": "A question as staff save it (paper schemaVersion 2). Holds keys, hidden tests and marking data: never sent to candidates (see question-view.schema.json). Text fields may hold inline math \\( … \\) or display math \\[ … \\] in the sanitised LaTeX subset (contracts/v1/registries/latex.json). Cross-field rules (correct indexes in range, blanks numbered, rubric totals…) are checked by the server and listed in docs/question-types.md.",
+  "oneOf": [
+    { "$ref": "#/$defs/leaf" },
+    { "$ref": "#/$defs/passage" }
+  ],
+  "$defs": {
+    "id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,40}$" },
+    "text": { "type": "string", "maxLength": 20000 },
+    "line": { "type": "string", "minLength": 1, "maxLength": 1000 },
+    "marks": { "type": "number", "minimum": 0, "maximum": 1000, "multipleOf": 0.01 },
+    "language": { "enum": ["python", "c", "cpp", "java", "javascript"] },
+    "valueType": { "enum": ["int", "long", "float", "bool", "string", "int[]", "long[]", "float[]", "bool[]", "string[]", "int[][]", "float[][]", "string[][]"] },
+    "block": {
+      "oneOf": [
+        { "type": "object", "additionalProperties": false, "required": ["type", "text"], "properties": { "type": { "enum": ["paragraph", "heading"] }, "text": { "$ref": "#/$defs/text" } } },
+        { "type": "object", "additionalProperties": false, "required": ["type", "items"], "properties": { "type": { "const": "list" }, "ordered": { "type": "boolean" }, "items": { "type": "array", "maxItems": 50, "items": { "type": "string", "maxLength": 2000 } } } },
+        { "type": "object", "additionalProperties": false, "required": ["type", "latex"], "properties": { "type": { "const": "math" }, "latex": { "type": "string", "minLength": 1, "maxLength": 2000 } } },
+        { "type": "object", "additionalProperties": false, "required": ["type", "text"], "properties": { "type": { "const": "code" }, "text": { "type": "string", "maxLength": 20000 }, "language": { "type": "string", "maxLength": 20 } } },
+        { "type": "object", "additionalProperties": false, "required": ["type", "rows"], "properties": { "type": { "const": "table" },
+          "header": { "type": "array", "maxItems": 20, "items": { "type": "string", "maxLength": 500 } },
+          "rows": { "type": "array", "maxItems": 100, "items": { "type": "array", "maxItems": 20, "items": { "type": "string", "maxLength": 500 } } } } },
+        { "type": "object", "additionalProperties": false, "required": ["type", "src", "alt"], "properties": { "type": { "const": "image" },
+          "src": { "type": "string", "pattern": "^data:image/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/]+={0,2}$", "maxLength": 540000 },
+          "alt": { "type": "string", "maxLength": 500 }, "width": { "type": "integer", "minimum": 16, "maximum": 2000 } } }
+      ]
+    },
+    "content": { "type": "array", "maxItems": 60, "items": { "$ref": "#/$defs/block" } },
+    "criterion": { "type": "object", "additionalProperties": false, "required": ["id", "label", "points"], "properties": {
+      "id": { "$ref": "#/$defs/id" }, "label": { "type": "string", "minLength": 1, "maxLength": 200 }, "points": { "$ref": "#/$defs/marks" }, "guidance": { "type": "string", "maxLength": 2000 } } },
+    "common": {
+      "type": "object",
+      "required": ["id", "type", "prompt"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "prompt": { "type": "string", "maxLength": 6000 },
+        "content": { "$ref": "#/$defs/content" },
+        "points": { "type": "number", "exclusiveMinimum": 0, "maximum": 1000, "multipleOf": 0.01 },
+        "negativePoints": { "$ref": "#/$defs/marks" },
+        "rubric": { "type": "string", "maxLength": 4000 },
+        "criteria": { "type": "array", "maxItems": 20, "items": { "$ref": "#/$defs/criterion" } }
+      }
+    },
+    "options": { "type": "array", "minItems": 2, "maxItems": 12, "items": { "type": "string", "maxLength": 1000 } },
+    "indexes": { "type": "array", "maxItems": 12, "items": { "type": "integer", "minimum": 0, "maximum": 11 } },
+    "tolerance": { "type": "number", "minimum": 0 },
+    "test": { "type": "object", "additionalProperties": false, "required": ["id", "input", "output"], "properties": {
+      "id": { "$ref": "#/$defs/id" }, "input": { "type": "string", "maxLength": 100000 }, "output": { "type": "string", "maxLength": 100000 }, "points": { "$ref": "#/$defs/marks" } } },
+    "projectFile": { "type": "object", "additionalProperties": false, "required": ["path", "content"], "properties": {
+      "path": { "type": "string", "pattern": "^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$", "maxLength": 200 }, "content": { "type": "string", "maxLength": 50000 }, "readOnly": { "type": "boolean" } } },
+    "limits": { "type": "object", "additionalProperties": false, "properties": {
+      "timeMs": { "type": "integer", "minimum": 100, "maximum": 20000 }, "memoryMb": { "type": "integer", "minimum": 16, "maximum": 1024 } } },
+    "mcq": { "allOf": [{ "$ref": "#/$defs/common" }], "unevaluatedProperties": false, "required": ["options", "correct", "multiple"], "properties": {
+      "type": { "const": "mcq" }, "options": { "$ref": "#/$defs/options" }, "correct": { "$ref": "#/$defs/indexes" }, "multiple": { "type": "boolean" },
+      "scoring": { "enum": ["all_or_nothing", "partial", "per_option"] }, "optionPoints": { "type": "array", "maxItems": 12, "items": { "type": "number", "minimum": -1000, "maximum": 1000 } },
+      "shuffleOptions": { "type": "boolean" } } },
+    "numeric": { "allOf": [{ "$ref": "#/$defs/common" }], "unevaluatedProperties": false, "properties": {
+      "type": { "const": "numeric" }, "answer": { "type": "number" }, "tolerance": { "$ref": "#/$defs/tolerance" }, "toleranceType": { "enum": ["absolute", "percent"] },
+      "range": { "type": "object", "additionalProperties": false, "required": ["min", "max"], "properties": { "min": { "type": "number" }, "max": { "type": "number" } } },
+      "unit": { "type": "string", "maxLength": 40 } } },
+    "short_text": { "allOf": [{ "$ref": "#/$defs/common" }], "unevaluatedProperties": false, "required": ["accepted", "match"], "properties": {
+      "type": { "const": "short_text" }, "accepted": { "type": "array", "maxItems": 30, "items": { "type": "string", "maxLength": 500 } },
+      "match": { "enum": ["exact", "normalised", "manual"] }, "caseSensitive": { "type": "boolean" }, "maxLength": { "type": "integer", "minimum": 1, "maximum": 500 } } },
+    "long_text": { "allOf": [{ "$ref": "#/$defs/common" }], "unevaluatedProperties": false, "properties": {
+      "type": { "const": "long_text" }, "wordLimit": { "type": "integer", "minimum": 1, "maximum": 5000 } } },
+    "coding": { "allOf": [{ "$ref": "#/$defs/common" }], "unevaluatedProperties": false, "required": ["mode", "languages", "limits", "samples", "hidden"], "properties": {
+      "type": { "const": "coding" }, "mode": { "enum": ["stdio", "function", "project"] },
+      "languages": { "type": "array", "minItems": 1, "maxItems": 5, "items": { "$ref": "#/$defs/language" } },
+      "starter": { "type": "object", "propertyNames": { "$ref": "#/$defs/language" }, "additionalProperties": { "type": "string", "maxLength": 50000 } },
+      "project": { "type": "object", "propertyNames": { "$ref": "#/$defs/language" }, "additionalProperties": { "type": "object", "additionalProperties": false, "required": ["files", "entry"], "properties": {
+        "files": { "type": "array", "maxItems": 30, "items": { "$ref": "#/$defs/projectFile" } }, "entry": { "type": "string", "maxLength": 200 } } } },
+      "function": { "type": "object", "additionalProperties": false, "required": ["name", "params", "returns"], "properties": {
+        "name": { "type": "string", "maxLength": 41 }, "returns": { "$ref": "#/$defs/valueType" },
+        "params": { "type": "array", "maxItems": 8, "items": { "type": "object", "additionalProperties": false, "required": ["name", "type"], "properties": { "name": { "type": "string", "maxLength": 41 }, "type": { "$ref": "#/$defs/valueType" } } } } } },
+      "constraints": { "type": "string", "maxLength": 4000 }, "complexity": { "type": "string", "maxLength": 500 },
+      "examples": { "type": "array", "maxItems": 10, "items": { "type": "object", "additionalProperties": false, "required": ["input", "output"], "properties": {
+        "input": { "type": "string", "maxLength": 5000 }, "output": { "type": "string", "maxLength": 5000 }, "explanation": { "type": "string", "maxLength": 2000 } } } },
+      "limits": { "type": "object", "additionalProperties": false, "required": ["timeMs", "memoryMb"], "properties": {
+        "timeMs": { "type": "integer", "minimum": 100, "maximum": 20000 }, "memoryMb": { "type": "integer", "minimum": 16, "maximum": 1024 },
+        "perLanguage": { "type": "object", "propertyNames": { "$ref": "#/$defs/language" }, "additionalProperties": { "$ref": "#/$defs/limits" } } } },
+      "samples": { "type": "array", "maxItems": 20, "items": { "$ref": "#/$defs/test" } },
+      "hidden": { "type": "array", "maxItems": 50, "items": { "$ref": "#/$defs/test" } },
+      "compare": { "type": "object", "additionalProperties": false, "required": ["mode"], "properties": {
+        "mode": { "enum": ["exact", "trim", "tokens", "float", "unordered", "checker"] }, "tolerance": { "$ref": "#/$defs/tolerance" }, "checker": { "type": "string", "maxLength": 20000 } } },
+      "manualPoints": { "$ref": "#/$defs/marks" }, "terminal": { "type": "boolean" } } },
+    "sql": { "allOf": [{ "$ref": "#/$defs/common" }], "unevaluatedProperties": false, "required": ["dialect", "task", "schema", "seed", "expected", "hidden"], "properties": {
+      "type": { "const": "sql" }, "dialect": { "enum": ["postgres", "sqlite"] }, "task": { "enum": ["select", "dml"] },
+      "schema": { "type": "string", "maxLength": 50000 }, "seed": { "type": "string", "maxLength": 200000 },
+      "expected": { "type": "string", "maxLength": 20000 }, "checkQuery": { "type": "string", "maxLength": 20000 },
+      "hidden": { "type": "array", "maxItems": 20, "items": { "type": "object", "additionalProperties": false, "required": ["id", "seed", "points"], "properties": {
+        "id": { "$ref": "#/$defs/id" }, "seed": { "type": "string", "maxLength": 200000 }, "points": { "$ref": "#/$defs/marks" } } } },
+      "orderSensitive": { "type": "boolean" }, "compareColumnNames": { "type": "boolean" }, "floatTolerance": { "$ref": "#/$defs/tolerance" },
+      "limits": { "type": "object", "additionalProperties": false, "properties": { "timeMs": { "type": "integer", "minimum": 100, "maximum": 20000 }, "rows": { "type": "integer", "minimum": 1, "maximum": 10000 } } },
+      "terminal": { "type": "boolean" } } },
+    "math": { "allOf": [{ "$ref": "#/$defs/common" }], "unevaluatedProperties": false, "required": ["mode"], "properties": {
+      "type": { "const": "math" }, "mode": { "enum": ["expression", "numeric", "mcq", "manual"] },
+      "expression": { "type": "string", "maxLength": 500 }, "variables": { "type": "array", "maxItems": 6, "items": { "type": "string", "pattern": "^[A-Za-z]$" } },
+      "answer": { "type": "number" }, "tolerance": { "$ref": "#/$defs/tolerance" }, "toleranceType": { "enum": ["absolute", "percent"] }, "unit": { "type": "string", "maxLength": 40 },
+      "options": { "$ref": "#/$defs/options" }, "correct": { "$ref": "#/$defs/indexes" }, "multiple": { "type": "boolean" } } },
+    "match": { "allOf": [{ "$ref": "#/$defs/common" }], "unevaluatedProperties": false, "required": ["left", "right", "pairs"], "properties": {
+      "type": { "const": "match" }, "left": { "type": "array", "minItems": 2, "maxItems": 20, "items": { "type": "string", "maxLength": 500 } },
+      "right": { "type": "array", "minItems": 2, "maxItems": 20, "items": { "type": "string", "maxLength": 500 } },
+      "pairs": { "type": "array", "maxItems": 20, "items": { "type": "integer", "minimum": 0, "maximum": 19 } }, "partial": { "type": "boolean" } } },
+    "ordering": { "allOf": [{ "$ref": "#/$defs/common" }], "unevaluatedProperties": false, "required": ["items"], "properties": {
+      "type": { "const": "ordering" }, "items": { "type": "array", "minItems": 2, "maxItems": 20, "items": { "type": "string", "maxLength": 500 } }, "partial": { "type": "boolean" } } },
+    "fill_blanks": { "allOf": [{ "$ref": "#/$defs/common" }], "unevaluatedProperties": false, "required": ["text", "blanks"], "properties": {
+      "type": { "const": "fill_blanks" }, "text": { "type": "string", "minLength": 1, "maxLength": 6000 },
+      "blanks": { "type": "array", "minItems": 1, "maxItems": 20, "items": { "type": "object", "additionalProperties": false, "required": ["accepted"], "properties": {
+        "accepted": { "type": "array", "minItems": 1, "maxItems": 20, "items": { "type": "string", "maxLength": 200 } },
+        "match": { "enum": ["exact", "normalised", "numeric"] }, "tolerance": { "$ref": "#/$defs/tolerance" }, "caseSensitive": { "type": "boolean" } } } } } },
+    "handwritten": { "allOf": [{ "$ref": "#/$defs/common" }], "unevaluatedProperties": false, "properties": {
+      "type": { "const": "handwritten" }, "maxImages": { "type": "integer", "minimum": 1, "maximum": 10 } } },
+    "system_design": { "allOf": [{ "$ref": "#/$defs/common" }], "unevaluatedProperties": false, "properties": {
+      "type": { "const": "system_design" }, "requirements": { "type": "array", "maxItems": 30, "items": { "type": "string", "maxLength": 1000 } }, "estimates": { "type": "boolean" } } },
+    "legacyChoice": { "description": "Paper v1 choice question (no id).", "type": "object", "additionalProperties": false, "required": ["type", "prompt", "options", "correct"], "properties": {
+      "type": { "const": "choice" }, "prompt": { "type": "string", "minLength": 1, "maxLength": 3000 },
+      "options": { "type": "array", "minItems": 2, "maxItems": 8, "items": { "type": "string", "minLength": 1, "maxLength": 600 } },
+      "correct": { "type": "integer", "minimum": 0, "maximum": 7 }, "points": { "type": "integer", "minimum": 1, "maximum": 100 } } },
+    "legacyWritten": { "description": "Paper v1 written question (no id).", "type": "object", "additionalProperties": false, "required": ["type", "prompt"], "properties": {
+      "type": { "const": "written" }, "prompt": { "type": "string", "minLength": 1, "maxLength": 3000 },
+      "points": { "type": "integer", "minimum": 1, "maximum": 100 }, "rubric": { "type": "string", "maxLength": 2000 } } },
+    "leaf": {
+      "oneOf": [
+        { "$ref": "#/$defs/mcq" }, { "$ref": "#/$defs/numeric" }, { "$ref": "#/$defs/short_text" }, { "$ref": "#/$defs/long_text" },
+        { "$ref": "#/$defs/coding" }, { "$ref": "#/$defs/sql" }, { "$ref": "#/$defs/math" }, { "$ref": "#/$defs/match" }, { "$ref": "#/$defs/ordering" },
+        { "$ref": "#/$defs/fill_blanks" }, { "$ref": "#/$defs/handwritten" }, { "$ref": "#/$defs/system_design" }
+      ]
+    },
+    "passage": {
+      "type": "object", "additionalProperties": false, "required": ["id", "type", "content", "questions"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" }, "type": { "const": "passage" }, "title": { "type": "string", "maxLength": 300 },
+        "content": { "$ref": "#/$defs/content" }, "shuffleQuestions": { "type": "boolean" },
+        "questions": { "type": "array", "minItems": 1, "maxItems": 20, "items": { "$ref": "#/$defs/leaf" } }
+      }
+    }
+  }
+}

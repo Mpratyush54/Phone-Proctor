@@ -13,6 +13,10 @@ import { EXAM_WINDOW_SIGNALS, noteExamWindowSignal, pageReportOwed, parseExamWin
 import { checkPassedSince, requireRescan, rescanSteps, textFingerprint, waiveRecheck } from "./prechecks.js";
 import { raiseReviewItem } from "./triage.js";
 import { noteSupervision, supervisionLapsedAt } from "./supervision.js";
+import { AnswerError, flatten, parseAnswer, planAttempt, viewQuestion, type Keyer, type Leaf } from "./questions/paper.js";
+import { autoScored, isV2, manuallyMarked, questionMax, type LeafQuestion, type PaperV2 } from "./questions/model.js";
+import { scoreLeaf } from "./questions/paper.js";
+import { validatePaperV2 } from "./paper-schema.js";
 
 const questionSchema = z.discriminatedUnion("type", [
   z.object({
@@ -30,15 +34,23 @@ const questionSchema = z.discriminatedUnion("type", [
     rubric: z.string().trim().max(2000).optional(),
   }).strict(),
 ]);
-/** Marks available for a question (default 1). */
-export const questionPoints = (question: { points?: number }) => question.points ?? 1;
+/** Marks available for a question (default 1; coding and SQL questions add up their tests). */
+export const questionPoints = (question: LeafQuestion | { points?: number }) => "type" in question ? questionMax(question as LeafQuestion) : question.points ?? 1;
 const paperSchema = z.object({
   durationMinutes: z.number().int().min(1).max(480),
   instructions: z.string().trim().max(4000),
   restrictClipboard: z.boolean(),
   questions: z.array(questionSchema).min(1).max(60),
 }).strict();
-export type Assessment = z.infer<typeof paperSchema> & { version: number };
+/** A saved paper: version 1 (flat choice/written questions) or schemaVersion 2 (sections, every question type). */
+export type Assessment = (z.infer<typeof paperSchema> | PaperV2) & { version: number };
+/** Every answerable question of a paper in paper order (a v1 paper's leaf index is its question index). */
+export const paperLeaves = (paper: Assessment | undefined): Leaf[] => paper ? flatten(paper).leaves : [];
+/** Per-attempt keyed hash (server secret + attempt id) for v2 shuffles, pools and option ids. */
+export const attemptKey = (store: Store, attempt: Pick<ExamAttempt, "id" | "sessionId">): Keyer =>
+  (label) => hash(store, "paper-key", (attempt.id ?? attempt.sessionId) + ":" + label);
+/** A section's state in a v2 attempt. `creditedAt`: the attempt's credited time when it started. */
+export type SectionState = { startedAt?: number; creditedAt?: number; closedAt?: number; closed?: "submitted" | "time_limit" };
 export type CandidateAccess = {
   codeHash: string; codeExpires: number; browserHash?: string; browserExpires?: number; csrf?: string; deviceId?: string;
   /**
@@ -118,6 +130,10 @@ export type ExamAttempt = {
   gateWaived?: Partial<Record<GateReason, number>>;
   /** Highest question number served to the candidate: questions open in order, one ahead at most (#118). */
   reached?: number;
+  /** schemaVersion 2 papers: where each section's questions sit in `order`, each section's state, and the current one. */
+  layout?: { start: number; count: number }[];
+  sections?: SectionState[];
+  current?: number;
 };
 export type GateReason = "phone_lost" | "rescan_required";
 export type ClockStopReason = "paused_by_staff" | "device_offline" | "device_interrupted" | "server_unavailable" | "supervision_lost" | GateReason;
@@ -802,7 +818,8 @@ export function clockDue(store: Store, attempt: ExamAttempt, now = Date.now()) {
 /** True when settling this attempt now would change anything (worker tickDue). Must not mutate. */
 export function settleDue(store: Store, attempt: ExamAttempt, now = Date.now()) {
   if (attempt.receipt) return false;
-  return clockDue(store, attempt, now) || reviewsDue(store, attempt, now).length > 0 || finalizeReason(store, attempt, now) !== undefined;
+  return clockDue(store, attempt, now) || reviewsDue(store, attempt, now).length > 0 || finalizeReason(store, attempt, now) !== undefined
+    || sectionsDue(store, attempt, now).length > 0;
 }
 
 const receiptInput = (store: Store, attempt: ExamAttempt, submittedAt: number) => {
@@ -825,12 +842,154 @@ function finalize(store: Store, attempt: ExamAttempt, reason: NonNullable<ExamAt
   return attempt.receipt;
 }
 
+/** A saved answer changed: bump the attempt version and append it to the answer hash chain. */
+export function recordAnswerChange(store: Store, attempt: ExamAttempt, enrollmentId: string, index: number) {
+  attempt.version++;
+  if (attempt.chain && attempt.id) {
+    const enrollment = store.enrollments.get(enrollmentId)!;
+    const fields = { orgId: enrollment.orgId, examId: enrollment.examId, enrollmentId, attemptId: attempt.id, questionIndex: index,
+      version: attempt.chain.length + 1, recordedAt: Date.now(), valueSha256: answerValueHash(attempt.answers[index]), prevHash: attempt.chain.head };
+    const revision: AnswerRevision = { ...fields, entryHash: answerEntryHash(fields) };
+    store.recordAnswerRevision(revision);
+    attempt.chain = { head: revision.entryHash, length: revision.version };
+  }
+}
+
+/** Whether the attempt takes answers now (the paper is open, no hold or gate): the phone's answer-sheet check. Must not mutate. */
+export function attemptWritable(store: Store, attempt: ExamAttempt, now = Date.now()) {
+  const session = store.sessions.get(attempt.sessionId);
+  return !attempt.receipt && inExamNow(session) && !attempt.hold && !attempt.gates?.phone_lost && !attempt.gates?.rescan_required
+    && now < effectiveDeadline(store, attempt, now) + ANSWER_GRACE_MS;
+}
+
+// ---------------------------------------------------------------- sections (schemaVersion 2)
+
+const paperOf = (store: Store, attempt: ExamAttempt) => store.assessments.get(store.sessions.get(attempt.sessionId)?.examId ?? "");
+
+/**
+ * A timed section's deadline: when it started plus its limit plus the time credited to the attempt
+ * since then (pauses, confirmed outages) and any hold still open, exactly as the exam deadline moves.
+ */
+export function sectionDeadline(store: Store, attempt: ExamAttempt, paper: Assessment | PaperV2 | undefined, s: number, now = Date.now()): number | undefined {
+  if (!paper || !isV2(paper)) return undefined;
+  const limit = paper.sections[s]?.timeLimitMinutes;
+  const state = attempt.sections?.[s];
+  if (!limit || state?.startedAt === undefined) return undefined;
+  return state.startedAt + limit * 60_000 + ((attempt.creditedMs || 0) - (state.creditedAt || 0)) + openCredit(store, attempt, now);
+}
+
+/** The section holding answer position `number`. */
+export const sectionAt = (attempt: ExamAttempt, number: number) => attempt.layout?.findIndex((l) => number >= l.start && number < l.start + l.count) ?? 0;
+
+/**
+ * Whether a section takes answers now: started, not submitted, within its own time (plus the save
+ * grace when `grace`). Must not mutate.
+ */
+export function sectionOpen(store: Store, attempt: ExamAttempt, paper: Assessment | PaperV2 | undefined, s: number, now: number, grace = false) {
+  if (!attempt.layout) return true;
+  const state = attempt.sections?.[s];
+  if (state?.startedAt === undefined || state.closed) return false;
+  const deadline = sectionDeadline(store, attempt, paper, s, now);
+  return deadline === undefined || now < deadline + (grace ? ANSWER_GRACE_MS : 0);
+}
+
+function startSection(attempt: ExamAttempt, s: number, now: number) {
+  const sections = (attempt.sections ??= []);
+  sections[s] ??= {};
+  if (sections[s].startedAt === undefined) { sections[s].startedAt = now; sections[s].creditedAt = attempt.creditedMs || 0; }
+  attempt.current = s;
+  // A section's questions are released when it starts: its first question is the one ahead of what was reached.
+  attempt.reached = Math.max(attempt.reached ?? 0, attempt.layout![s].start);
+}
+
+function closeSection(store: Store, attempt: ExamAttempt, s: number, why: "submitted" | "time_limit", now: number) {
+  const state = (attempt.sections ??= [])[s] ??= {};
+  if (state.closed) return;
+  state.closed = why; state.closedAt = now;
+  store.recordServerEvent(attempt.sessionId, "EXAM_SECTION_CLOSED", { section: s, reason: why }, now);
+}
+
+/** Sections whose time ran out (plus the save grace) are closed. Must not mutate. */
+function sectionsDue(store: Store, attempt: ExamAttempt, now: number) {
+  const paper = paperOf(store, attempt);
+  if (!attempt.layout || !paper || !isV2(paper) || isStaffHold(attempt)) return [];
+  return attempt.layout.flatMap((_, s) => {
+    const state = attempt.sections?.[s];
+    const deadline = sectionDeadline(store, attempt, paper, s, now);
+    return state?.startedAt !== undefined && !state.closed && deadline !== undefined && now >= deadline + ANSWER_GRACE_MS ? [s] : [];
+  });
+}
+
+/**
+ * Close timed-out sections; a candidate whose current section closed moves on to the next section,
+ * else back to an earlier section still open; with none left, the attempt is finalized.
+ * Returns true when nothing is left to answer.
+ */
+function settleSections(store: Store, attempt: ExamAttempt, now: number): boolean {
+  if (!attempt.layout) return false;
+  for (const s of sectionsDue(store, attempt, now)) closeSection(store, attempt, s, "time_limit", now);
+  return moveOffClosed(store, attempt, now);
+}
+function moveOffClosed(store: Store, attempt: ExamAttempt, now: number): boolean {
+  const current = attempt.current ?? 0;
+  if (!attempt.sections?.[current]?.closed) return false;
+  const paper = paperOf(store, attempt);
+  const next = attempt.layout!.findIndex((_, s) => s > current && attempt.sections?.[s]?.startedAt === undefined);
+  if (next >= 0) { startSection(attempt, next, now); store.recordServerEvent(attempt.sessionId, "EXAM_SECTION_STARTED", { section: next }, now); return false; }
+  const back = attempt.layout!.findIndex((_, s) => sectionOpen(store, attempt, paper, s, now));
+  if (back >= 0) { attempt.current = back; return false; }
+  return true;
+}
+
+/**
+ * The candidate moves to section `target` (POST /candidate/section). Forward moves go one section at a
+ * time and submit a no-going-back section; going back is allowed only into a section still open.
+ */
+export function enterSection(store: Store, attempt: ExamAttempt, target: number, now = Date.now()) {
+  const paper = paperOf(store, attempt);
+  if (!attempt.layout || !paper || !isV2(paper)) throw assessmentError("This paper has no sections.");
+  const current = attempt.current ?? 0;
+  if (!Number.isInteger(target) || target < 0 || target >= attempt.layout.length) throw assessmentError("Invalid section.", 400);
+  if (target === current) return;
+  if (target > current) {
+    if (target !== current + 1 && attempt.sections?.[target]?.startedAt === undefined) throw assessmentError("Open the sections in order.");
+    if (paper.sections[current]?.noGoingBack) closeSection(store, attempt, current, "submitted", now);
+    if (attempt.sections?.[target]?.startedAt === undefined) {
+      startSection(attempt, target, now);
+      store.recordServerEvent(attempt.sessionId, "EXAM_SECTION_STARTED", { section: target }, now);
+      return;
+    }
+  }
+  if (!sectionOpen(store, attempt, paper, target, now)) {
+    throw assessmentError(attempt.sections?.[target]?.closed === "submitted" ? "That section was submitted: you cannot go back to it." : "That section's time is over.");
+  }
+  attempt.current = target;
+}
+
+/** Sections as the candidate sees them (titles, counts, rules, state; instructions and deadline of the current one only). */
+function sectionsView(store: Store, attempt: ExamAttempt, paper: PaperV2, now: number) {
+  const current = attempt.current ?? 0;
+  return attempt.layout!.map((l, s) => {
+    const section = paper.sections[s];
+    const state = attempt.sections?.[s];
+    const deadline = sectionDeadline(store, attempt, paper, s, now);
+    const status = state?.closed ? "closed" : state?.startedAt === undefined ? "not_started"
+      : deadline !== undefined && now >= deadline ? "closing" : s === current ? "current" : "open";
+    return { index: s, title: section.title, start: l.start, count: l.count, status,
+      ...(section.timeLimitMinutes ? { timeLimitMinutes: section.timeLimitMinutes } : {}), ...(section.noGoingBack ? { noGoingBack: true } : {}),
+      ...(s === current && section.instructions ? { instructions: section.instructions } : {}),
+      ...(s === current && deadline !== undefined ? { deadline } : {}) };
+  });
+}
+
 function settle(store: Store, attempt: ExamAttempt, now: number, stalledSince?: number) {
   if (attempt.receipt) return;
   // Staff ending an attempt they held (paused) ends it, whatever the clock says: never "time_limit".
   const held = isStaffHold(attempt);
   accrueClock(store, attempt, now, stalledSince);
   raiseReviews(store, attempt, now);
+  // Timed sections (v2): close those past their time; with nothing left to answer, submit.
+  if (settleSections(store, attempt, now)) { finalize(store, attempt, "time_limit", now); return; }
   // Answers already in flight at the deadline are accepted during a short server-time grace.
   let reason = finalizeReason(store, attempt, now);
   if (reason === "time_limit" && held && isEnded(store.sessions.get(attempt.sessionId))) reason = "session_ended";
@@ -933,12 +1092,22 @@ export function startAssessmentForSession(store: Store, sessionId: string, cover
   if (!paper || exam?.status !== "OPEN" || !store.capturePolicy(exam.id).camera || !store.assessmentReady(sessionId)) return;
   const startedAt = Date.now();
   const id = randomUUID();
-  store.examAttempts.set(session.enrollmentId, {
+  const attempt: ExamAttempt = {
     id, chain: { head: answerGenesis(id), length: 0 },
     enrollmentId: session.enrollmentId, sessionId, startedAt, deadline: startedAt + paper.durationMinutes * 60_000,
-    version: 0, answers: {}, order: shuffledIndexes(store, session.enrollmentId, paper.questions.length),
+    version: 0, answers: {}, order: [],
     signals: { hidden: 0, fullscreen_left: 0, clipboard_blocked: 0 }, lastSignal: {},
-  });
+  };
+  if (isV2(paper)) {
+    // Pools, question order and option order come from the server secret and this attempt's id.
+    const plan = planAttempt(paper, attemptKey(store, attempt));
+    attempt.order = plan.order;
+    attempt.layout = plan.layout;
+    attempt.sections = [];
+    startSection(attempt, 0, startedAt);
+    attempt.reached = 0;
+  } else attempt.order = shuffledIndexes(store, session.enrollmentId, paper.questions.length);
+  store.examAttempts.set(session.enrollmentId, attempt);
 }
 
 /** Highest question number the candidate may already have seen: served or answered. */
@@ -974,7 +1143,15 @@ function viewAttempt(store: Store, enrollmentId: string, requested: number | und
   // state past the time-back limit: the candidate is not "closing" while nobody submits them (#121).
   const state = attempt?.receipt ? "submitted" : attempt && ended ? "finalizing"
     : attempt && now >= deadline! && !isStaffHold(attempt) ? "closing" : live;
-  const number = requested ?? 0;
+  const v2 = isV2(paper) && !!attempt?.layout;
+  // v2: only the current section's questions are served. A read for a question elsewhere (the section
+  // moved on by itself, or a stale page) gets the current section's first question; a write is refused.
+  let number = requested ?? (v2 ? attempt!.layout![attempt!.current ?? 0].start : 0);
+  if (v2 && attempt && sectionAt(attempt, number) !== (attempt.current ?? 0)) {
+    if (open) throw assessmentError("That question is in another section.");
+    number = attempt.layout![attempt.current ?? 0].start;
+  }
+  const sectionClosing = v2 && !!attempt && !attempt.receipt && !sectionOpen(store, attempt, paper, attempt.current ?? 0, now);
   // Grace covers saves in flight at the deadline from a candidate who was still allowed to
   // write: the session must still be supervised, in exam and connected, exactly as when active.
   const graceOpen = !!attempt && !attempt.receipt && !ended && live === "active" && !attempt.hold
@@ -989,9 +1166,10 @@ function viewAttempt(store: Store, enrollmentId: string, requested: number | und
   }
   if (open && state === "active" && attempt && number > (attempt.reached ?? 0)) attempt.reached = number;
   const questionIndex = attempt?.order[number];
-  const question = questionIndex === undefined ? undefined : paper.questions[questionIndex];
+  const leaves = paperLeaves(paper);
+  const question = questionIndex === undefined ? undefined : leaves[questionIndex]?.question;
   const answer = questionIndex === undefined ? "" : attempt?.answers[questionIndex] || "";
-  const options = question?.type === "choice"
+  const options = !v2 && question?.type === "choice"
     ? shuffledIndexes(store, enrollmentId + ":" + questionIndex, question.options.length).map((index) => ({
       id: choiceId(store, enrollmentId, questionIndex!, index), text: question.options[index],
     }))
@@ -1017,10 +1195,13 @@ function viewAttempt(store: Store, enrollmentId: string, requested: number | und
       // Active again, the server waits for the page to say where it stands (#139 G4): it reports on this poll.
       ...(state === "active" && session && pageReportOwed(session) ? { reportState: true } : {}),
       warnings,
-      total: paper.questions.length, completed: attempt?.order.flatMap((id, index) => attempt.answers[id] ? [index] : []) || [],
+      total: attempt ? attempt.order.length : leaves.length, completed: attempt?.order.flatMap((id, index) => attempt.answers[id] ? [index] : []) || [],
       receipt: attempt?.receipt, restrictClipboard: paper.restrictClipboard,
-      question: state === "active" && question && attempt
-        ? { number, type: question.type, prompt: question.prompt, options,
+      ...(v2 && attempt && isV2(paper) ? { schemaVersion: 2, section: attempt.current ?? 0, sections: sectionsView(store, attempt, paper, now),
+        ...(sectionClosing ? { sectionClosing: true } : {}) } : {}),
+      question: state === "active" && question && attempt && !sectionClosing
+        ? v2 ? { number, ...viewQuestion(leaves[questionIndex!], { key: attemptKey(store, attempt), flat: flatten(paper), stored: attempt.answers[questionIndex!] }) }
+        : { number, type: question.type, prompt: question.prompt, options,
           answer: question.type === "choice" && answer ? choiceId(store, enrollmentId, questionIndex!, Number(answer)) : answer }
         : undefined,
     },
@@ -1066,7 +1247,7 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
     if (!ctx.permissions.has("paper.read")) {
       // Operators without paper.read (lead invigilators) see the paper's shape, never prompts or answers.
       res.json({ assessment: paper ? { durationMinutes: paper.durationMinutes, restrictClipboard: paper.restrictClipboard,
-        version: paper.version, questionCount: paper.questions.length, questions: [] } : null, locked: exam.status !== "DRAFT", redacted: true });
+        version: paper.version, questionCount: paperLeaves(paper).length, questions: [] } : null, locked: exam.status !== "DRAFT", redacted: true });
       return;
     }
     store.require(ctx, "paper.read"); // full paper with correct answers: recent step-up required
@@ -1079,9 +1260,17 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
     if (exam.status !== "DRAFT") throw assessmentError("The paper locks when enrollment opens.");
     const version = store.assessments.get(exam.id)?.version ?? 0;
     if (req.get("If-Match") !== String(version)) throw assessmentError("The paper changed. Reload before saving.");
-    const parsed = paperSchema.safeParse(req.body);
-    if (!parsed.success) throw assessmentError(`Check duration, prompts, distinct choices and each correct answer. ${describeIssues(parsed.error)}`, 400);
-    const assessment = { ...parsed.data, version: version + 1 };
+    let assessment: Assessment;
+    if (req.body && typeof req.body === "object" && ("schemaVersion" in req.body || "sections" in req.body)) {
+      // schemaVersion 2: the contract's JSON Schema, then the shared semantic checks.
+      const checked = validatePaperV2(req.body);
+      if ("error" in checked) throw assessmentError(`Check the paper. ${checked.error}`, 400);
+      assessment = { ...checked.paper, version: version + 1 };
+    } else {
+      const parsed = paperSchema.safeParse(req.body);
+      if (!parsed.success) throw assessmentError(`Check duration, prompts, distinct choices and each correct answer. ${describeIssues(parsed.error)}`, 400);
+      assessment = { ...parsed.data, version: version + 1 };
+    }
     store.assessments.set(exam.id, assessment);
     store.audit.push({ orgId: exam.orgId, actorId: ctx.userId, action: "assessment.saved", payload: { examId: exam.id, version: assessment.version } });
     res.json({ assessment, locked: false });
@@ -1140,8 +1329,14 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
     const items = [...store.enrollments.values()].filter((row) => row.examId === exam.id).map((row) => {
       const attempt = store.examAttempts.get(row.id);
       if (attempt) settle(store, attempt, Date.now());
-      const marked = attempt?.receipt ? (paper?.questions || []).flatMap((q, index) =>
-        q.type === "choice" ? [Number(attempt.answers[index] === String(q.correct))] : []) : [];
+      // Questions scored automatically: right (full marks) or not. Coding and SQL count once graded.
+      const marked = attempt?.receipt ? paperLeaves(paper).flatMap((leaf) => {
+        const q = leaf.question;
+        if (q.type === "choice") return [Number(attempt.answers[leaf.index] === String(q.correct))];
+        if (!paper || !isV2(paper) || !attempt.order.includes(leaf.index) || !autoScored(q)) return [];
+        const points = scoreLeaf(q, attempt.answers[leaf.index], 0, store.codeGrades.get(row.id)?.[leaf.index]);
+        return points === null ? [] : [Number(points >= questionMax(q))];
+      }) : [];
       return { id: row.id, displayName: row.displayName, sessionId: attempt?.sessionId,
         state: attempt?.receipt ? "Submitted" : attempt ? "In progress" : "Waiting",
         answered: Object.keys(attempt?.answers || {}).length, receipt: attempt?.receipt, signals: attempt?.signals,
@@ -1170,8 +1365,15 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
     const attempt = store.examAttempts.get(enrollment.id);
     if (!attempt?.receipt) throw assessmentError("Written answers are available after submission.");
     const prompts = exam.status === "CLOSED" || (ctx.permissions.has("paper.read") && (ctx.stepUpUntil || 0) >= Date.now());
-    const written = (store.assessments.get(exam.id)?.questions || []).flatMap((q, index) =>
-      q.type === "written" ? [{ question: index + 1, ...(prompts ? { prompt: q.prompt } : {}), answer: attempt.answers[index] || "" }] : []);
+    // Written answers: v1 written questions, and v2 text answers marked by staff (long, manual short, manual math).
+    const written = paperLeaves(store.assessments.get(exam.id)).flatMap(({ question: q, index }) => {
+      const raw = attempt.answers[index];
+      if (q.type === "written") return [{ question: index + 1, ...(prompts ? { prompt: q.prompt } : {}), answer: raw || "" }];
+      if (!attempt.order.includes(index) || !["long_text", "short_text", "math"].includes(q.type) || !manuallyMarked(q)) return [];
+      let text = "";
+      try { text = raw ? String(JSON.parse(raw).text ?? "") : ""; } catch { /* stored by this server: always JSON */ }
+      return [{ question: index + 1, ...(prompts ? { prompt: q.prompt } : {}), answer: text }];
+    });
     res.json({ written, prompts_visible: prompts });
   }));
 
@@ -1250,7 +1452,7 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
     res.json({ ...assessmentView(enrollmentId).payload, csrf: row.csrf });
   }));
   const position = (value: unknown) => {
-    if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 59) throw assessmentError("Invalid question number.", 400);
+    if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 199) throw assessmentError("Invalid question number.", 400);
     return value;
   };
   app.get("/api/v1/candidate/assessment", handle((req, res) => {
@@ -1268,7 +1470,7 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
       const state = removed ? "removed" : attempt?.receipt ? "submitted" : attempt ? "finalizing" : "ended";
       res.json({ state, title: exam?.title ?? "", instructions: "", durationMinutes: paper?.durationMinutes ?? 0,
         sessionId: attempt?.sessionId, serverTime: Date.now(), restrictClipboard: false, warnings: [],
-        total: paper?.questions.length ?? 0, completed: attempt?.receipt ? attempt.order.flatMap((id, index) => attempt.answers[id] ? [index] : []) : [],
+        total: attempt?.order.length ?? paperLeaves(paper).length, completed: attempt?.receipt ? attempt.order.flatMap((id, index) => attempt.answers[id] ? [index] : []) : [],
         receipt: attempt?.receipt, result: releasedResult(store, enrollmentId) });
       return;
     }
@@ -1282,6 +1484,20 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
     const number = position(req.body?.number);
     res.json({ ...assessmentView(enrollmentId, number, true).payload, result: releasedResult(store, enrollmentId), csrf: access.csrf });
   }));
+  // Move to another section (v2): forward one at a time (a no-going-back section is submitted on leaving it),
+  // back only into a section still open. Releases the section's questions; a checkpointed write.
+  app.post("/api/v1/candidate/section", handle((req, res) => {
+    const { enrollmentId, access } = candidate(req, true);
+    const { attempt, state } = assessmentView(enrollmentId);
+    if (!attempt || state !== "active") throw assessmentError("Answer editing is paused. Check your session status.");
+    if (!attempt.layout) throw assessmentError("This paper has no sections.");
+    const index = req.body?.index;
+    if (typeof index !== "number" || !Number.isInteger(index)) throw assessmentError("Choose a section.", 400);
+    if (req.body?.version !== attempt.version) throw assessmentError("Refresh after the last answer saves before changing section.");
+    enterSection(store, attempt, index);
+    const start = attempt.layout[attempt.current ?? 0].start;
+    res.json({ ...assessmentView(enrollmentId, start, true).payload, result: releasedResult(store, enrollmentId), csrf: access.csrf });
+  }));
   app.patch("/api/v1/candidate/answer", handle((req, res) => {
     const { enrollmentId } = candidate(req, true);
     const number = position(req.body?.number);
@@ -1289,28 +1505,31 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
     if (!attempt || (state !== "active" && !(state === "closing" && graceOpen))) throw assessmentError("Answer editing is paused. Check your session status.");
     if (req.body?.version !== attempt.version) throw assessmentError("Answers changed in another view. Refresh before editing.");
     const index = attempt.order[number];
-    const question = paper.questions[index];
+    const leaf = paperLeaves(paper)[index];
+    const question = leaf?.question;
     const input = req.body?.value;
-    if (!question || typeof input !== "string" || input.length > 8000) {
-      throw assessmentError("Invalid answer.", 400);
+    if (attempt.layout) {
+      // v2: answers go to an open section (its own time, plus the save grace) and take the type's answer shape.
+      if (!question || !sectionOpen(store, attempt, paper, sectionAt(attempt, number), Date.now(), true)) throw assessmentError("This section is closed. Your saved answers were kept.");
+      let stored: string | undefined;
+      try { stored = parseAnswer(leaf, input, attemptKey(store, attempt)); }
+      catch (error) { if (error instanceof AnswerError) throw assessmentError(error.message, 400); throw error; }
+      if (stored !== undefined) attempt.answers[index] = stored;
+      else delete attempt.answers[index];
+    } else {
+      if (!question || typeof input !== "string" || input.length > 8000) {
+        throw assessmentError("Invalid answer.", 400);
+      }
+      let value = input;
+      if (question.type === "choice" && input !== "") {
+        const option = question.options.findIndex((_, id) => choiceId(store, enrollmentId, index, id) === input);
+        if (option < 0) throw assessmentError("Invalid answer.", 400);
+        value = String(option);
+      }
+      if (value.trim()) attempt.answers[index] = value;
+      else delete attempt.answers[index];
     }
-    let value = input;
-    if (question.type === "choice" && input !== "") {
-      const option = question.options.findIndex((_, id) => choiceId(store, enrollmentId, index, id) === input);
-      if (option < 0) throw assessmentError("Invalid answer.", 400);
-      value = String(option);
-    }
-    if (value.trim()) attempt.answers[index] = value;
-    else delete attempt.answers[index];
-    attempt.version++;
-    if (attempt.chain && attempt.id) {
-      const enrollment = store.enrollments.get(enrollmentId)!;
-      const fields = { orgId: enrollment.orgId, examId: enrollment.examId, enrollmentId, attemptId: attempt.id, questionIndex: index,
-        version: attempt.chain.length + 1, recordedAt: Date.now(), valueSha256: answerValueHash(attempt.answers[index]), prevHash: attempt.chain.head };
-      const revision: AnswerRevision = { ...fields, entryHash: answerEntryHash(fields) };
-      store.recordAnswerRevision(revision);
-      attempt.chain = { head: revision.entryHash, length: revision.version };
-    }
+    recordAnswerChange(store, attempt, enrollmentId, index);
     res.json({ ...assessmentView(enrollmentId, number).payload });
   }));
   app.post("/api/v1/candidate/submit", handle((req, res) => {
@@ -1350,7 +1569,10 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
     if (attempt && (state === "active" || !counted)) noteExamWindowSignal(store, attempt.sessionId, kind, Date.now(), extra);
     res.status(204).end();
   }));
+  // Code runs and terminals (coding.ts) authenticate candidates and read their view the same way.
+  return { candidate, assessmentView };
 }
+export type CandidateRoutes = ReturnType<typeof installAssessments>;
 
 export type VerifyResult = {
   status: "ok" | "broken" | "legacy";

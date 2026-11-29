@@ -18,6 +18,7 @@ import { checksSummary } from "./prechecks.js";
 import { phoneReadiness } from "./phone-pairing.js";
 import { signInStatus } from "./candidate-login.js";
 import { aiWorkerStatus, watchedExams } from "./signals.js";
+import { paperLeaves } from "./assessment.js";
 
 type SessionRow = Store["sessions"] extends Map<string, infer S> ? S : never;
 type EnrollmentRow = Store["enrollments"] extends Map<string, infer E> ? E : never;
@@ -180,7 +181,7 @@ export function installConsoleViews(app: Express, store: Store, staffFrom: (req:
     const staff = new Set(store.staffAssignments.filter((row) => row.examId === exam.id).map((row) => row.userId)).size;
     res.json({
       exam: { id: exam.id, code: exam.code, title: exam.title, status: exam.status, version: exam.version, closed_at: exam.closedAt ?? null,
-        has_question_paper: !!paper, question_count: paper?.questions.length ?? 0, duration_minutes: paper?.durationMinutes ?? null, policy },
+        has_question_paper: !!paper, question_count: paperLeaves(paper).length, duration_minutes: paper?.durationMinutes ?? null, policy },
       my_permissions: [...permissions].sort(),
       counts: { roster: enrollments.length, joined: enrollments.length - counts.not_joined, ...counts, checks_review: checksReview,
         flags_waiting: live ? openCount(openItems) : null },

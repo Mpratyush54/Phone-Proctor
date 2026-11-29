@@ -9,9 +9,14 @@ import { plural } from "../labels";
 import { blankChoice, blankWritten, duplicateQuestion, MAX_QUESTIONS, moveQuestion, paperReady, questionIssues, removeQuestion, type Question } from "../paper-editor";
 import { needsStepUp, verifyIdentity } from "../step-up";
 import { useUnsavedChanges } from "../unsaved";
+import { PaperEditorV2 } from "../paper/PaperEditorV2";
+import { issuesByPath, shapeIssues, upgradePaper, type PaperV2 } from "../paper/templates";
 
-type Paper = { durationMinutes: number; instructions: string; restrictClipboard: boolean; questions: Question[] };
+type PaperV1 = { durationMinutes: number; instructions: string; restrictClipboard: boolean; questions: Question[] };
+/** Version 1 papers (flat choice/written) or schemaVersion 2 papers (sections, every question type: paper/PaperEditorV2). */
+type Paper = PaperV1 | PaperV2;
 type Draft = { assessment: (Paper & { version: number; questionCount?: number }) | null; locked: boolean; redacted?: boolean };
+const isV2 = (paper: Paper): paper is PaperV2 => (paper as PaperV2).schemaVersion === 2;
 type Candidate = { id: string; displayName: string };
 type Submission = { id: string; displayName: string; state: string; answered: number;
   signals?: { hidden: number; fullscreen_left: number; clipboard_blocked: number };
@@ -19,7 +24,7 @@ type Submission = { id: string; displayName: string; state: string; answered: nu
   capabilities?: { camera: { absence: number; multipleFaces: number; unavailable: number }; screen: { unavailable: number }; workspace: { unavailable: number };
     phone: { lost: number; unpaired: number }; connection: { disconnected: number; interrupted: number } };
   clock?: { creditedMinutes: number; adjustments: number } };
-const blankPaper: Paper = { durationMinutes: 45, instructions: "", restrictClipboard: true, questions: [] };
+const blankPaper: PaperV1 = { durationMinutes: 45, instructions: "", restrictClipboard: true, questions: [] };
 
 export function AssessmentSetup() {
   const { id = "" } = useParams(); const auth = useAuth();
@@ -52,19 +57,21 @@ export function AssessmentSetup() {
   }, []);
   const current = draft ?? paper.data?.assessment ?? blankPaper;
   const locked = paper.data?.locked !== false;
-  const readyToSave = paperReady(current.questions);
+  const v2 = isV2(current);
+  const readyToSave = v2 ? issuesByPath(current).all.length === 0 && shapeIssues(current).length === 0 : paperReady(current.questions);
+  const v1 = current as PaperV1;
   /** The paper is hidden for this role, or exam admins must verify their identity first. */
   const hidden = !!paper.data?.redacted || needsStepUp(paper.error);
   const page = paper.data ?? (needsStepUp(paper.error) ? { assessment: null, locked: true, redacted: true } as Draft : null);
 
   function revise(index: number, question: Question) {
-    setDraft({ ...current, questions: current.questions.map((q, i) => i === index ? question : q) });
+    setDraft({ ...v1, questions: v1.questions.map((q, i) => i === index ? question : q) });
   }
   function move(index: number, direction: -1 | 1) {
     const to = index + direction;
-    setDraft({ ...current, questions: moveQuestion(current.questions, index, direction) });
+    setDraft({ ...v1, questions: moveQuestion(v1.questions, index, direction) });
     // Keep focus on the moved question's control; at the first or last place, use the other direction.
-    const edge = to === 0 ? "down" : to === current.questions.length - 1 ? "up" : direction === -1 ? "up" : "down";
+    const edge = to === 0 ? "down" : to === v1.questions.length - 1 ? "up" : direction === -1 ? "up" : "down";
     focusAfterMove.current = `question-${to}-${edge}`;
     setMoved(`Question ${index + 1} moved to position ${to + 1}.`);
   }
@@ -80,14 +87,16 @@ export function AssessmentSetup() {
     event.preventDefault();
     if (!readyToSave) {
       setShowIssues(true);
-      const first = current.questions.findIndex((q) => questionIssues(q).length > 0);
+      const first = v2 ? -1 : v1.questions.findIndex((q) => questionIssues(q).length > 0);
       if (first >= 0) document.getElementById(`question-${first}`)?.scrollIntoView({ block: "center" });
       return;
     }
     await run(async () => {
-      const { durationMinutes, instructions, restrictClipboard, questions } = current;
+      const body = isV2(current)
+        ? { schemaVersion: 2, durationMinutes: current.durationMinutes, instructions: current.instructions, restrictClipboard: current.restrictClipboard, sections: current.sections }
+        : { durationMinutes: current.durationMinutes, instructions: current.instructions, restrictClipboard: current.restrictClipboard, questions: current.questions };
       await api(prefix + "/assessment", { method: "PUT", headers: { "If-Match": String(paper.data?.assessment?.version || 0) },
-        body: JSON.stringify({ durationMinutes, instructions, restrictClipboard, questions }) });
+        body: JSON.stringify(body) });
       setDraft(undefined); setShowIssues(false); paper.retry(); setNotice("Question paper saved. It locks when enrollment opens.");
     });
   }
@@ -116,16 +125,20 @@ export function AssessmentSetup() {
             <label className="assessment-check"><input type="checkbox" checked={current.restrictClipboard}
               onChange={(e) => setDraft({ ...current, restrictClipboard: e.target.checked })}/> Stop candidates copying question text</label>
             <p className="field-help">This only applies inside the exam page. Use managed laptops when the exam needs system-wide restrictions.</p>
-            {current.questions.map((q, index) => <QuestionEditor key={index} question={q} index={index} total={current.questions.length}
-              editable={!locked} showIssues={showIssues} canDuplicate={current.questions.length < MAX_QUESTIONS}
+            {isV2(current) ? <PaperEditorV2 paper={current} onChange={(next) => setDraft(next)} editable={!locked} showIssues={showIssues}/> : <>
+            {v1.questions.map((q, index) => <QuestionEditor key={index} question={q} index={index} total={v1.questions.length}
+              editable={!locked} showIssues={showIssues} canDuplicate={v1.questions.length < MAX_QUESTIONS}
               onChange={(next) => revise(index, next)} onMove={(direction) => move(index, direction)}
-              onDuplicate={() => { setDraft({ ...current, questions: duplicateQuestion(current.questions, index) }); setMoved(`Question ${index + 1} duplicated as question ${index + 2}.`); }}
-              onRemove={() => setDraft({ ...current, questions: removeQuestion(current.questions, index) })}/>)}
+              onDuplicate={() => { setDraft({ ...v1, questions: duplicateQuestion(v1.questions, index) }); setMoved(`Question ${index + 1} duplicated as question ${index + 2}.`); }}
+              onRemove={() => setDraft({ ...v1, questions: removeQuestion(v1.questions, index) })}/>)}
             <p className="sr-only" role="status" aria-live="polite">{moved}</p>
-            {!locked && showIssues && !readyToSave && <div className="notice notice-error" role="alert"><Icon name="alert"/><span>{current.questions.length ? `Fix ${plural(current.questions.filter((q) => questionIssues(q).length).length, "question")} before saving. The problems are listed under each one.` : "Add at least one question before saving."}</span></div>}
+            {!locked && showIssues && !readyToSave && <div className="notice notice-error" role="alert"><Icon name="alert"/><span>{v1.questions.length ? `Fix ${plural(v1.questions.filter((q) => questionIssues(q).length).length, "question")} before saving. The problems are listed under each one.` : "Add at least one question before saving."}</span></div>}
+            </>}
             {!locked && <div className="candidate-buttons">
-              <button type="button" disabled={current.questions.length >= MAX_QUESTIONS} onClick={() => setDraft({ ...current, questions: [...current.questions, blankChoice()] })}>Add multiple choice</button>
-              <button type="button" disabled={current.questions.length >= MAX_QUESTIONS} onClick={() => setDraft({ ...current, questions: [...current.questions, blankWritten()] })}>Add written question</button>
+              {!v2 && <>
+                <button type="button" disabled={v1.questions.length >= MAX_QUESTIONS} onClick={() => setDraft({ ...v1, questions: [...v1.questions, blankChoice()] })}>Add multiple choice</button>
+                <button type="button" disabled={v1.questions.length >= MAX_QUESTIONS} onClick={() => setDraft({ ...v1, questions: [...v1.questions, blankWritten()] })}>Add written question</button>
+                <button type="button" onClick={() => setDraft(upgradePaper(v1))}>Use sections and more question types</button></>}
               <button className="button-primary" disabled={!draft || busy}>{busy ? "Saving…" : "Save question paper"}</button>
             </div>}
           </fieldset></form>}

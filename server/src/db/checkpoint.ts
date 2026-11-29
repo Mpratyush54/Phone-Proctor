@@ -18,7 +18,8 @@ export const CHECKPOINT_EXCLUDED: ReadonlySet<string> = new Set(["pepper", "heal
 // State added after checkpoints already existed: older checkpoints keep the defaults.
 const ADDITIVE_MAPS = new Set(["agentCapabilities", "assessments", "candidateAccess", "candidateCredentials", "examAttempts",
   "eventsIngested", "cameraFlags", "auditFlushed", "triageItems", "triageSampledAt",
-  "mediaGrants", "mediaRevocations", "mediaTombstones", "privacy", "resultMarks", "resultReleases", "workerBaselines", "workerCredentials", "clips"]);
+  "mediaGrants", "mediaRevocations", "mediaTombstones", "privacy", "resultMarks", "resultReleases", "workerBaselines", "workerCredentials", "clips",
+  "codeGrades", "codeRuns", "codeSimilarity"]);
 /** Audit rows kept in memory after they are committed to audit_action. */
 export const AUDIT_RETAIN = 2000;
 const QUEUE_LIMIT = 128;
@@ -878,6 +879,9 @@ const SELF_MANAGED: Array<[string, RegExp]> = [
   ["POST", /^\/api\/v1\/auth\/logout$/],
   // Candidate export: snapshot on the read path, ZIP built outside the queue, audit as a short write (privacy.ts).
   ["POST", /^\/api\/v1\/enrollments\/[^/]+\/export$/],
+  // Code runs and hidden-test grading call the runner first, outside the queue; their logs and grades are short writes (coding.ts).
+  ["POST", /^\/api\/v1\/candidate\/run$/],
+  ["POST", /^\/api\/v1\/exams\/[^/]+\/results\/grade$/],
 ];
 /** POST routes that only read state (the AI worker's screen-code check, about once a second per phone). */
 const READ_ONLY_POSTS = [

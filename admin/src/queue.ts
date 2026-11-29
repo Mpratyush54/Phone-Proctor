@@ -57,6 +57,7 @@ export const FINDING_LABELS: Record<string, string> = {
   HINTS_INCONSISTENT: "Laptop checks reported conflicting values", HINTS_UNAVAILABLE: "Laptop checks not reporting",
   STREAM_STALLED: "A camera, microphone or screen share stopped working",
   CONSENT_WITHDRAWN: "Candidate withdrew consent the exam requires",
+  CODE_SIMILARITY: "Code very similar to another candidate's (compare in Results)",
   NETWORK_LOCK_TAMPERED: "Laptop's internet block was removed during the exam", NETWORK_LOCK_OFF: "Laptop's internet block is not on",
   NETWORK_LOCK_UNAVAILABLE: "Laptop cannot block other internet access", NOT_ON_HOTSPOT: "Laptop not on the phone's hotspot",
   HOTSPOT_EXTRA_DEVICES: "Other devices on the phone's hotspot", NETWORK_DATA_SPIKE: "Unusually high network traffic on the laptop",
@@ -484,6 +485,8 @@ export function itemHeadline(item: Pick<QueueItem, "kind" | "types" | "findings"
     return back ? "Automatic checks were stopped" : "Automatic checks stopped";
   }
   if (item.types.includes("CLOCK_HOLD_REVIEW")) return clockFacts(item).pastCap ? "Paused past the time-back limit" : "Time waiting for your approval";
+  // Code similarity (question types): a reason to compare two answers in Results, never a finding.
+  if (item.types.includes("CODE_SIMILARITY")) return "Code very similar to another candidate's";
   if (item.kind === "spot_check") return "Random spot check";
   const findings = item.findings ?? [];
   // Each line ranks by its newest flag (a line spans its cause's first start).

@@ -48,5 +48,5 @@ export async function startedCandidate(store: Store, base: string, paper?: Param
     assert.equal(result.status, 200, JSON.stringify(result.json));
     return result;
   };
-  return { orgId, userId, staff, staffHeaders, ctx, exam, enrollment, session, laptop, attempt, proof, candidate, answer };
+  return { orgId, userId, staff, staffHeaders, ctx, exam, enrollment, session, laptop, attempt, proof, candidate, answer, cookie, candidateHeaders };
 }
