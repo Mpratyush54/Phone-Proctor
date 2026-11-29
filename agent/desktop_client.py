@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 
 import requests
 from PySide6.QtCore import QByteArray, QBuffer, QEvent, QIODevice, QObject, QSettings, Qt, QTimer, QUrl, Signal, Slot
-from PySide6.QtWidgets import (QApplication, QCheckBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow,
                                QMessageBox, QPushButton, QVBoxLayout, QWidget)
 from PySide6.QtWebEngineCore import (QWebEnginePage, QWebEngineProfile, QWebEngineSettings,
                                     QWebEngineScript, QWebEngineUrlRequestInterceptor)
@@ -30,7 +30,8 @@ from agent.credential_store import CredentialStore
 from agent.integrity import set_qt_screen_count
 from agent.live_publisher import fetch_media_token
 from agent.prechecks import ChecksClient, PrechecksPanel
-from agent.remote import RemoteAgent, WorkspacePresence, enroll, load_credentials, validate_endpoints, websocket_connector
+from agent.remote import (MISSING_SIGN_IN_TEXT, RemoteAgent, WorkspacePresence, enroll, exam_page_url, fetch_candidate_handoff,
+                          load_credentials, sign_in_folder, signed_in_enrollment, validate_endpoints, websocket_connector)
 from agent.supervisor import LifecycleState
 from utils.paths import user_data_root
 
@@ -120,9 +121,24 @@ CONSENT_NOT_SAVED_TEXT = ("Your answers to the notices could not be saved with t
 CONSENT_ATTEMPTS = 3
 MICROPHONE_CONSENT_NOT_SAVED = ("Your microphone answer could not be saved with the exam service, so the microphone stays off. "
                                 "Check your internet connection, then select Review microphone to try again.")
-# Connect screen wording (#120): the same terms as the staff console ("laptop token", admin/DESIGN.md).
+# Sign-in screen: the User ID and password the institution issued (server/src/candidate-login.ts).
+SIGN_IN_TITLE = "Sign in to your exam"
+SIGN_IN_EXPLANATION = "Sign in with the User ID and password from your institution. They're on your sign-in slip."
+USER_ID_LABEL = "User ID"
+USER_ID_HELP = "Usually your roll number or candidate ID."
+PASSWORD_LABEL = "Password"
+PASSWORD_HELP = "8 letters and numbers, like K7QM-3XHP. Capitals, spaces and dashes don't matter."
+SIGN_IN_LABEL = "Sign in"
+OTHER_WAYS_LABEL = "Other ways to connect"
+CHOOSE_EXAM_TITLE = "Choose your exam"
+CHOOSE_EXAM_PROMPT = "More than one exam is open for you. Choose the one you are taking now."
+CHOOSE_EXAM_TEXT = "Choose your exam to continue. Select Sign in to see the list again."
+# The exam page asks the app to renew its sign-in (admin/src/candidate-errors.ts SIGN_IN_AGAIN_SIGNAL).
+SIGN_IN_AGAIN_PREFIX = "__PHONE_PROCTOR_SIGN_IN_AGAIN__"
+SIGN_IN_AGAIN_MIN_S = 30.0
+# The older way, under Other ways to connect (#120): the same terms as the staff console ("laptop token").
 TOKEN_LABEL = "Laptop token"
-CONNECT_EXPLANATION = "Enter the laptop token from your invigilator. When the exam page opens, it asks for your separate candidate code."
+CONNECT_EXPLANATION = "If your invigilator gave you a laptop token instead, enter it here. When the exam page opens, it asks for your separate candidate code."
 MISSING_TOKEN_TEXT = "Enter your laptop token and agree to the camera and integrity notices to continue."
 TOKEN_HELP = "It's on the slip or message from your invigilator. Letters and numbers only; spaces don't matter."
 SHOW_TOKEN_LABEL = "Show"
@@ -371,6 +387,7 @@ class CandidateRequests(QWebEngineUrlRequestInterceptor):
 class CandidatePage(QWebEnginePage):
     protection_changed = Signal(bool)
     desktop_required = Signal()
+    sign_in_again = Signal()
 
     def __init__(self, profile, parent, origin):
         super().__init__(profile, parent)
@@ -396,6 +413,9 @@ class CandidatePage(QWebEnginePage):
     def javaScriptConsoleMessage(self, level, message, line, source):
         if message == DESKTOP_REQUIRED_PREFIX:
             self.desktop_required.emit()
+            return
+        if message == SIGN_IN_AGAIN_PREFIX:
+            self.sign_in_again.emit()
             return
         prefix = "__PHONE_PROCTOR_POLICY__"
         if message.startswith(prefix):
@@ -431,12 +451,19 @@ class DesktopWindow(QMainWindow):
     enrollment_saved = Signal(str)
     microphone_answer_failed = Signal(int)  # answer number (#130)
     microphone_answer_saved = Signal(int)  # answer number (#130)
+    exam_choice_needed = Signal(object)  # the open exams to choose from after a sign-in
+    handoff_ready = Signal(int, str)  # exam page revision, one-time sign-in handoff ("" if none)
 
     def __init__(self, config: argparse.Namespace):
         super().__init__()
         self.config = config
         self.origin = config.api.rstrip("/")
         self.settings_store = QSettings("Phone-Proctor", "CandidateDesktop")
+        # Signed in with User ID and password: fetches the exam page's one-time handoff (None: no handoff).
+        self.handoff_source = None
+        self._last_sign_in_renewal = 0.0
+        self.exam_choice_needed.connect(self.choose_exam)
+        self.handoff_ready.connect(self.navigate_exam_page)
         self.live_worker: threading.Thread | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
         self.agent: RemoteAgent | None = None
@@ -507,13 +534,56 @@ class DesktopWindow(QMainWindow):
         layout = QVBoxLayout(form)
         layout.setContentsMargins(32, 24, 32, 24)
         layout.setSpacing(12)
-        title = QLabel("Connect to your exam")
+        title = QLabel(SIGN_IN_TITLE)
         title.setStyleSheet("font-size: 24px; font-weight: 650")
         layout.addWidget(title)
-        explanation = QLabel(CONNECT_EXPLANATION)
+        explanation = QLabel(SIGN_IN_EXPLANATION)
         explanation.setWordWrap(True)
         layout.addWidget(explanation)
-        # A visible label tied to the field (#125), not a placeholder that disappears while typing.
+
+        def labelled(text: str, field: QLineEdit, help_text: str) -> tuple[QLabel, QLabel]:
+            # A visible label tied to the field (#125), not a placeholder that disappears while typing.
+            label = QLabel(text)
+            label.setStyleSheet("font-weight: 600")
+            label.setBuddy(field)
+            field.setAccessibleName(text)
+            field.setAccessibleDescription(help_text)
+            hint = QLabel(help_text)
+            hint.setWordWrap(True)
+            hint.setStyleSheet("color: palette(placeholder-text)")
+            return label, hint
+
+        self.user_id = QLineEdit()
+        self.user_id.setMaxLength(200)
+        user_label, user_help = labelled(USER_ID_LABEL, self.user_id, USER_ID_HELP)
+        self.password = QLineEdit()
+        self.password.setMaxLength(64)
+        self.password.setEchoMode(QLineEdit.EchoMode.Password)
+        password_label, password_help = labelled(PASSWORD_LABEL, self.password, PASSWORD_HELP)
+        self.user_id.returnPressed.connect(self.password.setFocus)
+        self.password.returnPressed.connect(self.sign_in)
+        self.password_toggle = QPushButton(SHOW_TOKEN_LABEL)
+        self.password_toggle.setCheckable(True)
+        self.password_toggle.setAccessibleName("Show password")
+        self.password_toggle.toggled.connect(self.toggle_password_visibility)
+        password_row = QHBoxLayout()
+        password_row.setSpacing(8)
+        password_row.addWidget(self.password, 1)
+        password_row.addWidget(self.password_toggle)
+        for item in (user_label, self.user_id, user_help, password_label, password_row, password_help):
+            if isinstance(item, QHBoxLayout):
+                layout.addLayout(item)
+            else:
+                layout.addWidget(item)
+
+        # Other ways to connect: the laptop token (managed deployments), hidden until asked for.
+        self.other_ways_box = QWidget()
+        other_layout = QVBoxLayout(self.other_ways_box)
+        other_layout.setContentsMargins(0, 0, 0, 0)
+        other_layout.setSpacing(8)
+        token_explanation = QLabel(CONNECT_EXPLANATION)
+        token_explanation.setWordWrap(True)
+        other_layout.addWidget(token_explanation)
         token_label = QLabel(TOKEN_LABEL)
         token_label.setStyleSheet("font-weight: 600")
         self.token = QLineEdit()
@@ -534,9 +604,9 @@ class DesktopWindow(QMainWindow):
         token_help = QLabel(TOKEN_HELP)
         token_help.setWordWrap(True)
         token_help.setStyleSheet("color: palette(placeholder-text)")
-        layout.addWidget(token_label)
-        layout.addLayout(token_row)
-        layout.addWidget(token_help)
+        other_layout.addWidget(token_label)
+        other_layout.addLayout(token_row)
+        other_layout.addWidget(token_help)
         self.camera = QCheckBox(CAMERA_CONSENT_AGREEMENT)
         self.camera.setAccessibleDescription(CAMERA_CONSENT_DETAILS)
         camera_details = QLabel(CAMERA_CONSENT_DETAILS)
@@ -554,15 +624,28 @@ class DesktopWindow(QMainWindow):
         self.notice = QLabel("Live sharing follows the exam policy. Use one display for a screen-sharing exam.")
         self.notice.setWordWrap(True)
         layout.addWidget(self.notice)
-        self.connect_button = QPushButton("Connect to exam")
-        self.connect_button.clicked.connect(self.start)
-        layout.addWidget(self.connect_button)
+        self.sign_in_button = QPushButton(SIGN_IN_LABEL)
+        self.sign_in_button.setDefault(True)
+        self.sign_in_button.clicked.connect(lambda: self.sign_in())
+        layout.addWidget(self.sign_in_button)
         self.resume_button = QPushButton(RECONNECT_LABEL)
         self.resume_button.setVisible(bool(self.settings_store.value("enrollment")))
         self.resume_button.clicked.connect(lambda: self.start(True))
         layout.addWidget(self.resume_button)
+        self.other_ways = QPushButton(OTHER_WAYS_LABEL)
+        self.other_ways.setCheckable(True)
+        self.other_ways.setFlat(True)
+        self.other_ways.setStyleSheet("text-align: left; text-decoration: underline")
+        self.other_ways.toggled.connect(self.other_ways_box.setVisible)
+        layout.addWidget(self.other_ways)
+        self.connect_button = QPushButton("Connect with laptop token")
+        self.connect_button.clicked.connect(lambda: self.start())
+        other_layout.addWidget(self.connect_button)
+        self.other_ways_box.setVisible(False)
+        layout.addWidget(self.other_ways_box)
         layout.addStretch()
         self.setCentralWidget(form)
+        self.user_id.setFocus()
 
     @Slot(bool)
     def toggle_token_visibility(self, shown: bool):
@@ -570,27 +653,106 @@ class DesktopWindow(QMainWindow):
         self.token_toggle.setText(HIDE_TOKEN_LABEL if shown else SHOW_TOKEN_LABEL)
         self.token_toggle.setAccessibleName("Hide laptop token" if shown else "Show laptop token")
 
+    @Slot(bool)
+    def toggle_password_visibility(self, shown: bool):
+        self.password.setEchoMode(QLineEdit.EchoMode.Normal if shown else QLineEdit.EchoMode.Password)
+        self.password_toggle.setText(HIDE_TOKEN_LABEL if shown else SHOW_TOKEN_LABEL)
+        self.password_toggle.setAccessibleName("Hide password" if shown else "Show password")
+
+    def _ready_to_connect(self, missing_text: str, missing: bool) -> bool:
+        if not self.camera.isChecked() or not self.integrity.isChecked() or missing:
+            self.notice.setText(missing_text)
+            return False
+        if self.screen.isChecked() and not self.screen_available():
+            self.notice.setText("Use one display and grant Phone-Proctor screen recording permission before connecting.")
+            return False
+        return True
+
+    def _launch(self, token: str, enrollment: str, sign_in: dict | None = None):
+        # What was typed stays in the fields until the exam opens, so a refusal can be corrected, not retyped (#125).
+        self.notice.setText("Connecting to your institution…")
+        for button in (self.connect_button, self.resume_button, self.sign_in_button):
+            button.setEnabled(False)
+        self.live_worker = threading.Thread(target=self.run_agent, daemon=True,
+                                            args=(token, enrollment, self.screen.isChecked()),
+                                            kwargs={"sign_in": sign_in} if sign_in is not None else {})
+        self.live_worker.start()
+
+    def sign_in(self, exam_id: str | None = None):
+        """Sign in with User ID and password (the primary way to connect)."""
+        if self.live_worker and self.live_worker.is_alive():
+            return
+        user_id, password = self.user_id.text().strip(), self.password.text()
+        if not self._ready_to_connect(MISSING_SIGN_IN_TEXT, not user_id or not password.strip()):
+            return
+        self._launch("", "", {"user_id": user_id, "password": password, "exam_id": exam_id})
+
     def start(self, resume: bool = False):
+        """Connect with a laptop token (Other ways to connect), or reconnect with this laptop's saved enrollment."""
         if self.live_worker and self.live_worker.is_alive():
             return
         token = "".join(self.token.text().split())
-        if not self.camera.isChecked() or not self.integrity.isChecked() or (not resume and not token):
-            self.notice.setText(MISSING_TOKEN_TEXT)
-            return
-        if self.screen.isChecked() and not self.screen_available():
-            self.notice.setText("Use one display and grant Phone-Proctor screen recording permission before connecting.")
+        if not self._ready_to_connect(MISSING_TOKEN_TEXT, not resume and not token):
             return
         enrollment = str(self.settings_store.value("enrollment")) if resume else str(uuid.uuid4())
-        # The typed token stays in the field until the exam opens, so a refusal can be corrected, not retyped (#125).
-        self.notice.setText("Connecting to your institution…")
-        self.connect_button.setEnabled(False)
-        self.resume_button.setEnabled(False)
-        self.live_worker = threading.Thread(target=self.run_agent, daemon=True,
-                                            args=(token if not resume else "", enrollment, self.screen.isChecked()))
-        self.live_worker.start()
+        self._launch(token if not resume else "", enrollment)
 
-    def run_agent(self, token: str, enrollment: str, screen: bool):
+    @Slot(object)
+    def choose_exam(self, options):
+        """More than one exam is open for the candidate: ask which, then sign in to it."""
+        if self.live_worker and self.live_worker.is_alive():
+            self.live_worker.join(5)  # the sign-in worker that asked is finishing
+        chosen = self.ask_exam_choice(list(options))
+        if not chosen:
+            self.notice.setText(CHOOSE_EXAM_TEXT)
+            return
+        self.sign_in(exam_id=chosen)
+
+    def ask_exam_choice(self, options: list[dict]) -> str | None:
+        labels = [f"{option.get('title', '')} ({option.get('code', '')})" for option in options]
+        label, accepted = QInputDialog.getItem(self, CHOOSE_EXAM_TITLE, CHOOSE_EXAM_PROMPT, labels, 0, False)
+        if not accepted or label not in labels:
+            return None
+        return str(options[labels.index(label)].get("exam_id") or "") or None
+
+    def _known_exams_key(self, user_id: str) -> str:
+        key = " ".join(user_id.split()).lower()
+        return "signin/" + hashlib.sha256(f"{self.origin}|{key}".encode("utf-8")).hexdigest()[:32]
+
+    def _known_exams(self, user_id: str) -> list[str]:
+        value = self.settings_store.value(self._known_exams_key(user_id))
+        try:
+            known = json.loads(value) if isinstance(value, str) else []
+        except ValueError:
+            known = []
+        return [item for item in known if isinstance(item, str)] if isinstance(known, list) else []
+
+    def _sign_in_enrollment(self, sign_in: dict, cert) -> str | None:
+        """Sign in (worker thread). Returns the local enrollment folder for the exam, or None when the
+        candidate must first choose an exam. A new device credential is saved before anything else."""
+        user_id = sign_in["user_id"]
+        known = self._known_exams(user_id)
+
+        def saved(exam_id: str):
+            try:
+                return CredentialStore(user_data_root() / "desktop" / str(sign_in_folder(self.origin, user_id, exam_id)) / "credentials.json").load()
+            except (OSError, ValueError, PermissionError):
+                return None
+
+        result = signed_in_enrollment(self.origin, user_id, sign_in["password"], sign_in.get("exam_id"),
+                                      known_exams=known, saved=saved, cert=cert)
+        if "choose" in result:
+            self.exam_choice_needed.emit(result["choose"])
+            return None
+        exam_id = result["exam"]["id"]
+        self.settings_store.setValue(self._known_exams_key(user_id), json.dumps([exam_id] + [k for k in known if k != exam_id][:4]))
+        if result["record"] is not None:
+            self._pending_record = result["record"]
+        return result["folder"]
+
+    def run_agent(self, token: str, enrollment: str, screen: bool, sign_in: dict | None = None):
         runtime = None
+        self._pending_record = None
         try:
             mode = "local" if self.config.development else "product"
             os.environ["PHONE_PROCTOR_CONSENT_CAMERA"] = "1"
@@ -598,7 +760,6 @@ class DesktopWindow(QMainWindow):
             os.environ["PHONE_PROCTOR_CONSENT_INTEGRITY"] = "1"
             for name in ("MIC", "KEYS", "NET"):
                 os.environ.pop("PHONE_PROCTOR_CONSENT_" + name, None)
-            root = user_data_root() / "desktop" / str(uuid.UUID(enrollment))
             args = parse_args(["--mode", mode, "--api", self.origin, "--gateway", self.config.gateway])
             args.enroll_token = token or None
             validate_endpoints(self.origin, args.gateway)
@@ -610,10 +771,22 @@ class DesktopWindow(QMainWindow):
                 if not directory or not all((directory / name).is_file() for name in ("device.crt", "device.key")):
                     raise PermissionError("An institution-issued desktop certificate must be installed first.")
                 cert = (str(directory / "device.crt"), str(directory / "device.key"))
+            if sign_in is not None:
+                # User ID and password: the server enrolls this laptop (or keeps its saved credential).
+                enrollment = self._sign_in_enrollment(sign_in, cert)
+                if enrollment is None:
+                    return  # the candidate chooses an exam first (choose_exam)
+            root = user_data_root() / "desktop" / str(uuid.UUID(enrollment))
             runtime = build_runtime(args, wal_path=root / "agent.sqlite")
-            credentials = load_credentials(runtime, self.origin, CredentialStore(root / "credentials.json"),
+            store = CredentialStore(root / "credentials.json")
+            if self._pending_record is not None:
+                store.save({**self._pending_record, "api_origin": self.origin, "gateway_url": runtime.gateway})
+            credentials = load_credentials(runtime, self.origin, store,
                                            lambda api, code, fingerprint: enroll(api, code, fingerprint, cert=cert))
             proof = open_desktop(self.origin, credentials, cert)
+            # The embedded exam page signs in with a one-time handoff when this laptop was signed in with a
+            # password; a laptop connected with a laptop token gets none and the page asks for a candidate code.
+            self.handoff_source = partial(fetch_candidate_handoff, self.origin, credentials, cert)
             # The laptop is enrolled: keep it, so "Reconnect to my exam" can retry without a new token.
             self.enrollment_saved.emit(enrollment)
             # Record what the candidate agreed to on the connect screen. Required (#123): the server
@@ -1068,6 +1241,7 @@ class DesktopWindow(QMainWindow):
         self.set_screen_policy(False)
         page.protection_changed.connect(lambda enabled: self.set_screen_policy(enabled) if page is self.exam_page else None)
         page.desktop_required.connect(lambda: self.request_proof() if page is self.exam_page else None)
+        page.sign_in_again.connect(lambda: self.renew_page_sign_in() if page is self.exam_page else None)
         if self.certificate is not None:
             def select_certificate(selection):
                 match = next((item for item in selection.certificates() if item == self.certificate), None)
@@ -1080,7 +1254,32 @@ class DesktopWindow(QMainWindow):
         self.view.setPage(page)
         if previous is not None:
             previous.deleteLater()
-        page.setUrl(QUrl(self.origin + "/candidate"))
+        source = self.handoff_source
+        if source is None:
+            page.setUrl(QUrl(exam_page_url(self.origin, None)))
+            return
+        # Signed in with a password: fetch a fresh one-time handoff off the GUI thread, then open the page with it.
+        def fetch():
+            self.handoff_ready.emit(revision, source() or "")
+        threading.Thread(target=fetch, daemon=True).start()
+
+    @Slot(int, str)
+    def navigate_exam_page(self, revision: int, handoff: str):
+        """Open the exam page; the handoff (if any) travels only in the address fragment."""
+        if self.exam_page is None or revision != self.requested_revision:
+            return
+        self.exam_page.setUrl(QUrl(exam_page_url(self.origin, handoff or None)))
+
+    def renew_page_sign_in(self):
+        """The exam page could not use its sign-in (expired or already used): reload it with a new handoff,
+        at most every SIGN_IN_AGAIN_MIN_S so a lasting problem cannot loop."""
+        if self.handoff_source is None or self.requested_revision is None:
+            return
+        now = time.monotonic()
+        if now - self._last_sign_in_renewal < SIGN_IN_AGAIN_MIN_S:
+            return
+        self._last_sign_in_renewal = now
+        self.load_exam_page(self.requested_revision)
 
     def report_blocked_paste(self):
         if self.exam_page is not None:
@@ -1136,6 +1335,7 @@ class DesktopWindow(QMainWindow):
         if not hasattr(self, "view"):
             self.connect_button.setEnabled(True)
             self.resume_button.setEnabled(True)
+            self.sign_in_button.setEnabled(True)
 
     def closeEvent(self, event):
         if self.live_worker and self.live_worker.is_alive():

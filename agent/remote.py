@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import random
+import re
 import sqlite3
 import threading
 import time
@@ -116,13 +117,125 @@ def enroll(api: str, token: str, fingerprint: str, *, cert=None) -> dict[str, An
     return response.json()
 
 
+# Sign-in with the User ID and password from the institution (server/src/candidate-login.ts).
+SIGN_IN_REFUSED_TEXT = "That User ID or password isn't right. Check them on your sign-in slip and try again."
+MISSING_SIGN_IN_TEXT = "Enter your User ID and password, and agree to the camera and integrity notices to continue."
+HANDOFF_RE = re.compile(r"^[a-f0-9]{64}$")
+
+
+class SignInRefused(PermissionError):
+    """The server refused a sign-in. ``str()`` is the candidate-facing sentence; ``status`` stays for logs."""
+
+    def __init__(self, message: str, status: int):
+        super().__init__(message)
+        self.status = status
+
+
+def sign_in_refusal_text(status: int, code: str = "", server_message: str = "") -> str:
+    """The candidate-facing sentence for a refused sign-in. Never says whether a User ID exists."""
+    if status == 400:
+        return MISSING_SIGN_IN_TEXT
+    if status == 401:
+        return SIGN_IN_REFUSED_TEXT
+    if status == 429:
+        # The server words the wait for this User ID ("Wait 30 seconds, then try again.").
+        return server_message if server_message.startswith("Too many attempts") else TOO_MANY_ATTEMPTS_TEXT
+    if status >= 500:
+        return SERVICE_TROUBLE_TEXT
+    if status == 409 and code == "NO_OPEN_EXAM" and server_message:
+        return server_message
+    if status == 409:
+        return enrollment_refusal_text(status, server_message) if "not open" in server_message.lower() or "closed" in server_message.lower() else EXAM_ENDED_TEXT
+    return SIGN_IN_REFUSED_TEXT
+
+
+def sign_in(api: str, user_id: str, password: str, *, devices: list[dict[str, Any]] | tuple = (), exam_id: str | None = None,
+            cert=None) -> dict[str, Any]:
+    """Sign in with User ID and password. Returns the device credential (``refresh_token`` only when the
+    laptop was newly enrolled; ``reused`` when a saved credential in ``devices`` was kept) or, with
+    several open exams, ``{"choose_exam": [...]}``."""
+    import requests
+    body: dict[str, Any] = {"user_id": user_id.strip(), "password": password, "fingerprint": str(uuid.uuid4()), "devices": list(devices)[:5]}
+    if exam_id:
+        body["exam_id"] = exam_id
+    response = requests.post(api.rstrip("/") + "/api/v1/candidate/sign-in", json=body, timeout=(5, 20), allow_redirects=False, cert=cert)
+    if response.status_code != 200:
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = {}
+        payload = payload if isinstance(payload, dict) else {}
+        # No credentials are stored on a refusal.
+        raise SignInRefused(sign_in_refusal_text(response.status_code, str(payload.get("code", "")), str(payload.get("error", ""))),
+                            response.status_code)
+    return response.json()
+
+
+def sign_in_folder(api: str, user_id: str, exam_id: str) -> uuid.UUID:
+    """The local folder (credentials and journal) for one candidate's exam on this server: stable, so
+    signing in again finds the laptop's saved credential."""
+    key = " ".join(user_id.split()).lower()
+    return uuid.uuid5(uuid.NAMESPACE_URL, f"{api.rstrip('/')}|sign-in|{key}|{exam_id}")
+
+
+def signed_in_enrollment(api: str, user_id: str, password: str, exam_id: str | None, *, known_exams: list[str],
+                         saved: Callable[[str], dict[str, Any] | None], cert=None, request=None) -> dict[str, Any]:
+    """Sign in, offering the laptop's saved credentials for this candidate's earlier exams on this server.
+
+    Returns ``{"choose": [...]}`` when the candidate must pick an exam, else ``{"exam", "folder", "record"}``,
+    where ``record`` is the new device credential to save (None when the saved one was kept)."""
+    request = request or sign_in
+    devices = []
+    for known in known_exams[:5]:
+        record = saved(known)
+        if record and all(isinstance(record.get(k), str) and record[k] for k in ("session_id", "device_credential_id", "refresh_token")):
+            devices.append({k: record[k] for k in ("session_id", "device_credential_id", "refresh_token")})
+    body = request(api, user_id, password, devices=devices, exam_id=exam_id, cert=cert)
+    if isinstance(body.get("choose_exam"), list):
+        return {"choose": body["choose_exam"]}
+    exam = body.get("exam") or {}
+    if not isinstance(exam.get("id"), str) or not exam["id"]:
+        raise PermissionError("The sign-in response omitted the exam")
+    for key in ("session_id", "device_credential_id"):
+        if not isinstance(body.get(key), str) or not body[key]:
+            raise PermissionError("The sign-in response omitted a required device credential")
+    record = None
+    if not body.get("reused"):
+        if not isinstance(body.get("refresh_token"), str) or not body["refresh_token"]:
+            raise PermissionError("The sign-in response omitted a required device credential")
+        record = {k: body[k] for k in ("session_id", "device_credential_id", "refresh_token", "family_id") if k in body}
+    return {"exam": exam, "folder": str(sign_in_folder(api, user_id, exam["id"])), "record": record}
+
+
+def fetch_candidate_handoff(api: str, credentials: dict[str, Any], cert=None) -> str | None:
+    """A one-time code that signs the embedded exam page in (server: POST /desktop/:id/candidate-handoff).
+    None when this laptop was not signed in with a password (laptop token) or the request failed."""
+    import requests
+    try:
+        response = requests.post(api.rstrip("/") + f"/api/v1/desktop/{credentials['session_id']}/candidate-handoff", headers={
+            "Authorization": "Bearer " + credentials["refresh_token"],
+            "X-Device-Credential-Id": credentials["device_credential_id"],
+        }, timeout=(5, 10), allow_redirects=False, cert=cert)
+        if response.status_code != 201:
+            return None
+        handoff = response.json().get("handoff")
+    except (OSError, requests.RequestException, ValueError, KeyError, AttributeError):
+        return None
+    return handoff if isinstance(handoff, str) and HANDOFF_RE.match(handoff) else None
+
+
+def exam_page_url(api: str, handoff: str | None) -> str:
+    """The embedded exam page. A handoff travels only in the fragment: never sent to the server or logged."""
+    return api.rstrip("/") + "/candidate" + (f"#handoff={handoff}" if handoff else "")
+
+
 def load_credentials(runtime: AgentRuntime, api: str, store: CredentialStore,
                      enrollment: Callable[[str, str, str], dict[str, Any]] = enroll) -> dict[str, Any]:
     validate_endpoints(api, runtime.gateway)
     record = store.load()
     if record is None:
         if not runtime.enroll_token:
-            raise PermissionError("Enter your laptop token to connect this laptop to your exam for the first time.")
+            raise PermissionError("Sign in with your User ID and password to connect this laptop to your exam for the first time.")
         record = enrollment(api, runtime.enroll_token, str(uuid.uuid4()))
         record.update({"api_origin": api.rstrip("/"), "gateway_url": runtime.gateway})
         for key in ("session_id", "device_credential_id", "refresh_token"):

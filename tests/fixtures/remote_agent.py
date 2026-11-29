@@ -8,7 +8,7 @@ import requests
 
 from agent.bootstrap import build_runtime, parse_args
 from agent.credential_store import CredentialStore
-from agent.remote import RemoteAgent, WorkspacePresence, load_credentials
+from agent.remote import RemoteAgent, WorkspacePresence, fetch_candidate_handoff, load_credentials, signed_in_enrollment
 
 
 class FixtureCamera:
@@ -31,7 +31,16 @@ class FixtureCamera:
 args = parse_args()
 runtime = build_runtime(args)
 try:
-    credentials = load_credentials(runtime, args.api, CredentialStore(runtime.wal.path.parent.parent / "credentials.json"))
+    store = CredentialStore(runtime.wal.path.parent.parent / "credentials.json")
+    user_id = os.environ.get("PROCTOR_FIXTURE_USER_ID")
+    if user_id and store.load() is None:
+        # Sign in with User ID and password as the desktop app does (the laptop token path is the other branch).
+        signed = signed_in_enrollment(args.api, user_id, os.environ["PROCTOR_FIXTURE_PASSWORD"], None, known_exams=[], saved=lambda _: None)
+        store.save({**signed["record"], "api_origin": args.api.rstrip("/"), "gateway_url": runtime.gateway})
+    credentials = load_credentials(runtime, args.api, store)
+    if os.environ.get("PROCTOR_FIXTURE_HANDOFF"):
+        # The app hands its exam page a one-time sign-in; the test redeems it as the page would.
+        Path(os.environ["PROCTOR_FIXTURE_HANDOFF"]).write_text(fetch_candidate_handoff(args.api, credentials) or "", encoding="utf-8")
     camera_preview = base64.b64decode(os.environ["PROCTOR_FIXTURE_CAMERA"])
     screen_preview = base64.b64decode(os.environ["PROCTOR_FIXTURE_SCREEN"])
     response = requests.post(args.api + f"/api/v1/desktop/{credentials['session_id']}/open", headers={
