@@ -107,6 +107,24 @@ loop like a recording ("looped"), and one that stays dark for 10 s. Known misses
   sample through more than three sizes, with the candidate sitting still, could be flagged
   frozen. No real webcam or simulcast layer switch does that (simulcast has three layers);
   reviewers should check the clip;
+- the frozen check first matches each earlier picture to the newer one for tone and light: a tone
+  curve (exposure, gain, gamma, contrast, the grey level of a white-balance change), a smooth
+  illumination field (a gradient across the picture, a vignette, light patches) and the way a tone
+  change alters edges that the picture's averaging blurred. A difference explained by these alone
+  counts as no change, so a still photo whose brightness, gamma, white balance or light is changed
+  on every sample (or every few seconds, or at random) is flagged frozen, also when it cycles
+  through resolutions. A candidate's small movements move edges, which no tone curve or smooth
+  light explains, and still count. A real lighting change while the candidate sits completely
+  still also counts as no change: the candidate is still. Whatever the match cannot explain counts
+  as change, never as noise, so light it misses (rolling bands from a flickering light, say) never
+  hides a candidate's movements. What remains: a pattern of light patches redrawn on every sample,
+  about an eighth of the frame wide or smaller and a few grey levels strong or more, or broader
+  but much stronger, can still avoid the frozen check (gradients and moderate broad patches are
+  caught), and so can a very strong tone change on every sample (gamma swinging by 0.4 each way,
+  the white balance by 30 %), colours remapped differently in different parts of the picture, or a
+  still under strong rolling light bands. Face detection, the identity re-checks
+  and the loop check remain. A dim, grainy or finely patterned still that changes resolution on
+  every sample is judged like any other: its grain is not mistaken for camera noise;
 - a candidate who sits very still for a long time can be flagged frozen. Steady rocking or leaning
   is rarely flagged looped, but a movement as regular as a metronome can be; reviewers should check
   the clip. Neither is misconduct, and both must be reviewed by a person.

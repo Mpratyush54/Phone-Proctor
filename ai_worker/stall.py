@@ -359,6 +359,17 @@ class SilenceMonitor:
 # resolution never resets the frozen time; a change within one shape does. An honest camera has a same-shape comparison
 # on nearly every sample (simulcast has three layers); one changing resolution on every sample through more than
 # FROZEN_SHAPES sizes while the candidate sits still could be judged frozen.
+# Every comparison (same shape or canonical) first matches the earlier thumbnail to the newer one photometrically (#148,
+# photometric_match(), judge()): a global tone curve, its effect on edges the averaging mixed and a quadratic light field,
+# fitted on the images' derivatives, then a smooth light field from the flat part of the picture. A still whose gamma,
+# gain, white balance or light changes on every sample is static; a person's movements move edges, which neither explains.
+# What the match leaves is change, not noise (PHOTO_NOISE_RATIO caps the noise level by its fine-grained part), so light it
+# misses, such as rolling bands over a person, never raises the change level over their movements. Light patterns redrawn
+# on every sample at about an eighth of the frame or finer, by more than a few grey levels, gamma swings of 0.4 and strong
+# rolling bands over a still still beat it. The low-contrast skip takes the matched change out of its noise. On the canonical
+# path (#149) the skip takes its noise from the area-averaged canonicals, scaled (CANONICAL_NOISE_SCALE), the largest of
+# the last CANONICAL_NOISE_SAMPLES; a grainy or finely patterned still aliases differently at each size on nearest-pixel
+# canonicals. Skipped there means not judged, never a reset of the frozen time.
 #
 # Looped (#128, #133, #134): the central area of each sample's blurred thumbnail (LOOP_REGION, where the
 # candidate sits), reduced to LOOP_SIZE without its brightness, is kept for LOOP_HISTORY_MS and compared
@@ -475,6 +486,26 @@ FROZEN_SHAPES = 3
 #: carries the frozen time on or starts it, a change is not judged, and only a same-shape comparison resets it.
 CANONICAL_SIZE = (48, 36)
 CANONICAL_BLUR = 3.0
+#: On the canonical path the low-contrast skip takes its noise from the area-averaged canonical thumbnails (#149), scaled to
+#: the nearest-pixel thumbnail's: CANONICAL_NOISE_SCALE x (frame width / THUMB_WIDTH), at least CANONICAL_NOISE_SCALE.
+#: Sensor noise on a 640-wide frame is 26-30 times weaker there, on a 320-wide one 13-15 times. A grainy or finely
+#: patterned still aliases differently at each resolution on the nearest-pixel canonicals, which looked like noise.
+CANONICAL_NOISE_SCALE = 7.0
+#: ... the largest of the last this many canonical comparisons' (the level varies with the pair of sizes compared).
+CANONICAL_NOISE_SAMPLES = 3
+#: Photometric matching (#148, photometric_match()): the light field is averaged over blocks of PHOTO_BLOCK pixels of the
+#: thumbnail (CANONICAL_PHOTO_BLOCK on the canonical one), blurred by PHOTO_FIELD_BLUR blocks, on all but the
+#: PHOTO_EDGE_SHARE of pixels with the steepest gradient; the global model is fitted on every PHOTO_STEP-th pixel.
+PHOTO_BLOCK = 4
+CANONICAL_PHOTO_BLOCK = 2
+PHOTO_FIELD_BLUR = 1.0
+PHOTO_EDGE_SHARE = 0.1
+PHOTO_STEP = 2
+#: On a matched comparison the noise level is at most PHOTO_NOISE_RATIO x the noise of the difference's fine-grained part
+#: (the difference less its blur by PHOTO_FINE_BLUR). Sensor noise on the blurred thumbnails gives 2.7-2.9, a good match
+#: of tone or light up to about 3.4; a light field the match missed (rolling light bands, fine light patches) 8-25.
+PHOTO_NOISE_RATIO = 3.5
+PHOTO_FINE_BLUR = 1.0
 #: More than this between two samples: start over (#133). Shorter gaps are unchanged time: a camera that
 #: sends one frame every 5-14 s, or a worker whose sampling backed off to MAX_INTERVAL_S (5 s, service.py),
 #: must not reset the check at every sample. Leaving the exam starts over at once (service.watch_tick).
@@ -598,27 +629,131 @@ def noise_level(a, b) -> float:
     return _difference(a, b)[1]
 
 
-def changed_fraction(a, b) -> float:
-    """Share of pixels that changed between two blurred thumbnails, beyond the noise and any global brightness change."""
+def fine_noise(a, b) -> float:
+    """The noise level of the fine-grained part of the difference between two blurred thumbnails (the difference less its
+    blur by PHOTO_FINE_BLUR): sensor noise has one, a smooth light field the photometric match missed has none (#148)."""
+    import cv2
+    d = (a - b).astype(np.float32, copy=False)
+    fine = d - cv2.GaussianBlur(d, (0, 0), PHOTO_FINE_BLUR)
+    return 1.4826 * float(np.median(np.abs(fine - float(np.median(fine)))))
+
+
+def changed_fraction(a, b, matched: bool = False) -> float:
+    """Share of pixels that changed between two blurred thumbnails, beyond the noise and any global brightness change.
+    With `matched` (`b` matched photometrically to `a`, #148), the noise level is at most PHOTO_NOISE_RATIO x its fine-grained
+    part: what the match left of a light field (rolling light bands over a person, say) is change, not noise, and must not
+    raise the level until the person's movements drown in it."""
     magnitude, noise = _difference(a, b)
     # Below FROZEN_MIN_CONTRAST the floor shrinks with the contrast (#138): in a dark picture a person's small
     # movements change it by less than CHANGE_LEVEL_MIN, even where there is little noise.
     floor = CHANGE_LEVEL_MIN * min(1.0, float(a.std()) / FROZEN_MIN_CONTRAST)
     if noise > NOISE_CAP:
         return 1.0  # most of the picture changed (no camera is that noisy after the blur)
+    if matched:
+        noise = min(noise, PHOTO_NOISE_RATIO * fine_noise(a, b))
     level = max(floor, CHANGE_LEVEL_K * noise)
     return float((magnitude > level).mean())
 
 
-def low_contrast(a, b) -> bool:
+def dim_and_flat(a) -> bool:
+    """Whether blurred thumbnail `a` is dark and spreads too little for the frozen check to trust without its noise (#138,
+    #139): the precondition of low_contrast()."""
+    return float(a.mean()) < FROZEN_DARK_MEAN and float(a.std()) < FROZEN_MIN_CONTRAST
+
+
+def low_contrast(a, b, noise: float | None = None) -> bool:
     """Whether blurred thumbnail `a` has too little contrast for the frozen check, given the noise of its difference from
-    an earlier one `b` (#138): spread below FROZEN_MIN_CONTRAST and below FROZEN_MIN_SNR x the noise."""
-    contrast = float(a.std())
-    return float(a.mean()) < FROZEN_DARK_MEAN and contrast < FROZEN_MIN_CONTRAST and contrast < FROZEN_MIN_SNR * noise_level(a, b)
+    an earlier one `b` (#138): spread below FROZEN_MIN_CONTRAST and below FROZEN_MIN_SNR x the noise (`noise` when given)."""
+    if not dim_and_flat(a):
+        return False
+    return float(a.std()) < FROZEN_MIN_SNR * (noise_level(a, b) if noise is None else noise)
 
 
-def static(a, b) -> bool:
-    return a.shape == b.shape and changed_fraction(a, b) < STATIC_FRACTION
+def static(a, b, matched: bool = False) -> bool:
+    return a.shape == b.shape and changed_fraction(a, b, matched) < STATIC_FRACTION
+
+
+def _sobel(image):
+    """The image's derivatives along x and y (grey levels per pixel)."""
+    import cv2
+    return (cv2.Sobel(image, cv2.CV_32F, 1, 0, ksize=3, scale=0.125),
+            cv2.Sobel(image, cv2.CV_32F, 0, 1, ksize=3, scale=0.125))
+
+
+_COORDINATES: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
+
+
+def photometric_match(a, b, block: int = PHOTO_BLOCK):
+    """Blurred thumbnail `b` matched photometrically to a later one `a` of the same shape (#148): what `b` would look like
+    under `a`'s tone curve and light. A still whose exposure, gamma, white balance or light changes from sample to sample
+    is then static against it; a person's movements, which move edges, are not explained by tone or light.
+
+    Two steps. (1) A global model fitted on the images' derivatives: a tone curve (cubic in b), its effect on the edges
+    that the thumbnail's averaging and blur mixed (the squared gradient times a quadratic in b: a non-linear tone curve
+    applied before the averaging changes a mixed edge pixel otherwise than a pure one) and a quadratic illumination field
+    (with a gain varying linearly across the picture). Fitted on derivatives, so a light field elsewhere does not bend the
+    tone curve, and the offset falls out. (2) The rest of the difference on the flat part of the picture (all but the
+    PHOTO_EDGE_SHARE of pixels with the steepest gradient, where movements show) averaged over blocks of `block` pixels,
+    blurred by PHOTO_FIELD_BLUR blocks and interpolated: a smooth light field, which leaves the edges' own changes alone."""
+    import cv2
+    height, width = b.shape[:2]
+    if height < 8 or width < 8:
+        return b
+    a = a.astype(np.float32, copy=False)
+    b = b.astype(np.float32, copy=False)
+    grid = _COORDINATES.get((height, width))
+    if grid is None:
+        yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
+        grid = _COORDINATES.setdefault((height, width), (xx / width - 0.5, yy / height - 0.5))
+    X, Y = grid
+    T = b * (1 / 128.0) - 1.0
+    bx, by = _sobel(b)
+    G = (bx * bx + by * by) * 0.01
+    gx, gy = _sobel(G)
+    ax, ay = _sobel(a)
+    s = (slice(None, None, PHOTO_STEP), slice(None, None, PHOTO_STEP))
+    t, tx, ty, g, gx, gy, x, y = (v[s] for v in (T, bx * (1 / 128.0), by * (1 / 128.0), G, gx, gy, X, Y))
+    zero, ix, iy = np.zeros_like(t), np.float32(1 / width), np.float32(1 / height)
+    # The derivatives (x, y) of the model's terms: T, T^2, T^3, G, G T, G T^2, X, Y, X^2, X Y, Y^2, T X, T Y.
+    columns = [(tx, ty), (2 * t * tx, 2 * t * ty), (3 * t * t * tx, 3 * t * t * ty), (gx, gy),
+               (t * gx + g * tx, t * gy + g * ty), (t * t * gx + 2 * g * t * tx, t * t * gy + 2 * g * t * ty),
+               (zero + ix, zero), (zero, zero + iy), (2 * x * ix, zero), (y * ix, x * iy), (zero, 2 * y * iy),
+               (x * tx + t * ix, x * ty), (y * tx, y * ty + t * iy)]
+    A = np.stack([np.concatenate([cx.ravel(), cy.ravel()]) for cx, cy in columns], 1).astype(np.float64)
+    target = np.concatenate([ax[s].ravel(), ay[s].ravel()]).astype(np.float64)
+    scale = np.sqrt((A * A).sum(axis=0)) + 1e-12
+    A /= scale
+    normal = A.T @ A
+    try:
+        c = np.linalg.solve(normal + 1e-9 * np.eye(len(columns)), A.T @ target) / scale
+    except np.linalg.LinAlgError:
+        c = np.zeros(len(columns))
+    c = c.astype(np.float32)
+    model = (T * (c[0] + T * (c[1] + T * c[2])) + G * (c[3] + T * (c[4] + T * c[5]))
+             + X * (c[6] + c[11] * T + c[8] * X + c[9] * Y) + Y * (c[7] + c[12] * T + c[10] * Y))
+    rest = a - model
+    # The flat part: all but the steepest PHOTO_EDGE_SHARE of either image.
+    steep = np.maximum(np.abs(ax) + np.abs(ay), np.abs(bx) + np.abs(by)).ravel()
+    k = min(steep.size - 1, int((1 - PHOTO_EDGE_SHARE) * steep.size))
+    flat = (steep <= np.partition(steep, k)[k]).astype(np.float32).reshape(height, width)
+    cells = (max(1, width // block), max(1, height // block))
+    total = cv2.resize(flat * rest, cells, interpolation=cv2.INTER_AREA)
+    weight = cv2.resize(flat, cells, interpolation=cv2.INTER_AREA)
+    total = cv2.GaussianBlur(total, (0, 0), PHOTO_FIELD_BLUR, borderType=cv2.BORDER_CONSTANT)
+    weight = cv2.GaussianBlur(weight, (0, 0), PHOTO_FIELD_BLUR, borderType=cv2.BORDER_CONSTANT)
+    overall = np.float32((flat * rest).sum() / max(float(flat.sum()), 1.0))
+    field = np.where(weight > 1e-3, total / np.maximum(weight, 1e-3), overall).astype(np.float32)
+    return model + cv2.resize(field, (width, height), interpolation=cv2.INTER_LINEAR)
+
+
+def judge(a, b, block: int = PHOTO_BLOCK) -> tuple[bool, bool, np.ndarray | None]:
+    """Whether blurred thumbnail `a` is static against an earlier one `b`, as a whole and in its centre, once `b` is matched
+    to it photometrically (#148); and the matched `b` (None when it was not needed: static without it)."""
+    whole, middle = static(a, b), static(centre(a), centre(b))
+    if whole and middle:
+        return True, True, None
+    matched = photometric_match(a, b, block)
+    return whole or static(a, matched, True), middle or static(centre(a), centre(matched), True), matched
 
 
 def centre(blurred) -> np.ndarray:
@@ -697,8 +832,11 @@ class ContentMonitor:
         #: The latest sample (any shape; blurred on the laptop camera), and when it arrived.
         self.previous = None
         self.previous_at = 0
-        #: On the laptop camera, the latest sample's canonical thumbnails (#143): area-averaged, and nearest-pixel.
-        self.previous_canonical = self.previous_canonical_near = None
+        #: On the laptop camera, the latest sample's area-averaged canonical thumbnail (#143) and its frame's width (#149).
+        self.previous_canonical = None
+        self.previous_width = 0
+        #: The canonical path's latest noise levels, scaled (#149): at most CANONICAL_NOISE_SAMPLES.
+        self.canonical_noise: list[float] = []
         #: The frozen check's comparison state per frame resolution (#140, #143), the most recent last, at most
         #: FROZEN_SHAPES of them.
         self.shapes: dict[tuple[int, ...], _Shape] = {}
@@ -844,14 +982,24 @@ class ContentMonitor:
             # not the thumbnail's (#143): 640x480 and 160x120 frames give thumbnails of one shape, resampled differently.
             state = self.shapes.pop(frame.shape[:2], None)
             comparisons, central = [], []
-            middle = centre(averaged)
             reference = None if state is None else self._reference(state, at)
-            for earlier in (None if state is None else state.averaged, None if reference is None else reference.astype(np.float32)):
+            skip = False
+            for n, earlier in enumerate((None if state is None else state.averaged, None if reference is None else reference.astype(np.float32))):
                 if earlier is not None:
-                    comparisons.append(static(averaged, earlier))
+                    # Matched photometrically first (#148): a change of exposure, gamma, white balance or light alone is static.
                     # The central area alone (#136): an animated patch elsewhere must not hide a still face.
-                    central.append(static(middle, centre(earlier)))
-            noise = None if state is None else (blurred, state.blurred)
+                    whole, middle, matched = judge(averaged, earlier)
+                    comparisons.append(whole)
+                    central.append(middle)
+                    if n == 0 and dim_and_flat(blurred):
+                        # The low-contrast skip (#138, #139) is tuned on the nearest-pixel thumbnail's noise; the photometric
+                        # change found on the averaged thumbnails is taken out of it first, so jitter is no noise.
+                        before = state.blurred if matched is None else state.blurred + (matched - earlier)
+                        skip = low_contrast(blurred, before)
+            if skip:
+                # Too little contrast for the noise (#138, a dark room): a person's small movements drown in it, so
+                # "nothing changed" means nothing. Not judged; the dark check and the quality signals cover it.
+                comparisons, central = [False], [False]
             if state is None and self.previous_canonical is not None:
                 # A shape with no state (new, or evicted: a still cycling through more shapes than FROZEN_SHAPES, #143) is
                 # compared with the previous sample on the canonical thumbnail. Static there carries the frozen time on or
@@ -859,16 +1007,20 @@ class ContentMonitor:
                 # differences in a still that no blur removes, and a change of resolution alone is no movement. Only a
                 # comparison of the same shape resets the time, and an honest camera, which changes resolution now and
                 # then, has one on nearly every sample.
-                if static(canonical, self.previous_canonical):
+                whole, middle, matched = judge(canonical, self.previous_canonical, CANONICAL_PHOTO_BLOCK)
+                # The low-contrast skip (#149): its noise from the area-averaged canonicals (scaled to the nearest-pixel
+                # thumbnail's), where a grainy or finely patterned still does not alias into noise; the largest of the
+                # last CANONICAL_NOISE_SAMPLES (it varies with the pair of sizes, and a dark noisy room must be skipped on
+                # every sample). Skipped means not judged at all here, never a reset.
+                scale = CANONICAL_NOISE_SCALE * max(1.0, (frame.shape[1] + self.previous_width) / 2 / THUMB_WIDTH)
+                noise = scale * noise_level(canonical, self.previous_canonical if matched is None else matched)
+                self.canonical_noise = (self.canonical_noise + [noise])[-CANONICAL_NOISE_SAMPLES:]
+                if dim_and_flat(canonical_near) and low_contrast(canonical_near, None, max(self.canonical_noise)):
+                    whole = middle = False
+                if whole:
                     comparisons = [True]
-                if static(centre(canonical), centre(self.previous_canonical)):
+                if middle:
                     central = [True]
-                noise = (canonical_near, self.previous_canonical_near)
-            # The low-contrast skip (#138, #139) is tuned on the nearest-pixel thumbnail's noise.
-            if (comparisons or central) and noise is not None and low_contrast(*noise):
-                # Too little contrast for the noise (#138, a dark room): a person's small movements drown in it, so
-                # "nothing changed" means nothing. Not judged; the dark check and the quality signals cover it.
-                comparisons, central = [False], [False]
             if comparisons and all(comparisons):
                 self.unchanged_since = self.unchanged_since if self.unchanged_since is not None else self.previous_at
             elif comparisons:
@@ -916,7 +1068,7 @@ class ContentMonitor:
             confirm = LOOP_CONFIRM_MS if self.loop_close else LOOP_DIP_CONFIRM_MS
             looped = self.loop_since is not None and at - self.loop_since >= confirm
             self.previous = blurred
-            self.previous_canonical, self.previous_canonical_near = canonical, canonical_near
+            self.previous_canonical, self.previous_width = canonical, frame.shape[1]
         else:
             self.previous = thumb
         self.previous_at = at
