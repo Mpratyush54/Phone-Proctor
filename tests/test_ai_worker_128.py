@@ -373,16 +373,10 @@ def test_a_still_with_an_exposure_flicker_is_frozen():
 
 
 def test_a_slow_change_is_not_frozen():
-    # Light changing slowly on part of the scene (1 grey level a second): too little to tell from one sample to
-    # the next, but plain against the reference from 5-10 s before. Also a person drifting slowly.
+    # A person drifting slowly: too little to tell from one sample to the next, but plain against the reference
+    # from 5-10 s before. (Light changing slowly on a flat part of an otherwise still scene is not a change since
+    # #148: the photometric match explains it as light, and a still under changing light is frozen.)
     rng = np.random.default_rng(6)
-    photo = _person(_background(6), W / 2, H / 2 - 20)
-    frames = []
-    for s in range(60):
-        frame = photo.copy()
-        frame[40:200, 40:200] += min(s, 50) * 1.0
-        frames.append(_noisy(frame, rng, 3))
-    assert _run(frames) == []
     bg = _background(6)
     assert _run([_noisy(_person(bg.copy(), W / 2 + 0.25 * s, H / 2 - 20), rng, 3) for s in range(60)]) == []
 

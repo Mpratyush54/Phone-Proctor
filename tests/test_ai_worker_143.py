@@ -184,7 +184,9 @@ def test_a_still_face_with_an_animated_corner_is_frozen_in_the_centre():
         frames.append(_noisy(cv2.resize(frame, STRETCHED[13][i % 13]), rng, 3))
     out = _run(frames)
     assert starts(out) == ["frozen"]
-    assert out[0].details.get("region") == "centre"
+    # A flat strip that only changes brightness is explained as light by the photometric match (#148), so the
+    # whole picture may be judged static rather than only its centre: either way the still is frozen.
+    assert out[0].details.get("region") in (None, "centre")
 
 
 def test_a_dark_noisy_still_is_not_judged():
