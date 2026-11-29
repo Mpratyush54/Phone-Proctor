@@ -43,6 +43,9 @@ export function checkState(state: string, decidedVia?: string | null) {
 const reasonLabels: Record<string, string> = {
   one_face: "One face seen", no_face: "No face seen", multiple_faces: "More than one face seen",
   multiple_people: "More than one person seen", coverage_low: "The room scan did not cover the whole room",
+  // #131, #151: why a room scan with enough measured turning still needs a person to look.
+  sparse_frames: "Too few frames to measure the turn — watch the recording",
+  no_loop_closure: "The scan did not come back to where it started (the phone may have been moved, not turned) — watch the recording",
   screen_code_and_face: "Screen code and face seen together", screen_code_mismatch: "Wrong screen code seen",
   screen_code_not_seen: "Screen code not seen", not_in_same_frame: "Screen code and face not seen at the same time",
   no_frames: "No video received", too_few_frames: "Too little video received", worker_timeout: "The automatic check did not answer",

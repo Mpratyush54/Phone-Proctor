@@ -46,7 +46,7 @@ from ai_worker.desk_view import LAPTOP_STREAMS, DeskViewWatch, TrackPresenceWatc
 from ai_worker.faces import FaceCounter, FacePresenceMonitor, RoomPeopleMonitor
 from ai_worker.findings import Finding, now_ms
 from ai_worker.placement import PlacementMonitor, ViewComparator
-from ai_worker.prechecks import CHECK_DETECTOR, CheckTracker, Observation, PanEstimator, evaluate, evaluate_gaze
+from ai_worker.prechecks import CHECK_DETECTOR, CheckTracker, Observation, PanEstimator, evaluate, evaluate_gaze, view_signature
 from ai_worker.screen_code import Check, QrReader, ScreenCodeMonitor, cache_fresh
 from ai_worker.shard import shard_of
 from ai_worker.stills import StillSink
@@ -795,7 +795,10 @@ class AiWorker:
         pan = view.pan.update(frame, at)
         faces, _ = view.faces.count(frame)
         code_valid = None
-        if "placement" in self.prechecks.steps(view.session_id, "phone:camera"):
+        steps = self.prechecks.steps(view.session_id, "phone:camera")
+        # A thumbnail for the room scan's loop closure (#151): only while a room scan is listed.
+        signature = view_signature(frame) if "room_scan" in steps else None
+        if "placement" in steps:
             code = view.reader.read(frame)
             if code:
                 try:
@@ -805,7 +808,7 @@ class AiWorker:
                 except Exception as error:
                     self.counters["verifier_unavailable"] += 1
                     log.debug("screen code check failed", extra={"error": type(error).__name__})
-        self.prechecks.record(view.session_id, "phone:camera", Observation(at, faces, pan, code_valid))
+        self.prechecks.record(view.session_id, "phone:camera", Observation(at, faces, pan, code_valid, view=signature))
 
     def phone_sample(self, view: PhoneView, frame: np.ndarray, at: int) -> list[Finding]:
         """One phone frame: screen code, then placement. Runs in a worker thread."""

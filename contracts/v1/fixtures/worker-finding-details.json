@@ -20,6 +20,7 @@
     { "source": "ai_worker/stall.py ContentMonitor, sparse samples (#134)", "type": "STREAM_STALLED", "details": { "reason": "frozen", "sample_gap_ms": 5100 } },
     { "source": "ai_worker/stall.py ContentMonitor, sparse samples (#134)", "type": "STREAM_STALLED", "details": { "reason": "looped", "sample_gap_ms": 5000 } },
     { "source": "ai_worker/stall.py ContentMonitor, sparse samples (#134)", "type": "STREAM_STALLED", "details": { "reason": "dark", "sample_gap_ms": 3375 } },
+    { "source": "ai_worker/placement.py PlacementMonitor, view changed much of the last 2 minutes (#151)", "type": "PHONE_VIEW_CHANGED", "details": { "reason": "changed_often", "changed_share": 0.75 } },
     { "source": "ai_worker/faces.py room view", "type": "SECOND_PERSON", "details": { "faces": 2, "view": "room" } },
     { "source": "ai_worker/headpose.py", "type": "LOOKING_AWAY_PATTERN", "details": { "direction": "left", "excursions": 4, "total_ms": 12000 } },
     { "source": "ai_worker/headpose.py", "type": "LOOKING_AWAY_PATTERN", "details": { "direction": "down", "excursions": 3, "total_ms": 9100 } },

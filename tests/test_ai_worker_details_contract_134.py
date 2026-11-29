@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from ai_worker.desk_view import MISSING_MS, DeskViewWatch, TrackPresenceWatch
+from ai_worker.placement import PlacementMonitor
 from ai_worker.stall import DARK_MS, MUTE_GRACE_MS, SILENT_MS, ContentMonitor, SilenceMonitor, StallMonitor
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -94,13 +95,17 @@ def _emitted() -> list[tuple[str, dict]]:
         out += watch.tick(T0, True, False, False) + watch.tick(T0 + MISSING_MS, True, False, False)
     desk = DeskViewWatch(S)
     out += desk.tick(T0, True, False, False) + desk.tick(T0 + MISSING_MS, True, False, False)
+    # #151: the phone's desk view turned away 9 s of every 12 s.
+    placement = PlacementMonitor(S, "TR")
+    for second in range(120):
+        out += placement.observe(T0 + second * 1000, second % 12 < 9)
     return [(f.type, f.details) for f in out if f.phase == "start" and f.details]
 
 
 def test_the_details_the_stream_detectors_send_are_in_the_fixture():
     emitted = _emitted()
     reasons = {details.get("reason") for _, details in emitted}
-    assert {"muted", "muted_often", "no_frames", "low_rate", "silent", "dark", "frozen", "missing"} <= reasons, reasons
+    assert {"muted", "muted_often", "no_frames", "low_rate", "silent", "dark", "frozen", "missing", "changed_often"} <= reasons, reasons
     assert any("sample_gap_ms" in details for _, details in emitted)
     assert {"reason": "frozen", "region": "centre"} in [details for _, details in emitted]
     assert {"reason": "frozen", "region": "centre", "sample_gap_ms": 5_100} in [details for _, details in emitted]

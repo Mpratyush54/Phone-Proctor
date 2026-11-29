@@ -29,7 +29,11 @@ test("wording is plain and server reasons are translated", () => {
   assert.equal(checkState("needs_review").tone, "warning");
   assert.deepEqual(describeReasons(["coverage_deg:212", "coverage_low", "screen_code_and_face", "weird_new"]),
     ["About 212° of the room covered", "The room scan did not cover the whole room", "Screen code and face seen together", "weird new"]);
-  assert.deepEqual(describeReasons(["id_match_low", "id_match:0.214", "selfie_frames:6"]),
+  // #151: a scan the flow counted as a full turn that never came back to its first view.
+  assert.deepEqual(describeReasons(["coverage_deg:334", "no_loop_closure"]),
+    ["About 334° of the room covered", "The scan did not come back to where it started (the phone may have been moved, not turned) — watch the recording"]);
+  assert.equal(describeReasons(["sparse_frames"])[0], "Too few frames to measure the turn — watch the recording");
+  assert.deepEqual(describeReasons(["id_match_low","id_match:0.214", "selfie_frames:6"]),
     ["ID photo may not match the face — compare them", "ID photo similarity 0.21 (match from 0.36)", "6 face frames compared"]);
   assert.match(windowText({ started_at: Date.UTC(2026, 0, 1, 10, 2, 5), ended_at: Date.UTC(2026, 0, 1, 10, 2, 41) }, "en-GB"), /\(36 s\)$/);
   assert.equal(windowText({ started_at: null, ended_at: null }), "");

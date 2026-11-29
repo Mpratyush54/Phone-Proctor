@@ -133,6 +133,50 @@ When the worker samples the camera sparsely (a slow connection or a busy worker)
 far apart the samples it judged were ("judged on samples 5 s apart"): wide gaps make both misses
 and false flags more likely.
 
+### The phone's desk view
+
+The phone's back camera should keep the view an invigilator accepted at setup. The worker flags a
+changed view ("Phone camera view changed") once it has differed for 10 s of observed time, or
+when it has differed for more than 30 % of the last 2 minutes over at least two stretches
+("turned away from its accepted view again and again", with the share). The second rule catches a
+phone turned away for a few seconds and back for a few seconds, over and over, which the 10 s rule
+alone never saw because each return reset it. Time the camera is muted or sends no frames is not
+counted as changed. Known misses:
+
+- a phone turned away for less than 30 % of every 2 minutes (for example 5 s away in every 20 s) and
+  never for 10 s at a time is not flagged;
+- a change the comparison does not see is not counted: a phone that keeps the same framing but
+  looks at a printed photo of the desk, or a view moved by less than about a tenth of the frame;
+- a hand reaching past, a knock or a change of light that briefly changes the view is not
+  misconduct; reviewers should check the clip of any flag.
+
+### The room scan
+
+At the start the candidate turns in a full circle with the phone. The worker measures the turn
+from the video alone: frame-to-frame horizontal movement converted to degrees, which must reach
+300°. Movement alone cannot tell a turn from sliding the phone sideways along a shelf or a wall
+(the picture moves the same way), so a pass also needs **loop closure**: after at least 270° of
+measured turning, a frame must show the first view of the scan again, reached from it through
+frames that each overlap the one before. A scan that claims enough degrees but never comes back to
+its start goes to a person ("did not come back to where it started"), never to a pass. What the
+room scan cannot prove:
+
+- that the whole room was seen. It proves only that the camera came back to its first view after
+  what looked like a turn: a candidate who turns the phone in front of a large photo or screen
+  showing a room, or who slides along a repeating pattern (identical tiles or book spines) that
+  happens to look like the start, can still pass;
+- what is out of the camera's frame: under the desk, behind the phone, above or below the strip
+  the camera saw, or anything moved into place after the scan;
+- that the turn happened on the phone that is being proctored, or at the candidate's own desk: the
+  phone's gyroscope is used only for the on-screen guidance ring and is not sent, so nothing
+  cross-checks the video against the phone's own motion;
+- an honest scan can be sent to a person: one that stops more than about 30° short of a full
+  circle, one over long stretches of blank wall (featureless frames match nothing, so the chain from
+  the start can break), or one with frames too sparse to measure ("too few frames"). These are
+  "needs review", not failures; staff approve or ask for a redo;
+- people: more than one face in at least two frames fails the scan, but a person who stays out of
+  the camera's way, or whose face is not visible, is not seen.
+
 ## Thresholds in use
 
 These are the defaults. A candidate who stays under every one of them is not flagged by that rule,
@@ -161,6 +205,8 @@ which is why short leaves also add up (see "Leaving the exam page").
 | Muted often | Muted for more than 30 % of the last 2 minutes, over at least 2 mutes, however short each mute was |
 | Silent microphone | The laptop microphone sends only digital silence (a muted input or a hardware mute switch) for 60 s |
 | Frozen, dark | Unchanged for 20 s; dark for 10 s |
+| Phone desk view changed | Differs from the accepted view for 10 s of observed time, or for more than 30 % of the last 2 minutes over at least 2 stretches |
+| Room scan | At least 300° of measured turning, and the first view seen again after at least 270° (loop closure). Enough degrees without loop closure: needs review |
 | Laptop offline | Flagged after 30 s. Not flagged while the server confirms a wider outage (a gateway-wide drop or the server's own downtime, the same rule that adds the time back). A flag already open when the outage is confirmed is split where the outage starts: the candidate's own time before it keeps its risk, and the rest is recorded as part of the outage with no risk. A laptop still offline when the confirmation lapses (the 2-minute reconnect window after a server restart or stall ends, or a gateway drop is no longer confirmed) is flagged from then, after the usual 30 s |
 | Live video lost for most candidates | At least 5 candidates, and half of those taking the exam, lose a required stream within a minute of each other, **and** the server has its own evidence of a media-server failure: a LiveKit room listing for the exam failed in the last 2 minutes, or at least 20 live-video candidates across the organisation or the whole server (and half of them) are down together. Then one exam-wide alarm, "Live video lost", replaces a flag per candidate. Candidates' own losses are never enough: a group in one exam who cut their streams together is flagged one by one, with risk. Each loss is held back for at most 3 minutes; after that a stream still missing is flagged on its own, and once every hold has run out the alarm ends. A flag that opened before the alarm keeps its risk (it ends when the alarm starts). When the alarm ends because the streams came back, a stream still missing is flagged on its own 45 s later (30 s for clients to publish again, plus the usual 15 s). A small deployment whose LiveKit restarts between two room listings, with no failed listing, gets per-candidate flags instead of the alarm |
 | Automatic checks stopped | No worker contact for 30 s during a live exam: an exam-wide alarm. When the worker is resharded (a new shard count), the new shards have 30 s from the first poll of the new count to start; old shards still polling during the change neither raise the alarm nor hide a new shard that never starts |

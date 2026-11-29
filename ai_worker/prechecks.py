@@ -24,6 +24,9 @@ approve or ask for a redo, and anything doubtful goes to ``review``.
   flow covers at least 300 degrees, and no frame shows more than one face (YuNet faces stand in
   for a person detector for now). Low coverage is ``fail`` only when the pan was measured over most
   of the window; frames too sparse for a reliable estimate give ``review`` (``sparse_frames``, #131).
+  Flow alone cannot tell a turn from sliding the phone along a wall, so a pass also needs loop
+  closure (#151): after the claimed turn the first view comes back, reached through a chain of
+  overlapping frames; otherwise ``review`` (``no_loop_closure``).
 * ``placement`` (phone camera): in one and the same frame the screen-code QR decodes to the
   session's current code and at least one face is visible.
 
@@ -62,6 +65,19 @@ KEEP_MS = 180_000
 SETTLE_MS = 1_000
 MIN_ID_FACE_SAMPLES = 3
 MIN_ROOM_SCAN_SAMPLES = 5
+#: room_scan loop closure (#151): the flow's degrees cannot tell a turn from sliding the phone along a
+#: wall, so a pass also needs the first view back after at least this much measured turning (loop_closed).
+LOOP_MIN_NET_DEG = 270.0
+#: The first few frames of the window, any of which may close the loop.
+LOOP_START_VIEWS = 3
+#: View signatures (thumbnails) are this wide; two overlap when a strip of one (this share of its width and
+#: of its height: a little tilt still matches) is found in the other with at least this normalised correlation.
+VIEW_WIDTH = 96
+OVERLAP_MIN_NCC = 0.6
+OVERLAP_TEMPLATE_WIDTH = 0.4
+OVERLAP_TEMPLATE_HEIGHT = 0.8
+#: Gray-level standard deviation below which a strip of a thumbnail is featureless and matches nothing.
+MIN_VIEW_TEXTURE = 4.0
 #: room_scan: share of the window's time (first to last frame) the pan must have been measured over
 #: before low coverage counts as a failure; below it frames were too sparse (#131).
 ROOM_SCAN_MIN_MEASURED_SHARE = 0.75
@@ -83,6 +99,8 @@ class Observation(NamedTuple):
     speech_ms: int | None = None
     #: id_face (Tier 1): extra faces much smaller than the candidate's and not on a detected card.
     unverified: int = 0
+    #: room_scan: a small grayscale thumbnail of the frame (view_signature) for loop closure (#151).
+    view: np.ndarray | None = None
 
 
 class PanEstimator:
@@ -138,6 +156,83 @@ class PanEstimator:
             return None
         shift = self.shift_px(prev, gray)
         return None if shift is None else shift / self.width * self.hfov
+
+
+def view_signature(frame: np.ndarray) -> np.ndarray:
+    """A small grayscale thumbnail (VIEW_WIDTH wide) of a room-scan frame, for loop closure (#151), projected
+    onto a cylinder around the camera (PHONE_HFOV_DEG assumed): turning the phone then shifts the picture
+    sideways without the perspective stretch at the edges, so views far apart in a turn still match."""
+    import cv2
+    gray = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    h, w = gray.shape[:2]
+    small = cv2.resize(gray, (VIEW_WIDTH, max(8, int(round(h * VIEW_WIDTH / max(w, 1))))), interpolation=cv2.INTER_AREA)
+    map_x, map_y = _cylinder_maps(small.shape[0], small.shape[1])
+    return cv2.remap(small, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+
+_CYLINDER_MAPS: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
+
+
+def _cylinder_maps(h: int, w: int) -> tuple[np.ndarray, np.ndarray]:
+    """remap() maps from a pinhole image (h x w) to a cylindrical one of the same size, cached per size."""
+    maps = _CYLINDER_MAPS.get((h, w))
+    if maps is None:
+        half = math.radians(PHONE_HFOV_DEG) / 2
+        focal = (w / 2) / math.tan(half)
+        theta = (np.arange(w, dtype=np.float32) - (w - 1) / 2) / ((w - 1) / 2) * half
+        rows = np.arange(h, dtype=np.float32) - (h - 1) / 2
+        map_x = np.tile((w - 1) / 2 + focal * np.tan(theta), (h, 1)).astype(np.float32)
+        map_y = ((h - 1) / 2 + rows[:, None] / np.cos(theta)[None, :]).astype(np.float32)
+        maps = _CYLINDER_MAPS.setdefault((h, w), (map_x, map_y))
+    return maps
+
+
+def views_overlap(a: np.ndarray, b: np.ndarray) -> bool:
+    """Two view signatures show overlapping parts of one scene: one of the vertical strips of `a`
+    (OVERLAP_TEMPLATE_WIDTH of its width, most of its height, half a strip apart) is found in `b` with a
+    normalised correlation of at least OVERLAP_MIN_NCC, so a sideways shift of more than half the width (and
+    a little tilt) still matches. Featureless strips never match."""
+    import cv2
+    if a is None or b is None or a.shape != b.shape:
+        return False
+    h, w = a.shape[:2]
+    top, height = int(h * (1 - OVERLAP_TEMPLATE_HEIGHT) / 2), int(h * OVERLAP_TEMPLATE_HEIGHT)
+    part = max(8, int(w * OVERLAP_TEMPLATE_WIDTH))
+    for x0 in range(0, w - part + 1, max(1, part // 2)):
+        template = a[top:top + height, x0:x0 + part]
+        if float(template.std()) < MIN_VIEW_TEXTURE:
+            continue
+        score = cv2.matchTemplate(b, template, cv2.TM_CCOEFF_NORMED)
+        if float(np.nanmax(score)) >= OVERLAP_MIN_NCC:
+            return True
+    return False
+
+
+def loop_closed(observations: list[Observation]) -> bool | None:
+    """room_scan loop closure (#151): after at least LOOP_MIN_NET_DEG of measured turning in one direction,
+    a frame shows one of the first views again, and that frame is reached from the first one through a chain
+    of frames each overlapping the one before (frames that match nothing are skipped; the next must still
+    overlap the last one kept). Sliding the phone along a wall never comes back to the first view; a jump
+    back to it (between two frames, with the lens covered or blurred) breaks the chain.
+    None when no observation carries a view signature."""
+    seen: list[tuple[float, np.ndarray]] = []
+    net = 0.0
+    for o in observations:
+        if o.pan_deg is not None:
+            net += o.pan_deg
+        if o.view is not None:
+            seen.append((net, o.view))
+    if not seen:
+        return None
+    starts = [view for _, view in seen[:LOOP_START_VIEWS]]
+    anchor = seen[0][1]
+    for turned, view in seen[1:]:
+        if not views_overlap(anchor, view):
+            continue
+        anchor = view
+        if abs(turned) >= LOOP_MIN_NET_DEG and any(views_overlap(start, view) for start in starts):
+            return True
+    return False
 
 
 def coverage_deg(observations: list[Observation]) -> float:
@@ -223,6 +318,9 @@ def evaluate(step: str, observations: list[Observation]) -> tuple[str, list[str]
         if _multiple(observations):
             return "fail", reasons + ["multiple_people"]
         if covered >= ROOM_SCAN_MIN_DEG:
+            # Degrees of flow are not proof of a turn (#151): the first view must come back.
+            if loop_closed(observations) is False:
+                return "review", reasons + ["no_loop_closure"]
             return "pass", reasons
         # Missed frames can only hide panning: with too few measured pans a person looks again.
         if sparse_pan(observations):
