@@ -15,6 +15,7 @@ import os
 import random
 import re
 import sqlite3
+import sys
 import threading
 import time
 import uuid
@@ -274,6 +275,79 @@ def open_webcam(cv2, index: int = 0):
     return None
 
 
+YUNET_FILE = "face_detection_yunet_2023mar.onnx"
+# opencv_zoo commit f12e12798e8314f7c074a6656816c048dcc95b7a (same pin as ai_worker/faces.py).
+YUNET_SHA256 = "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
+
+
+def find_yunet_model() -> Path | None:
+    """The pinned YuNet face model: PHONE_PROCTOR_MODEL_DIR, a models folder beside the app, or
+    .local/models in this or a parent directory. Only a file matching the pinned SHA-256 is used."""
+    candidates: list[Path] = []
+    for env in ("PHONE_PROCTOR_MODEL_DIR", "AI_WORKER_MODEL_DIR"):
+        if os.environ.get(env):
+            candidates.append(Path(os.environ[env]) / YUNET_FILE)
+    if getattr(sys, "frozen", False):
+        candidates.append(Path(sys.executable).resolve().parent / "models" / YUNET_FILE)
+    for parent in Path(__file__).resolve().parents:
+        candidates.append(parent / ".local" / "models" / YUNET_FILE)
+    for path in candidates:
+        try:
+            if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == YUNET_SHA256:
+                return path
+        except OSError:
+            continue
+    return None
+
+
+class _HaarDetector:
+    method = "haar-face-presence"
+
+    def __init__(self, cv2, classifier):
+        self._cv2, self._classifier = cv2, classifier
+
+    def count(self, frame) -> int:
+        gray = self._cv2.cvtColor(frame, self._cv2.COLOR_BGR2GRAY)
+        return len(self._classifier.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5))
+
+
+class _YuNetDetector:
+    method = "yunet-face-presence"
+
+    def __init__(self, cv2, model: Path):
+        self._detector = cv2.FaceDetectorYN.create(str(model), "", (320, 240), 0.7, 0.3, 5000)
+        self._size: tuple[int, int] | None = None
+
+    def count(self, frame) -> int:
+        height, width = frame.shape[:2]
+        if self._size != (width, height):
+            self._detector.setInputSize((width, height))
+            self._size = (width, height)
+        _, faces = self._detector.detect(frame)
+        return 0 if faces is None else len(faces)
+
+
+def face_detector(cv2):
+    """The local face-presence detector, or None. OpenCV 5 (the pinned version) has no Haar
+    CascadeClassifier, so YuNet is used when its pinned model is present. Without either the
+    camera still runs: local face counts are only a hint, the server-side checks decide."""
+    classifier_type = getattr(cv2, "CascadeClassifier", None)
+    data = getattr(cv2, "data", None)
+    if classifier_type is not None and data is not None:
+        classifier = classifier_type(data.haarcascades + "haarcascade_frontalface_default.xml")
+        if not classifier.empty():
+            return _HaarDetector(cv2, classifier)
+    model = find_yunet_model() if hasattr(cv2, "FaceDetectorYN") else None
+    if model is not None:
+        try:
+            return _YuNetDetector(cv2, model)
+        except Exception:  # noqa: BLE001 - a broken model must not block the exam camera
+            log.warning("YuNet face detector could not load; local face counts are off")
+    else:
+        log.warning("No local face detector available; local face counts are off")
+    return None
+
+
 class HaarFaceSensor:
     """No camera or OpenCV initialization until start()."""
     def __init__(self) -> None:
@@ -294,9 +368,7 @@ class HaarFaceSensor:
                     return
                 generation = self._generation
             import cv2
-            detector = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
-            if detector.empty():
-                raise RuntimeError("Face presence detector is unavailable")
+            detector = face_detector(cv2)
             camera = open_webcam(cv2)
             if camera is None:
                 raise RuntimeError("Consented camera is unavailable; observation was blocked")
@@ -316,8 +388,11 @@ class HaarFaceSensor:
         frame = self.read_frame()
         if frame is None:
             raise RuntimeError("Camera frame could not be read")
-        faces = self.detector.detectMultiScale(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), scaleFactor=1.1, minNeighbors=5)
-        return {"event_type": "CAMERA_OBSERVATION", "face_count": len(faces), "observed_at": time.time(), "method": "haar-face-presence"}
+        observation = {"event_type": "CAMERA_OBSERVATION", "observed_at": time.time(), "method": "none"}
+        if self.detector is not None:
+            observation["face_count"] = self.detector.count(frame)
+            observation["method"] = self.detector.method
+        return observation
 
     def read_frame(self):
         """Read one frame from the already-open camera (None when stopped or unreadable)."""
