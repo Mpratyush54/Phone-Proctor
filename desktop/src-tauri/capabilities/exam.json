@@ -8,6 +8,7 @@
     "allow-candidate-join",
     "allow-candidate-sign-in-again",
     "allow-exam-policy",
-    "allow-copy-receipt"
+    "allow-copy-receipt",
+    "allow-exam-context"
   ]
 }

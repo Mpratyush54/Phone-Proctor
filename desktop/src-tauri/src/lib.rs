@@ -93,11 +93,16 @@ pub fn run() {
     // WebDriver (tauri-driver + msedgedriver) attaches through WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:
     // kept only in development-capable builds that ask for it. Shipped builds always clear them.
     let webdriver = DEVELOPMENT_ALLOWED && std::env::var("PHONE_PROCTOR_WEBDRIVER").as_deref() == Ok("1");
-    for name in integrity::WEBVIEW2_ENV {
-        if !(webdriver && name == "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") {
+    if !webdriver {
+        for name in integrity::WEBVIEW2_ENV {
             std::env::remove_var(name);
         }
     }
+    // A panic leaves no Windows error report: keep a short note for support (no secrets in panics).
+    std::panic::set_hook(Box::new(|info| {
+        let path = std::env::temp_dir().join("phone-proctor-exam-panic.log");
+        let _ = std::fs::write(path, format!("{} {info}\n", pp_core::clock::iso_now()));
+    }));
     for name in ["WEBKIT_INSPECTOR_SERVER", "WEBKIT_INSPECTOR_HTTP_SERVER", "__WEBVIEW_DEVTOOLS"] {
         std::env::remove_var(name);
     }
@@ -206,6 +211,7 @@ pub fn run() {
             commands::candidate_sign_in_again,
             commands::exam_policy,
             commands::copy_receipt,
+            commands::exam_context,
         ])
         .build(tauri::generate_context!())
         .expect("the app could not start");

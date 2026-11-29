@@ -13,6 +13,8 @@ export default defineConfig({
     alias: {
       "@admin": fileURLToPath(new URL("../admin/src", import.meta.url)),
     },
+    // The console's modules import these by name: resolve them from this package.
+    dedupe: ["react", "react-dom", "react-router-dom", "qrcode-generator"],
   },
   clearScreen: false,
   server: { port: 1420, strictPort: true },

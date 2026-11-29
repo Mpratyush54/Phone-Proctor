@@ -56,7 +56,16 @@ fn harden<'a, R: Runtime, M: Manager<R>>(builder: WebviewWindowBuilder<'a, R, M>
         .zoom_hotkeys_enabled(false)
         .browser_extensions_enabled(false)
         .devtools(cfg!(debug_assertions))
-        .additional_browser_args(BROWSER_ARGS)
+        .additional_browser_args(&browser_args())
+}
+
+/// The WebDriver test build lets msedgedriver add its own arguments (remote debugging) to ours.
+fn browser_args() -> String {
+    let webdriver = crate::DEVELOPMENT_ALLOWED && std::env::var("PHONE_PROCTOR_WEBDRIVER").as_deref() == Ok("1");
+    match std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") {
+        Ok(extra) if webdriver => format!("{BROWSER_ARGS} {extra}"),
+        _ => BROWSER_ARGS.to_owned(),
+    }
 }
 
 #[cfg(windows)]

@@ -210,21 +210,29 @@ pub const MAX_QUESTION_NUMBER: u32 = 10_000;
 pub enum CandidateCall {
     Assessment { number: u32 },
     Open { number: u32 },
-    Answer { number: u32, value: AnswerValue, version: Option<i64> },
+    Answer { number: u32, value: Value, version: Option<i64> },
     Submit { version: Option<i64> },
+    /// schemaVersion 2 papers: move to another section.
+    Section { index: u32, version: Option<i64> },
+    /// Run code against the sample tests (or custom stdin) on the server. Never runs locally.
+    Run { number: u32, answer: Value, #[serde(default)] stdin: Option<String> },
     Signal { kind: String, #[serde(default)] extra: serde_json::Map<String, Value> },
     ScreenCode,
     /// Laptop-token path: the candidate code from the invigilator.
     JoinCode { code: String },
 }
 
-/// An answer value: text/choice id today; structured answers (ordering, matching, code, diagrams)
-/// are JSON and go to the new question-type routes once the server publishes them (TODO(question-types)).
-#[derive(Debug, Clone, Deserialize, PartialEq)]
-#[serde(untagged)]
-pub enum AnswerValue {
-    Text(String),
-    Structured(Value),
+/// Largest answer the app forwards (a multi-file project or a diagram); the server enforces each
+/// type's own limits (contracts/v1/schemas/answer.schema.json).
+pub const MAX_ANSWER_BYTES: usize = 256 * 1024;
+pub const MAX_STDIN_BYTES: usize = 64 * 1024;
+
+fn answer_ok(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.chars().count() <= MAX_ANSWER_CHARS,
+        Value::Null | Value::Object(_) | Value::Array(_) => serde_json::to_string(value).map(|s| s.len() <= MAX_ANSWER_BYTES).unwrap_or(false),
+        _ => false,
+    }
 }
 
 impl CandidateCall {
@@ -235,12 +243,21 @@ impl CandidateCall {
             CandidateCall::Assessment { number } if number_ok(number) => (Method::GET, format!("assessment?number={number}"), None),
             CandidateCall::Open { number } if number_ok(number) => (Method::POST, "open".into(), Some(json!({"number": number}))),
             CandidateCall::Answer { number, value, version } if number_ok(number) => {
-                let value = match value {
-                    AnswerValue::Text(text) if text.chars().count() <= MAX_ANSWER_CHARS => json!(text),
-                    AnswerValue::Text(_) => return Err("answer too long".into()),
-                    AnswerValue::Structured(_) => return Err("structured answers need the question-type routes".into()),
-                };
+                if !answer_ok(value) {
+                    return Err("answer too long".into());
+                }
                 (Method::PATCH, "answer".into(), Some(json!({"number": number, "value": value, "version": version})))
+            }
+            CandidateCall::Section { index, version } if *index < 100 => (Method::POST, "section".into(), Some(json!({"index": index, "version": version}))),
+            CandidateCall::Run { number, answer, stdin } if number_ok(number) => {
+                if !answer_ok(answer) || stdin.as_ref().is_some_and(|s| s.len() > MAX_STDIN_BYTES) {
+                    return Err("run input too large".into());
+                }
+                let mut body = json!({"number": number, "answer": answer});
+                if let Some(stdin) = stdin {
+                    body["stdin"] = json!(stdin);
+                }
+                (Method::POST, "run".into(), Some(body))
             }
             CandidateCall::Submit { version } => (Method::POST, "submit".into(), Some(json!({"version": version}))),
             CandidateCall::Signal { kind, extra } => {
@@ -346,7 +363,11 @@ impl CandidateSession {
     /// One validated call from the renderer. Returns the server's JSON with the CSRF token removed.
     pub async fn renderer_call(&self, call: &CandidateCall) -> ApiResult<Value> {
         let (method, route, body) = call.to_request().map_err(|message| ApiError { status: 400, code: "VALIDATION".into(), message, retry_after_s: None })?;
-        let timeout = if matches!(call, CandidateCall::Submit { .. }) { Duration::from_secs(30) } else { Duration::from_secs(8) };
+        let timeout = match call {
+            CandidateCall::Submit { .. } => Duration::from_secs(30),
+            CandidateCall::Run { .. } => Duration::from_secs(90),
+            _ => Duration::from_secs(8),
+        };
         let mut body = self.request(method, &route, body.as_ref(), timeout).await?.body;
         if let Some(map) = body.as_object_mut() {
             map.remove("csrf");
@@ -380,6 +401,14 @@ mod tests {
         let long = "x".repeat(MAX_ANSWER_CHARS + 1);
         assert!(parse(json!({"op": "answer", "number": 0, "value": long, "version": 1})).unwrap().to_request().is_err());
         assert!(parse(json!({"op": "signal", "kind": "teleport"})).unwrap().to_request().is_err());
+        let structured = parse(json!({"op": "answer", "number": 1, "value": {"choices": ["o-k9"]}, "version": 2})).unwrap().to_request().unwrap();
+        assert_eq!(structured.2.unwrap()["value"], json!({"choices": ["o-k9"]}));
+        assert!(parse(json!({"op": "answer", "number": 1, "value": 5, "version": 2})).unwrap().to_request().is_err(), "a bare number is no answer shape");
+        let huge = json!({"files": [{"path": "a", "content": "x".repeat(MAX_ANSWER_BYTES)}]});
+        assert!(parse(json!({"op": "run", "number": 1, "answer": huge})).unwrap().to_request().is_err());
+        let run = parse(json!({"op": "run", "number": 1, "answer": {"language": "python", "code": "print(1)"}, "stdin": "3"})).unwrap().to_request().unwrap();
+        assert_eq!((run.0, run.1.as_str()), (Method::POST, "run"));
+        assert_eq!(parse(json!({"op": "section", "index": 2, "version": 7})).unwrap().to_request().unwrap().1, "section");
         let signal = parse(json!({"op": "signal", "kind": "focus_lost", "extra": {"occurred_at": 5}})).unwrap().to_request().unwrap();
         assert_eq!(signal.2.unwrap(), json!({"kind": "focus_lost", "occurred_at": 5}));
         assert!(parse(json!({"op": "signal", "kind": "state", "extra": {"kind": "hidden"}})).unwrap().to_request().is_err());

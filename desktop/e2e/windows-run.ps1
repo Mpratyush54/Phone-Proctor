@@ -24,8 +24,10 @@ if (-not (Test-Path $data)) {
   & "$Root\pgsql\bin\initdb.exe" -D $data -U postgres -A trust -E UTF8 | Out-Null
 }
 Log "starting postgres on $PgPort"
-# Not piped: postgres inherits the pipe and the pipeline would never end.
-Start-Process -FilePath "$Root\pgsql\bin\pg_ctl.exe" -ArgumentList "-D", "`"$data`"", "-o", "`"-p $PgPort -c listen_addresses=127.0.0.1`"", "-l", "`"$(Join-Path $Root 'pg.log')`"", "-w", "start" -Wait -WindowStyle Hidden
+# Neither piped (postgres inherits the pipe) nor Start-Process -Wait (that waits for postgres too):
+# wait for pg_ctl alone.
+$pg = [Diagnostics.Process]::Start((New-Object Diagnostics.ProcessStartInfo -Property @{ FileName = "$Root\pgsql\bin\pg_ctl.exe"; Arguments = "-D `"$data`" -o `"-p $PgPort -c listen_addresses=127.0.0.1`" -l `"$(Join-Path $Root 'pg.log')`" -w start"; UseShellExecute = $false; CreateNoWindow = $true }))
+[void]$pg.WaitForExit(60000)
 & "$Root\pgsql\bin\psql.exe" -h 127.0.0.1 -p $PgPort -U postgres -c "DROP DATABASE IF EXISTS $Database" | Out-Null
 & "$Root\pgsql\bin\psql.exe" -h 127.0.0.1 -p $PgPort -U postgres -c "CREATE DATABASE $Database" | Out-Null
 

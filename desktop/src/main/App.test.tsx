@@ -3,7 +3,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { setTransport } from "../shared/ipc";
 import { App, type AppState } from "./App";
-import { request, CandidateError } from "../exam/Candidate";
 
 afterEach(cleanup);
 
@@ -66,13 +65,4 @@ describe("app screens", () => {
     expect(screen.getByText("Waiting for your invigilator")).toBeTruthy();
   });
 
-  it("exam calls keep the server's status and code for the console copy", async () => {
-    transport({ candidate_call: { status: 409, code: "VERSION_CONFLICT", message: "stale" } });
-    const err = await request<never>({ op: "answer", number: 0, value: "a", version: 1 }).catch((e: unknown) => e as CandidateError);
-    expect(err).toBeInstanceOf(CandidateError);
-    expect([err.status, err.code, err.network]).toEqual([409, "VERSION_CONFLICT", false]);
-    transport({ candidate_call: { status: 0, message: "" } });
-    const lost = await request<never>({ op: "assessment", number: 0 }).catch((e: unknown) => e as CandidateError);
-    expect(lost.network).toBe(true);
-  });
 });

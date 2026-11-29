@@ -4,7 +4,7 @@ fn main() {
     // the main window cannot call the exam ones.
     const COMMANDS: &[&str] = &[
         "get_state", "sign_in", "connect_token", "reconnect", "choose_exam", "back_to_sign_in", "submit_consent", "retry",
-        "candidate_call", "candidate_join", "candidate_sign_in_again", "exam_policy", "copy_receipt",
+        "candidate_call", "candidate_join", "candidate_sign_in_again", "exam_policy", "copy_receipt", "exam_context",
     ];
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(COMMANDS)))
         .expect("failed to run tauri-build");

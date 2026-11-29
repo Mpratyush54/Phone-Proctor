@@ -126,6 +126,14 @@ pub fn exam_policy(webview: Webview, controller: C<'_>, active: bool, restrict_c
     Ok(())
 }
 
+/// Whether the app signed this exam in with User ID and password (the page then joins through the app).
+#[tauri::command]
+pub fn exam_context(webview: Webview, controller: C<'_>) -> Result<Value, IpcError> {
+    require(&webview, "exam")?;
+    let signed_in = controller.session().is_some_and(|s| s.credential.sign_in);
+    Ok(serde_json::json!({"signed_in": signed_in}))
+}
+
 #[tauri::command]
 pub fn copy_receipt(webview: Webview, digest: String) -> Result<(), IpcError> {
     require(&webview, "exam")?;
