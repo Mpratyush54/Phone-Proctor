@@ -33,6 +33,8 @@ The candidate signs in with the **User ID** (their roster ID, such as a roll num
 
 The desktop app opens the camera after an authorized start and releases it on pause, end, or disconnect. An invigilator starts or stops live viewing independently. The app offers **Reconnect to my exam**, and staff authorize recovery after an interrupted active session.
 
+New exams block every other app's internet access on Windows laptops while the exam runs (the lock service comes with the new desktop app; the server side is in place) (**Block other internet access on the laptop during the exam (Windows)**); a laptop that cannot apply the block cannot start, and staff are alerted if the block is removed. Exams can also require the laptop to use the phone's hotspot. See [managed desktop](docs/managed-desktop.md#network-lock-windows) and [detection limits](docs/detection-limits.md#internet-access-and-the-phone-hotspot).
+
 Production mode requires HTTPS, WSS, and an institution-issued device certificate. The [Android companion repository](https://github.com/Mpratyush54/exam-protector-mobile) contains its native build and setup instructions.
 
 ## Releases and deployment

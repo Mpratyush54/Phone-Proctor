@@ -14,6 +14,44 @@ The exam window must be full-screen and in the foreground. Switching away hides 
 
 Certificate possession authenticates a managed computer. Enforcing which software can run on that computer requires endpoint controls and a non-administrator exam account. The Windows preview is unsigned and intended for local testing. macOS package generation requires a macOS host. Test each signed installer and its camera, display, input, accessibility, reconnect, and permission paths on the managed fleet before distribution.
 
+## Network lock (Windows)
+
+The exam setting **Block other internet access on the laptop during the exam (Windows)** (policy
+`network_lock_required`, on by default for new exams) blocks every other app's internet traffic on
+the laptop while the exam runs. The Windows installer, which runs as administrator once, registers a
+system service, **Phone-Proctor Network Lock** (LocalSystem, automatic start). The exam app runs
+without administrator rights and asks the service over a local named pipe, open only to the
+signed-in user, to apply or lift the block. Status (Nov 2026): the service ships with the new
+desktop app; the server side is in place.
+
+- **What is allowed while the exam runs:** the exam server (API origin and the `/agent` gateway),
+  the live-video (LiveKit) server named in the media token, DNS lookups for those names, the
+  computer's own loopback, and DHCP. Everything else, in and out, for every app, is blocked. The
+  filters live in a dynamic Windows Filtering Platform session owned by the service, so Windows
+  removes them if the service stops or crashes.
+- **When it is lifted:** pause, end, removal of the candidate, the app closing or crashing, no
+  heartbeat from the app for 15 s, the service stopping, shutdown, and at every Windows start.
+- **Recovery:** if a laptop ever has no internet after an exam, restart it, or run as administrator
+  `sc stop "PhoneProctorNetLock"` (removing the service's filters), or
+  `"C:\Program Files\Phone-Proctor\netlock-service.exe" --release` which deletes any filter in the
+  Phone-Proctor sublayer even when the service is not running. Uninstalling the app does the same.
+- **What staff see:** the lock engaged, lifted, failed, unavailable or removed during the exam is in
+  the candidate's timeline; removal is a high-priority alert ("Laptop's internet block was removed
+  during the exam"), a lock that should be on and is not a medium one.
+- **Without the installer** (a source run, a laptop without the service, macOS): the exam app
+  reports that the lock is unavailable. With the setting on, that laptop cannot start; turn the
+  setting off for exams on macOS or bring-your-own laptops without the installer. A development
+  build talking to a development server is exempt.
+
+Keep the exam account a standard (non-administrator) account: an administrator can stop the service.
+It is reported, but not prevented. See [detection limits](detection-limits.md#internet-access-and-the-phone-hotspot).
+
+**Phone hotspot (optional):** **Require the laptop to use the phone's hotspot** (policy
+`hotspot_required`, off by default) refuses the start until the laptop is confirmed on the paired
+phone's Wi-Fi hotspot and raises review items for leaving it, other devices joining it and sustained
+data spikes. Read the limits before turning it on: many Android phones cannot tell the app their
+hotspot's name.
+
 ## Live viewing and capacity
 
 The candidate wall displays screen and webcam frames and the latest consented phone snapshot together for up to 100 candidates. Laptop previews target roughly one refresh every six seconds. Enlarging a seat keeps the rest of the wall active. Phone tiles show how old the snapshot is and flag stale images. The previews are refreshed images without audio. Laptop preview capture requires consent, an active exam, and an authorized invigilator viewing the wall. Switching away, disconnecting, pausing, and ending remove live preview access. Laptop preview frames expire in memory, while phone snapshots use the evidence store. The audit records who opened live viewing.

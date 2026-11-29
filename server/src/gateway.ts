@@ -440,6 +440,9 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
                   camera_enabled: policy.open && policy.camera, screen_enabled: policy.open && policy.screen, acked_through: store.cursors.get(session.id) || 0,
                   microphone_enabled: policy.open && policy.microphone, media_transport: policy.transport,
                   audio_beacon_enabled: policy.open && policy.audioBeacon,
+                  // network.ts: the laptop applies its network lock (and must, to start) and reports its hotspot.
+                  network_lock_required: policy.open && policy.networkLockRequired,
+                  hotspot_required: policy.open && policy.hotspotRequired,
                   desired_lifecycle_state: session.desired, observed_lifecycle_state: session.observed,
                   control_generation: session.controlGen, pending_commands: store.pendingCommands(session.id).length } });
                 return;

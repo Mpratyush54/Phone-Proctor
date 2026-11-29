@@ -97,6 +97,22 @@ export function describeIntegrity(hints: Record<string, unknown>): string {
   return `Found ${names(parts)}.`;
 }
 
+/** The laptop's internet block (NETWORK_LOCK events, server/src/network.ts). */
+const NETWORK_LOCK_STATES: Record<string, string> = {
+  ready: "The laptop can block other internet access.",
+  engaged: "Other internet access on the laptop is blocked.",
+  released: "The laptop's internet block was lifted.",
+  failed: "The laptop could not block other internet access.",
+  tampered: "The laptop's internet block was removed.",
+  unavailable: "This laptop cannot block other internet access.",
+};
+const NETWORK_LOCK_REASONS: Record<string, string> = {
+  pause: "the exam was paused", end: "the exam ended", kick: "the candidate was removed", exit: "the app was closed", crash: "the app stopped unexpectedly",
+  heartbeat_lost: "the exam app stopped responding", service_stopped: "the blocking service was stopped", filters_removed: "the block was removed from Windows",
+  shutdown: "the laptop shut down", boot: "the laptop restarted", service_missing: "the blocking service is not installed", unsupported_os: "not supported on this computer",
+  development: "development version", pipe_denied: "the app could not reach the blocking service",
+};
+
 /** A laptop report as a title and one sentence. Unknown reports get a plain title and no raw fields. */
 export function describeLaptopEvent(payload: Record<string, unknown>): { title: string; text: string } {
   const type = String(payload.event_type || payload.type || "");
@@ -113,6 +129,15 @@ export function describeLaptopEvent(payload: Record<string, unknown>): { title: 
     }
     case "INTEGRITY_HINT":
       return { title: "Laptop checks", text: describeIntegrity((payload.hints || {}) as Record<string, unknown>) };
+    case "NETWORK_LOCK": {
+      const why = NETWORK_LOCK_REASONS[String(payload.reason)];
+      const text = NETWORK_LOCK_STATES[String(payload.state)] ?? "The laptop reported its internet block.";
+      return { title: "Internet block", text: why ? `${text.replace(/\.$/, "")}: ${why}.` : text };
+    }
+    case "NETWORK_STATUS":
+      if (payload.withheld) return { title: "Network check", text: "The laptop's network report was not kept." };
+      return { title: "Network check", text: payload.wifi_connected !== true ? "The laptop is not on Wi-Fi."
+        : `The laptop is on Wi-Fi${typeof payload.hotspot_peers === "number" ? `, ${payload.hotspot_peers === 0 ? "no other devices" : payload.hotspot_peers === 1 ? "1 other device" : `${payload.hotspot_peers} other devices`} on its network` : ""}.` };
     case "CONSENT_CHANGED":
       return { title: "Consent changed", text: `The candidate ${payload.granted === true ? "allowed" : "withdrew permission for"} ${CAPABILITIES[String(payload.capability)] || "a device"}.` };
     case "BEACON_PLAYED":

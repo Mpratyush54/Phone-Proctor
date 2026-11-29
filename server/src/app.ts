@@ -22,6 +22,7 @@ import { installMedia } from "./media.js";
 import { installTriage } from "./triage.js";
 import { installPrivacy } from "./privacy.js";
 import { installPrechecks } from "./prechecks.js";
+import { installNetwork, networkSummary } from "./network.js";
 import { installWorkerBaselines } from "./worker-baselines.js";
 import { ping as pingPostgres, listSessionEvents } from "./db/persist.js";
 import { examCreateSchema, parseBody, policySchema, SECURE_DEFAULT_POLICY } from "./validation.js";
@@ -77,6 +78,7 @@ const OPENAPI = {
     "/api/v1/appeals/{id}/decision": { post: { summary: "Record an appeal outcome" } },
     "/api/v1/staff": { get: { summary: "List organization staff with a role" } },
     "/api/v1/sessions/{id}/phone-unpair": { post: { summary: "Phone ends its own pairing" } },
+    "/api/v1/sessions/{id}/phone-network": { post: { summary: "Phone reports its hotspot (tethering, SSID, BSSID; stored hashed) for exams that require it" } },
     "/api/v1/sessions/{id}/checks": { get: { summary: "Pre-exam checks (phone credential)" } },
     "/api/v1/sessions/{id}/checks/{step}/start": { post: { summary: "Phone starts a pre-exam check step" } },
     "/api/v1/sessions/{id}/checks/{step}/complete": { post: { summary: "Phone completes a pre-exam check step" } },
@@ -438,7 +440,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   app.use("/api", (req, _res, next) => {
     try {
       const publicTokenRoute = (req.method === "POST" && (req.path === "/v1/enroll" || /^\/v1\/sessions\/[^/]+\/phone-(?:pair|unpair)$/.test(req.path)));
-      const deviceUpload = req.method === "POST" && /^\/v1\/sessions\/[^/]+\/(?:media\/uploads|phone-snapshots)$/.test(req.path);
+      const deviceUpload = req.method === "POST" && /^\/v1\/sessions\/[^/]+\/(?:media\/uploads|phone-snapshots|phone-network)$/.test(req.path);
       const phoneStatus = req.method === "GET" && /^\/v1\/sessions\/[^/]+\/phone-status$/.test(req.path);
       if (!publicTokenRoute && !deviceUpload && !phoneStatus) req.staff = staffFrom(req);
       // GET /v1/findings uses an opaque keyset cursor and checks it (and its limit) itself.
@@ -451,6 +453,9 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   });
 
   installPhoneEvidence(app, cfg, store);
+  // The phone reports its hotspot (network.ts); a development server accepts a development laptop's lock bypass.
+  store.networkDevelopment = !cfg.production;
+  installNetwork(app, store);
 
   function examFrom(req: Request, id: string, permission = "exam.read") {
     const ctx = req.staff || staffFrom(req);
@@ -720,7 +725,8 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
       legal_hold: store.legalHold.has(s.id),
       candidate: { display_name: enrollment?.displayName, student_external_id: enrollment?.studentExternalId },
       phone_evidence_enabled: policy.open && policy.camera && policy.phoneEvidence,
-      health: { connectivity: s.connectivity, attention: s.attention } });
+      network: networkSummary(store, s.id),
+      health:{ connectivity: s.connectivity, attention: s.attention } });
   });
 
   app.post("/api/v1/sessions/:id/media/uploads", (req, res) => {

@@ -57,6 +57,9 @@ export const FINDING_LABELS: Record<string, string> = {
   HINTS_INCONSISTENT: "Laptop checks reported conflicting values", HINTS_UNAVAILABLE: "Laptop checks not reporting",
   STREAM_STALLED: "A camera, microphone or screen share stopped working",
   CONSENT_WITHDRAWN: "Candidate withdrew consent the exam requires",
+  NETWORK_LOCK_TAMPERED: "Laptop's internet block was removed during the exam", NETWORK_LOCK_OFF: "Laptop's internet block is not on",
+  NETWORK_LOCK_UNAVAILABLE: "Laptop cannot block other internet access", NOT_ON_HOTSPOT: "Laptop not on the phone's hotspot",
+  HOTSPOT_EXTRA_DEVICES: "Other devices on the phone's hotspot", NETWORK_DATA_SPIKE: "Unusually high network traffic on the laptop",
 };
 
 const LOOK_DIRECTIONS: Record<string, string> = { left: "to their left", right: "to their right", down: "down" };
@@ -172,6 +175,20 @@ function stallQuality(details: Record<string, FindingDetailValue>, stream?: stri
   if (typeof details.sample_gap_ms === "number") parts.push(`judged on samples ${formatDuration(details.sample_gap_ms)} apart`);
   return parts.join("; ");
 }
+/** The laptop's internet block and the phone's hotspot (server/src/network.ts). */
+const LOCK_STATES: Record<string, string> = { failed: "could not be applied", unavailable: "not available on this laptop", released: "lifted during the exam",
+  ready: "not applied during the exam" };
+const LOCK_REASONS: Record<string, string> = {
+  not_reported: "the laptop app never reported it", service_missing: "the blocking service is not installed", unsupported_os: "not supported on this computer",
+  service_stopped: "the blocking service was stopped", filters_removed: "the block was removed from Windows", heartbeat_lost: "the exam app stopped responding",
+  pipe_denied: "the app could not reach the blocking service", crash: "the exam app stopped unexpectedly", exit: "the exam app was closed",
+  development: "development version",
+};
+const HOTSPOT_REASONS: Record<string, string> = {
+  not_wifi: "the laptop is not on Wi-Fi", bssid_mismatch: "on a different Wi-Fi network", ssid_mismatch: "on a different Wi-Fi network",
+  phone_hotspot_off: "the phone's hotspot is off", unverifiable: "the hotspot could not be confirmed", phone_not_reported: "the phone has not reported its hotspot",
+};
+const mbps = (kbps: number) => `${Math.round(kbps / 100) / 10} Mbit/s`;
 const list = (value:FindingDetailValue | undefined) => Array.isArray(value) ? value.map(String) : [];
 const plain = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const clock = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
@@ -217,6 +234,13 @@ export function describeFindingDetails(type: string, details: Record<string, Fin
       }
     case "CLIPBOARD_ATTEMPT": return typeof details.attempts === "number" ? plain(details.attempts, "attempt") : "";
     case "HINTS_UNAVAILABLE": return HINT_GAPS[String(details.reason)] ?? "";
+    case "NETWORK_LOCK_OFF": case "NETWORK_LOCK_TAMPERED": case "NETWORK_LOCK_UNAVAILABLE":
+      return [details.state && LOCK_STATES[String(details.state)] ? LOCK_STATES[String(details.state)] : "",
+        details.reason !== undefined ? LOCK_REASONS[String(details.reason)] ?? "" : ""].filter(Boolean).join(": ");
+    case "NOT_ON_HOTSPOT": return HOTSPOT_REASONS[String(details.reason)] ?? "";
+    case "HOTSPOT_EXTRA_DEVICES": return typeof details.devices === "number" ? `${plain(details.devices, "other device")} seen on the hotspot` : "";
+    case "NETWORK_DATA_SPIKE": return [typeof details.tx_kbps === "number" ? `sending ${mbps(details.tx_kbps)}` : "",
+      typeof details.rx_kbps === "number" ? `receiving ${mbps(details.rx_kbps)}` : ""].filter(Boolean).join(", ");
     case "HINTS_INCONSISTENT": return list(details.fields).length ? `about ${list(details.fields).map((f) => HINT_FIELDS[f] ?? "another value").join(", ")}` : "";
     case "STREAM_LOST": return [STREAMS[String(details.stream)] ?? "", STREAM_LOSS[String(details.reason)] ?? ""].filter(Boolean).join(", ")
       + (details.reason === "intermittent" && typeof details.losses === "number" ? ` (${details.losses} ${details.losses === 1 ? "loss" : "losses"} in 5 minutes)` : "");
