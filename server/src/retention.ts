@@ -183,7 +183,9 @@ export function retentionPlan(store: Store, now = Date.now(), opts: { orgId?: st
 
 /** Session fields that hold personal data. The lifecycle state, ids and counters stay. */
 const SESSION_DATA_KEYS = ["timeline", "ai", "risk", "signals", "beacon", "media", "observationSignal", "connectionSignal", "phoneSignal",
-  "streamSignal", "placementAcceptedAt", "phoneSeenAt", "checks"] as const;
+  "streamSignal", "placementAcceptedAt", "phoneSeenAt", "checks",
+  // When the candidate was in the exam (#144 F1): a late finding would otherwise still match it (#146 item 3).
+  "examSpans"] as const;
 
 /**
  * In-memory records of these sessions that hold personal data, shared by erasure (privacy.ts) and

@@ -1,6 +1,7 @@
 import { applyWebhook, IDENTITY, mediaPolicy, roomName } from "./media.js";
 import { listedParticipantDue, noteListedParticipant, type ListedParticipant, type RoomService } from "./media-revoke.js";
 import type { Store } from "./store.js";
+import { noteMediaFault } from "./signals.js";
 
 /**
  * Track-state reconciliation against the media server (#127).
@@ -169,6 +170,8 @@ export async function processMediaReconcile(store: Store, service: RoomService,
     return { examId, listedAt, listed };
   }));
   const ok = listings.filter((row) => row.listed.ok);
+  // A listing LiveKit failed to answer is server-side evidence of a media outage (#146 item 1).
+  for (const row of listings) if (!row.listed.ok && row.listed.error !== "unconfigured") noteMediaFault(store, row.examId, row.listedAt);
   // Grants are checked first: a needed eviction is a write even when every track matches.
   const due = ok.filter((row) => row.listed.ok && (participantsDue(store, row.examId, row.listed.participants, row.listedAt, now())
     || reconcileDue(store, row.examId, row.listed.participants, row.listedAt)));

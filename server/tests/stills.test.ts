@@ -240,3 +240,26 @@ test("#136 a still carries its finding's details, so the console captions a low-
     } finally { await close(); }
   });
 });
+
+test("#146 3: no still is stored for a candidate whose evidence was purged or who was erased, even for a stored episode", async () => {
+  await withEvidenceDir(async () => {
+    const f = fixture();
+    const { base, close } = await serve(f.store);
+    const worker = { authorization: `Bearer ${mintWorkerCredential(f.store, f.exam).credential}`, "content-type": "application/json" };
+    try {
+      const blob = await jpeg();
+      const post = (body: unknown) => fetch(`${base}/exams/${f.exam.id}/worker/stills`, { method: "POST", headers: worker, body: JSON.stringify(body) });
+      const a = finding(f.sessions[0].id), b = finding(f.sessions[1].id);
+      for (const input of [a, b]) ingestFinding(f.store, f.exam.id, input);
+      f.store.privacy.purged[f.sessions[0].id] = { at: Date.now(), batchId: "b" };
+      f.store.enrollments.get(f.sessions[1].enrollmentId)!.erasedAt = Date.now();
+      const assets = f.store.media.size;
+      for (const [session, input] of [[f.sessions[0], a], [f.sessions[1], b]] as const) {
+        const response = await post(stillBody(session.id, input.episode_id, blob));
+        assert.equal(response.status, 409);
+        assert.equal((await response.json()).code, "SESSION_ERASED");
+      }
+      assert.equal(f.store.media.size, assets, "nothing stored");
+    } finally { await close(); }
+  });
+});

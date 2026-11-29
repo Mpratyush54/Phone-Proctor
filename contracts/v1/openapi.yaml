@@ -2643,7 +2643,7 @@ components:
         finding_id: { type: string, description: "Absent only for a malformed finding without a string finding_id." }
         status: { type: string, enum: [accepted, duplicate, rejected] }
         duplicate: { type: boolean }
-        code: { type: string, description: "Rejected only: VALIDATION, EXAM_CLOSED, NOT_FOUND, CONFLICT, SESSION_NOT_IN_EXAM, ..." }
+        code: { type: string, description: "Rejected only: VALIDATION, EXAM_CLOSED, NOT_FOUND, CONFLICT, SESSION_NOT_IN_EXAM, SESSION_ERASED (the candidate was erased or the evidence purged; final), ..." }
         error: { type: string }
         retryable: { type: boolean, description: "Rejected only. False: sending the same finding again cannot succeed." }
         risk: { type: number }
