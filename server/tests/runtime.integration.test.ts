@@ -151,6 +151,34 @@ test("unified API and gateway commit events and retain staff, credentials, comma
     assert.ok(roomView.items.every((item: { screen: { data?: string } }) => !item.screen.data));
     await api(roomPath, undefined, "DELETE", { "x-live-desk": room.lease });
 
+    // Phone pairing from the candidate's laptop, through the durable write queue (phone-pairing.ts).
+    {
+      const phoneExam = (await api("/api/v1/exams", { code: `PHONE-${RUN}`, title: "Phone pairing", policy: { camera: true, phone_evidence: true, prechecks: false } })).data;
+      await api(`/api/v1/exams/${phoneExam.id}/roster`, { rows: [{ student_external_id: "phone-one", display_name: "Phone candidate" }] });
+      await api(`/api/v1/exams/${phoneExam.id}/open`, {});
+      const phoneEnrollment = (await api(`/api/v1/exams/${phoneExam.id}/enrollments`)).data.items[0];
+      const laptop = (await api("/api/v1/enroll", { token: (await api(`/api/v1/enrollments/${phoneEnrollment.id}/token`, {})).data.token, fingerprint: "integration-phone" })).data;
+      const laptopHeaders = { authorization: `Bearer ${laptop.refresh_token}`, "x-device-credential-id": laptop.device_credential_id, "content-type": "application/json" };
+      const phoneState = async () => (await fetch(`${base}/api/v1/desktop/${laptop.session_id}/phone`, { headers: laptopHeaders })).json();
+      const start = (key: string) => fetch(`${base}/api/v1/sessions/${laptop.session_id}/commands`, { method: "POST",
+        headers: { cookie: cookies, "content-type": "application/json", "x-csrf-token": csrf }, body: JSON.stringify({ type: "EXAM_START", idempotency_key: key }) });
+      assert.equal((await phoneState()).state, "not_paired");
+      const refused = await start("phone-start-1");
+      assert.equal(refused.status, 409);
+      assert.equal((await refused.json()).code, "PHONE_NOT_PAIRED");
+      const issued = await fetch(`${base}/api/v1/desktop/${laptop.session_id}/phone-pairing`, { method: "POST", headers: laptopHeaders, body: "{}" });
+      assert.equal(issued.status, 201);
+      const code = await issued.json();
+      assert.match(code.pairing_uri, new RegExp(`^phoneproctor://pair\\?v=1&o=[^&]+&s=${laptop.session_id}&c=${code.code}$`));
+      await runtime.close();
+      runtime = await startRuntime();
+      // The code was committed before the answer: it still redeems after a restart.
+      const phone = (await api(`/api/v1/sessions/${laptop.session_id}/phone-pair`, { token: code.code })).data;
+      assert.equal((await fetch(`${base}/api/v1/sessions/${laptop.session_id}/phone-status`, { headers: { authorization: `Bearer ${phone.refresh_token}`, "x-device-credential-id": phone.device_credential_id } })).status, 200);
+      assert.equal((await phoneState()).state, "connected");
+      assert.equal((await start("phone-start-2")).status, 200);
+    }
+
     if (process.env.PROCTOR_TEST_PYTHON) {
       const realExam = (await api("/api/v1/exams", { code: `PYTHON-${RUN}`, title: "Practice assessment · QA only", policy: { camera: true, screen: true, phone_evidence: true, prechecks: false } })).data;
       const assessment = { durationMinutes: 30, instructions: "Work independently.", restrictClipboard: true,
