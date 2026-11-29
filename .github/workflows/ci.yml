@@ -1,37 +1,223 @@
 name: ci
+
+# Runs what the local verification runs: admin tests + build, server build + DB tests, the full
+# pytest suite, the end-to-end integration test, the LiveKit tests against a real livekit-server,
+# and both contract validators. The "required checks" job is the single status to protect.
+
 on:
   push:
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: "22"
+  PYTHON_VERSION: "3.13"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  QT_QPA_PLATFORM: offscreen
+  # QtWebEngine's Chromium sandbox needs user namespaces, which the runner restricts.
+  QTWEBENGINE_DISABLE_SANDBOX: "1"
+  PYTHONUNBUFFERED: "1"
+
 jobs:
   contracts:
-    runs-on: ubuntu-latest
+    name: contracts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      - run: python -m pip install jsonschema==4.26.0
+      - name: tools/validate_contracts.py
+        run: python tools/validate_contracts.py
+      - name: admin/src/generated.ts matches the contracts
+        run: |
+          python tools/generate_console_types.py
+          git diff --exit-code -- admin/src/generated.ts
+      - run: npm --prefix server ci
+      - name: server validate:contracts
+        run: npm --prefix server run validate:contracts
+
+  admin:
+    name: admin tests + build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: admin/package-lock.json
+      - run: npm --prefix admin ci
+      - run: npm --prefix admin test
+      - run: npm --prefix admin run build
+
+  server:
+    name: server build + DB tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:16
         env:
-          POSTGRES_USER: proctor
-          POSTGRES_PASSWORD: proctor
-          POSTGRES_DB: proctor
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: pp_test
         ports: ["5432:5432"]
         options: >-
-          --health-cmd "pg_isready -U proctor"
-          --health-interval 5s --health-timeout 5s --health-retries 10
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with: { python-version: "3.12" }
-      - uses: actions/setup-node@v4
-        with: { node-version: "22" }
-      - run: pip install -r requirements-agent.txt jsonschema pytest numpy scikit-learn psutil
-      - run: python tools/validate_contracts.py
-      - run: python -m pytest
-      - run: python tools/generate_console_types.py
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      - run: npm --prefix server ci
+      - run: npm --prefix server run build
+      # test:db is the full server suite (the unit tests plus the Postgres-backed ones) on a fresh database.
+      - name: server test:db
+        run: npm --prefix server run test:db
+        env:
+          TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/pp_test
+          CHECKPOINT_VERIFY: "1"
+
+  pytest:
+    name: pytest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: |
+            requirements-*.txt
+            tools/ci/requirements-ci.txt
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      - run: bash tools/ci/install-system-deps.sh
+      - run: python -m pip install -r tools/ci/requirements-ci.txt
+      - run: npm --prefix server ci
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .local/models
+          key: onnx-models-${{ hashFiles('ai_worker/models.py') }}
+      - name: Fetch and verify the pinned ONNX models
+        run: python tools/ci/fetch_models.py
+      - name: pytest (full suite)
+        run: python -m pytest -p no:cacheprovider -rs
+
+  e2e:
+    name: e2e (test:integration)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: |
+            requirements-*.txt
+            tools/ci/requirements-ci.txt
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: |
+            server/package-lock.json
+            admin/package-lock.json
+      - run: bash tools/ci/install-system-deps.sh
+      - run: python -m pip install -r tools/ci/requirements-ci.txt
       - run: npm --prefix server ci
       - run: npm --prefix admin ci
-      - run: npm run build
-      - run: npm test
-      - run: npm --prefix server run validate:contracts
-      - run: npm run test:integration
+      # The API serves the staff console from server/public, which the admin build writes (vite outDir).
+      - run: npm --prefix admin run build
+      - name: server test:integration
+        run: npm --prefix server run test:integration
         env:
-          DATABASE_URL: postgres://proctor:proctor@127.0.0.1:5432/proctor
+          DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
           PROCTOR_TEST_PYTHON: python
+
+  livekit:
+    name: LiveKit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: |
+            requirements-*.txt
+            tools/ci/requirements-ci.txt
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      - run: bash tools/ci/install-system-deps.sh
+      - run: python -m pip install -r tools/ci/requirements-ci.txt
+      - run: npm --prefix server ci
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .local/models
+          key: onnx-models-${{ hashFiles('ai_worker/models.py') }}
+      - name: Fetch and verify the pinned ONNX models
+        run: python tools/ci/fetch_models.py
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .local/livekit/bin
+          key: livekit-server-${{ hashFiles('tools/ci/fetch_livekit.sh') }}
+      - name: Install the pinned livekit-server
+        run: bash tools/ci/fetch_livekit.sh .local/livekit/bin
+      - name: pytest (LiveKit)
+        run: python -m pytest -p no:cacheprovider -rs tests/test_livekit_integration.py tests/test_ai_worker_livekit.py
+        env:
+          PROCTOR_TEST_LIVEKIT: "1"
+          LIVEKIT_SERVER_BIN: ${{ github.workspace }}/.local/livekit/bin/livekit-server
+
+  required:
+    name: required checks
+    if: always()
+    needs: [contracts, admin, server, pytest, e2e, livekit]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: All required jobs passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "job results: $RESULTS"
+          for r in $RESULTS; do
+            if [ "$r" != "success" ]; then echo "A required job did not succeed ($r)." >&2; exit 1; fi
+          done

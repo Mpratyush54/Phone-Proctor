@@ -189,6 +189,13 @@ def _windows_by_pid(monkeypatch, owners, table, executable=APP_EXE, frozen=True)
     return integrity.capture_excluded_windows()
 
 
+#: The own-tree checks compare Windows install paths with os.path (ntpath on Windows). Capture exclusion
+#: is a Windows-only feature; on POSIX os.path cannot split these C:\ fixture paths, so the tests that
+#: depend on the install directory only run on Windows.
+windows_paths = pytest.mark.skipif(sys.platform != "win32", reason="Windows path semantics (capture exclusion is Windows-only)")
+
+
+@windows_paths
 def test_capture_exclusion_leaves_out_only_the_agent_and_its_own_children(monkeypatch):
     """#124: the agent's own process tree (its Qt WebEngine helpers) is left out by PID and parent chain,
     never by name. An overlay renamed to the exam app is reported and flagged as impersonation."""
@@ -478,6 +485,7 @@ def _native(pid, name, ppid, exe=None, created=None):
     return {**_proc(pid, name, ppid, exe, created), "native": True}
 
 
+@windows_paths
 def test_own_tree_fails_closed_when_a_path_or_start_time_is_unknown(monkeypatch):
     """A process whose image path or start time could not be read is never the agent's own, even when its
     recorded parent PID is the agent's (PPID spoofing is cheap; the details are what prove the link)."""
@@ -504,6 +512,7 @@ def test_own_tree_needs_the_agent_start_time_and_every_link_proven(monkeypatch):
     assert _own(monkeypatch, table) == {100}
 
 
+@windows_paths
 def test_native_fallback_accepts_only_qt_webengine_helpers_inside_the_install_or_qt(monkeypatch):
     """Without psutil (or when it is denied), only qtwebengineprocess.exe from the agent's install or Qt
     folder counts as a helper; any other image, even one inside the install directory, is reported."""
