@@ -282,7 +282,8 @@ test("/candidate in a browser explains how to open the installed app instead of 
     const browser = await call(running.port, "GET", "/candidate", { accept: "text/html,application/xhtml+xml,*/*;q=0.8" });
     assert.equal(browser.status, 403);
     assert.match(browser.json, /<title>Open the Phone-Proctor app<\/title>/);
-    assert.match(browser.json, /laptop token/);
+    assert.match(browser.json, /User ID and password/);
+    assert.doesNotMatch(browser.json, /candidate code/, "a signed-in candidate is never asked for a code");
     assert.doesNotMatch(browser.json, /<script/i, "the page runs no script");
     const client = await call(running.port, "GET", "/candidate");
     assert.equal(client.status, 403);

@@ -28,6 +28,7 @@ import { aiWorkerStatus, noteIntegrityHint, notePhoneBack, noteServerSignal, pre
 import { emptyPrivacyState, type PrivacyState } from "./privacy-state.js";
 import type { SessionBaselines } from "./worker-baselines.js";
 import type { ClipState } from "./clips.js";
+import type { CandidateCredential } from "./candidate-login.js";
 import type { AnswerMarkRow, ResultMark, ResultRelease } from "./results.js";
 
 export type Role = "invigilator" | "lead_invigilator" | "exam_admin" | "reviewer" | "platform_ops";
@@ -295,7 +296,9 @@ export class Store {
     /** Set when the candidate's data was erased (privacy.ts); the row stays as an anonymous tombstone. */
     erasedAt?: number }>();
   tokens = new Map<string, { id: string; enrollmentId: string; hash: string; expires: number; redeemed?: boolean; revoked?: boolean }>();
-  devices = new Map<string, { id: string; enrollmentId: string; kind: "laptop" | "phone"; familyId: string; revoked?: boolean; managedFingerprint?: string }>();
+  devices = new Map<string, { id: string; enrollmentId: string; kind: "laptop" | "phone"; familyId: string; revoked?: boolean; managedFingerprint?: string;
+    /** The candidate signed in on this laptop with User ID and password (candidate-login.ts): it may hand its exam page access. */
+    signIn?: boolean }>();
   refreshTokens = new Map<string, { hash: string; familyId: string; used?: boolean }>();
   consents = new Map<string, unknown>();
   sessions = new Map<string, {
@@ -392,6 +395,8 @@ export class Store {
   agentCapabilities = new Map<string, { allowed: string[]; observationMode: string; deviceId?: string }>();
   assessments = new Map<string, Assessment>();
   candidateAccess = new Map<string, CandidateAccess>();
+  /** Candidate sign-in credentials by `${orgId}|${userKey}` (candidate-login.ts): a salted scrypt hash, never the password. */
+  candidateCredentials = new Map<string, CandidateCredential>();
   examAttempts = new Map<string, ExamAttempt>();
   /** Marks for written answers: enrollment id -> paper question index -> current mark (#88). */
   resultMarks = new Map<string, Record<string, ResultMark>>();
@@ -1085,13 +1090,24 @@ export class Store {
     const tok = [...this.tokens.values()].find((t) => t.hash === hash);
     if (!tok || tok.revoked || Date.now() > tok.expires) throw new ApiError("AUTH_DENIED", "The enrollment code is invalid or expired.", 401);
     if (tok.redeemed) throw new ApiError("CONFLICT", "The enrollment code was already used.", 409);
-    const en = this.enrollments.get(tok.enrollmentId)!;
+    void fingerprint;
+    return this.enrollLaptop(tok.enrollmentId, () => { tok.redeemed = true; });
+  }
+
+  /**
+   * Enroll a laptop for an enrollment: a new device credential (any earlier laptop of the candidate is
+   * revoked) and the candidate's session, created on first use. Shared by the laptop token (above) and
+   * the User ID and password sign-in (candidate-login.ts), so both follow the same rules.
+   */
+  enrollLaptop(enrollmentId: string, redeem?: () => void) {
+    const kind = "laptop" as const;
+    const en = this.enrollments.get(enrollmentId)!;
     if (en.erasedAt !== undefined) throw enrollmentErasedError();
     if (this.exams.get(en.examId)?.status !== "OPEN") throw new ApiError("CONFLICT", "Enrollment for this exam is not open.", 409);
     const previous = [...this.sessions.values()].find((s) => s.enrollmentId === en.id);
     if (previous?.desired === "ENDED" || previous?.observed === "ENDED") throw new ApiError("CONFLICT", "ended enrollment cannot be resumed", 409);
     if (!previous && [...this.attempts.values()].some((a) => a.enrollmentId === en.id && !a.terminal)) throw new ApiError("CONFLICT", "active attempt exists", 409);
-    tok.redeemed = true;
+    redeem?.();
     for (const d of this.devices.values()) {
       if (d.enrollmentId === en.id && d.kind === kind) d.revoked = true;
     }
@@ -1117,7 +1133,6 @@ export class Store {
       this.cursors.set(sid, 0);
       this.appendStream(en.examId, { op: "upsert", session_id: sid });
     }
-    void fingerprint;
     this.persist(() => upsertSession(session));
     return {
       session_id: session.id,

@@ -4,6 +4,7 @@ import { z } from "zod";
 import type { AppConfig } from "./config.js";
 import { ApiError, enrollmentErasedError, HEARTBEAT_TIMEOUT_MS, type Store } from "./store.js";
 import { requireDesktop } from "./desktop.js";
+import { redeemHandoff } from "./candidate-login.js";
 import { describeIssues } from "./validation.js";
 import { answerEntryHash, answerGenesis, answerValueHash, computeReceipt, walkAnswerChain, type AnswerRevision } from "./integrity.js";
 import { listAnswerRevisions } from "./db/persist.js";
@@ -40,6 +41,12 @@ const paperSchema = z.object({
 export type Assessment = z.infer<typeof paperSchema> & { version: number };
 export type CandidateAccess = {
   codeHash: string; codeExpires: number; browserHash?: string; browserExpires?: number; csrf?: string; deviceId?: string;
+  /**
+   * One-time exam-page handoff minted by a laptop the candidate signed in on (candidate-login.ts):
+   * the app passes it to its embedded page, which redeems it at /candidate/join instead of a code.
+   * Bound to that laptop's device credential; valid for 60 seconds.
+   */
+  handoffHash?: string; handoffExpires?: number; handoffDevice?: string;
 };
 export type ExamAttempt = {
   /** Attempt identity bound into the answer chain and receipt. Absent on attempts started before #77. */
@@ -1209,17 +1216,30 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
 
   app.post("/api/v1/candidate/join", handle((req, res) => {
     const desktop = requireDesktop(store, req, cfg);
-    const code = req.body?.code;
-    if (typeof code !== "string" || !/^[a-f0-9]{32}$/.test(code)) throw new ApiError("AUTH_DENIED", "The code is invalid or expired.", 401);
-    const digest = hash(store, "candidate-code", code);
     const enrollmentId = desktop.session.enrollmentId;
-    if (store.enrollments.get(enrollmentId)?.erasedAt !== undefined) throw enrollmentErasedError();
-    const row = store.candidateAccess.get(enrollmentId);
-    if (!row || !csrfMatch(row.codeHash, digest) || row.codeExpires <= Date.now()) {
-      throw new ApiError("AUTH_DENIED", "The code is invalid, expired, used, or issued to a different enrollment.", 401);
+    const handoff = req.body?.handoff;
+    let row: CandidateAccess | undefined;
+    if (handoff !== undefined) {
+      // The app the candidate signed in on hands its page a one-time code (candidate-login.ts).
+      if (typeof handoff !== "string") throw new ApiError("AUTH_DENIED", "Your sign-in could not be confirmed. Sign in again in the Phone-Proctor app.", 401);
+      if (store.enrollments.get(enrollmentId)?.erasedAt !== undefined) throw enrollmentErasedError();
+      row = store.candidateAccess.get(enrollmentId);
+      if (!redeemHandoff(store, row, handoff, desktop.deviceId)) {
+        throw new ApiError("AUTH_DENIED", "Your sign-in could not be confirmed. Sign in again in the Phone-Proctor app.", 401);
+      }
+    } else {
+      const code = req.body?.code;
+      if (typeof code !== "string" || !/^[a-f0-9]{32}$/.test(code)) throw new ApiError("AUTH_DENIED", "The code is invalid or expired.", 401);
+      const digest = hash(store, "candidate-code", code);
+      if (store.enrollments.get(enrollmentId)?.erasedAt !== undefined) throw enrollmentErasedError();
+      row = store.candidateAccess.get(enrollmentId);
+      if (!row || !csrfMatch(row.codeHash, digest) || row.codeExpires <= Date.now()) {
+        throw new ApiError("AUTH_DENIED", "The code is invalid, expired, used, or issued to a different enrollment.", 401);
+      }
+      row.codeExpires = 0;
     }
+    if (!row) throw new ApiError("AUTH_DENIED", "The code is invalid or expired.", 401);
     const raw = enrollmentId + "." + randomBytes(32).toString("hex");
-    row.codeExpires = 0;
     row.browserHash = hash(store, "candidate-browser", raw);
     row.browserExpires = Date.now() + 12 * 3600_000;
     row.deviceId = desktop.deviceId;

@@ -51,8 +51,9 @@ One term per concept in UI text:
 | --- | --- |
 | Staff who supervise | invigilator |
 | What students take | exam ("Question paper" for the paper editor) |
-| Browser join code | candidate code |
-| Desktop enrollment token | laptop token ("Issue laptop token") |
+| Candidate sign-in (desktop app) | User ID and password ("sign-in details", "Generate sign-in details", "Reset password") |
+| Browser join code (Other ways to connect) | candidate code |
+| Desktop enrollment token (Other ways to connect) | laptop token ("Issue laptop token") |
 | Result of an automatic check (AI worker, laptop, exam page) | flag ("Automatic flag" in the timeline, "Flag stills") |
 | What staff record about a candidate, reviewed by two reviewers | finding ("Record a finding") |
 

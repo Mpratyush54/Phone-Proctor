@@ -12,6 +12,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 ## [Unreleased]
 
 ### Added
+- Candidate sign-in with User ID and password. Staff generate per-candidate sign-in details on the
+  exam roster (User ID = roster ID; an 8-character password shown once, with CSV download and
+  printable slips), reset a password (clearing a lockout), and see who has sign-in details. The
+  desktop app asks for User ID and password instead of a laptop token, enrolls the laptop on first
+  sign-in, lets a candidate with several open exams choose one, and opens the exam page already
+  signed in through a one-time handoff bound to that laptop: no candidate code is typed. Failed
+  sign-ins are limited per User ID only (a room on one network address is never locked out).
+  Credentials are stored as salted scrypt hashes and erased with the candidate. Laptop tokens and
+  candidate codes still work under **Other ways to connect**. New API: `POST /candidate/sign-in`,
+  `POST /desktop/{id}/candidate-handoff`, `POST /exams/{id}/candidate-credentials`,
+  `POST /exams/{id}/candidate-credentials/{enrollmentId}/reset`; `POST /candidate/join` also accepts
+  `{ "handoff" }`.
 - Release pipeline: container images for the control plane (with the admin console) and the AI
   worker (models baked in, SHA-256 verified), `release.yml` (GHCR images, desktop installers,
   SHA256SUMS, SBOMs, GitHub Release), `deploy.yml` (staging / production over SSH with migrations,

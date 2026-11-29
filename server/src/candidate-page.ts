@@ -38,10 +38,10 @@ export const CANDIDATE_APP_PAGE = `<!doctype html>
     <p>For your exam's security, the exam page only opens inside the installed Phone-Proctor app on your laptop, not in a web browser.</p>
     <ol>
       <li>Open the Phone-Proctor app on your laptop.</li>
-      <li>Enter the laptop token from your invigilator and select <strong>Connect to exam</strong>.</li>
-      <li>When the exam page opens, enter your candidate code.</li>
+      <li>Enter the User ID and password from your sign-in slip and select <strong>Sign in</strong>.</li>
+      <li>Your exam page opens inside the app by itself.</li>
     </ol>
-    <p class="note">Don't have the app, or lost your laptop token? Ask your invigilator. Staff can <a href="/login">sign in to the console</a>.</p>
+    <p class="note">Don't have the app, or lost your password? Ask your invigilator. Staff can <a href="/login">sign in to the console</a>.</p>
   </section>
 </main>
 </body>

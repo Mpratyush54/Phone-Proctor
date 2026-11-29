@@ -158,8 +158,9 @@ test("unified API and gateway commit events and retain staff, credentials, comma
       await api(`/api/v1/exams/${realExam.id}/assessment`, assessment, "PUT", { "if-match": "0" });
       await api(`/api/v1/exams/${realExam.id}/roster`, { rows: [{ student_external_id: "fixture", display_name: "Integration fixture" }] });
       await api(`/api/v1/exams/${realExam.id}/open`, {});
-      const row = (await api(`/api/v1/exams/${realExam.id}/enrollments`)).data.items[0];
-      const accessCode = (await api(`/api/v1/exams/${realExam.id}/candidate-codes`, { enrollmentId: row.id })).data.code;
+      // The candidate signs in with User ID and password (the cohort above keeps the laptop token and candidate code path).
+      const signInDetails = (await api(`/api/v1/exams/${realExam.id}/candidate-credentials`, {})).data.items[0];
+      assert.equal(signInDetails.user_id, "fixture");
       let candidateCookie = "";
       let candidateCsrf = "";
       let proof = "";
@@ -168,9 +169,9 @@ test("unified API and gateway commit events and retain staff, credentials, comma
           cookie: candidateCookie, "content-type": "application/json", "x-candidate-csrf": suppliedCsrf, "x-exam-desktop": proof,
         }, body: body === undefined ? undefined : JSON.stringify(body) });
       }
-      const firstToken = (await api(`/api/v1/enrollments/${row.id}/token`, {})).data.token;
       const root = path.resolve("..");
       const proofPath = path.join(files, "fixture-proof.txt");
+      const handoffPath = path.join(files, "fixture-handoff.txt");
       const secondDisplay = path.join(files, "fixture-second-display");
       const background = path.join(files, "fixture-background");
       const placeholder = (label: string) => Buffer.from(`<svg width="640" height="360" xmlns="http://www.w3.org/2000/svg"><rect width="640" height="360" fill="#233a55"/><rect x="30" y="30" width="580" height="300" rx="12" fill="#345274"/><text x="320" y="178" fill="#fff" font-family="sans-serif" font-size="30" text-anchor="middle">${label}</text><text x="320" y="215" fill="#dce7f4" font-family="sans-serif" font-size="17" text-anchor="middle">Synthetic integration test</text></svg>`);
@@ -179,11 +180,12 @@ test("unified API and gateway commit events and retain staff, credentials, comma
       const screenSource = output ? await readFile(path.join(output, "candidate-assessment.png")).catch(() => placeholder("QA display frame")) : placeholder("QA display frame");
       const screenImage = (await sharp(screenSource).resize({ width: 768, height: 432, fit: "inside" }).jpeg({ quality: 66 }).toBuffer()).toString("base64");
       let agentError = "";
-      function startAgent(token = "") {
+      function startAgent(signIn = false) {
         const child = spawn(process.env.PROCTOR_TEST_PYTHON!, ["tests/fixtures/remote_agent.py", "--mode", "local", "--api", base, "--gateway", `ws://127.0.0.1:${process.env.GATEWAY_PORT}/agent`], {
           cwd: root, env: { ...process.env, PYTHONPATH: root, PYTHONDONTWRITEBYTECODE: "1",
             PHONE_PROCTOR_DATA_DIR: path.join(files, "candidate"), PHONE_PROCTOR_CONSENT_CAMERA: "1", PHONE_PROCTOR_CONSENT_SCREEN: "1",
-            PHONE_PROCTOR_ENROLL_TOKEN: token, PROCTOR_FIXTURE_PROOF: proofPath, PROCTOR_FIXTURE_CAMERA: cameraImage, PROCTOR_FIXTURE_SCREEN: screenImage,
+            PHONE_PROCTOR_ENROLL_TOKEN: "", PROCTOR_FIXTURE_PROOF: proofPath,
+            ...(signIn ? { PROCTOR_FIXTURE_USER_ID: " FIXTURE ", PROCTOR_FIXTURE_PASSWORD: signInDetails.password.toLowerCase(), PROCTOR_FIXTURE_HANDOFF: handoffPath } : {}), PROCTOR_FIXTURE_CAMERA: cameraImage, PROCTOR_FIXTURE_SCREEN: screenImage,
             PROCTOR_FIXTURE_EXTRA_DISPLAY: secondDisplay, PROCTOR_FIXTURE_BACKGROUND: background },
         });
         child.stderr?.on("data", (data) => { agentError += String(data); });
@@ -199,9 +201,10 @@ test("unified API and gateway commit events and retain staff, credentials, comma
         }
         throw new Error(`Timed out waiting for ${label}: ${agentError}`);
       }
-      agent = startAgent(firstToken);
+      agent = startAgent(true);
       const candidateId = await until("agent precheck", () => [...runtime.store.sessions.values()].find((candidate) =>
         candidate.examId === realExam.id && runtime.store.agentCapabilities.has(candidate.id))?.id);
+      const candidate0 = () => runtime.store.sessions.get(candidateId)!;
       proof = await readFile(proofPath, "utf8");
       assert.equal((await fetch(`${base}/candidate`, { headers: { "x-exam-desktop": proof } })).status, 200);
       if (process.env.PROCTOR_TEST_NATIVE && process.env.PROCTOR_TEST_CAPTURE) {
@@ -212,14 +215,18 @@ test("unified API and gateway commit events and retain staff, credentials, comma
         const [exitCode] = await once(desktop, "exit");
         assert.equal(exitCode, 0, "native restricted browser verification");
       }
-      const joined = await candidateRequest("join", "POST", { code: accessCode });
+      // The signed-in laptop handed its exam page a one-time sign-in: no candidate code anywhere.
+      const handoff = await readFile(handoffPath, "utf8");
+      assert.match(handoff, /^[a-f0-9]{64}$/);
+      assert.equal([...runtime.store.devices.values()].find((d) => d.enrollmentId === candidate0().enrollmentId && !d.revoked)?.signIn, true);
+      const joined = await candidateRequest("join", "POST", { handoff });
       assert.equal(joined.status, 200);
       candidateCookie = joined.headers.get("set-cookie")!.split(";")[0];
       const joinedData = await joined.json();
       candidateCsrf = joinedData.csrf;
       assert.equal(joinedData.state, "waiting");
       assert.equal(joinedData.question, undefined);
-      assert.equal((await candidateRequest("join", "POST", { code: accessCode })).status, 401);
+      assert.equal((await candidateRequest("join", "POST", { handoff })).status, 401, "a handoff works once");
       assert.equal((await fetch(`${base}/api/v1/candidate/assessment`, { headers: { cookie: candidateCookie } })).status, 403);
       assert.equal((await fetch(`${base}/api/v1/exams/${realExam.id}/assessment`, { headers: { cookie: candidateCookie } })).status, 401);
       const candidate = () => runtime.store.sessions.get(candidateId)!;

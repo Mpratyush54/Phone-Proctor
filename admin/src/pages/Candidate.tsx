@@ -2,7 +2,7 @@ import React from "react";
 import { ConfirmDialog, Icon } from "../components/ui";
 import { ScreenCodeBadge } from "../components/ScreenCode";
 import { CandidateStatusReads, shouldFlushDraft, watchReleasedResult, type DraftTarget } from "../candidate-status";
-import { candidateMessage, CONNECTION_LOST, CONNECTION_LOST_NOTHING_SAVED } from "../candidate-errors";
+import { candidateMessage, CONNECTION_LOST, CONNECTION_LOST_NOTHING_SAVED, readHandoff, SIGN_IN_AGAIN_SIGNAL } from "../candidate-errors";
 import { pausedMessage, receiptMessage, supervisionMessage, type ReceiptReason } from "../candidate-copy";
 import { plural, shortDigest, shortReference } from "../labels";
 import { classifySaveFailure, clearDraft, loadDraft, saveLabel, saveRetryDelay, savedNote, storeDraft } from "../autosave";
@@ -43,8 +43,18 @@ const guidance: Record<string, [string, string]> = {
 class CandidateError extends Error {
   constructor(readonly status: number, message: string, readonly code?: string, readonly network = false, readonly retryAfterS?: number) { super(message); }
 }
+/**
+ * Set when the installed app opened this page after the candidate signed in with User ID and
+ * password (it passes a one-time handoff in the address): access problems are then fixed by the
+ * app, never by asking for a candidate code.
+ */
+let signedInPage = false;
 function describe(err: unknown, context: "join" | "exam" = "exam") {
-  return err instanceof CandidateError ? candidateMessage(err, context) : CONNECTION_LOST;
+  return err instanceof CandidateError ? candidateMessage(err, context, signedInPage) : CONNECTION_LOST;
+}
+/** Ask the app to renew this page's sign-in (agent/desktop_client.py listens for it). */
+function askAppToSignInAgain() {
+  if (signedInPage) console.info(SIGN_IN_AGAIN_SIGNAL);
 }
 const failureOf = (err: unknown) => err instanceof CandidateError
   ? { status: err.status, code: err.code, message: err.message, network: err.network, retryAfterS: err.retryAfterS } : { status: 0, network: true };
@@ -118,7 +128,8 @@ export function Candidate() {
     } catch (err) {
       if (!statusReads.current.isCurrent(ticket)) return;
       if (err instanceof CandidateError && err.status === 401) {
-        if (loaded.current) setError(describe(err));
+        if (loaded.current || signedInPage) setError(describe(err));
+        askAppToSignInAgain();
         setView(undefined);
         loaded.current = false;
       } else {
@@ -126,8 +137,26 @@ export function Candidate() {
       }
     } finally { if (statusReads.current.isCurrent(ticket)) setBooting(false); }
   }
+  /** Redeem the app's one-time sign-in handoff; an earlier access cookie may still work if it can't be used. */
+  async function joinWithHandoff(handoff: string) {
+    try {
+      receive(await request<View>("join", "POST", { handoff }));
+    } catch (err) {
+      try { receive(await request<View>("assessment?number=" + current.current.number)); }
+      catch {
+        if (err instanceof CandidateError && err.network) setConnectionLost(true);
+        else { setError(describe(err)); askAppToSignInAgain(); }
+      }
+    } finally { setBooting(false); }
+  }
   React.useEffect(() => {
-    void load();
+    const handoff = readHandoff(window.location.hash);
+    if (handoff) {
+      signedInPage = true;
+      // The handoff works once: keep it out of the address (and history) as soon as it is read.
+      try { window.history.replaceState(null, "", window.location.pathname + window.location.search); } catch { /* ignore */ }
+    }
+    void (handoff ? joinWithHandoff(handoff) : load());
     const interval = window.setInterval(() => { if (loaded.current) void load(); }, 4500 + Math.random() * 1500);
     const clock = window.setInterval(() => setNow(Date.now()), 1000);
     return () => { statusReads.current.invalidate(); clearInterval(interval); clearInterval(clock); };
@@ -360,16 +389,18 @@ export function Candidate() {
     // Kept on this laptop until the server confirms it, so a reload or crash does not lose it.
     storeDraft(storage, view?.sessionId, { number: draftTarget.current!.number, version: draftTarget.current!.version, value });
   }
+  const codeForm = <form className={signedInPage ? undefined : "candidate-card"} onSubmit={join}><label htmlFor="candidate-code">Candidate code</label>
+    <input id="candidate-code" value={code} type="password" autoComplete="off" onChange={(event) => setCode(event.target.value)} required maxLength={64}/>
+    <button className="button-primary" disabled={busy || !code.trim()}>{busy ? "Joining…" : "Join exam"}</button>
+  </form>;
   return <div className="candidate-shell">
     <header className="candidate-header"><span><span className="brand-mark"><Icon name="shield" size={16}/></span><b>Phone-Proctor</b></span>{view && time && !view.receipt && <span className="candidate-clock" role="timer" aria-label="Time remaining">{view.clockStopped ? `Clock paused at ${time}` : `${time} left`}</span>}</header>
     {view && !view.receipt && view.state !== "ended" && <ScreenCodeBadge/>}
     <main className="candidate-main" id="main-content">
       {booting ? <p role="status" className="candidate-status">Checking your exam access…</p> : !view ? <>
-        <section className="candidate-intro"><h1>Join your exam</h1><p>Enter the candidate code your invigilator gave you.</p></section>
-        <form className="candidate-card" onSubmit={join}><label htmlFor="candidate-code">Candidate code</label>
-          <input id="candidate-code" value={code} type="password" autoComplete="off" onChange={(event) => setCode(event.target.value)} required maxLength={64}/>
-          <button className="button-primary" disabled={busy || !code.trim()}>{busy ? "Joining…" : "Join exam"}</button>
-        </form>
+        {signedInPage ? <section className="candidate-intro"><h1>Connecting your exam</h1><p>You signed in in the Phone-Proctor app. Your exam opens here by itself.</p></section>
+          : <section className="candidate-intro"><h1>Join your exam</h1><p>Enter the candidate code your invigilator gave you.</p></section>}
+        {signedInPage ? <details className="candidate-card candidate-code-other"><summary>Have a candidate code?</summary>{codeForm}</details> : codeForm}
       </> : <>
         {warnings.map((w) => <div key={w.id} className="notice notice-warning" role="alert"><span><strong>Message from your invigilator</strong> · {new Date(w.at).toLocaleTimeString()}<br/>{w.message}</span><button onClick={() => setDismissed((list) => [...list, w.id])}>I understand</button></div>)}
         <section className="candidate-intro"><h1>{view.title}</h1>

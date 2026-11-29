@@ -77,3 +77,13 @@ button.role-chip-remove:hover:not(:disabled) { background: var(--surface-active)
   .staff-picker { grid-template-columns: 1fr; }
   .danger-zone { flex-direction: column; align-items: stretch; }
 }
+/* Candidate sign-in details (roster) */
+.other-ways { margin: 0 var(--space-5) var(--space-5); padding-top: var(--space-4); border-top: 1px solid var(--border); }
+.other-ways summary { cursor: pointer; font-weight: var(--weight-medium); }
+.other-ways > * + * { margin-top: var(--space-3); }
+.other-ways .form-footer { align-items: end; flex-wrap: wrap; gap: var(--space-3); }
+.credentials-dialog { width: min(680px, calc(100vw - 32px)); }
+.credentials-table { max-height: 50vh; overflow: auto; margin: var(--space-4) 0; }
+.credential-password { font-size: var(--text-base); letter-spacing: 0.06em; white-space: nowrap; }
+.other-ways-codes summary { cursor: pointer; font-weight: var(--weight-medium); }
+.other-ways-codes > * + * { margin-top: var(--space-3); }

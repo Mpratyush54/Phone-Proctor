@@ -35,6 +35,7 @@ Under India's Digital Personal Data Protection Act, 2023 (DPDP Act):
 | Server (AI worker) | AI findings: type, confidence, time, pointers to the media moment, and the frame that raised each finding (downscaled JPEG, encrypted) | Yes | Exam staff (findings are reasons to look, never decisions) |
 | Staff | Triage queue items, review findings, appeals and their notes | Yes | Exam staff, reviewers |
 | Staff | Guardian consent reference of a candidate under 18 (often a parent's name and an ID or form number) | Yes, on the roster entry; erased with the candidate | Staff who can import the roster or manage privacy (exam admins); other exam staff see only whether one is recorded |
+| Staff / candidate | Sign-in credential: the candidate's User ID (their roster ID) and a salted scrypt hash of the password staff generated. The password itself is shown to staff once and never stored. Failed sign-ins are counted per User ID in memory only (never per address) and forgotten after a success, a password reset or a restart | Yes, one per candidate per organisation; erased with the candidate | Staff who can import the roster see whether one is issued and any lockout, never the password or hash |
 | Everyone | Access log: who viewed, exported or deleted what, with ids and fingerprints only (no names, staff free text or scores) | Yes (hash-chained) | Exam admins |
 
 Face template (identity check, #100): the AI worker turns the check-in selfie into a face embedding
@@ -216,12 +217,16 @@ Exam admins handle requests on **Settings → Privacy** (recent identity verific
   taking the exam. Erasure removes evidence files, AI findings, queue items, findings and appeals,
   consent records, answers and answer revisions, marks and marking comments, released and withdrawn
   results, events (memory, `event` table and the raw export outbox), check records, signals and the
-  managed-computer fingerprint, and commands; the roster keeps an anonymous entry and the access log
-  keeps id-only entries.
+  managed-computer fingerprint, commands, and the candidate's sign-in credential (User ID and
+  password hash, with any failed-sign-in record); the roster keeps an anonymous entry and the access
+  log keeps id-only entries. The sign-in credential belongs to the organisation's User ID, so if the
+  same person is still on another exam's roster, staff generate new sign-in details for them there.
+  Generating and resetting sign-in details are in the access log (`candidate_credential.generated`,
+  `candidate_credential.reset`) with ids only, never the password.
 - **After erasure (#150):** an erased candidate is never admitted again under the same roster entry:
-  issuing an enrollment token, a candidate access code or a phone pairing code, redeeming an
-  enrollment token or a pairing code, and joining the candidate page answer 409
-  `ENROLLMENT_ERASED` (to admit the person again, add them to the roster as a new entry). So an
+  issuing an enrollment token, a candidate access code, a password reset or a phone pairing code,
+  redeeming an enrollment token or a pairing code, a sign-in handoff and joining the candidate page
+  answer 409 `ENROLLMENT_ERASED`, and signing in fails as for an unknown User ID (to admit the person again, add them to the roster as a new entry). So an
   erased candidate's pre-exam session can never be reused, and its data is never recreated where
   retention would skip it. Nothing more is stored for an erased session, or one whose evidence the
   retention job purged: AI findings and stills, human review findings, appeals and evidence uploads

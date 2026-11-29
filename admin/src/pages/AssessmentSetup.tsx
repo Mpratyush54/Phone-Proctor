@@ -94,7 +94,7 @@ export function AssessmentSetup() {
 
   return <main>
     <Link className="back-link" to={`/exams/${id}/setup`}><Icon name="back" size={15}/>Exam setup</Link>
-    <PageHeader title="Question paper" description="Write the questions, issue candidate codes and review submissions."/>
+    <PageHeader title="Question paper" description="Write the questions and review submissions."/>
     {!needsStepUp(paper.error) && <ErrorNotice error={paper.error} retry={paper.retry}/>}<ErrorNotice error={error}/>
     {notice && <div className="notice notice-success" role="status"><Icon name="check"/><span>{notice}</span></div>}
     {paper.loading && !page ? <Loading label="Loading question paper…"/> : page && <>
@@ -130,11 +130,11 @@ export function AssessmentSetup() {
             </div>}
           </fieldset></form>}
       </section>}
-      {locked && page.assessment && auth.can("roster.import") && <section className="panel"><div className="panel-heading"><div><h2>Candidate codes</h2>
-        <p>Give each candidate their candidate code and laptop token. A candidate code works once and expires after 30 minutes. Issuing a new one signs the candidate out of their current exam page; saved answers are kept.</p></div></div>
-        <div className="panel-body">
+      {locked && page.assessment && auth.can("roster.import") && <section className="panel"><div className="panel-heading"><div><h2>Candidate access</h2>
+        <p>Candidates who sign in to the Phone-Proctor app with their User ID and password get their exam page automatically: they need no code. Generate sign-in details on <Link className="text-link" to={`/exams/${id}/setup`}>Exam setup</Link>.</p></div></div>
+        <details className="panel-body other-ways-codes"><summary>Other ways to connect: candidate codes</summary>
           <ErrorNotice error={roster.error} retry={roster.retry}/>
-          <p className="field-help">Candidates enter both in the installed Phone-Proctor app.</p>
+          <p className="field-help">For a laptop connected with a laptop token, the candidate enters a candidate code on the exam page. A code works once and expires after 30 minutes. Issuing a new one signs the candidate out of their current exam page; saved answers are kept.</p>
           <label>Candidate<select value={selected} onChange={(e) => { setSelected(e.target.value); setCode(undefined); }}>
             <option value="">Select a candidate</option>{roster.data?.items.map((row) => <option key={row.id} value={row.id}>{row.displayName}</option>)}</select></label>
           <div className="candidate-buttons"><button disabled={!selected || busy} onClick={() => void run(async () => {
@@ -142,7 +142,7 @@ export function AssessmentSetup() {
             setNow(Date.now()); setCode({ ...result, candidate: roster.data?.items.find((row) => row.id === selected)?.displayName || "Candidate" });
           })}>Issue candidate code</button></div>
           {code && (now >= code.expires ? <p role="status" className="muted">This candidate code has expired. Issue a new one.</p> : <div role="status" className="pairing-fields"><span className="field-help">Candidate code for {code.candidate}</span><div className="copy-field"><code>{code.code}</code><button className="button-small" onClick={() => void navigator.clipboard.writeText(code.code).then(() => setNotice("Candidate code copied.")).catch(() => setNotice("Select the displayed code to copy it."))}>Copy</button><button className="button-small" onClick={() => setCode(undefined)}>Hide</button></div></div>)}
-        </div>
+        </details>
       </section>}
       <section className="panel"><div className="panel-heading"><div><h2>Submissions</h2>
         <p>Multiple choice is scored automatically. Written answers and exam-page signals are here for review.</p></div>
