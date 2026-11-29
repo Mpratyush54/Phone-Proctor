@@ -137,3 +137,14 @@ test("#154 /worker/state takes the load report and validates it", async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test("#154 a behind report older than the silence allowance no longer counts", () => {
+  const f = fixture();
+  const t = Date.now() - 300_000;
+  // The worker said it was behind, then stopped polling before anyone was watched; watching starts much later.
+  noteWorkerPoll(f.store, f.exam.id, t, undefined, { behind: true, tier0: 0.3, tier1: 0 });
+  const later = t + 100_000;
+  triageTick(f.store, later);
+  assert.equal(aiWorkerStatus(f.store, f.exam.id, later + 1_000).state, "ok", "not silent yet (watching just began), and the old report is stale");
+  assert.equal(behindItems(f.store).length, 0);
+});
