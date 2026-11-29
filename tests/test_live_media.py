@@ -405,3 +405,53 @@ def test_wal_reject_keeps_reason(tmp_path):
         assert [(r["seq_no"], r["reject_reason"]) for r in wal.rejected()] == [(seq, "EVENT_CONFLICT")]
     finally:
         wal.close()
+
+
+def _drops_after_frames(rtc, every, frame=True):
+    """A camera whose media room drops after every `every` reads (an SFU restart after a healthy session)."""
+    count = {"n": 0}
+
+    def camera():
+        count["n"] += 1
+        if count["n"] % every == 0:
+            rtc.rooms[-1].connected = False
+        return np.zeros((48, 64, 3), dtype=np.uint8) if frame else None
+    return camera
+
+
+def test_backoff_resets_after_a_healthy_media_session(monkeypatch):
+    """#143: a session that published frames and then dropped starts the backoff over (as remote.py does)."""
+    seen = []
+    monkeypatch.setattr(remote, "reconnect_delay", lambda failures, **kw: seen.append(failures) or 0.0)
+    rtc = fake_rtc()
+    publisher, _reports, _active = _publisher(rtc, camera_frame=_drops_after_frames(rtc, 5))
+    asyncio.run(_run_for(publisher, 5, until=lambda: len(seen) >= 5))
+    assert len(seen) >= 5 and set(seen) == {1}, seen
+
+
+def test_backoff_still_grows_while_no_session_is_healthy(monkeypatch):
+    """Failures before any frame is published (the room never comes up) keep growing the backoff."""
+    seen = []
+    monkeypatch.setattr(remote, "reconnect_delay", lambda failures, **kw: seen.append(failures) or 0.0)
+    rtc = fake_rtc(fail_connects=4)
+    publisher, _reports, _active = _publisher(rtc)
+    asyncio.run(_run_for(publisher, 5, until=lambda: publisher.frames_sent.get("camera", 0) > 2))
+    assert seen == [1, 2, 3, 4]
+
+
+def test_backoff_resets_after_a_session_connected_long_enough(monkeypatch):
+    """A session connected for HEALTHY_SESSION_S counts as healthy even when no frame could be sent; a shorter one
+    without a frame does not."""
+    from agent import live_publisher
+    seen = []
+    monkeypatch.setattr(remote, "reconnect_delay", lambda failures, **kw: seen.append(failures) or 0.0)
+    rtc = fake_rtc()
+    publisher, _reports, _active = _publisher(rtc, camera_frame=_drops_after_frames(rtc, 8, frame=False), allowed=("camera",))
+    asyncio.run(_run_for(publisher, 5, until=lambda: len(seen) >= 4))
+    assert seen[:4] == [1, 2, 3, 4], "connected briefly and never published: not healthy"
+    seen.clear()
+    monkeypatch.setattr(live_publisher, "HEALTHY_SESSION_S", 0.0)
+    rtc = fake_rtc()
+    publisher, _reports, _active = _publisher(rtc, camera_frame=_drops_after_frames(rtc, 8, frame=False), allowed=("camera",))
+    asyncio.run(_run_for(publisher, 5, until=lambda: len(seen) >= 4))
+    assert len(seen) >= 4 and set(seen) == {1}, seen

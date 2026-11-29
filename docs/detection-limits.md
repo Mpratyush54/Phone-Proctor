@@ -95,8 +95,18 @@ loop like a recording ("looped"), and one that stays dark for 10 s. Known misses
   stand out from the noise. A camera whose noise is smoothed or correlated across pixels gains less
   from this averaging;
 - a camera that changes resolution mid-exam is judged on from the change; frozen, dark and loop
-  times carry on across it. Each picture size is compared with its own earlier samples, so a still
-  photo that switches between two sizes, even on every sample, is still flagged frozen;
+  times carry on across it. Each picture size is compared with its own earlier samples (the three
+  most recent sizes are kept, however long ago they were seen), and a sample of a size with nothing
+  to compare is compared with the sample before it after both are scaled to one small fixed size.
+  A change of resolution never restarts the frozen time: only a change seen within one size does.
+  So a still photo stretched or shrunk to any number of sizes, in any order and at any sampling
+  gap, is flagged frozen. What remains: a still whose framing changes too (cropped, zoomed or
+  shifted) together with its resolution on every single sample, through more than three sizes,
+  is never compared and avoids the frozen check; face detection, the identity re-checks and the
+  loop check remain. The other side of this: a camera that really changed resolution on every
+  sample through more than three sizes, with the candidate sitting still, could be flagged
+  frozen. No real webcam or simulcast layer switch does that (simulcast has three layers);
+  reviewers should check the clip;
 - a candidate who sits very still for a long time can be flagged frozen. Steady rocking or leaning
   is rarely flagged looped, but a movement as regular as a metronome can be; reviewers should check
   the clip. Neither is misconduct, and both must be reviewed by a person.

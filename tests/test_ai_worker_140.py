@@ -120,7 +120,7 @@ def test_a_person_alternating_shapes_is_not_frozen():
 
 def test_a_shape_seen_long_ago_does_not_carry_its_time():
     # A still at 4:3 for 3 s, then the person moving at 16:9 for 15 s, then the same still at 4:3: frozen only from
-    # the switch back, not from the first 4:3 samples (the 4:3 state from before is too old to compare with).
+    # the switch back, not from the first 4:3 samples (the moving 16:9 samples in between reset the time).
     rng = np.random.default_rng(2)
     still = _still()
     moving = [cv2.resize(f, (640, 360)) for f in _person_frames(15, 1.0, 5)]

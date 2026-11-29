@@ -350,9 +350,15 @@ class SilenceMonitor:
 # and below FROZEN_MIN_CONTRAST the change floor shrinks with the contrast. A dim still with little noise is still
 # frozen, and so is a washed-out still in normal light, however noisy. The frozen check compares area-averaged
 # thumbnails (frozen_thumbnail(), #140): in a dim but not dark room with a noisy webcam, a person's small movements stand
-# out of the averaged noise. Each thumbnail shape (#139, #140) is compared only with its own earlier samples, so a change
-# of resolution starts that shape's comparisons over and a still alternating between two shapes is still compared; the
-# frozen, dark and loop times carry on.
+# out of the averaged noise. Each thumbnail shape (#139, #140) is compared with its own latest sample (whatever its age, up
+# to GAP_RESET_MS: a camera sending a frame every 13 s is judged, #143) and its references, so a still alternating
+# between two shapes is still compared; the frozen, dark and loop times carry on across a switch. A shape with no state
+# (new, or evicted past FROZEN_SHAPES: a still cycling through 4, 13 or 16 resolutions, #143) is compared with the
+# previous sample on canonical_thumbnail()s of one fixed size: static there carries the frozen time on, a change there is
+# not judged (a still resampled to a small size without averaging keeps differences no blur removes). A change of
+# resolution never resets the frozen time; a change within one shape does. An honest camera has a same-shape comparison
+# on nearly every sample (simulcast has three layers); one changing resolution on every sample through more than
+# FROZEN_SHAPES sizes while the candidate sits still could be judged frozen.
 #
 # Looped (#128, #133, #134): the central area of each sample's blurred thumbnail (LOOP_REGION, where the
 # candidate sits), reduced to LOOP_SIZE without its brightness, is kept for LOOP_HISTORY_MS and compared
@@ -462,6 +468,13 @@ FROZEN_DARK_MEAN = 70.0
 #: The frozen check keeps its comparison state (the latest sample and the references) for this many thumbnail shapes
 #: (#140), the most recent ones: a still that alternates between 4:3 and 16:9 is compared with its own earlier samples.
 FROZEN_SHAPES = 3
+#: A sample whose shape has no comparison state is compared with the previous sample on thumbnails of this fixed size
+#: (width, height; #143), area-averaged from frozen_thumbnail() (at most 160 wide) and blurred by CANONICAL_BLUR: a still
+#: stretched or shrunk to another size and aspect ratio gives the same picture here, also when it was resampled without
+#: averaging (nearest-pixel, bilinear, bicubic) down to about 100 pixels wide. Coarse on purpose: static here only
+#: carries the frozen time on or starts it, a change is not judged, and only a same-shape comparison resets it.
+CANONICAL_SIZE = (48, 36)
+CANONICAL_BLUR = 3.0
 #: More than this between two samples: start over (#133). Shorter gaps are unchanged time: a camera that
 #: sends one frame every 5-14 s, or a worker whose sampling backed off to MAX_INTERVAL_S (5 s, service.py),
 #: must not reset the check at every sample. Leaving the exam starts over at once (service.watch_tick).
@@ -554,6 +567,17 @@ def frozen_thumbnail(frame):
     the noise; a still stays a still. The loop, pose, dark and low-contrast checks keep the nearest-pixel thumbnail they
     are tuned on."""
     return thumbnail(frame, average=True)
+
+
+def canonical_thumbnail(thumb, nearest: bool = False):
+    """A thumbnail resized to the fixed CANONICAL_SIZE (#143), whatever the frame's resolution and aspect ratio: samples
+    of different resolutions are compared on these. Area-averaged from frozen_thumbnail() and blurred by CANONICAL_BLUR;
+    with `nearest`, nearest-pixel from thumbnail() and blurred like smooth(), for the low-contrast skip, which needs the
+    noise that thumbnail has."""
+    import cv2
+    if nearest:
+        return smooth(cv2.resize(thumb, CANONICAL_SIZE, interpolation=cv2.INTER_NEAREST))
+    return cv2.GaussianBlur(cv2.resize(thumb, CANONICAL_SIZE, interpolation=cv2.INTER_AREA), (0, 0), CANONICAL_BLUR)
 
 
 def smooth(thumb):
@@ -673,7 +697,9 @@ class ContentMonitor:
         #: The latest sample (any shape; blurred on the laptop camera), and when it arrived.
         self.previous = None
         self.previous_at = 0
-        #: The frozen check's comparison state per thumbnail shape (#140), the most recent shape last, at most
+        #: On the laptop camera, the latest sample's canonical thumbnails (#143): area-averaged, and nearest-pixel.
+        self.previous_canonical = self.previous_canonical_near = None
+        #: The frozen check's comparison state per frame resolution (#140, #143), the most recent last, at most
         #: FROZEN_SHAPES of them.
         self.shapes: dict[tuple[int, ...], _Shape] = {}
         #: History for the loop check: [(at, loop area as float16, (times, block distances) to the samples a
@@ -808,13 +834,15 @@ class ContentMonitor:
         looped = False
         if self.motion:
             blurred = smooth(thumb)
-            averaged = smooth(frozen_thumbnail(frame))
-            # Each shape is compared with its own earlier samples (#139, #140): thumbnails of two resolutions cannot be
-            # compared, and a still alternating between two shapes is still a still. The times (frozen, dark, the loop)
-            # carry on across a switch. A shape not seen for longer than references are kept is forgotten.
-            state = self.shapes.pop(blurred.shape, None)
-            if state is not None and at - state.at > REF_MAX_MS + REF_SPACING_MS:
-                state = None
+            small = frozen_thumbnail(frame)
+            averaged, canonical = smooth(small), canonical_thumbnail(small)
+            canonical_near = canonical_thumbnail(thumb, nearest=True)
+            # Each shape is compared with its own latest sample, whatever its age (#139, #140, #143: a camera sending one
+            # frame every 13 s; gaps over GAP_RESET_MS start over), and with its reference from 5-10 s earlier:
+            # thumbnails of two resolutions cannot be compared pixel by pixel, and a still alternating between shapes is
+            # still a still. The times (frozen, dark, the loop) carry on across a switch. Keyed by the frame's resolution,
+            # not the thumbnail's (#143): 640x480 and 160x120 frames give thumbnails of one shape, resampled differently.
+            state = self.shapes.pop(frame.shape[:2], None)
             comparisons, central = [], []
             middle = centre(averaged)
             reference = None if state is None else self._reference(state, at)
@@ -823,8 +851,21 @@ class ContentMonitor:
                     comparisons.append(static(averaged, earlier))
                     # The central area alone (#136): an animated patch elsewhere must not hide a still face.
                     central.append(static(middle, centre(earlier)))
+            noise = None if state is None else (blurred, state.blurred)
+            if state is None and self.previous_canonical is not None:
+                # A shape with no state (new, or evicted: a still cycling through more shapes than FROZEN_SHAPES, #143) is
+                # compared with the previous sample on the canonical thumbnail. Static there carries the frozen time on or
+                # starts it; a change there is not judged: resampling to a small size (nearest-pixel, bilinear) leaves
+                # differences in a still that no blur removes, and a change of resolution alone is no movement. Only a
+                # comparison of the same shape resets the time, and an honest camera, which changes resolution now and
+                # then, has one on nearly every sample.
+                if static(canonical, self.previous_canonical):
+                    comparisons = [True]
+                if static(centre(canonical), centre(self.previous_canonical)):
+                    central = [True]
+                noise = (canonical_near, self.previous_canonical_near)
             # The low-contrast skip (#138, #139) is tuned on the nearest-pixel thumbnail's noise.
-            if comparisons and low_contrast(blurred, state.blurred):
+            if (comparisons or central) and noise is not None and low_contrast(*noise):
                 # Too little contrast for the noise (#138, a dark room): a person's small movements drown in it, so
                 # "nothing changed" means nothing. Not judged; the dark check and the quality signals cover it.
                 comparisons, central = [False], [False]
@@ -840,7 +881,7 @@ class ContentMonitor:
             if not references or at - references[-1][0] >= REF_SPACING_MS:
                 references.append((at, averaged.astype(np.float16)))
             references = [(t, r) for t, r in references if at - t <= REF_MAX_MS + REF_SPACING_MS]
-            self.shapes[blurred.shape] = _Shape(at, blurred, averaged, references)
+            self.shapes[frame.shape[:2]] = _Shape(at, blurred, averaged, references)
             while len(self.shapes) > FROZEN_SHAPES:
                 del self.shapes[next(iter(self.shapes))]
             area = loop_area(blurred)
@@ -875,6 +916,7 @@ class ContentMonitor:
             confirm = LOOP_CONFIRM_MS if self.loop_close else LOOP_DIP_CONFIRM_MS
             looped = self.loop_since is not None and at - self.loop_since >= confirm
             self.previous = blurred
+            self.previous_canonical, self.previous_canonical_near = canonical, canonical_near
         else:
             self.previous = thumb
         self.previous_at = at

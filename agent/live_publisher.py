@@ -31,6 +31,9 @@ CAPABILITY = {SOURCE_CAMERA: "camera", SOURCE_SCREEN: "screen", SOURCE_MICROPHON
 MISSED_FRAMES = 12
 # A published microphone that yields no audio for this long (device gone, failed to open) is reported.
 MIC_SILENCE_S = 5.0
+# A media session that published its first frame (or audio), or stayed connected this long, was healthy: a drop
+# after it starts the reconnect backoff over, as the control connection does (remote.HEALTHY_CONNECTION_S, #143).
+HEALTHY_SESSION_S = 60.0
 # Top simulcast layer per video source (#94): the console's opened candidate subscribes to it,
 # grid tiles to the lowest layer. The Python SDK (livekit 1.2.x) accepts only the top layer's
 # encoding plus ``simulcast=True``; libwebrtc derives the lower layers from the source size
@@ -206,6 +209,7 @@ class LiveKitPublisher:
         room = rtc.Room()
         self.room = room
         await room.connect(grant["url"], grant["token"], rtc.RoomOptions(auto_subscribe=False))
+        connected_at = asyncio.get_running_loop().time()
         # name -> (capture source, publication). Reconciled against allowed() on every pass, so a
         # consent withdrawal or policy change while connected unpublishes that source at once.
         sources: dict[str, Any] = {}
@@ -219,6 +223,8 @@ class LiveKitPublisher:
             return not stop.is_set() and self.should_publish() and name in sources and name in self.allowed()
 
         while not stop.is_set() and self.should_publish():
+            if loop.time() - connected_at >= HEALTHY_SESSION_S:
+                self.failures = 0  # a healthy session: a drop now starts the backoff over (#143)
             if not room.isconnected():
                 raise ConnectionError("media room disconnected")
             wanted = granted & set(self.allowed())
@@ -245,6 +251,7 @@ class LiveKitPublisher:
                         self._reported.discard(name)
                         samples = len(chunk) // 2
                         await source.capture_frame(rtc.AudioFrame(chunk[:samples * 2], 48_000, 1, samples))
+                        self.failures = 0  # media flowed: a healthy session (#143)
                     elif not chunk and live(name) and loop.time() - due[name] >= MIC_SILENCE_S:
                         # due[] holds the time of the last audio for the microphone.
                         self._unavailable(name, "no_audio")
@@ -269,6 +276,7 @@ class LiveKitPublisher:
                 height, width = rgba.shape[:2]
                 source.capture_frame(rtc.VideoFrame(width, height, rtc.VideoBufferType.RGBA, rgba.tobytes()))
                 self.frames_sent[name] = self.frames_sent.get(name, 0) + 1
+                self.failures = 0  # media flowed: a healthy session (#143)
             await asyncio.sleep(0.02 if SOURCE_MICROPHONE in sources else 0.05)
 
     async def _publish(self, room, name: str):
