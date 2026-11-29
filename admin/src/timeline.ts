@@ -60,7 +60,8 @@ export function describeServerEvent(event: ServerEvent): string {
       // The phone's front camera (#115) reports its flags with details.view = room.
       const flagDetails = (d.details || {}) as Record<string, FindingDetailValue>;
       const stream = typeof d.stream === "string" ? d.stream : undefined;
-      const label = findingLabel(String(d.type), flagDetails, stream) + (d.type !== "STREAM_STALLED" && flagDetails.view === "room" ? " (Phone – room view)" : "");
+      // findingLabel adds "(Phone – room view)" itself, so the queue and the timeline agree (#145).
+      const label = findingLabel(String(d.type), flagDetails, stream);
       // Counts that keep growing are as of this entry ("by then"): the queue shows them now ("so far", #136).
       // The server dates these flags when their threshold was crossed, with the first leave as a detail (#139).
       const detail = describeFindingDetails(String(d.type), flagDetails, stream, "by_then");

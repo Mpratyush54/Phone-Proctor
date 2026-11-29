@@ -1,5 +1,6 @@
 /** Plain-language explanations for the exam's live desk header (#120). Pure so it can be unit tested. */
-import { nameList, plural, statusLabel } from "./labels.ts";
+import { formatDuration, nameList, plural, statusLabel } from "./labels.ts";
+import { SLOT_LABELS } from "./livekit-view.ts";
 
 /** "0 of 3 joined" when the roster size is known, else the joined count alone. */
 export function joinedLabel(joined: number, roster?: number): string {
@@ -129,4 +130,35 @@ export function controlUnavailableReason(action: string, facts: Pick<SessionFact
   if (action === "RECOVER") return "The laptop reported a problem. You can let the candidate continue once the laptop is back on the exam page with the webcam and screen shared.";
   if (action === "EXAM_RESUME") return "You can resume once the candidate's laptop has the exam page open and the webcam and screen shared.";
   return "Waiting for the candidate to join in the installed app and allow the required permissions.";
+}
+
+/** The live desk's phone snapshot state (server live-desk read). */
+export type PhoneFeed = { state: "disabled" | "unavailable" | "not_paired" | "waiting" | "snapshot" | "stale"; url?: string; at?: number; stale_after_s?: number };
+const PHONE_MESSAGES: Record<PhoneFeed["state"], string> = { disabled: "Disabled by policy", unavailable: "Unavailable", not_paired: "Phone unpaired",
+  waiting: "Waiting for snapshot", snapshot: "Waiting for snapshot", stale: "Snapshot stale" };
+
+/**
+ * The phone's tile without live video: its latest snapshot is the desk view (back camera), so the tile
+ * says "Phone – desk view" like the live one, and the snapshot's age goes through formatDuration (#145).
+ */
+export function phoneSnapshot(feed: PhoneFeed | undefined, now?: number): { image?: string; message: string; badge?: string; tone?: "attention"; label: string } {
+  const label = SLOT_LABELS.phone;
+  if ((feed?.state === "snapshot" || feed?.state === "stale") && feed.url) {
+    const age = `${formatDuration(now != null && feed.at != null ? Math.max(0, now - feed.at) : 0)} ago`;
+    return { label, image: feed.url, message: "Snapshot unavailable", badge: feed.state === "stale" ? `Stale · ${age}` : age, tone: feed.state === "stale" ? "attention" : undefined };
+  }
+  return { label, message: feed ? PHONE_MESSAGES[feed.state] : "Waiting for snapshot" };
+}
+
+/** A wall tile's text while its candidate is not being shown live (#145: interrupted and blocked say so). */
+export function seatPlaceholder(row: Record<string, unknown>, view: { canWatch: boolean; watching: boolean; index: number; limit?: number }): string {
+  if (!view.canWatch) return "Invigilator access required";
+  if (!view.watching) return "Viewing off";
+  if (view.index >= (view.limit ?? 100)) return "Outside live coverage";
+  if (row.connectivity !== "online") return "Offline";
+  if (row.desired === "PAUSED" || row.lifecycle === "PAUSED") return "Paused";
+  if (row.desired === "ENDED" || row.lifecycle === "ENDED") return "Session ended";
+  if (row.lifecycle === "DEGRADED") return statusLabel("DEGRADED");
+  if (row.lifecycle === "BLOCKED") return statusLabel("BLOCKED");
+  return "Waiting for session";
 }

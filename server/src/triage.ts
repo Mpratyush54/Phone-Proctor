@@ -620,10 +620,14 @@ export function orderItems(a: Pick<TriageItem, "kind" | "escalated" | "severity"
     || a.createdAt - b.createdAt;
 }
 
-export function listQueue(store: Store, ctx: StaffContext, examId: string, status: "open" | "resolved" = "open", now = Date.now()) {
+/** Items per queue page; `offset` pages through longer queues (the console says when a list is cut off, #145). */
+export const QUEUE_PAGE_SIZE = 500;
+
+export function listQueue(store: Store, ctx: StaffContext, examId: string, status: "open" | "resolved" = "open", now = Date.now(), offset = 0) {
   const items = [...store.triageItems.values()].filter((i) => i.examId === examId && i.status === status);
   items.sort(status === "open" ? orderItems : (a, b) => (b.resolvedAt ?? 0) - (a.resolvedAt ?? 0));
-  const view = items.slice(0, 500).map((item) => {
+  const start = Math.max(0, Math.floor(offset) || 0);
+  const view = items.slice(start, start + QUEUE_PAGE_SIZE).map((item) => {
     const session = item.sessionId ? store.sessions.get(item.sessionId) : undefined;
     const enrollment = session ? store.enrollments.get(session.enrollmentId) : undefined;
     const claimed = claimActive(item, now);
@@ -650,7 +654,7 @@ export function listQueue(store: Store, ctx: StaffContext, examId: string, statu
       ...(item.status === "resolved" ? { resolved_by: item.resolvedBy, resolved_at: item.resolvedAt, action: item.action, note: item.note } : {}),
     };
   });
-  return { exam_id: examId, server_time: now, items: view, total: items.length, ai_worker: aiWorkerStatus(store, examId, now) };
+  return { exam_id: examId, server_time: now, items: view, total: items.length, offset: start, ai_worker: aiWorkerStatus(store, examId, now) };
 }
 
 function itemFor(store: Store, examId: string, itemId: string) {
@@ -1165,7 +1169,8 @@ export function installTriage(app: Express, store: Store, cfg: AppConfig, staffF
   app.get("/api/v1/exams/:id/queue", handle((req, res) => {
     const { ctx, exam } = staffExam(req, "session.live_view");
     const status = req.query.status === "resolved" ? "resolved" : "open";
-    res.json(listQueue(store, ctx, exam.id, status));
+    const offset = Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Number.parseInt(String(req.query.offset ?? "0"), 10) || 0));
+    res.json(listQueue(store, ctx, exam.id, status, Date.now(), offset));
   }));
 
   app.post("/api/v1/exams/:id/queue/:itemId/claim", handle((req, res) => {

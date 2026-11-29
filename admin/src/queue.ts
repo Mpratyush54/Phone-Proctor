@@ -104,6 +104,11 @@ export function stallLabel(details: Record<string, FindingDetailValue> = {}, str
  */
 export function findingLabel(type: string, details: Record<string, FindingDetailValue> = {}, stream?: string): string {
   if (type === "STREAM_STALLED") return stallLabel(details, stream);
+  // A flag from the phone's room view (front camera, #115) says so wherever it is shown (#145).
+  if (details.view === "room" || stream === "phone:front") {
+    const { view: _view, ...rest } = details;
+    return `${findingLabel(type, rest)} (Phone – room view)`;
+  }
   if (type === "EXAM_WINDOW_LEFT") return windowLabel(details);
   if (type === "IDENTITY_MISMATCH" && (details.main_face === 1 || details.main_face === true)) {
     return "The person at the keyboard doesn't match the check-in photo; another face in view does";

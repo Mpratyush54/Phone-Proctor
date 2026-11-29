@@ -5,10 +5,8 @@ import { useAuth } from "../auth";
 import { ExamsContext, isOpen } from "../exams";
 import { EmptyState, ErrorNotice, Icon, Loading, SquareIcon, Status, usePageTitle, useResource } from "../components/ui";
 import { greeting, nameList, plural } from "../labels";
-import { findingLabel, itemSummary, severityChip, type QueueItem, type QueueList } from "../queue";
-import { attentionCount, openItems, queueOrder } from "../attention";
-
-type Attention = { examId: string; examTitle: string; item: QueueItem; now: number };
+import { findingLabel, itemSummary, severityChip, type QueueList } from "../queue";
+import { loadAttention, type AttentionRow as Attention } from "../home-attention";
 type Appeal = { id: string; findingId: string; outcome?: string; appealReviewer?: string; requestedAt?: number };
 
 /** The row's second line: the item's own summary, or its first flag, then the exam. */
@@ -40,18 +38,14 @@ export function Home() {
   const openKey = open.map((e) => e.id).join(",");
   // "Needs attention" = each open exam's open queue items, exam-wide alarms included (attention.ts).
   const canWatch = auth.can("session.live_view");
-  const attention = useResource<{ rows: Attention[]; total: number }>(async () => {
-    if (!canWatch) return { rows: [], total: 0 };
-    const rows: Attention[] = []; let total = 0;
-    await Promise.all(open.slice(0, 10).map(async (exam) => {
-      const queue: QueueList = await api(`/api/v1/exams/${exam.id}/queue?status=open`);
-      total += attentionCount(queue);
-      for (const item of openItems(queue.items)) rows.push({ examId: exam.id, examTitle: exam.title, item, now: queue.server_time });
-    }));
-    // Exam-wide alarms first, then the queue's own order (escalated, severity, oldest): attention.ts.
-    const byItem = new Map(rows.map((row) => [row.item, row]));
-    return { rows: queueOrder(rows.map((row) => row.item)).map((item) => byItem.get(item)!), total };
+  // Every open exam, a few queues at a time (home-attention.ts, #145), refreshed like the Live desk list.
+  const attention = useResource<{ rows: Attention[]; total: number; failed: number }>(async () => {
+    if (!canWatch) return { rows: [], total: 0, failed: 0 };
+    const result = await loadAttention(open, (examId) => api(`/api/v1/exams/${examId}/queue?status=open`) as Promise<QueueList>);
+    if (open.length && result.failed === open.length) throw new Error("The exam queues could not be checked. Try again.");
+    return result;
   }, [openKey, canWatch]);
+  React.useEffect(() => { const timer = setInterval(attention.refresh, 15_000); return () => clearInterval(timer); }, [openKey, canWatch]);
   const canReview = auth.can("review.annotate");
   const appeals = useResource<Appeal[]>(async () => canReview ? (await api("/api/v1/appeals")).items.filter((a: Appeal) => !a.outcome) : [], [canReview]);
   const name = firstName(auth.staff?.name, auth.staff?.email);
@@ -82,6 +76,7 @@ export function Home() {
       })}</ul>
         : !attention.error && <EmptyState title="Nothing needs attention" description={open.length ? "Open items in an exam's queue appear here: flags from the automatic checks, spot checks and exam-wide alarms." : "When an exam is open, items waiting in its queue appear here."}/>}
       {!!attention.data && attention.data.total > 8 && <p className="field-help">Showing 8 of {plural(attention.data.total, "open item")}. Open an exam's queue to see the rest.</p>}
+      {!!attention.data?.failed && <p className="field-help">The queue of {plural(attention.data.failed, "exam")} could not be checked and is left out. This list refreshes on its own.</p>}
     </Section>}
 
     {canReview && <Section title="Pending appeals" count={appeals.data?.length} link={{ to: "/appeals", label: "View all" }}>

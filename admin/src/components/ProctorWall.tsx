@@ -6,6 +6,8 @@ import { flaggedFirst } from "../queue";
 import { joinedLabel, seatState } from "../desk-status";
 import { RECOVERY_SIGNALS, badgeText, tileProblems, type TileBadge } from "../attention";
 import { tileChecks, type ChecksSummary } from "../checks";
+import { wallSignals } from "../wall-alerts";
+import { SLOT_LABELS } from "../livekit-view";
 import "./checks.css";
 import "./proctor-desk.css";
 
@@ -65,7 +67,7 @@ function Feed({ label: column, feed }: { label: string; feed: WallFeed }) {
     <div className="wall-feed-header"><span className="wall-feed-label" title={label}>{label}</span>{feed.badge && <span className={`wall-feed-badge ${feed.tone ? `is-${feed.tone}` : ""}`}>{feed.badge}</span>}</div>
     <div className="wall-feed-scene">
       {image ? <img src={image} loading="lazy" decoding="async" draggable={false} alt={`${label} preview`} onError={() => setFailedImage(image)}/>
-        : feed.preview || <div className="wall-feed-empty"><Icon name={column === "Screen" ? "exams" : column === "Phone" ? "lock" : "people"} size={17}/><span>{feed.image ? "Image unavailable" : feed.message}</span></div>}
+        : feed.preview || <div className="wall-feed-empty"><Icon name={column === "Screen" ? "exams" : column.startsWith("Phone") ? "lock" : "people"} size={17}/><span>{feed.image ? "Image unavailable" : feed.message}</span></div>}
     </div>
   </div>;
 }
@@ -86,17 +88,15 @@ export function ProctorWall({ seats: rosterSeats, actions, status, description, 
   const [showAlerts, setShowAlerts] = React.useState(false);
   const [dismissed, setDismissed] = React.useState<Record<string, number>>({});
   const seatRefs = React.useRef(new Map<string, HTMLElement>());
-  const alerts = seats.flatMap((seat) => (seat.observations ?? []).map((observation) => ({
-    seat, observation, key: `${seat.id}:${observation.label}`,
-  }))).sort((a, b) => b.observation.at - a.observation.at);
+  // Problems from the last two minutes, not dismissed; recoveries are never alerts (wall-alerts.ts, #145).
+  // The popup and "Recent live signals" show the same set, so dismissing one clears it from both.
+  const { recent, latest } = wallSignals(seats, referenceTime, dismissed);
   // The Alerts count is "Needs attention" (attention.ts): the exam's open queue items, exam-wide ones
   // included (#134). Recent live signals are listed under it but not counted: the queue owns the count.
   const queued = seats.filter((seat) => seat.badge);
   const alertCount = attention ?? systemAlerts.length + queued.reduce((sum, seat) => sum + seat.badge!.count, 0);
-  const listed = systemAlerts.length + queued.length + alerts.length;
-  const pending = alerts.filter(({ observation, key }) => (referenceTime == null || observation.at >= referenceTime - 2 * 60_000) && dismissed[key] !== observation.at);
-  const latest = pending[0];
-  const dismiss = (alert: (typeof alerts)[number]) => setDismissed((current) => ({ ...current, [alert.key]: alert.observation.at }));
+  const listed = systemAlerts.length + queued.length + recent.length;
+  const dismiss = (alert: (typeof recent)[number]) => setDismissed((current) => ({ ...current, [alert.key]: alert.observation.at }));
   const focusSeat = (id: string) => {
     setFocused(id);
     requestAnimationFrame(() => {
@@ -115,7 +115,7 @@ export function ProctorWall({ seats: rosterSeats, actions, status, description, 
     <div className="wall-alert-area">
       {latest && !showAlerts && <aside className="wall-popup" aria-label="Latest alert">
         <span className="wall-alert-icon"><Icon name="alert" size={17}/></span>
-        <div role="status"><strong>{latest.seat.name}</strong><p>{latest.observation.label}</p>{pending.length > 1 && <p>{plural(pending.length - 1, "more alert")}</p>}</div>
+        <div role="status"><strong>{latest.seat.name}</strong><p>{latest.observation.label}</p>{recent.length > 1 && <p>{plural(recent.length - 1, "more alert")}</p>}</div>
         <button className="button-small" onClick={() => { dismiss(latest); focusSeat(latest.seat.id); }}>View candidate</button>
         <button className="icon-button" aria-label="Dismiss latest alert" onClick={() => dismiss(latest)}><Icon name="close" size={16}/></button>
       </aside>}
@@ -126,8 +126,8 @@ export function ProctorWall({ seats: rosterSeats, actions, status, description, 
             {queueLink && <Link className="button button-small" to={`${queueLink}#item-${alert.id}`}>Open queue</Link>}</li>)}
           {queued.map((seat) => <li key={`queue:${seat.id}`}><div><strong>{seat.name}</strong><p>{badgeText(seat.badge!)}: {tileProblems(seat.badge!)}</p></div>
             {queueLink ? <Link className="button button-small" to={`${queueLink}#item-${seat.badge!.itemId}`}>Open queue</Link> : <button className="button-small" onClick={() => { setShowAlerts(false); focusSeat(seat.id); }}>View candidate</button>}</li>)}</ul></>}
-          {alerts.length > 0 && <><p className="wall-alert-subheading">Recent live signals</p><ul>
-          {alerts.map((alert) => <li key={alert.key}><div><strong>{alert.seat.name}</strong><p>{alert.observation.label}</p></div><button className="button-small" onClick={() => { setShowAlerts(false); dismiss(alert); focusSeat(alert.seat.id); }}>View candidate</button></li>)}</ul></>}</>
+          {recent.length > 0 && <><p className="wall-alert-subheading">Recent live signals</p><ul>
+          {recent.map((alert) => <li key={alert.key}><div><strong>{alert.seat.name}</strong><p>{alert.observation.label}</p></div><button className="button-small" onClick={() => { setShowAlerts(false); dismiss(alert); focusSeat(alert.seat.id); }}>View candidate</button></li>)}</ul></>}</>
           : <p>No alerts right now.</p>}
       </section>}
     </div>
@@ -138,8 +138,8 @@ export function ProctorWall({ seats: rosterSeats, actions, status, description, 
       return <li key={seat.id} className={`wall-seat ${expanded ? "is-focused" : ""} ${problem ? "has-observation" : ""}`}>
         <article ref={(node) => { if (node) seatRefs.current.set(seat.id, node); else seatRefs.current.delete(seat.id); }} tabIndex={-1} aria-label={seat.name}>
           <header className="wall-seat-header"><span className="wall-seat-number">{String(index + 1).padStart(2, "0")}</span><h3 title={seat.name}>{seat.name}</h3><ChecksBadge summary={seat.checks}/>{seat.badge && <span className={`status status-${seat.badge.tone} wall-seat-badge`} title={`Open in the queue: ${badgeText(seat.badge)}`}><span aria-hidden="true"/>{badgeText(seat.badge)}</span>}</header>
-          <div className={`wall-feeds ${seat.phoneFront ? "has-room-view" : ""}`}><Feed label="Screen" feed={seat.screen}/><Feed label="Webcam" feed={seat.webcam}/><Feed label="Phone" feed={seat.phone}/>
-            {seat.phoneFront && <Feed label="Phone" feed={seat.phoneFront}/>}</div>
+          <div className={`wall-feeds ${seat.phoneFront ? "has-room-view" : ""}`}><Feed label="Screen" feed={seat.screen}/><Feed label="Webcam" feed={seat.webcam}/><Feed label={SLOT_LABELS.phone} feed={seat.phone}/>
+            {seat.phoneFront && <Feed label={SLOT_LABELS.phoneFront} feed={seat.phoneFront}/>}</div>
           <footer className="wall-seat-footer"><span className="wall-seat-state">{seat.badge
             // Open queue items decide the footer (#134): a later "restored" event is not all clear.
             ? <span className="wall-observation" title={`Open in the queue: ${tileProblems(seat.badge)}`}><Icon name="alert" size={14}/> {tileProblems(seat.badge)}</span>
