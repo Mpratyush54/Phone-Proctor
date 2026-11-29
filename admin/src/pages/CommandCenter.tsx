@@ -36,7 +36,11 @@ export function CommandCenter() {
   const names = new Map((snap?.sessions || []).map((s) => [s.session_id, String(s.display_name || "Candidate")]));
   const ready = rosterOrder(snap?.sessions ?? []).slice(0, LIVE_ROOM_LIMIT).filter((s) => s.connectivity === "online" && s.lifecycle === "READY" && (s.desired ?? s.lifecycle) === "READY" && s.desktop_ready === true
     // The server refuses a start until every required check before the exam has passed.
-    && (s.checks as { ready?: boolean } | undefined)?.ready !== false);
+    && (s.checks as { ready?: boolean } | undefined)?.ready !== false
+    // ... and until the phone the policy requires is paired and connected (PHONE_NOT_PAIRED).
+    && s.phone_ready !== false);
+  const phoneMissing = (snap?.sessions ?? []).filter((s) => s.connectivity === "online" && s.lifecycle === "READY" && (s.desired ?? s.lifecycle) === "READY"
+    && s.desktop_ready === true && s.phone_ready === false).length;
   const interrupted = (snap?.sessions || []).filter((s) => s.desired === "IN_EXAM" && s.lifecycle === "DEGRADED" && s.connectivity === "online");
   const liveRequired = exam?.start_requires_live_viewing === true;
   /** Candidates with a check before the exam waiting for a person. */
@@ -171,7 +175,7 @@ export function CommandCenter() {
     unsettled: sessions.filter((s) => active(s) && (s.connectivity !== "online" || s.lifecycle === "DEGRADED")).length,
     offlineNames: rosterOrder(sessions).filter((s) => active(s) && s.connectivity !== "online").map(nameOf),
     interruptedNames: rosterOrder(sessions).filter((s) => active(s) && s.connectivity === "online" && s.lifecycle === "DEGRADED").map(nameOf) }) : null;
-  const startReason = startUnavailableReason({ connected, examStatus: exam?.status, joined, ready: ready.length, startable: startable.length, liveRequired });
+  const startReason = startUnavailableReason({ connected, examStatus: exam?.status, joined, ready: ready.length, startable: startable.length, liveRequired, phoneMissing });
   const resumeReason = resumeUnavailableReason({ connected, interrupted: interrupted.length, recoverable: recoverable.length });
   const messageReason = messageUnavailableReason({ connected, active: eligible.length });
   const pageLinks = [{ label: "Exam setup", to: `/exams/${id}/setup` },

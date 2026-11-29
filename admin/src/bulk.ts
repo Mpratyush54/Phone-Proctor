@@ -41,7 +41,7 @@ export async function runInBatches(ids: readonly string[], send: (batch: string[
 }
 
 /** Server refusal codes worded for staff. */
-const reasons: Record<string, string> = { PRECHECK_INCOMPLETE: "checks before the exam not finished" };
+const reasons: Record<string, string> = { PRECHECK_INCOMPLETE: "checks before the exam not finished", PHONE_NOT_PAIRED: "phone not paired" };
 
 /** Plain-language summary of a bulk outcome for staff. */
 export function describeOutcome(action: string, outcome: BulkOutcome, names: Map<string, string> = new Map()) {
