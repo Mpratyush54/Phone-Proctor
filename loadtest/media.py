@@ -40,6 +40,15 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 TICK_FPS = 15.0
+#: The control plane accepts a screen code for its 6 s window plus this (server media.ts SCREEN_CODE_SKEW_MS).
+SCREEN_CODE_SKEW_MS = 2_000
+#: The live phone fetches the next code this long after its window ends, as the desktop app does
+#: (agent/desktop_client.py next_screen_code_poll) ...
+REFRESH_AFTER_MS = 250
+MIN_REFRESH_S = 0.05
+#: ... and stops showing a code this long before the server stops accepting it (#154 item 5): a
+#: generator too starved to refresh shows no code rather than an expired one.
+EXPIRY_MARGIN_MS = 250
 
 
 def read_ivf(path: Path) -> list[tuple[bytes, bool]]:
@@ -114,7 +123,13 @@ class Encoded:
 
 
 class LivePhone:
-    """Live-encoded phone view with the session's current screen-code QR (the worker verifies it)."""
+    """Live-encoded phone view with the session's current screen-code QR (the worker verifies it).
+
+    #154 item 5: it used to refresh on the participant loop's 2 s poll and keep pushing the last code it
+    had, so a starved generator (c500 +88 s, cf60 +531 s: its live phone at 4.6-7.5 of 15 frames/s)
+    showed an expired code for a few seconds, which the worker rightly reported as SCREEN_CODE_MISMATCH.
+    It now fetches 250 ms after each window ends and never shows a code past its validity.
+    """
 
     def __init__(self, rtc, api: str, laptop: dict) -> None:
         self.rtc, self.api, self.laptop = rtc, api, laptop
@@ -123,6 +138,9 @@ class LivePhone:
         self.code = None
         self.valid_until = 0.0
         self.rgba = None
+        self.blank = None
+        #: Frames pushed without a code because the one held had expired (the generator was too slow to refresh).
+        self.expired_frames = 0
         self.frames = 0
         self.bytes = 0
         self.kind = "phone_live"
@@ -144,8 +162,27 @@ class LivePhone:
         frame[y:y + qr.shape[0], x:x + qr.shape[1]] = qr
         return cv2.cvtColor(frame, cv2.COLOR_GRAY2RGBA).tobytes()
 
+    def refresh_in(self, now_ms: float | None = None) -> float:
+        """Seconds until the next code is due: REFRESH_AFTER_MS after this one's window ends, at most 2 s."""
+        now_ms = time.time() * 1000 if now_ms is None else now_ms
+        if not self.valid_until:
+            return MIN_REFRESH_S
+        return min(2.0, max(MIN_REFRESH_S, (self.valid_until + REFRESH_AFTER_MS - now_ms) / 1000))
+
+    def frame_bytes(self, now_ms: float | None = None):
+        """What the phone shows now: its code while the server still accepts it, else no code."""
+        now_ms = time.time() * 1000 if now_ms is None else now_ms
+        if self.rgba is None:
+            return None
+        if now_ms >= self.valid_until + SCREEN_CODE_SKEW_MS - EXPIRY_MARGIN_MS:
+            if self.blank is None:
+                self.blank = np.full((480, 640, 4), (95, 95, 95, 255), np.uint8).tobytes()
+            self.expired_frames += 1
+            return self.blank
+        return self.rgba
+
     async def refresh(self) -> None:
-        if self.fetching or time.time() * 1000 < self.valid_until - 1500:
+        if self.fetching or time.time() * 1000 < self.valid_until + REFRESH_AFTER_MS:
             return
         self.fetching = True
         try:
@@ -164,10 +201,11 @@ class LivePhone:
         finally:
             self.fetching = False
 
-    def push(self, clips: dict, tick: int) -> None:
-        if self.rgba is None:
+    def push(self, clips: dict, tick: int, now_ms: float | None = None) -> None:
+        data = self.frame_bytes(now_ms)
+        if data is None:
             return
-        self.source.capture_frame(self.rtc.VideoFrame(640, 480, self.rtc.VideoBufferType.RGBA, self.rgba))
+        self.source.capture_frame(self.rtc.VideoFrame(640, 480, self.rtc.VideoBufferType.RGBA, data))
         self.frames += 1
 
 
@@ -269,11 +307,13 @@ class Child:
                 self.bump(f"connected.{kind}")
                 attempt = 0
                 while not gone.is_set() and not self.stop.is_set():
+                    wait = 2.0
                     for track in published:
                         if isinstance(track, LivePhone):
                             await track.refresh()
+                            wait = min(wait, track.refresh_in())  # the next code just after this window (#154)
                     try:
-                        await asyncio.wait_for(gone.wait(), timeout=2.0)
+                        await asyncio.wait_for(gone.wait(), timeout=wait)
                     except asyncio.TimeoutError:
                         pass
                 if mic is not None and mic in self.audio:
@@ -362,6 +402,10 @@ class Child:
                 pf, pb = last.get(kind, (frames, nbytes))
                 by_kind[kind]["fps"] = round((frames - pf) / 10, 1)
                 by_kind[kind]["kbps"] = round((nbytes - pb) * 8 / 10 / 1000)
+            expired = sum(getattr(track, "expired_frames", 0) for track in self.tracks)
+            if expired and "phone_live" in by_kind:
+                # Frames a starved generator pushed without a code rather than an expired one (#154 item 5).
+                by_kind["phone_live"]["expired_frames"] = expired
             last = totals
             self.log.write(kind="stats", proc=self.proc, cpu_pct=me.cpu_percent(), rss_mb=round(me.memory_info().rss / 1048576),
                            tracks=by_kind, audio=len(self.audio), counters=dict(self.counters))
