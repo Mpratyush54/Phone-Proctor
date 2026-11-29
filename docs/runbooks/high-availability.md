@@ -87,8 +87,13 @@ restart must not cost anyone exam time.
   checkpoint key are restored and then rewritten in full (all rows, current key) by the first write.
   Rolling back to a release before #91 needs the checkpoint deleted (`DELETE FROM control_checkpoint`;
   the state is then rebuilt from scratch), because older releases cannot read the manifest.
-- **Shedding.** An HTTP write that waited more than 7 s in the queue is answered `503 OVERLOADED`
-  with `Retry-After: 2` without running. A write whose caller disconnected is skipped.
+- **Shedding.** An HTTP write that waited more than 7 s in the queue, or that arrives when the
+  queue is full, is answered `503 OVERLOADED` with `Retry-After: 2` without running (#144). A write
+  whose caller disconnected is skipped.
+- **Stalled database.** A database that stalls without a restart is an outage for the exam clock
+  (#144). Answer saves fail while it lasts. The worker's next successful durable write (a committed
+  tick or heartbeat) that comes 10 s or more after the last one credits the gap to every running
+  attempt from that last good tick, as a restart does.
 - **Agent events.** Event messages queued on one agent socket are ingested in one transaction; if
   that fails, each is retried on its own so every event still gets its own ACK or NACK.
 - **Readiness.** The worker counts as ready while its tick is waiting its turn in the queue (up to
