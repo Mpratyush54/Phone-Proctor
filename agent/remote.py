@@ -146,6 +146,21 @@ def load_credentials(runtime: AgentRuntime, api: str, store: CredentialStore,
     return record
 
 
+def open_webcam(cv2, index: int = 0):
+    """Open the webcam, or None. On Windows OpenCV's default backend (Media Foundation) fails to open
+    some integrated cameras that DirectShow opens fine, so fall back to DirectShow there."""
+    camera = cv2.VideoCapture(index)
+    if camera.isOpened():
+        return camera
+    camera.release()
+    if os.name == "nt":
+        camera = cv2.VideoCapture(index, cv2.CAP_DSHOW)
+        if camera.isOpened():
+            return camera
+        camera.release()
+    return None
+
+
 class HaarFaceSensor:
     """No camera or OpenCV initialization until start()."""
     def __init__(self) -> None:
@@ -169,9 +184,8 @@ class HaarFaceSensor:
             detector = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
             if detector.empty():
                 raise RuntimeError("Face presence detector is unavailable")
-            camera = cv2.VideoCapture(0)
-            if not camera.isOpened():
-                camera.release()
+            camera = open_webcam(cv2)
+            if camera is None:
                 raise RuntimeError("Consented camera is unavailable; observation was blocked")
             camera.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
             camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
