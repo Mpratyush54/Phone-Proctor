@@ -207,7 +207,8 @@ process.
 * RSS ≈ 95 MB per watched candidate plus ≈ 250 MB per process.
 * **Saturation is a cliff, not a slope** (F10): at 8–14 candidates per process (c250), Tier 1 kept
   running 2.7 frames/s per process at 360 ms each and Tier 0 got 2.7 samples/s per process against 20
-  expected; flags arrived 26–38 s after the event.
+  expected; flags arrived 26–38 s after the event. On `fix/c2-worker` (#154) Tier 1 yields to Tier 0
+  and an overloaded shard reports itself behind (F10, §12).
 
 ### Generators (for sizing a rerun)
 
@@ -534,6 +535,17 @@ share per process, not as frames per second), alarm on sustained back-off (sampl
 the worker-silent alarm does for a silent shard, and size workers at ≤ 5 candidates per c7i vCPU with
 Tier 1 on (§8).
 
+**Fixed on `fix/c2-worker` (#154 item 4; measured locally, §12 "AI worker under overload").** Tier 1
+now yields to Tier 0: the Tier 1 time spent inside a Tier 0 sample is no longer charged to the Tier 0
+pacer (it was what backed the light checks off), and a load governor (`ai_worker/health.py`) checks
+every watched frame against the base sampling schedule and halves Tier 1's budget share each second
+while Tier 0 falls short, down to off (pre-exam windows excepted). Each shard reports `behind` with
+its state poll when, for 15 s, Tier 0 is under 70 % of its samples, Tier 1 had to be shed, or its
+watchdog runs 2 s late; the console shows an exam-wide "Automatic checks behind" warning (system item
+`worker_behind`, medium) until every shard has kept up for 30 s. The per-candidate costs and the
+sizing figures above are unchanged: an overloaded shard now degrades the heavy checks first and says
+so, instead of losing the light ones silently. Not re-measured on AWS.
+
 #### F11. "No frames" counts as "no face": FACE_ABSENT when a camera stream stops for any reason
 
 `ai_worker/service.py:703` deliberately observes zero faces when a laptop camera delivers no frames.
@@ -550,12 +562,34 @@ Suggest: treat "no frames for the sample" as unknown (no observation) rather tha
 worker findings that start during a media-outage alarm (and its settle time) the way STREAM_LOST is
 held.
 
+**Fixed on `fix/c2-worker` (#154 item 1), in the worker.** Missing frames are no longer fed to the
+face count or the screen code: a stalled, muted, starting or ending camera, or one frozen by an SFU
+restart, is STREAM_STALLED only (and the server's STREAM_LOST and media-outage alarm). FACE_ABSENT
+needs frames seen without a face (samples more than 8 s apart are not one run); SCREEN_CODE_MISSING
+counts 45 s of sampled time (a gap of more than 8 s without frames pauses it). With that, a media
+outage raises neither from the missing frames, so the server needs no hold for them: a hold would
+also hide what frames that do arrive show, and would reopen the collusion question #146 closed for
+STREAM_LOST. The server is unchanged for these types.
+
 #### F12. A 3-second SCREEN_CODE_MISMATCH on a live-QR phone (low confidence)
 
 In c500, candidate 0 (phone encoding the session's real screen code) had one SCREEN_CODE_MISMATCH
 episode of 3 s at +88 s, during the ramp, and none afterwards. It may be a code rotation racing the
 phone's re-render (the harness renders the code it fetched). Worth one look; not seen in c250 or
 c1000.
+
+**Cause found (#154 item 5): the load generator, not the worker.** Both mismatch episodes (c500 +88 s,
+and the same candidate in cf60 at +531 s, during the LiveKit restart) start 3.1 s and 2.2 s into a 6 s
+code window, past the 2 s in which the previous window's code is still accepted, and end inside the
+same window (5.8 s, 4.5 s), when the phone showed the current code: the phone was showing the
+previous window's code. In both 10 s intervals that generator process was starved (CPU 85-98 %, its
+live phones at 4.6-7.5 of 15 frames/s; in c500 the same candidate's webcam had stalled 83.6-88.1 s,
+so the mismatch began 30 ms after its frames resumed). `loadtest/media.py`'s live phone refreshed its
+code only on its participant loop's 2 s poll and kept pushing the last code it had, so a starved loop
+showed an expired code, which the worker rightly called wrong. A QR decode returns the exact payload
+or nothing (Reed-Solomon and the `PPSC1:` prefix), so a partial or blurred frame reads as no code,
+not a wrong one. Fixed in the harness: the live phone refreshes 250 ms after each window ends, as the
+desktop app does, and never shows a code past its validity (`expired_frames` in the media stats).
 
 #### F13. After a control-plane restart, a reconnect's DEGRADED stretch is confirmed only for the first laptops back
 
@@ -1030,6 +1064,41 @@ the machine); compare within a table, not across.
 **11 candidates per core** including decoding, and about **88 worker cores per 1000 seats** at
 1 sample/s (one shard per core). Before this change (#148 as merged) it was ≈ 103 ms, ≈ 9.7 per
 core and ≈ 103 cores per 1000 seats.
+
+### AI worker under overload after #154 (local, `fix/c2-worker`)
+
+`loadtest/worker_bench.py --tier1 --cores 1 --decode-ms 1.3`: the product worker with Tier 1 on and
+every session's risk above its trigger (as on AWS: Tier 1 busy on every candidate), pinned to one
+logical core, with VP8 decoding simulated on a thread of its own (1.3 ms of OpenCV work per delivered
+frame, §12), per-detector timing from `worker_shard.py`, 25 s warm-up, 40 s measured. "Half core": a
+busy loop shares the pinned core, about the share one shard gets of a c7i vCPU (the AWS cliff was not
+reproducible on a full local core). Before: phase0/hardening's `ai_worker` (`--code`); after: this
+branch; runs interleaved. Light checks per second against one per track per second; Tier 0 is both
+cameras (the bench's ratio peaks at ≈ 0.96, frame quantization); Tier 1 is NanoDet calls per second
+(also run inside Tier 0 samples); the watchdog ticked 0.95–1.0/s in every run.
+
+| Core | Candidates | Code | Tier 0 samples (ratio) | Face counts/s | Frozen/dark/s | QR reads/s | Tier 1 NanoDet/s | Behind reported |
+|---|---|---|---|---|---|---|---|---|
+| full | 10 | before | 17.9 of 20 (0.90) | 8.8 of 10 | 17.9 of 20 | 9.0 of 10 | 3.7 | — |
+| full | 10 | after | 18.9 of 20 (0.94) | 9.6 | 19.1 | 9.5 | 3.9 | at first, then cleared |
+| full | 12 | before | 21.9 of 24 (0.91) | 10.9 of 12 | 21.9 | 11.0 | 3.7 | — |
+| full | 12 | after | 22.9 of 24 (0.95) | 11.5 | 22.8 | 11.4 | 3.5 | yes (Tier 1 shed at times) |
+| full | 14 | before | 22.3 of 28 (0.80) | 12.0 of 14 | 22.3 of 28 | 10.3 of 14 | 3.8 | — |
+| full | 14 | after | 25.6 of 28 (0.92) | 12.8 | 25.6 | 12.8 | 1.8 | yes |
+| half | 7 | before | 11.6 of 14 (0.83) | 6.0 of 7 | 11.6 | 5.7 | 3.4 | — |
+| half | 7 | after | 13.0 of 14 (0.93) | 6.5 | 13.1 | 6.6 | 2.6 | yes |
+| half | 10 | before | **8.2 of 20 (0.41)** | 5.0 of 10 | 8.2 of 20 | 3.3 of 10 | 3.7 (+4.9 Tier 1-only frames/s) | — |
+| half | 10 | after | **17.3 of 20 (0.87)** | 8.9 | 17.5 | 8.5 | 1.3 (share 0.1) | yes |
+| half | 14 | before | 14.2 of 28 (0.51) | 8.2 of 14 | 14.1 | 6.0 | 3.9 (+4.6) | — |
+| half | 14 | after | 19.6 of 28 (0.70) | 9.9 | 19.6 | 9.8 | 0 (off) | yes |
+
+Before, Tier 1 kept its rate (3.4–3.9 NanoDet calls/s, plus 4.6–4.9 Tier 1-only frames/s at half a
+core) while the light checks fell to 41–51 % of their samples, with nothing reported. After, the
+light checks keep 87–95 % up to 10–14 candidates on a full core and 10 on half a core; at 14 on half
+a core Tier 0 alone no longer fits (Tier 1 is off, 70 % of samples), and in every after run above
+saturation the shard reported itself behind within the warm-up. The per-candidate costs, and so
+the sizing figures in §2 and §8, are unchanged. Local and noisy (another day, another load on the
+shared machine): compare within a row pair, not across tables.
 
 ### State growth with the incremental checkpoint (harness, 50 seats, 15 minutes)
 

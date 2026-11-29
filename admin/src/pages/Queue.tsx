@@ -7,7 +7,7 @@ import { QUEUE_PAGE_SIZE, queueWindow } from "../queue-page";
 import { needsRefresh, usePush } from "../push";
 import { queueOrder } from "../attention";
 import { ACTION_LABELS, actionsFor, activeMediaOutage, ago, canClaim, collapseFindings, describeEvidence, describeFinding, handledLabel, itemSummary, severityChip, type ActionSpec, type QueueItem, type QueueList } from "../queue";
-import { AiChecksAlarm } from "../components/AiChecksAlarm";
+import { AiChecksAlarm, AiChecksBehind } from "../components/AiChecksAlarm";
 import { MediaOutageAlarm } from "../components/MediaOutageAlarm";
 import { ClipList, StillStrip } from "../components/EvidenceMedia";
 import "./queue.css";
@@ -90,6 +90,7 @@ export function Queue() {
       </div>}
       <ErrorNotice error={list.error} retry={list.retry}/>
       {list.data?.ai_worker?.state === "down" && <AiChecksAlarm silentS={list.data.ai_worker.silent_s}/>}
+      {list.data?.ai_worker?.state === "behind" && <AiChecksBehind status={list.data.ai_worker} now={now}/>}
       {view === "open" && mediaOutage?.alarm && <MediaOutageAlarm since={mediaOutage.alarm.since} now={now}/>}
       <ErrorNotice error={error}/>
       {notice && <div className="notice notice-success" role="status"><Icon name="check"/><span>{notice}</span></div>}

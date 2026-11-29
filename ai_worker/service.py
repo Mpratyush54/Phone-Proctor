@@ -45,12 +45,13 @@ from ai_worker.control import ControlError, ControlPlane, ExamClosed, Outbox, Wo
 from ai_worker.desk_view import LAPTOP_STREAMS, DeskViewWatch, TrackPresenceWatch
 from ai_worker.faces import FaceCounter, FacePresenceMonitor, RoomPeopleMonitor
 from ai_worker.findings import Finding, now_ms
+from ai_worker.health import LoadHealth
 from ai_worker.placement import PlacementMonitor, ViewComparator
 from ai_worker.prechecks import CHECK_DETECTOR, CheckTracker, Observation, PanEstimator, evaluate, evaluate_gaze, view_signature
 from ai_worker.screen_code import Check, QrReader, ScreenCodeMonitor, cache_fresh
 from ai_worker.shard import shard_of
 from ai_worker.stills import StillSink
-from ai_worker.stall import CONTENT_WATCHED, FACE_GAP_MS, REPUBLISH_KEEP_MS, TICK_S, WATCHED, ContentMonitor, SilenceMonitor, StallMonitor
+from ai_worker.stall import CONTENT_WATCHED, REPUBLISH_KEEP_MS, TICK_S, WATCHED, ContentMonitor, SilenceMonitor, StallMonitor
 from ai_worker.tier1 import Tier1Config, Tier1Runtime, TrackTier1
 from ai_worker.vad import SpeechMonitor, VoiceSampler
 
@@ -104,6 +105,13 @@ def frame_to_bgr(frame: Any, kinds: Any) -> np.ndarray:
     converted = frame.convert(rgb24)
     data = np.frombuffer(converted.data, dtype=np.uint8)
     return cv2.cvtColor(data[:converted.width * converted.height * 3].reshape(converted.height, converted.width, 3), cv2.COLOR_RGB2BGR)
+
+
+def tier0_cost(elapsed: float, tier1_spent: float) -> float:
+    """What a Tier 0 sample cost (#154 item 4): the sample's time without the Tier 1 work that ran
+    inside it. Tier 1 has its own budget (the load governor); charging it to the pacer backed the
+    light checks off whenever Tier 1 ran on their frames."""
+    return max(0.0, elapsed - max(0.0, tier1_spent))
 
 
 class Pacer:
@@ -169,6 +177,8 @@ class LaptopView:
     monitor: FacePresenceMonitor
     counter: FaceCounter
     tier1: TrackTier1 | None = None
+    #: True while the laptop has muted its camera: a stall (STREAM_STALLED), not a frame without a face (#154).
+    muted: Callable[[], bool] = not_muted
 
 
 @dataclass
@@ -186,11 +196,10 @@ class TrackWork:
     failures: int = 0
     retired: bool = False
     tier1: TrackTier1 | None = None
-    #: Frame watchdog (stall.py) for watched streams: the LiveKit publication (mute state) and what
-    #: the track's own detectors make of the missing time.
+    #: Frame watchdog (stall.py) for watched streams and the LiveKit publication (mute state). Missing
+    #: frames are the watchdog's finding only, never fed to the track's detectors (#154 item 1).
     stall: StallMonitor | None = None
     publication: Any = None
-    on_stall: Callable[[int], list[Finding]] | None = None
     #: Frozen or dark content on a camera track (stall.ContentMonitor, #121); None for other streams.
     content: ContentMonitor | None = None
 
@@ -251,6 +260,9 @@ class AiWorker:
         self.track_watches: dict[tuple[str, str], TrackPresenceWatch] = {}
         #: Frame watchdogs per (session, stream), kept across a republish (a new track SID, #128).
         self.stalls: dict[tuple[str, str], StallMonitor] = {}
+        #: Load (#154 item 4): does Tier 0 keep its rate, Tier 1's share (the governor), and the behind
+        #: signal reported with each state poll (health.py).
+        self.load = LoadHealth()
         if config.tier1:
             self.tier1 = Tier1Runtime(
                 Tier1Config(fps_budget=config.tier1_fps, risk_threshold=config.tier1_risk, audit_rate=config.audit_rate,
@@ -317,9 +329,27 @@ class AiWorker:
         if self.tier1 is not None:
             extra = {"tier1_admitted": self.tier1.scheduler.admitted, "tier1_skipped": self.tier1.scheduler.skipped,
                      "tier1_templates": len(self.tier1.templates), "tier1_audits": len(self.tier1.scheduler.audits)}
+        load = self.load.report()
         return {**self.counters, "tracks": len(self.tasks), "sessions_in_exam": len(self.in_exam),
                 "outbox_pending": len(self.outbox), "outbox_sent": self.outbox.sent, "outbox_dropped": self.outbox.dropped,
-                "outbox_rejected": self.outbox.rejected, **extra}
+                "outbox_rejected": self.outbox.rejected, "health_behind": load["behind"], "health_tier0_ratio": load["tier0_ratio"],
+                "health_loop_lag_ms": load["loop_lag_ms"], "tier1_scale": load["tier1_scale"], **extra}
+
+    def health(self) -> dict[str, Any]:
+        """This worker's (shard's) load signal (#154 item 4), sent with each state poll."""
+        return self.load.report()
+
+    def load_tick(self, lag: float) -> None:
+        """Once a second (the watchdog): the governor sets Tier 1's share from how well Tier 0 keeps its
+        rate, and the behind signal follows (health.py)."""
+        was = self.load.behind
+        scale = self.load.tick(time.monotonic(), lag)
+        if self.tier1 is not None:
+            self.tier1.scheduler.scale = scale
+        if self.load.behind != was:
+            self.counters["health.behind" if self.load.behind else "health.caught_up"] += 1
+            log.warning("worker behind: light checks first, Tier 1 reduced" if self.load.behind else "worker caught up",
+                        extra={**self.load.report(), "shard": self.config.shard_index, "shards": self.config.shard_count})
 
     # ------------------------------------------------------------ main loop
 
@@ -446,7 +476,12 @@ class AiWorker:
         room.on("disconnected", lambda *args: disconnected.set())
 
     async def refresh_state(self) -> None:
-        """Apply the control plane's view of the exam: who is in it, accepted placements, closure."""
+        """Apply the control plane's view of the exam: who is in it, accepted placements, closure.
+        The poll carries this worker's load signal (#154 item 4: ControlPlane.state reads `health`)."""
+        try:
+            self.control.health = self.health()
+        except AttributeError:  # a control that takes no attributes (tests): nothing to report
+            pass
         try:
             state = await asyncio.to_thread(self.control.state)
         except ExamClosed:
@@ -694,14 +729,15 @@ class AiWorker:
         rtc = self.rtc
         source = publication.source
         if kind == "laptop" and source == rtc.TrackSource.SOURCE_CAMERA:
-            laptop = LaptopView(session_id, publication.sid, FacePresenceMonitor(session_id, publication.sid), FaceCounter(self.config.model_dir))
+            laptop = LaptopView(session_id, publication.sid, FacePresenceMonitor(session_id, publication.sid), FaceCounter(self.config.model_dir),
+                                muted=lambda: bool(getattr(publication, "muted", False)))
             laptop.tier1 = TrackTier1(self.tier1, session_id, publication.sid, "laptop:camera") if self.tier1 is not None else None
             log.debug("watching laptop camera", extra={"session_id": session_id, "backend": laptop.counter.backend})
             work = self._start(publication.sid, session_id, "laptop:camera",
                                lambda work: self._video(work, track, lambda frame, at, tier0=True: self.laptop_frame(laptop, frame, at, tier0)),
                                lambda at: laptop.monitor.close(at) + (laptop.tier1.close(at) if laptop.tier1 else []), laptop.tier1)
-            # No frames: the webcam shows no face.
-            self._watch(work, publication, lambda at: laptop.monitor.observe(at, 0, 1.0))
+            # No frames is a stall, not "no face" (#154 item 1): FACE_ABSENT needs frames seen without one.
+            self._watch(work, publication)
         elif kind == "phone" and source == rtc.TrackSource.SOURCE_CAMERA and camera_for(getattr(publication, "name", None)) == "front":
             # The room view (#115): people and its own placement reference; no screen code, no pre-exam checks.
             room = RoomView(session_id, publication.sid, RoomPeopleMonitor(session_id, publication.sid),
@@ -722,8 +758,8 @@ class AiWorker:
                                lambda work: self._video(work, track, lambda frame, at, tier0=True: self.phone_frame(view, frame, at, tier0)),
                                lambda at: view.code.close(at) + view.placement.close(at) + (view.tier1.close(at) if view.tier1 else []),
                                view.tier1)
-            # No frames: no screen code is seen.
-            self._watch(work, publication, view.code.stalled)
+            # No frames is a stall, not a missing screen code (#154 item 1).
+            self._watch(work, publication)
         elif kind == "laptop" and source == getattr(rtc.TrackSource, "SOURCE_SCREENSHARE", None):
             # Not analysed; only watched, so a frozen or muted screen share is reported. Frame arrival
             # is all the watchdog needs: take the lowest simulcast layer, not 1280x720 (#127).
@@ -772,7 +808,8 @@ class AiWorker:
             if watching and not id_face:
                 # An id_face window never takes the raw Tier 0 count: it counts the card's photo as a face.
                 self.prechecks.record(session_id, "laptop:camera", Observation(at, live if live is not None else count))
-            if authorized:
+            if authorized and not view.muted():
+                # A frame that still arrives while the camera is muted is not the camera's view (#154).
                 out = view.monitor.observe(at, count, score) + out
         return out
 
@@ -909,7 +946,7 @@ class AiWorker:
         work.task = asyncio.create_task(self._supervise(work))
         return work
 
-    def _watch(self, work: TrackWork, publication: Any, on_stall: Callable[[int], list[Finding]] | None = None) -> None:
+    def _watch(self, work: TrackWork, publication: Any) -> None:
         """Give a watched track a frame watchdog (stall.py); its episode closes with the track's."""
         if work is None or work.kind not in WATCHED:  # tests may stub _start
             return
@@ -921,7 +958,6 @@ class AiWorker:
         stall.attach(work.key)
         work.stall = stall
         work.publication = publication
-        work.on_stall = on_stall
         closer = work.closer
 
         def close(at: int) -> list[Finding]:
@@ -942,6 +978,7 @@ class AiWorker:
 
     async def _watchdog(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
+            woke = time.monotonic() + TICK_S
             try:
                 await asyncio.wait_for(stop.wait(), timeout=TICK_S)
             except asyncio.TimeoutError:
@@ -953,10 +990,16 @@ class AiWorker:
             except Exception as error:
                 self.counters["watchdog_errors"] += 1
                 log.warning("watchdog error", extra={"error": type(error).__name__})
+            try:
+                # How late this tick ran: the stall checks share the event loop with every track (#154).
+                self.load_tick(max(0.0, time.monotonic() - woke))
+            except Exception as error:
+                self.counters["load_errors"] += 1
+                log.warning("load governor error", extra={"error": type(error).__name__})
 
     async def watch_tick(self, at: int) -> None:
-        """One watchdog pass: STREAM_STALLED for muted or frame-less watched tracks, and the missing
-        time fed to their detectors. A track busy processing a frame is not stalled: skipped."""
+        """One watchdog pass: STREAM_STALLED for muted or frame-less watched tracks. The missing time is
+        the stall's alone (#154 item 1). A track busy processing a frame is not stalled: skipped."""
         attached: set[int] = set()
         for work in list(self.tasks.values()):
             if work.stall is None or work.retired:
@@ -969,13 +1012,11 @@ class AiWorker:
                 muted = bool(getattr(work.publication, "muted", False))
                 if work.stall.detached_at is not None:
                     work.stall.attach(work.key)  # back after a detector restart
+                # Missing or muted frames are a stream problem: STREAM_STALLED (no_frames, muted, muted_often,
+                # low_rate), and the server's STREAM_LOST and media-outage alarm. They are not fed to the face
+                # or screen-code detectors (#154 item 1): in AWS campaign 2 that flagged FACE_ABSENT and
+                # SCREEN_CODE_MISSING on every candidate of a LiveKit restart, and at stream start and teardown.
                 findings = work.stall.tick(at, authorized, muted)
-                # Missing time is fed to the track's detectors; on the laptop camera a mute of any length
-                # (#128) and any gap between frames over FACE_GAP_MS (#133) count as no face, so repeated
-                # short mutes or a face every few seconds still add up to FACE_ABSENT.
-                laptop_gap = work.kind == "laptop:camera" and (muted or work.stall.gap(at) > FACE_GAP_MS)
-                if authorized and work.on_stall is not None and (work.stall.stalled or laptop_gap):
-                    findings = findings + work.on_stall(at)
                 if not authorized and work.content is not None:
                     # Out of the exam (paused, ended): the content check starts over (#133), so a pause is
                     # never counted as frozen time; within the exam a gap between samples is.
@@ -1096,6 +1137,7 @@ class AiWorker:
         if work is None:
             return
         work.retired = True
+        self.load.forget(key)
         if work.task is not None:
             work.task.cancel()
         self._spawn(self._close_work(work))
@@ -1149,6 +1191,8 @@ class AiWorker:
         pacer = Pacer(self.config.sample_fps, self.config.cpu_budget_ms)
         fast = 1.0 / max(self.config.check_fps, 0.1)
         last = last1 = 0.0
+        #: Seconds the previous iteration spent processing (the frame queue was not read meanwhile), for the ledger.
+        busy = 0.0
         # I420, the decoder's own layout (#127): asking for RGB24 made the SDK convert every frame
         # (15/s) although about one a second is sampled. Sampled frames convert in frame_to_bgr.
         kinds = rtc.VideoBufferType
@@ -1161,9 +1205,14 @@ class AiWorker:
                 checking = self.prechecks.watching(work.session_id, work.kind)
                 tier0 = pacer.due(started) or (checking and started - last >= fast)
                 tier1 = not tier0 and self._tier1_due(work, started, last1)
+                watched = self.authorized(work.session_id) or checking
+                if watched:
+                    # Does Tier 0 keep its rate (#154 item 4)? Every watched frame is checked against the base schedule.
+                    self.load.frame(work.key, started, pacer.base, tier0, busy)
+                busy = 0.0
                 if not (tier0 or tier1):
                     continue
-                if not self.authorized(work.session_id) and not checking:
+                if not watched:
                     # Before the exam without an open check window, paused or ended: not analysed.
                     pacer.done(started, 0.0)
                     continue
@@ -1172,9 +1221,12 @@ class AiWorker:
                     last = started
                 bgr = frame_to_bgr(event.frame, kinds)
                 self.counters["samples" if tier0 else "tier1_samples"] += 1
+                spent = work.tier1.spent if work.tier1 is not None else 0.0
                 await self._process(work, process, bgr, now_ms(), tier0)
+                busy = time.monotonic() - started
                 if tier0:
-                    pacer.done(started, time.monotonic() - started)
+                    # Tier 1 work done inside this sample is Tier 1's, not Tier 0's (#154 item 4).
+                    pacer.done(started, tier0_cost(busy, (work.tier1.spent - spent) if work.tier1 is not None else 0.0))
                     if pacer.interval > 1.5 * pacer.base:
                         # Sampling backed off (CPU budget): a quality signal, not a reason to drop the checks (#134).
                         self.counters["samples_backed_off"] += 1

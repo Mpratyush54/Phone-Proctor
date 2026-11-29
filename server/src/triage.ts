@@ -235,13 +235,16 @@ export type TriageItem = {
   status: "open" | "resolved"; escalated?: boolean; createdAt: number; updatedAt: number;
   claimedBy?: string; claimUntil?: number; resolvedBy?: string; resolvedAt?: number; action?: TriageAction; note?: string;
   /** For `system` items: what the alarm is about, when it began and when it cleared. */
-  /** `worker_silent`: the AI worker stopped polling (#118); `media_outage`: most of the room's streams dropped together (#144 L1). */
+  /**
+   * `worker_silent`: the AI worker stopped polling (#118); `worker_behind`: a worker shard reports it cannot
+   * keep up (#154 item 4); `media_outage`: most of the room's streams dropped together (#144 L1).
+   */
   /**
    * `ended` (media_outage, #152 F2): why it ended. `recovered`: live video came back; `capped`: the
    * holds ran out (or the server evidence stopped) while streams were still lost, which are now
    * flagged one by one; the media server may still be down.
    */
-  alarm?: { kind: "worker_silent" | "media_outage"; since: number; recoveredAt?: number; ended?: "recovered" | "capped" };
+  alarm?: { kind: "worker_silent" | "worker_behind" | "media_outage"; since: number; recoveredAt?: number; ended?: "recovered" | "capped" };
   /**
    * For CLOCK_HOLD_REVIEW items: the facts behind the decision (#118), so the console words it at view time.
    * `offlineMs`: unconfirmed offline time when raised (under any hold, #121); `interruptedMs`: unconfirmed
@@ -1145,12 +1148,31 @@ export function installTriage(app: Express, store: Store, cfg: AppConfig, staffF
     }
     return { index, count };
   };
+  /**
+   * #154 item 4: the shard's load report, `behind=0|1` with optional `tier0` (its Tier 0 sample ratio)
+   * and `tier1` (its Tier 1 share), each 0..1. Without `behind`: no report (an older worker).
+   */
+  const workerHealthQuery = (query: Record<string, unknown>) => {
+    if (query.behind === undefined) {
+      if (query.tier0 !== undefined || query.tier1 !== undefined) throw new ApiError("VALIDATION", "tier0 and tier1 come with behind", 400);
+      return undefined;
+    }
+    if (query.behind !== "0" && query.behind !== "1") throw new ApiError("VALIDATION", "behind must be 0 or 1", 400);
+    const ratio = (name: "tier0" | "tier1") => {
+      const value = query[name];
+      if (value === undefined) return undefined;
+      if (typeof value !== "string" || !/^(0(\.\d{1,3})?|1(\.0{1,3})?)$/.test(value)) throw new ApiError("VALIDATION", `${name} must be a number from 0 to 1`, 400);
+      return Number(value);
+    };
+    return { behind: query.behind === "1", tier0: ratio("tier0"), tier1: ratio("tier1") };
+  };
   app.get("/api/v1/exams/:id/worker/state", handle((req, res) => {
     const { exam } = worker(req);
     // Sharded workers (#127): ?shard=i&shards=n lists only the sessions that hash to shard i.
     const shard = workerShard(req.query);
-    // The worker's heartbeat: a silent worker (or shard) raises an exam-wide alarm (signals.ts, #118).
-    noteWorkerPoll(store, exam.id, Date.now(), shard);
+    // The worker's heartbeat: a silent worker (or shard) raises an exam-wide alarm (signals.ts, #118);
+    // its load report a "behind" warning (#154 item 4).
+    noteWorkerPoll(store, exam.id, Date.now(), shard, workerHealthQuery(req.query));
     const policy = mediaPolicy(store, exam.id);
     const sessions = exam.status !== "OPEN" ? [] : [...store.sessions.values()].filter((s) => s.examId === exam.id && !ended(s)
       && shardOf(s.id, shard.count) === shard.index).map((s) => ({

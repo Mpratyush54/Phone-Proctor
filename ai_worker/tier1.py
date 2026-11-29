@@ -35,6 +35,10 @@ Head pose needs closely spaced samples (an excursion spans a few seconds, headpo
 has its own share: phone tracks never consume it, and a laptop frame admitted for pose runs the
 object detector only if the objects bucket admits it too. A frame that is not admitted is
 skipped, never queued, so a busy worker falls behind on coverage, not on latency.
+
+Tier 0 first (#154 item 4): the worker's load governor (health.py) sets ``Tier1Scheduler.scale``
+from how well Tier 0 keeps its sampling rate. Both buckets refill at ``scale`` times their budget,
+and at 0 routine Tier 1 is off; an open pre-exam window is never shed.
 """
 
 from __future__ import annotations
@@ -122,6 +126,8 @@ class Tier1Scheduler:
     _buckets: dict[str, _Bucket] = field(default_factory=dict)
     #: Laptop tracks the worker expects (sessions listed in the state): scales the pose budget.
     expected_tracks: int = 0
+    #: Tier 1's share of its budgets, set by the load governor (health.py, #154): 1 all, 0 off (pre-exam windows excepted).
+    scale: float = 1.0
     admitted: int = 0
     skipped: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -185,7 +191,12 @@ class Tier1Scheduler:
             del bucket.asked[other]
             bucket.last.pop(other, None)
             bucket.priority.pop(other, None)
-        budget = bucket.budget
+        # Tier 0 first (#154): routine sampling gets the governor's share of the budget, none at 0.
+        scale = 1.0 if priority else max(0.0, min(1.0, self.scale))
+        if scale <= 0.0:
+            self.skipped += 1
+            return False
+        budget = max(bucket.budget * scale, 0.01)
         ceiling = max(1.0, budget)
         if bucket.refilled is None:
             bucket.tokens = min(1.0, budget)
@@ -215,7 +226,10 @@ class Tier1Scheduler:
             bucket = self._bucket(pool or pool_of(key))
             askers = bucket.priority if priority else bucket.asked
             n = max(1, len(askers) or 1)
-            return max(n / bucket.budget, 1.0 / max(self.config.track_fps, 0.01))
+            scale = 1.0 if priority else max(0.0, min(1.0, self.scale))
+            if scale <= 0.0:
+                return float("inf")  # shed (#154): no routine Tier 1 sampling until Tier 0 keeps up again
+            return max(n / (bucket.budget * scale), 1.0 / max(self.config.track_fps, 0.01))
 
 
 # ---------------------------------------------------------------- runtime
@@ -463,6 +477,8 @@ class TrackTier1:
         self.unverified_faces = 0
         #: First frame of this session in the exam (in-exam calibration retry).
         self.exam_since: int | None = None
+        #: Seconds spent in frame() so far (#154): the worker charges them to Tier 1, not to the Tier 0 pacer.
+        self.spent = 0.0
 
     def note_faces(self, at: int, count: int) -> None:
         """Tier 0 face count of a sampled frame: a face reappearing after an absence, or the number
@@ -518,6 +534,13 @@ class TrackTier1:
     def frame(self, frame: np.ndarray, at: int, authorized: bool, steps: set[str]) -> tuple[list[Finding], int | None]:
         """Run the Tier 1 detectors this frame calls for. Returns findings and, when the webcam
         faces were analysed, the number of live faces (the ID card's photo not counted)."""
+        started = time.perf_counter()
+        try:
+            return self._frame(frame, at, authorized, steps)
+        finally:
+            self.spent += time.perf_counter() - started
+
+    def _frame(self, frame: np.ndarray, at: int, authorized: bool, steps: set[str]) -> tuple[list[Finding], int | None]:
         runtime = self.runtime
         counters = runtime.counters
         pre = self._pre(steps)

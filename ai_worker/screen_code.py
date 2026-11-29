@@ -9,6 +9,11 @@ cached "valid" answer is never reused past that (``cache_fresh``).
 
 A code that was read but could not be verified (control plane unreachable) is not "no code
 seen": it is a degraded observation that adds no risk and holds the missing timer.
+
+Only time that was seen counts (#154 item 1): the 45 s are counted over sampled frames, and a gap
+of more than CODE_GAP_MS between samples (no frames: a stalled stream, a media outage, a track
+starting or ending) pauses the clock. Missing frames are the stream watchdog's STREAM_STALLED.
+A front-camera glance (3-5 s) or a backed-off sampler (at most 5 s) is shorter and still counts.
 """
 
 from __future__ import annotations
@@ -20,6 +25,8 @@ from ai_worker.findings import SCREEN_CODE_MISMATCH, SCREEN_CODE_MISSING, Episod
 PREFIX = "PPSC1:"
 DETECTOR = "screen_code"
 MISSING_AFTER_MS = 45_000
+#: A gap between samples longer than this pauses the missing clock (#154 item 1).
+CODE_GAP_MS = 8_000
 # Two wrong decodes within this time open a mismatch; a valid code or this much quiet closes it.
 MISMATCH_PAIR_MS = 15_000
 MISMATCH_QUIET_MS = 20_000
@@ -111,6 +118,8 @@ class ScreenCodeMonitor:
         # Last time a code was read but the verifier was unavailable; it holds the missing timer.
         self.unverified_at: int | None = None
         self.unverified = 0
+        #: The last sampled frame (#154 item 1): a longer gap than CODE_GAP_MS pauses the missing clock.
+        self.last_seen: int | None = None
 
     def _evidence(self, start: int, end: int) -> list[Evidence]:
         return [Evidence(self.track_sid, self.stream, start, end)] if self.track_sid else []
@@ -125,6 +134,13 @@ class ScreenCodeMonitor:
         `unavailable`: a code was read but the server could not be asked. That frame proves
         nothing either way: no risk, and the missing timer does not advance through it.
         """
+        if self.last_seen is not None and at - self.last_seen > CODE_GAP_MS:
+            # No frames for a while: that time was not seen without a code, so it does not count.
+            shift = at - self.last_seen
+            self.live_since = None if self.live_since is None else self.live_since + shift
+            self.last_valid = None if self.last_valid is None else self.last_valid + shift
+            self.unverified_at = None if self.unverified_at is None else self.unverified_at + shift
+        self.last_seen = at
         self.track_live(at)
         out: list[Finding] = []
         if decoded and check is None and unavailable:
@@ -154,15 +170,12 @@ class ScreenCodeMonitor:
             out.append(self.missing.start(reference, 0.9, self._evidence(reference, at)))
         return out
 
-    def stalled(self, at: int) -> list[Finding]:
-        """The phone track delivers no frames (stall.py): time passes with no code seen."""
-        return self.observe(at, None, None)
-
     def rebaseline(self, at: int) -> None:
         """Placement accepted by staff: give the reader a fresh 45 s."""
         self.live_since = at
         self.last_valid = None
         self.unverified_at = None
+        self.last_seen = at
 
     def close(self, at: int) -> list[Finding]:
         """Phone track gone or worker stopping."""
@@ -173,5 +186,6 @@ class ScreenCodeMonitor:
         self.live_since = None
         self.last_valid = None
         self.unverified_at = None
+        self.last_seen = None
         self.mismatches.clear()
         return out

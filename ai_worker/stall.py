@@ -36,10 +36,10 @@ across a republish (a new track SID), so unpublishing and publishing again does 
 history or end the episode (service.py, REPUBLISH_KEEP_MS).
 
 Watched streams (WATCHED): the phone's back camera, the laptop camera, screen share and
-microphone. The phone-front "glance" track (muted by design) is never watched. While a track is
-stalled the worker also feeds the missing time to the track's own detectors (the missing screen code
-on the phone). On the laptop camera any gap over FACE_GAP_MS, and any mute, counts as no face (#133):
-a face every few seconds is no proof of presence in between.
+microphone. The phone-front "glance" track (muted by design) is never watched. Missing frames are
+this watchdog's finding only (#154 item 1): they are not fed to the track's detectors, so a stalled
+or muted camera, a media outage or a track starting or ending is never FACE_ABSENT or
+SCREEN_CODE_MISSING. A face every few seconds (#133) is a low frame rate here (`low_rate`).
 """
 
 from __future__ import annotations
@@ -69,8 +69,6 @@ LOW_RATE_MIN_SPAN_MS = 5_000
 UNMUTE_SLACK_MS = 500
 #: Arrival buckets (ms) for the rate count.
 RATE_BUCKET_MS = 100
-#: On the laptop camera, a gap between frames longer than this counts as no face (#133).
-FACE_GAP_MS = 2_000
 #: Muted for this long: stalled, on the phone's desk camera. A phone in switching mode mutes its back
 #: camera for every front-camera glance (3-5 s every 45-120 s); only a mute that lasts is a stall (#126).
 MUTE_GRACE_MS = 12_000

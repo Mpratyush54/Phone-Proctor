@@ -22,21 +22,26 @@ export type QueueItem = {
   /** Clips recorded from the flag onward (#107). */
   clips?: EvidenceClip[];
   /**
-   * System items (server: signals.ts): the automatic checks stopped (`worker_silent`), or live video
-   * stopped for most of the exam's candidates at once (`media_outage`, #144); when, and when it came back.
+   * System items (server: signals.ts): the automatic checks stopped (`worker_silent`) or fell behind
+   * (`worker_behind`, #154), or live video stopped for most of the exam's candidates at once
+   * (`media_outage`, #144); when, and when it came back.
    * `ended` (#152 F2): `capped` when a media alarm ended with streams still lost (the holds ran out, or
    * the server's evidence of an outage stopped): they are flagged one by one and the media server may
    * still be down. Older servers omit it (read as `recovered` once `recovered_at` is set).
    */
-  alarm?: { kind: "worker_silent" | "media_outage"; since: number; recovered_at: number | null; ended?: "recovered" | "capped" | null };
+  alarm?: { kind: "worker_silent" | "worker_behind" | "media_outage"; since: number; recovered_at: number | null; ended?: "recovered" | "capped" | null };
   /**
    * Clock-hold items (#118): unconfirmed offline or interrupted time (#121), or a hold past the time-back
    * limit (`hold_reason`: a staff pause, or lost supervision, #121). Older servers omit the newer fields.
    */
   review?: { offline_ms: number | null; interrupted_ms?: number | null; paused_since: number | null; cap_ms: number | null; hold_reason?: string | null };
 };
-/** Whether the AI checks are running for the exam (server: signals.ts aiWorkerStatus). */
-export type AiWorkerStatus = { state: "idle" | "ok" | "down"; last_seen_at: number | null; silent_s?: number };
+/**
+ * Whether the AI checks are running for the exam (server: signals.ts aiWorkerStatus). `behind` (#154): a
+ * worker shard cannot keep up; since when, how many shards, the lowest Tier 0 sample ratio and Tier 1 share.
+ */
+export type AiWorkerStatus = { state: "idle" | "ok" | "down" | "behind"; last_seen_at: number | null; silent_s?: number;
+  since?: number; shards_behind?: number; tier0_ratio?: number | null; tier1_scale?: number | null };
 export type QueueList = { exam_id: string; server_time: number; items: QueueItem[]; total: number; ai_worker?: AiWorkerStatus };
 
 /** Plain wording for every finding type (server: FINDING_LABELS in server/src/triage.ts). */
@@ -246,6 +251,12 @@ export function aiAlarmText(silentS?: number): string {
   return `Automatic checks have not run${since}. Nothing new will be flagged until they are back: watch candidates directly.`;
 }
 
+/** The exam-wide notice while the automatic checks are behind (#154; server: signals.ts). */
+export function aiBehindText(status: AiWorkerStatus, now: number): string {
+  const since = status.since != null ? ` (for ${formatDuration(Math.max(0, now - status.since))})` : "";
+  return `Automatic checks are behind${since}. They still run, but flags may come late and some may be missed: watch candidates directly until this clears.`;
+}
+
 /** Durations the server wrote into older reason text ("(6094 s, ongoing)"): removed, the console words them from data. */
 const LEGACY_DURATION = / \(\d+ s(?:, ongoing)?\)/g;
 
@@ -259,6 +270,12 @@ export function itemSummary(item: Pick<QueueItem, "kind" | "reason" | "findings"
     return back != null
       ? `Automatic checks are running again after ${formatDuration(back - since)} without them (from ${clock(since)}). Review what happened meanwhile, then acknowledge.`
       : `Automatic checks have not run for ${formatDuration(now - since)} (since ${clock(since)}). Watch candidates directly until this clears.`;
+  }
+  if (item.alarm?.kind === "worker_behind") {
+    const { since, recovered_at: back } = item.alarm;
+    return back != null
+      ? `Automatic checks caught up after ${formatDuration(back - since)} behind (from ${clock(since)}). Review what happened meanwhile, then acknowledge.`
+      : `Automatic checks have been behind for ${formatDuration(now - since)} (since ${clock(since)}): flags may come late and some may be missed. Watch candidates directly until this clears.`;
   }
   if (item.alarm?.kind === "media_outage") {
     const { since, recovered_at: back, ended } = item.alarm;
@@ -405,6 +422,7 @@ export function itemHeadline(item: Pick<QueueItem, "kind" | "types" | "findings"
   if (item.kind === "system") {
     const back = item.alarm?.recovered_at != null;
     if (item.alarm?.kind === "media_outage") return back ? "Live video was lost" : "Live video lost";
+    if (item.alarm?.kind === "worker_behind") return back ? "Automatic checks were behind" : "Automatic checks behind";
     return back ? "Automatic checks were stopped" : "Automatic checks stopped";
   }
   if (item.types.includes("CLOCK_HOLD_REVIEW")) return clockFacts(item).pastCap ? "Paused past the time-back limit" : "Time waiting for your approval";

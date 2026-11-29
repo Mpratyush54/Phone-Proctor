@@ -1143,8 +1143,10 @@ export function notePhoneBack(store: Store, sessionId: string, at: number) {
  * shards still polling during a rollout neither hide a missing new shard nor raise an alarm, and
  * a rollout abandoned before every new shard started falls back to the old generation.
  */
-export function noteWorkerPoll(store: Store, examId: string, now = Date.now(), shard?: { index: number; count: number }) {
+export function noteWorkerPoll(store: Store, examId: string, now = Date.now(), shard?: { index: number; count: number },
+  health?: { behind: boolean; tier0?: number; tier1?: number }) {
   store.liveSignals.workerSeen.set(examId, now);
+  noteWorkerHealth(store, examId, now, shard ?? { index: 0, count: 1 }, health);
   const shards = store.liveSignals.workerShards;
   if (!shard || shard.count <= 1) { shards.delete(examId); return; }
   let generations = shards.get(examId);
@@ -1165,6 +1167,34 @@ function currentGeneration(generations: Map<number, ShardGeneration>, now: numbe
   return rows.find(([, row]) => newestPoll(row) >= now - T.workerSilentMs) ?? rows[0];
 }
 
+/**
+ * A shard's load report with its poll (#154 item 4): behind (from when it first said so), its Tier 0
+ * sample ratio and its Tier 1 share. A poll without one (an older worker) clears it.
+ */
+function noteWorkerHealth(store: Store, examId: string, now: number, shard: { index: number; count: number },
+  health?: { behind: boolean; tier0?: number; tier1?: number }) {
+  const all = store.liveSignals.workerHealth;
+  let rows = all.get(examId);
+  const key = `${Math.max(1, shard.count)}:${shard.index}`;
+  if (!health) { rows?.delete(key); return; }
+  if (!rows) all.set(examId, rows = new Map());
+  const before = rows.get(key);
+  rows.set(key, { behind: health.behind, at: now, ...(health.behind ? { since: before?.behind ? before.since ?? now : now } : {}),
+    ...(health.tier0 !== undefined ? { tier0: health.tier0 } : {}), ...(health.tier1 !== undefined ? { tier1: health.tier1 } : {}) });
+}
+
+/**
+ * The shards of the current generation whose latest poll (within the silence allowance) says they
+ * are behind (#154 item 4): Tier 0 cannot keep its rate, or Tier 1 had to be shed to keep it.
+ */
+function behindShards(store: Store, examId: string, now: number) {
+  const rows = store.liveSignals.workerHealth.get(examId);
+  if (!rows?.size) return [];
+  const generations = store.liveSignals.workerShards.get(examId);
+  const count = (generations && currentGeneration(generations, now)?.[0]) ?? 1;
+  return [...rows].filter(([key, row]) => key.startsWith(`${count}:`) && row.behind && row.at >= now - T.workerSilentMs).map(([, row]) => row);
+}
+
 /** The poll time that decides liveness: the oldest across the current generation's shards (one not seen yet: its start). */
 function oldestShardPoll(store: Store, examId: string, now: number): number | undefined {
   const generations = store.liveSignals.workerShards.get(examId);
@@ -1183,28 +1213,40 @@ function watchedExams(store: Store) {
   return exams;
 }
 
-/** Whether the AI checks are running for an exam: idle (nobody taking a live-media exam), ok, or down. */
+/**
+ * Whether the AI checks are running for an exam: idle (nobody taking a live-media exam), ok, down
+ * (a worker shard stopped polling), or behind (#154 item 4: a shard reports it cannot keep up; the
+ * light checks keep their rate first and the heavier ones run less often or not at all). Down wins.
+ */
 export function aiWorkerStatus(store: Store, examId: string, now = Date.now(), watched = watchedExams(store)) {
   const seen = store.liveSignals.workerSeen.get(examId);
   if (!watched.has(examId)) return { state: "idle" as const, last_seen_at: seen ?? null };
   const since = Math.max(oldestShardPoll(store, examId, now) ?? 0, store.liveSignals.workerWatch.get(examId) ?? now);
   const silent = now - since;
-  return silent > T.workerSilentMs
-    ? { state: "down" as const, last_seen_at: seen ?? null, silent_s: Math.round(silent / 1000), since }
-    : { state: "ok" as const, last_seen_at: seen ?? null };
+  if (silent > T.workerSilentMs) return { state: "down" as const, last_seen_at: seen ?? null, silent_s: Math.round(silent / 1000), since };
+  const behind = behindShards(store, examId, now);
+  if (behind.length) {
+    const tier0 = behind.flatMap((row) => row.tier0 === undefined ? [] : [row.tier0]);
+    const tier1 = behind.flatMap((row) => row.tier1 === undefined ? [] : [row.tier1]);
+    return { state: "behind" as const, last_seen_at: seen ?? null, since: Math.min(...behind.map((row) => row.since ?? row.at)),
+      shards_behind: behind.length, tier0_ratio: tier0.length ? Math.min(...tier0) : null, tier1_scale: tier1.length ? Math.min(...tier1) : null };
+  }
+  return { state: "ok" as const, last_seen_at: seen ?? null };
 }
 
-const workerItem = (store: Store, examId: string) =>
-  [...store.triageItems.values()].find((i) => i.examId === examId && i.kind === "system" && i.status === "open" && i.alarm?.kind === "worker_silent");
+const workerItem = (store: Store, examId: string, kind: "worker_silent" | "worker_behind" = "worker_silent") =>
+  [...store.triageItems.values()].find((i) => i.examId === examId && i.kind === "system" && i.status === "open" && i.alarm?.kind === kind);
 
 function workerWork(store: Store, now: number, apply: boolean) {
   const watched = watchedExams(store);
   const watch = store.liveSignals.workerWatch;
   for (const examId of [...watch.keys()]) if (!watched.has(examId)) watch.delete(examId);
   for (const examId of watched) if (!watch.has(examId)) watch.set(examId, now);
+  if (apply) for (const examId of [...store.liveSignals.workerHealth.keys()]) if (!watched.has(examId)) store.liveSignals.workerHealth.delete(examId);
   let due = false;
   for (const examId of watched) {
     const status = aiWorkerStatus(store, examId, now, watched);
+    if (behindWork(store, examId, status, now, apply)) due = true;
     const item = workerItem(store, examId);
     if (status.state === "down" && (!item || item.alarm!.recoveredAt !== undefined)) {
       due = true;
@@ -1227,7 +1269,8 @@ function workerWork(store: Store, now: number, apply: boolean) {
       store.triageItems.set(created.id, created);
       store.audit.push({ orgId: exam.orgId, action: "worker.silent", payload: { examId, itemId: created.id, lastSeenAt: status.last_seen_at } });
       persistItem(created);
-    } else if (status.state === "ok" && item && item.alarm!.recoveredAt === undefined) {
+    } else if (status.state !== "down" && item && item.alarm!.recoveredAt === undefined) {
+      // Polling again (ok, or behind: running, if not at full rate, #154).
       due = true;
       if (!apply) continue;
       item.alarm!.recoveredAt = now;
@@ -1237,6 +1280,48 @@ function workerWork(store: Store, now: number, apply: boolean) {
     }
   }
   return due;
+}
+
+/**
+ * #154 item 4: one exam-wide item while a worker shard reports it is behind (AWS campaign 2: above
+ * about 7 candidates per process flags came 26-38 s late and most short events were missed, with
+ * nothing to tell staff). Medium: the checks still run, the light ones at their rate, the heavier
+ * ones less often or not at all. It recovers once every shard keeps up again; while a shard is
+ * silent (down) the worker_silent alarm speaks instead and this one waits.
+ */
+function behindWork(store: Store, examId: string, status: ReturnType<typeof aiWorkerStatus>, now: number, apply: boolean) {
+  const item = workerItem(store, examId, "worker_behind");
+  if (status.state === "behind" && (!item || item.alarm!.recoveredAt !== undefined)) {
+    if (!apply) return true;
+    // No duration in the text: the console words it from `alarm.since` at view time.
+    const reason = "Automatic checks are behind: flags may come late and some may be missed. Watch candidates directly until this clears.";
+    if (item) {
+      item.alarm = { kind: "worker_behind", since: status.since };
+      item.reason = reason;
+      item.updatedAt = now;
+      persistItem(item);
+      return true;
+    }
+    const exam = store.exams.get(examId)!;
+    const created: TriageItem = {
+      id: randomUUID(), orgId: exam.orgId, examId, sessionId: "", kind: "system", severity: "medium", reason, types: [], episodeIds: [], evidence: [],
+      riskAtCreation: 0, status: "open", createdAt: now, updatedAt: now, alarm: { kind: "worker_behind", since: status.since },
+    };
+    store.triageItems.set(created.id, created);
+    store.audit.push({ orgId: exam.orgId, action: "worker.behind", payload: { examId, itemId: created.id, shardsBehind: status.shards_behind,
+      tier0Ratio: status.tier0_ratio, tier1Scale: status.tier1_scale } });
+    persistItem(created);
+    return true;
+  }
+  if (status.state === "ok" && item && item.alarm!.recoveredAt === undefined) {
+    if (!apply) return true;
+    item.alarm!.recoveredAt = now;
+    item.reason = "Automatic checks have caught up. Review what happened meanwhile, then acknowledge.";
+    item.updatedAt = now;
+    persistItem(item);
+    return true;
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------- media-server outage (#144 L1)

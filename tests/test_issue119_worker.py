@@ -526,13 +526,11 @@ def test_no_stall_outside_the_exam_and_a_fresh_grace_period_on_entry():
     assert end.phase == "end", "leaving the exam closes it"
 
 
-def test_a_frame_starved_phone_opens_screen_code_missing():
+def test_a_frame_starved_phone_is_not_screen_code_missing():
+    """#154 item 1: time without frames is the stream watchdog's (STREAM_STALLED), not time seen without a code."""
     monitor = ScreenCodeMonitor(S)
     monitor.observe(T0, None, None)  # one frame, then the phone stops sending (track stays published)
-    out = []
-    for second in range(1, 60):
-        out += monitor.stalled(T0 + second * 1000)
-    assert [(f.type, f.phase) for f in out] == [(SCREEN_CODE_MISSING, "start")]
+    assert monitor.observe(T0 + 60_000, None, None) == [], "one frame after a minute without any: not 45 s seen without a code"
 
 
 class _Stream:
@@ -592,15 +590,17 @@ def _watch(kind, source, muted=False, sid="TR_1"):
     return [(f.type, f.phase) for f in found], [f for f in found if f.type == STREAM_STALLED]
 
 
-def test_a_frozen_phone_camera_raises_stream_stalled_and_screen_code_missing():
+def test_a_frozen_phone_camera_raises_stream_stalled_not_screen_code_missing():
+    # #154 item 1: missing frames are a stream problem, never a missing screen code.
     found, stalled = _watch("phone", "CAM")
-    assert (STREAM_STALLED, "start") in found and (SCREEN_CODE_MISSING, "start") in found
+    assert (STREAM_STALLED, "start") in found and (SCREEN_CODE_MISSING, "start") not in found
     assert stalled[0].evidence[0].stream == "phone:camera"
 
 
-def test_a_frozen_laptop_camera_raises_stream_stalled_and_face_absent():
+def test_a_frozen_laptop_camera_raises_stream_stalled_not_face_absent():
+    # #154 item 1: FACE_ABSENT needs frames seen without a face; a frozen track is STREAM_STALLED.
     found, _ = _watch("laptop", "CAM")
-    assert (STREAM_STALLED, "start") in found and (FACE_ABSENT, "start") in found
+    assert (STREAM_STALLED, "start") in found and (FACE_ABSENT, "start") not in found
 
 
 def test_a_muted_laptop_camera_alarms_after_the_mute_grace():

@@ -398,8 +398,10 @@ def test_verifier_outage_is_not_a_missing_screen_code():
     assert out == [], "a code read but not verifiable adds no risk"
     assert monitor.unverified > 0
     # Once verification is back, no valid code for 45 s is a real missing code again.
+    # Sampled every second (#154: a gap of more than CODE_GAP_MS without samples pauses the count).
     later = T0 + MISSING_AFTER_MS * 2
-    out += monitor.observe(later + MISSING_AFTER_MS, None, None)
+    for i in range(0, MISSING_AFTER_MS + 1000, 1000):
+        out += monitor.observe(later + i, None, None)
     assert [(f.type, f.phase) for f in out] == [("SCREEN_CODE_MISSING", "start")]
 
 

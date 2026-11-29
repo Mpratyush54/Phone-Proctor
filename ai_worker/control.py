@@ -179,11 +179,24 @@ class ControlPlane:
     def media_token(self) -> dict[str, Any]:
         return self._call("POST", "/media/worker-token", {})
 
+    #: The worker's load signal (#154 item 4, AiWorker.health()), sent with each state poll; None: nothing to report yet.
+    health: dict[str, Any] | None = None
+
     def state(self) -> dict[str, Any]:
+        params = []
         if self.config.shard_count > 1:
             # Only this shard's sessions (#127); the worker filters locally as well.
-            return self._call("GET", f"/worker/state?shard={self.config.shard_index}&shards={self.config.shard_count}")
-        return self._call("GET", "/worker/state")
+            params.append(f"shard={self.config.shard_index}&shards={self.config.shard_count}")
+        health = self.health
+        if isinstance(health, dict):
+            # Is this shard behind (#154 item 4)? The control plane raises an exam-wide warning while one is.
+            params.append(f"behind={1 if health.get('behind') else 0}")
+            ratio, scale = health.get("tier0_ratio"), health.get("tier1_scale")
+            if isinstance(ratio, (int, float)):
+                params.append(f"tier0={min(max(float(ratio), 0.0), 1.0):.2f}")
+            if isinstance(scale, (int, float)):
+                params.append(f"tier1={min(max(float(scale), 0.0), 1.0):.2f}")
+        return self._call("GET", "/worker/state" + ("?" + "&".join(params) if params else ""))
 
     def check_code(self, session_id: str, code: str, observed_at: int) -> dict[str, Any]:
         return self._call("POST", "/worker/screen-code-check", {"session_id": session_id, "code": code, "observed_at": observed_at}, timeout=5.0)

@@ -4,7 +4,10 @@
 pinned SHA-256, and falls back to the Haar cascade bundled with OpenCV otherwise.
 ``FacePresenceMonitor`` is the hysteresis state machine: FACE_ABSENT opens after at least 5
 of the last 8 samples saw no face, MULTIPLE_FACES after at least 3 of the last 5 saw two or
-more; each closes with its real end time once faces are back to normal.
+more; each closes with its real end time once faces are back to normal. Only frames that were
+seen count (#154 item 1): a camera that delivers no frames (a stalled or muted stream, a media
+outage, a track starting or ending) is the stream watchdog's STREAM_STALLED, never "no face", and
+samples on either side of a gap of more than FACE_GAP_RESET_MS are not one run.
 ``RoomPeopleMonitor`` does the same for the phone's front camera (room view, #115), where any
 face is someone other than the candidate: SECOND_PERSON.
 """
@@ -31,6 +34,9 @@ ABSENT_WINDOW, ABSENT_MIN = 8, 5
 MULTI_WINDOW, MULTI_MIN = 5, 3
 # Consecutive normal samples that close an episode.
 CLEAR_RUN = 3
+#: Samples further apart than this are not one run (#154 item 1): the window starts over after a gap.
+#: Above the slowest Tier 0 sampling (service.MAX_INTERVAL_S, 5 s), so a backed-off sampler keeps its runs.
+FACE_GAP_RESET_MS = 8_000
 
 
 def find_model(model_dir: str | None = None) -> Path | None:
@@ -106,6 +112,10 @@ class FacePresenceMonitor:
         return [Evidence(self.track_sid, self.stream, start, end)] if self.track_sid else []
 
     def observe(self, at: int, faces: int, score: float = 1.0) -> list[Finding]:
+        if self.samples and at - self.samples[-1].at > FACE_GAP_RESET_MS:
+            # Nobody saw the time between (#154 item 1): an open episode stays open until faces are
+            # seen again, but no new one is built from samples on both sides of the gap.
+            self.samples.clear()
         self.samples.append(Sample(at, faces, score))
         out: list[Finding] = []
         recent = list(self.samples)

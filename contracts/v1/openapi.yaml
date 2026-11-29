@@ -1932,6 +1932,21 @@ paths:
           required: false
           description: "Number of AI worker shards for this exam (1..64)."
           schema: { type: integer, minimum: 1, maximum: 64 }
+        - name: behind
+          in: query
+          required: false
+          description: "#154: this worker (shard) cannot keep up: its light (Tier 0) checks fall short of their sampling rate, Tier 1 had to be shed to keep it, or its event loop lags. 1 raises the exam's AI checks to `behind` and an exam-wide `worker_behind` item while it lasts; 0 says it keeps up. Without it, no report (an older worker)."
+          schema: { type: integer, enum: [0, 1] }
+        - name: tier0
+          in: query
+          required: false
+          description: "#154: the shard's Tier 0 sample ratio over the last 10 s (samples taken over samples due), 0..1, at most 3 decimals. Only with behind."
+          schema: { type: number, minimum: 0, maximum: 1 }
+        - name: tier1
+          in: query
+          required: false
+          description: "#154: the share of its Tier 1 budget the shard's load governor allows (1 all, 0 off), 0..1, at most 3 decimals. Only with behind."
+          schema: { type: number, minimum: 0, maximum: 1 }
       responses:
         "200":
           description: OK
@@ -2997,9 +3012,13 @@ components:
       type: object
       required: [state, last_seen_at]
       properties:
-        state: { type: string, enum: [idle, ok, down] }
+        state: { type: string, enum: [idle, ok, down, behind], description: "behind (#154): a worker shard reports it cannot keep up; down wins over it" }
         last_seen_at: { type: [integer, "null"], description: Last AI worker poll, epoch milliseconds }
         silent_s: { type: integer, description: Seconds without a poll (when down) }
+        since: { type: integer, description: "When down: the poll the silence counts from; when behind: when the first shard behind said so" }
+        shards_behind: { type: integer, description: Shards reporting they are behind (when behind) }
+        tier0_ratio: { type: [number, "null"], description: Lowest Tier 0 sample ratio among the shards behind (when behind) }
+        tier1_scale: { type: [number, "null"], description: Lowest Tier 1 share among the shards behind (when behind) }
     TriageQueueItem:
       type: object
       required: [id, session_id, display_name, kind, severity, reason, types, findings, status]
@@ -3036,14 +3055,15 @@ components:
           type: object
           description: |
             Exam-wide (system) alarms only, worded by the console at view time. `worker_silent`: the
-            automatic checks stopped; `media_outage`: live video stopped for most candidates at once.
+            automatic checks stopped; `worker_behind` (#154): a worker shard cannot keep up, so flags may
+            come late or be missed; `media_outage`: live video stopped for most candidates at once.
             `ended` (#152 F2, media_outage only): null while the alarm is on; `recovered` when it cleared; `capped`
             (media_outage) when the holds ran out, or the server's own evidence of an outage stopped,
             while streams were still lost: those are now flagged one by one, and the media server may
             still be down.
           required: [kind, since, recovered_at]
           properties:
-            kind: { type: string, enum: [worker_silent, media_outage] }
+            kind: { type: string, enum: [worker_silent, worker_behind, media_outage] }
             since: { type: integer }
             recovered_at: { type: [integer, "null"] }
             ended: { type: [string, "null"], enum: [recovered, capped, null] }
