@@ -112,6 +112,32 @@ test("#150 1: with fresh server evidence the whole time (a flaky LiveKit API), c
   assert.ok(sessions.slice(6).every(({ session }) => !flagged.has(session.id)));
 });
 
+test("#150 1: without fresh server evidence the alarm ends after maxHoldMs, even while each colluder's held time is under budget", async () => {
+  const { store, exam, sessions, t } = liveRoom(8);
+  const at = t + 60_000;
+  await processMediaReconcile(store, failing, undefined, () => at);  // one fault: evidence until at + faultMs
+  const psid = new Map(sessions.map((s) => [s.i, "PA_p" + s.i]));
+  for (const s of sessions) leave(store, exam.id, s.phoneId, psid.get(s.i)!, at + 1000);
+  const colluders = sessions.slice(0, 6);
+  for (let now = at + 1000; now <= at + 10 * 60_000; now += 1_000) {
+    if (now === at + 31_000) for (const s of sessions.slice(6)) { psid.set(s.i, "PA_p" + s.i + "b"); pub(store, exam.id, s.phoneId, psid.get(s.i)!, now); }
+    // One colluder at a time is back for 20 s (every 25 s, in turn): five or more stay dark throughout.
+    colluders.forEach((s, j) => {
+      const phase = (now - at - 40_000 - j * 25_000) % 150_000;
+      if (now < at + 40_000 + j * 25_000) return;
+      if (phase === 0) { psid.set(s.i, "PA_p" + s.i + "-" + now); pub(store, exam.id, s.phoneId, psid.get(s.i)!, now); }
+      else if (phase === 20_000) leave(store, exam.id, s.phoneId, psid.get(s.i)!, now);
+    });
+    triageTick(store, now);
+  }
+  const alarm = mediaAlarms(store)[0];
+  assert.ok(alarm.alarm!.recoveredAt !== undefined);
+  assert.ok(alarm.alarm!.recoveredAt! <= alarm.alarm!.since + MEDIA_OUTAGE.maxHoldMs + 2_000, "the alarm does not outlive maxHoldMs without fresh evidence");
+  assert.equal(alarm.alarm!.ended, "capped", "most of the room is still dark");
+  const flagged = streamFlagged(store);
+  for (const { session } of colluders) assert.ok(flagged.has(session.id), "each colluder is flagged");
+});
+
 test("#150 1 control: five colluders cycling in step are flagged too", async () => {
   const { store, colluders } = await cycling(5, 0);
   const flagged = streamFlagged(store);
