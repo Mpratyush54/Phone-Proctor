@@ -2,6 +2,8 @@
 
 Phone-Proctor provides a staff console, an installed candidate exam app, and an Android companion. The candidate app loads the paper in its restricted exam window. An authorized invigilator can view consented display and camera feeds alongside local AI observations. A paired Android phone can submit verified camera snapshots while the session is active.
 
+The public site is at [mpratyush54.github.io/Phone-Proctor](https://mpratyush54.github.io/Phone-Proctor/) (source in [site/](site/README.md)).
+
 ## Local preview
 
 On Windows with Node.js 22 and PowerShell 7:
