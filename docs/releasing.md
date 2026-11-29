@@ -10,6 +10,7 @@ configured in GitHub first. The Android companion has its own release workflow i
 | Control plane (server + admin console) | `ghcr.io/<owner>/phone-proctor-control-plane:<version>` | [`deploy/docker/control-plane.Dockerfile`](../deploy/docker/control-plane.Dockerfile) |
 | AI worker (OpenCV, pinned ONNX models) | `ghcr.io/<owner>/phone-proctor-ai-worker:<version>` | [`deploy/docker/ai-worker.Dockerfile`](../deploy/docker/ai-worker.Dockerfile) |
 | Candidate desktop installers (unsigned) | GitHub Release assets | [`desktop-packages.yml`](../.github/workflows/desktop-packages.yml), called by `release.yml` |
+| Candidate desktop app, Rust/Tauri (Windows .msi + .exe, macOS universal .dmg, Linux AppImage + .deb) | workflow artifacts `phone-proctor-exam-*` | [`desktop.yml`](../.github/workflows/desktop.yml), on every change under `desktop/`, and called by `release.yml` for tags |
 | SBOMs (SPDX, one per image), `SHA256SUMS` | GitHub Release assets | `release.yml` |
 | Android AAB / APK | GitHub Release of exam-protector-mobile | that repository's `release.yml` |
 
@@ -175,6 +176,26 @@ models separately build with `--build-arg MODELS=none` and mount a directory at
 
 The installers embed one institution's endpoints. A product serving several institutions builds
 them per institution with **Actions → Candidate desktop packages** instead.
+
+### Desktop app (Tauri) signing secrets (Settings → Secrets and variables → Actions → Secrets)
+
+`desktop.yml` builds unsigned installers when these secrets are absent. The signing steps are skipped, not failed.
+
+| Name | Platform | Purpose |
+| --- | --- | --- |
+| `WINDOWS_CERTIFICATE` | Windows | Base64 of the Authenticode code-signing `.pfx`. `signtool` signs the `.msi` and the NSIS `.exe` with an RFC 3161 timestamp. |
+| `WINDOWS_CERTIFICATE_PASSWORD` | Windows | Password of that `.pfx`. |
+| `APPLE_CERTIFICATE` | macOS | Base64 of the "Developer ID Application" `.p12`, imported into a temporary keychain. |
+| `APPLE_CERTIFICATE_PASSWORD` | macOS | Password of that `.p12`. |
+| `APPLE_SIGNING_IDENTITY` | macOS | For example `Developer ID Application: Example University (TEAMID)`. When it is set, Tauri signs the app with the hardened runtime. |
+| `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | macOS | Notarisation: an Apple ID, an app-specific password and the team. Tauri notarises and staples the `.dmg`. |
+
+**Baking an institution's endpoints into the installers.** Run **Actions → Candidate desktop app (Tauri)** with `api` and `gateway`. Tag builds pass the `DESKTOP_*` variables above instead.
+
+The settings go into `desktop-deployment.json` next to the executable. Release builds read only that file and take no command-line overrides. Optional keys:
+- `spki_sha256`: SHA-256 pins of the server key, base64.
+- `trust_os_roots`: also trust the OS root store, for institutions that inspect TLS. Off by default.
+- `cert_dir` and `require_client_certificate`: for managed laptops.
 
 ### Environments (Settings → Environments)
 

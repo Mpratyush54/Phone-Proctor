@@ -7,6 +7,8 @@
 //! server can be told everything that happened, in order, even across crashes and outages; it never
 //! decides on its own that an exam may continue.
 
+pub use rustls;
+
 pub mod api;
 pub mod canonical;
 pub mod clock;

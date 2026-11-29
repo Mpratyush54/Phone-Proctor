@@ -14,5 +14,5 @@
     "baseUrl": ".",
     "paths": { "@admin/*": ["../admin/src/*"] }
   },
-  "include": ["src", "vite.config.ts"]
+  "include": ["src"]
 }

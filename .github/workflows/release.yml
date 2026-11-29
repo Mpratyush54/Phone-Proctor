@@ -190,6 +190,17 @@ jobs:
             image-${{ matrix.image }}.txt
           if-no-files-found: error
 
+  desktop-tauri:
+    name: Desktop app (Tauri) installers
+    needs: meta
+    if: needs.meta.outputs.desktop == 'true'
+    uses: ./.github/workflows/desktop.yml
+    secrets: inherit
+    with:
+      api: ${{ needs.meta.outputs.desktop_api }}
+      gateway: ${{ needs.meta.outputs.desktop_gateway }}
+      version: ${{ needs.meta.outputs.version }}
+
   desktop:
     name: Desktop installers
     needs: meta
