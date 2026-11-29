@@ -24,7 +24,7 @@ import { installPrechecks } from "./prechecks.js";
 import { installWorkerBaselines } from "./worker-baselines.js";
 import { ping as pingPostgres, listSessionEvents } from "./db/persist.js";
 import { examCreateSchema, parseBody, policySchema, SECURE_DEFAULT_POLICY } from "./validation.js";
-import { QUEUE_MAX_WAIT_MS, routeKey, type Lane, type RunOptions } from "./db/checkpoint.js";
+import { QUEUE_MAX_WAIT_MS, routeKey, shedRetryAfterS, type Lane, type RunOptions } from "./db/checkpoint.js";
 import { Keyring } from "./keyring.js";
 import { requireConsent } from "./consent-gate.js";
 
@@ -1041,10 +1041,8 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
  */
 export function shedError(err: unknown): ApiError | undefined {
   if (err instanceof ApiError) return undefined;
-  const row = err as { code?: unknown; message?: unknown; retryAfterS?: unknown } | null;
-  const shed = row?.code === "OVERLOADED" || (typeof row?.message === "string" && /queue is full/.test(row.message));
-  if (!shed) return undefined;
-  const retryAfterS = typeof row?.retryAfterS === "number" && row.retryAfterS > 0 ? Math.ceil(row.retryAfterS) : 2;
+  const retryAfterS = shedRetryAfterS(err);
+  if (retryAfterS === undefined) return undefined;
   return Object.assign(new ApiError("OVERLOADED", "The service is busy and did not save this change. Retry in a moment.", 503), { retryAfterS });
 }
 

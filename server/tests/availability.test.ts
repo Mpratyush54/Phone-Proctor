@@ -8,6 +8,7 @@ import { captureStore, checkpointMiddleware, DurableStore, restoreStore, seriali
 import { runMigrations } from "../src/db/migrate.js";
 import { enqueuePersist } from "../src/db/persist.js";
 import { startWorker } from "../src/worker.js";
+import type { ExamAttempt } from "../src/assessment.js";
 
 const url = process.env.TEST_DATABASE_URL;
 // The suites share one database: seal with the key the other suites use.
@@ -337,5 +338,77 @@ test("PostgreSQL: runtime STANDBY serves health while waiting, takes over, and r
     await active.close().catch(() => undefined);
     await starting.catch(() => undefined);
     await standby?.close().catch(() => undefined);
+  }
+});
+
+test("PostgreSQL: a stalled database with no restart credits the exam clock from the last good worker tick (#144 C3)", async (t) => {
+  if (!url) return t.skip("Set TEST_DATABASE_URL to a disposable database");
+  await runMigrations(url);
+  const store = new Store("test-pepper");
+  const durable = new DurableStore(store, url, SECRET, { groupCommitMs: 20 });
+  await durable.initialize();
+  const attempt = await durable.run(() => {
+    const { orgId, userId } = store.seedDev();
+    const ctx = store.lookupStaff(store.createStaffSession(orgId, userId).raw)!;
+    const exam = store.createExam(ctx, `STALL-${Date.now()}`, "Stall", { camera: true, prechecks: false, rescan_after_offline_seconds: 0 });
+    store.importRoster(ctx, exam.id, [{ student_external_id: "stall-1", display_name: "Stall" }]);
+    store.openExam(ctx, exam.id);
+    const enrollment = [...store.enrollments.values()].find((e) => e.examId === exam.id)!;
+    const laptop = store.redeemEnrollment(store.issueToken(ctx, enrollment.id).token, "stall-device");
+    const session = store.sessions.get(laptop.session_id)!;
+    Object.assign(session, { connectivity: "online", desired: "IN_EXAM", observed: "IN_EXAM" });
+    const now = Date.now();
+    const row: ExamAttempt = { id: "00000000-0000-4000-8000-000000000144", enrollmentId: enrollment.id, sessionId: session.id, startedAt: now,
+      deadline: now + 3600_000, version: 0, answers: {}, order: [0], signals: { hidden: 0, fullscreen_left: 0, clipboard_blocked: 0 }, lastSignal: {},
+      lastAccruedAt: now };
+    store.examAttempts.set(enrollment.id, row);
+    return row;
+  });
+  const worker = startWorker(store, { listen: false, mutate: (work) => durable.run(work), inspect: (work) => durable.read(work),
+    available: () => durable.available, alive: (at) => durable.beat(at) });
+  const blocker = new pg.Client({ connectionString: url });
+  await blocker.connect();
+  try {
+    await delay(2_500);
+    const deadline0 = attempt.deadline;
+    // The database stalls (no restart): every write waits on the checkpoint table.
+    await blocker.query("BEGIN");
+    await blocker.query("LOCK TABLE control_checkpoint IN ACCESS EXCLUSIVE MODE");
+    const stallStart = Date.now();
+    // A candidate's save during the stall is not saved, while the exam clock keeps running.
+    const save = durable.run(() => { attempt.version += 1; }, "normal", { maxWaitMs: 7_000 }).then(() => "saved", (error) => String(error?.code ?? error?.message));
+    // Longer than the statement timeout (15 s): the save fails, and in-memory reads succeed again
+    // while the database is still stalled, so only durable work may count as a good tick.
+    await delay(28_000);
+    await blocker.query("COMMIT");
+    const stalled = Date.now() - stallStart;
+    await save;
+    await until(() => attempt.deadline > deadline0, 8_000, "the stall to be credited");
+    const outage = attempt.adjustments?.find((row) => row.reason === "server_unavailable");
+    assert.ok(outage, `credited as the server's outage: ${JSON.stringify(attempt.adjustments)}`);
+    assert.ok(outage!.creditedMs >= stalled - 2_000, `credited ${outage!.creditedMs} ms for a ${stalled} ms stall`);
+    assert.ok(outage!.from <= stallStart, "credited from the last good tick before the stall");
+    assert.equal(attempt.deadline, deadline0 + outage!.creditedMs);
+    assert.equal(attempt.hold, undefined, "the laptop stayed online: the clock runs again");
+    // Credited once: the idle worker's ticks are reads again.
+    await delay(1_500);
+    const jobs = durable.stats.jobs;
+    await delay(3_000);
+    assert.ok(durable.stats.jobs - jobs <= 1, `the worker kept writing after the credit: ${durable.stats.jobs - jobs} jobs`);
+    assert.equal(attempt.adjustments?.filter((row) => row.reason === "server_unavailable").length, 1, "the stall is credited once");
+    // The credit is durable: a restart restores it.
+    worker.close();
+    await durable.close();
+    const restored = new Store("test-pepper");
+    const again = new DurableStore(restored, url, SECRET, { groupCommitMs: 0 });
+    await again.initialize();
+    try {
+      const back = restored.examAttempts.get(attempt.enrollmentId)!;
+      assert.ok(back.adjustments?.some((row) => row.reason === "server_unavailable" && row.creditedMs === outage!.creditedMs), "the credit was committed");
+    } finally { await again.close(); }
+  } finally {
+    await blocker.end().catch(() => undefined);
+    worker.close();
+    await durable.close().catch(() => undefined);
   }
 });
