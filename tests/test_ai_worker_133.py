@@ -27,7 +27,7 @@ import pytest
 
 from ai_worker import service
 from ai_worker.findings import FACE_ABSENT, STREAM_STALLED
-from ai_worker.stall import (FACE_GAP_MS, FROZEN_MS, GAP_RESET_MS, LOW_RATE_MIN, LOW_RATE_WINDOW_MS, ContentMonitor, StallMonitor,
+from ai_worker.stall import (FROZEN_MS, GAP_RESET_MS, LOW_RATE_MIN, LOW_RATE_WINDOW_MS, ContentMonitor, StallMonitor,
                              stall_limit)
 from test_ai_worker_128 import _publish, _state, _worker
 
@@ -273,10 +273,11 @@ def _laptop_camera(monkeypatch, frame_at, image, seconds, faces=1, authorized=la
     return found
 
 
-def test_k_a_face_every_14_s_is_no_face_in_between(monkeypatch):
+def test_k_a_face_every_14_s_is_a_stalled_camera_not_face_absence(monkeypatch):
+    # #154 item 1: the time between frames was not seen; the trickle is the stall's finding (#133 K).
     found = _laptop_camera(monkeypatch, lambda ms: ms % 14_000 == 0, lambda ms: _photo(), 120)
-    assert FACE_ABSENT in [f.type for f in found if f.phase == "start"]
-    assert starts(found), "and the camera is stalled"
+    assert FACE_ABSENT not in [f.type for f in found if f.phase == "start"]
+    assert starts(found), "the camera is stalled"
 
 
 def test_honest_brief_freezes_feed_no_face_absence(monkeypatch):
@@ -286,14 +287,13 @@ def test_honest_brief_freezes_feed_no_face_absence(monkeypatch):
     assert [f for f in found if f.detector == "stream_watchdog"] == []
 
 
-def test_a_laptop_camera_gap_over_2_s_counts_as_no_face_before_any_stall():
-    worker, _found = _worker(_state())
-    fed = []
+def test_a_laptop_camera_gap_under_the_stall_limit_is_nothing():
+    # #154 item 1: a 2-3 s gap is neither a stall (3 s limit) nor face absence (no frame was seen).
+    worker, found = _worker(_state())
 
     async def scenario():
         _publish(worker, "TR_a", "CAM")
         work = worker.tasks["TR_a"]
-        work.on_stall = lambda at: fed.append(at) or []
         await worker.watch_tick(T0)
         work.stall.frame(T0)
         for ms in (1_000, 2_000, 2_500, 2_900):
@@ -305,11 +305,7 @@ def test_a_laptop_camera_gap_over_2_s_counts_as_no_face_before_any_stall():
         return stalled
 
     assert asyncio.run(scenario()) is False, "not stalled yet (3 s)"
-    assert fed == [T0 + 2_500, T0 + 2_900]
-
-
-def test_the_face_gap_is_about_2_s():
-    assert 1_500 <= FACE_GAP_MS <= 2_500
+    assert [f for f in found if f.type in (FACE_ABSENT, STREAM_STALLED)] == []
 
 
 def test_l_a_still_photo_one_frame_every_5_1_s_is_frozen(monkeypatch):

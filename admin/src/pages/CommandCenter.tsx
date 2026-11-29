@@ -7,7 +7,7 @@ import { ConfirmDialog, EmptyState, ErrorNotice, Icon, Loading, MoreMenu, PageHe
 import { plural } from "../labels";
 import { applyBatch, applyDelta, type DeltaBatch, type Snapshot } from "../stream";
 import { needsRefresh, usePush, type PushEvent } from "../push";
-import { AiChecksAlarm } from "../components/AiChecksAlarm";
+import { AiChecksAlarm, AiChecksBehind } from "../components/AiChecksAlarm";
 import { MediaOutageAlarm } from "../components/MediaOutageAlarm";
 import { activeMediaOutage, itemHeadline, itemSummary, type AiWorkerStatus, type QueueList } from "../queue";
 import { attentionCount, badgesBySession, openItems, queueOrder } from "../attention";
@@ -189,6 +189,7 @@ export function CommandCenter() {
       {auth.can("session.command") && startReason && <span className="field-help" id="desk-actions-help">{startReason}</span>}</div>
     {liveRequired && auth.can("session.command") && (ready.length > startable.length || interrupted.length > recoverable.length) && <div className="notice notice-warning" role="status"><Icon name="alert"/><span>Candidates can only start or resume while an invigilator watches them live. Select “Start live viewing” below first.</span></div>}
     {aiStatus?.state === "down" && <AiChecksAlarm silentS={aiStatus.silent_s}/>}
+    {aiStatus?.state === "behind" && <AiChecksBehind status={aiStatus} now={queue?.server_time ?? Date.now()}/>}
     {mediaOutage?.alarm && <MediaOutageAlarm since={mediaOutage.alarm.since} now={queue!.server_time}/>}
     <ErrorNotice error={error} retry={() => setRevision((n) => n + 1)}/>{progress && <div className="notice" role="status"><span>{progress}</span></div>}{receipt && <div className="notice notice-success" role="status"><Icon name="check"/><span>{receipt}</span></div>}
     {failures && <div className="notice notice-warning" role="alert"><Icon name="alert"/><span>{failures}</span></div>}

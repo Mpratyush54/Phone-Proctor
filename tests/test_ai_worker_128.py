@@ -121,7 +121,7 @@ def _publish(worker, sid, source, muted=False):
     return publication
 
 
-def test_h_muted_time_on_the_laptop_camera_feeds_face_absence_and_survives_a_republish(monkeypatch):
+def test_h_muted_time_on_the_laptop_camera_is_a_stall_that_survives_a_republish(monkeypatch):
     clock = [T0]
     monkeypatch.setattr(service, "now_ms", lambda: clock[0])
     worker, found = _worker(_state())
@@ -157,17 +157,17 @@ def test_h_muted_time_on_the_laptop_camera_feeds_face_absence_and_survives_a_rep
     # Once the muted share is high the episode stays open, also across the republish.
     ends = [f for f in stalled if f.phase == "end" and f.ended_at < T0 + 239_000]
     assert not [f for f in ends if f.ended_at >= T0 + 60_000], "the republish did not reset the stall state"
-    assert any(f.type == FACE_ABSENT and f.phase == "start" for f in found), "muted time counts as no face"
+    # #154 item 1: muted time is the stall's, never FACE_ABSENT (no frame was seen without a face).
+    assert not any(f.type == FACE_ABSENT for f in found), "muted time is not face absence"
 
 
-def test_a_laptop_camera_mute_under_the_grace_already_counts_as_no_face():
-    worker, _found = _worker(_state())
-    fed = []
+def test_a_laptop_camera_mute_under_the_grace_is_nothing_yet():
+    # #154 item 1: a mute is never counted as no face; under the 2 s grace it is not a stall either.
+    worker, found = _worker(_state())
 
     async def scenario():
         _publish(worker, "TR_a", "CAM", muted=True)
         work = worker.tasks["TR_a"]
-        work.on_stall = lambda at: fed.append(at) or []
         for sec in range(2):  # 0-1 s muted: under the 2 s grace, no stall yet
             await worker.watch_tick(T0 + sec * 1000)
         assert not work.stall.stalled
@@ -176,7 +176,7 @@ def test_a_laptop_camera_mute_under_the_grace_already_counts_as_no_face():
         await asyncio.wait(set(worker.cleanups), timeout=2)
 
     asyncio.run(scenario())
-    assert fed == [T0, T0 + 1000]
+    assert [f for f in found if f.type in (FACE_ABSENT, STREAM_STALLED)] == []
 
 
 def test_a_stall_on_a_track_that_never_comes_back_ends_when_it_went_away(monkeypatch):

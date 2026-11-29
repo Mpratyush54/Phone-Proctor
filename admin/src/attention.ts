@@ -42,6 +42,8 @@ export function queueOrder<T extends AttentionItem>(items: readonly T[]): T[] {
 export const ALARM_MARKERS = {
   checks: { label: "Checks stopped", title: "The automatic checks have stopped for this exam: watch candidates directly." },
   media: { label: "Live video lost", title: "Live video stopped for most candidates of this exam at once: watch candidates directly." },
+  /** #154: a worker shard cannot keep up; the checks run, flags may come late or be missed. */
+  behind: { label: "Checks behind", title: "The automatic checks are behind for this exam: flags may come late or be missed. Watch candidates directly." },
 } as const;
 
 /**
@@ -53,7 +55,8 @@ export function examAttention(list: Pick<QueueList, "items" | "total" | "ai_work
   if (!list) return { count: 0, alarm: false };
   const on = openItems(list.items).filter((item) => item.kind === "system" && item.alarm?.recovered_at == null);
   const alarms: (keyof typeof ALARM_MARKERS)[] = [];
-  if (list.ai_worker?.state === "down" || on.some((item) => item.alarm?.kind !== "media_outage")) alarms.push("checks");
+  if (list.ai_worker?.state === "down" || on.some((item) => item.alarm?.kind !== "media_outage" && item.alarm?.kind !== "worker_behind")) alarms.push("checks");
+  else if (list.ai_worker?.state === "behind" || on.some((item) => item.alarm?.kind === "worker_behind")) alarms.push("behind");
   if (on.some((item) => item.alarm?.kind === "media_outage")) alarms.push("media");
   return alarms.length ? { count: attentionCount(list), alarm: true, alarms } : { count: attentionCount(list), alarm: false };
 }

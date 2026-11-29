@@ -10,7 +10,8 @@ script did the subscription filtering itself, with a different hash.
 
 Every --stats-every s (default 10) one JSON line: process CPU % (all threads, including WebRTC
 decoding), RSS, tracks by kind, samples, findings, and per detector the calls and milliseconds
-spent (YuNet face count, QR read, placement comparison, VAD, NanoDet, SFace, head pose).
+spent (YuNet face count, QR read, placement comparison, VAD, NanoDet, SFace, head pose), and
+(#154) the worker's load signal `health`: behind, Tier 0 sample ratio, loop lag, Tier 1 share.
 """
 
 from __future__ import annotations
@@ -107,7 +108,9 @@ async def stats_loop(worker, path: str, every: float, stop: asyncio.Event) -> No
                 kinds[work.kind] = kinds.get(work.kind, 0) + 1
             out.write(json.dumps({"t": int(time.time() * 1000), "cpu_pct": me.cpu_percent(), "rss_mb": round(me.memory_info().rss / 1048576),
                                   "threads": me.num_threads(), "tracks": kinds, "in_exam": len(worker.in_exam), "delta": delta,
-                                  "outbox": {"sent": worker.outbox.sent, "dropped": worker.outbox.dropped}, "detectors": detectors}) + "\n")
+                                  "outbox": {"sent": worker.outbox.sent, "dropped": worker.outbox.dropped}, "detectors": detectors,
+                                  # #154: the shard's load signal (behind, Tier 0 ratio, Tier 1 share), as sent with its state poll.
+                                  **({"health": worker.health()} if hasattr(worker, "health") else {})}) + "\n")
             out.flush()
 
 

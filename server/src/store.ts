@@ -242,6 +242,9 @@ export type MediaRevocation = {
   id: string; room: string; identity: string; examId: string; orgId: string; reason: string;
   queuedAt: number; attempts: number; nextAt: number; lastError?: string;
 };
+/** A worker shard's load report (#154 item 4, `/worker/state?behind=&tier0=&tier1=`) as of its poll `at`. */
+export type WorkerHealth = { behind: boolean; since?: number; at: number; tier0?: number; tier1?: number };
+
 export type BeaconChirp = { seq: number; at: number; freq_hz: number; fallback_freq_hz: number; duration_ms: number };
 export type SessionBeacon = { chirps: BeaconChirp[]; audibleFallback: boolean };
 export type ServerTimelineEvent = { id: number; at: number; event_type: string; source: "server"; details?: Record<string, unknown> };
@@ -379,6 +382,11 @@ export class Store {
      * first poll, #144 S1) and each shard's last poll.
      */
     workerShards: new Map<string, Map<number, { since: number; seen: Map<number, number> }>>(),
+    /**
+     * #154 item 4: each shard's load report from its last poll, per exam, keyed `<shards>:<shard>`:
+     * behind (since when), its Tier 0 sample ratio and its Tier 1 share.
+     */
+    workerHealth: new Map<string, Map<string, WorkerHealth>>(),
     /** Per exam, when a LiveKit room listing last failed (#146 item 1): server-side evidence of a media outage. */
     mediaFaults: new Map<string, number>() };
   agentCapabilities = new Map<string, { allowed: string[]; observationMode: string; deviceId?: string }>();

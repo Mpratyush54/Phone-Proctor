@@ -11,8 +11,10 @@ environment in `__main__.py`). It reports findings with evidence pointers; a per
   last 2 minutes over repeated short mutes (`muted_often`), sends nothing for its arrival limit
   during the exam (`no_frames`: 3 s on the laptop camera, 2 s on the microphone, 15 s on the desk
   camera and screen share), or trickles in far below its usual rate (`low_rate`, #133: a frame every
-  few seconds). The missing time feeds the missing screen code; on the laptop camera any mute and any
-  gap over 2 s counts as no face. The watchdog belongs to the session and stream, so a republish (new track
+  few seconds). Missing frames are the watchdog's finding only (#154): they are never fed to the face
+  count or the screen code, so a stalled, muted, starting or ending stream, or a media-server outage, is
+  never `FACE_ABSENT` or `SCREEN_CODE_MISSING` (face samples more than 8 s apart are not one run; a gap of
+  more than 8 s pauses the 45 s screen-code count). The watchdog belongs to the session and stream, so a republish (new track
   SID) keeps its history. A laptop microphone sending only digital silence (OS mute, hardware
   switch) for 60 s is `silent`; a quiet room's noise floor is not.
   A required stream (desk view: state `phone_camera`; laptop camera, screen share, microphone:
@@ -33,6 +35,14 @@ environment in `__main__.py`). It reports findings with evidence pointers; a per
   Flag stills persist with the SQLite outbox, so findings restored after a restart keep them.
 * **Tier 1** (triggered and budgeted, `tier1.py`, #100): objects and people (`objects.py`),
   identity (`identity.py`), head pose (`headpose.py`).
+* **Load** (`health.py`, #154): Tier 0 first. Each camera loop checks every watched frame against the
+  base sampling schedule; when Tier 0 falls short (or its loop is held up), the governor halves Tier 1's
+  budget share each second, down to off (open pre-exam windows excepted), and raises it again by 0.1 a
+  second while Tier 0 keeps its rate. Tier 1 work inside a Tier 0 sample is not charged to the Tier 0
+  pacer. A shard whose light checks fall under 70 % of their samples, that had to shed Tier 1, or whose
+  watchdog runs 2 s late, for 15 s, is *behind*: it says so with each state poll
+  (`/worker/state?...&behind=1&tier0=0.42&tier1=0.00`) and the console shows "Automatic checks behind"
+  until it has kept up for 30 s.
 
 ## The phone's two cameras (#115)
 
