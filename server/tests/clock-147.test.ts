@@ -31,6 +31,26 @@ const pendingMs = (attempt: ExamAttempt) => (attempt.pendingCredits ?? []).reduc
 const events = (store: Store, type: string, sessionId?: string) => [...store.sessions.values()]
   .filter((s) => sessionId === undefined || s.id === sessionId).flatMap((s) => s.timeline ?? []).filter((e) => e.event_type === type);
 
+test("#147-1: an API or gateway clock check after an uncredited stall credits it before accruing past it", () => {
+  const t0 = 10_000_000;
+  const { store, rows: [row] } = fleet(1, t0);
+  settleAssessments(store, t0);
+  // The worker publishes when durable work last completed; nothing committed for 25 s since.
+  store.lastDurableAt = t0 + 5_000;
+  const deadline0 = row.attempt.deadline;
+  store.syncExamClock(row.session.id, t0 + 30_000);
+  const outages = (row.attempt.adjustments ?? []).filter((a) => a.reason === "server_unavailable");
+  assert.deepEqual(outages.map((a) => [a.from, a.to, a.creditedMs]), [[t0 + 5_000, t0 + 30_000, 25_000]]);
+  assert.equal(row.attempt.deadline, deadline0 + 25_000);
+  // The tail of the same stall, after a check that already credited up to its own time, is credited however short.
+  store.syncExamClock(row.session.id, t0 + 32_000);
+  assert.equal(row.attempt.creditedMs, 27_000);
+  // Durable work again: a check shortly after accrues as usual.
+  store.lastDurableAt = t0 + 33_000;
+  store.syncExamClock(row.session.id, t0 + 40_000);
+  assert.equal(row.attempt.creditedMs, 27_000);
+});
+
 test("#147-2: individual outages minutes apart are not a gateway drop, even once enough of them add up", () => {
   const t0 = 10_000_000;
   const n = MASS_OUTAGE.minSessions * 2;
