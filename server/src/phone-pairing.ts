@@ -61,6 +61,33 @@ export function phoneReadiness(store: Store, session: SessionRow, now = Date.now
   };
 }
 
+// Last phone_ready each console saw, per store (process-local; a full snapshot recomputes it).
+const shownReady = new WeakMap<Store, Map<string, boolean>>();
+
+/**
+ * Push phone_ready to the live desk when it changed (the phone polled, was paired or unpaired, or went
+ * quiet before the exam), so the console's start list follows the phone without a reload.
+ */
+export function publishPhoneReady(store: Store, session: SessionRow, now = Date.now()) {
+  let shown = shownReady.get(store);
+  if (!shown) shownReady.set(store, shown = new Map());
+  const ready = phoneReadiness(store, session, now).ready;
+  if (shown.get(session.id) === ready) return;
+  shown.set(session.id, ready);
+  store.appendStream(session.examId, { op: "upsert", session_id: session.id, patch: { phone_ready: ready } });
+}
+
+/** Worker tick: a phone shown ready that has since gone quiet is shown not ready (cheap: only those shown ready). */
+export function sweepPhoneReady(store: Store, now = Date.now()) {
+  const shown = shownReady.get(store);
+  if (!shown) return;
+  for (const [sessionId, ready] of shown) {
+    const session = store.sessions.get(sessionId);
+    if (!session) { shown.delete(sessionId); continue; }
+    if (ready && (session.phoneSeenAt === undefined || now - session.phoneSeenAt >= PHONE_LOST_AFTER_MS)) publishPhoneReady(store, session, now);
+  }
+}
+
 /** Refuses EXAM_START while the policy requires a phone that is not paired and connected. */
 export function assertPhoneReady(store: Store, session: SessionRow, now = Date.now()) {
   const phone = phoneReadiness(store, session, now);

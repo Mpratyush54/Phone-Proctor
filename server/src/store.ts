@@ -22,7 +22,7 @@ import { Keyring } from "./keyring.js";
 import type { AnswerRevision } from "./integrity.js";
 import { accrueClock } from "./assessment.js";
 import { assertPrechecksPassed, checksSummary, noteBeaconPlayed } from "./prechecks.js";
-import { assertPhoneReady, phoneReadiness } from "./phone-pairing.js";
+import { assertPhoneReady, phoneReadiness, publishPhoneReady, sweepPhoneReady } from "./phone-pairing.js";
 import type { Assessment, CandidateAccess, ExamAttempt } from "./assessment.js";
 import type { SessionAi, SessionRisk, TriageItem, WorkerCredentialRecord } from "./triage.js";
 import { aiWorkerStatus, noteIntegrityHint, notePhoneBack, noteServerSignal, prepareIntegrityHint, type SignalState } from "./signals.js";
@@ -1194,6 +1194,7 @@ export class Store {
       d.revoked = true;
       revoked.push(d.id);
     }
+    publishPhoneReady(this, session);
     return { revoked: true, device_credential_ids: revoked, can_register_agent: false };
   }
 
@@ -1221,6 +1222,7 @@ export class Store {
     this.devices.set(deviceId, { id: deviceId, enrollmentId: session.enrollmentId, kind: "phone", familyId });
     const refresh = randomBytes(16).toString("hex");
     this.refreshTokens.set(familyId, { hash: pepperHash(refresh, this.pepper), familyId });
+    publishPhoneReady(this, session);
     return { session_id: sessionId, device_credential_id: deviceId, refresh_token: refresh, kind: "phone", can_register_agent: false };
   }
 
@@ -2143,6 +2145,7 @@ export class Store {
       this.recordServerEvent(sessionId, "PHONE_RESTORED", { device_credential_id: deviceId }, now);
     }
     notePhoneBack(this, sessionId, now);
+    publishPhoneReady(this, session, now);
   }
 
   /** Active exam sessions whose paired phone has stopped polling and is not yet flagged. */
@@ -2158,6 +2161,7 @@ export class Store {
 
   /** Emit PHONE_LOST for active exams whose paired phone stopped polling. */
   sweepPhones(now = Date.now()) {
+    sweepPhoneReady(this, now);
     for (const session of this.phonesLost(now)) {
       session.phoneLost = true;
       this.recordServerEvent(session.id, "PHONE_LOST", { last_seen_at: session.phoneSeenAt, silent_ms: now - (session.phoneSeenAt ?? now) }, now);
@@ -2175,6 +2179,7 @@ export class Store {
     session.phoneLost = false;
     this.recordServerEvent(sessionId, "PHONE_UNPAIRED", { device_credential_id: deviceId, by: "phone" });
     this.audit.push({ orgId: session.orgId, action: "phone.unpaired", payload: { sessionId, deviceId } });
+    publishPhoneReady(this, session);
   }
 
   freezeLegalHold(sessionId: string, actorId?: string) {
