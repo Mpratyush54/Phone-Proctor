@@ -5,7 +5,7 @@ import { useAuth } from "../auth";
 import { ExamsContext, isOpen } from "../exams";
 import { EmptyState, Icon, PageHeader, SquareIcon, Status, useResource } from "../components/ui";
 import { plural } from "../labels";
-import { examAttention } from "../attention";
+import { ALARM_MARKERS, examAttention } from "../attention";
 import type { QueueList } from "../queue";
 
 /**
@@ -37,7 +37,7 @@ export function LiveDesk() {
       {open.length ? <ul className="row-list live-desk-exams" style={{ borderTop: 0 }}>{rows.map(({ exam, info }) => <li key={exam.id} style={{ padding: "8px 20px" }}>
         <SquareIcon seed={exam.id} label={exam.title} large/>
         <div><strong><Link className="record-title" to={`/exams/${exam.id}`}>{exam.title}</Link></strong><small>{exam.code}</small></div>
-        {info?.alarm && <span className="status status-bad" title="The automatic checks have stopped for this exam: watch candidates directly."><Icon name="alert" size={12}/>Checks stopped</span>}
+        {info?.alarm && (info.alarms ?? ["checks"]).map((kind) => <span key={kind} className="status status-bad" title={ALARM_MARKERS[kind].title}><Icon name="alert" size={12}/>{ALARM_MARKERS[kind].label}</span>)}
         {canWatch && info && (info.count
           ? <Link className="status status-warning live-desk-open" to={`/exams/${exam.id}/queue`} aria-label={`${exam.title}: ${plural(info.count, "open item")} in the queue`}><span aria-hidden="true"/>{plural(info.count, "open item")}</Link>
           : <span className="muted live-desk-open">Nothing open</span>)}

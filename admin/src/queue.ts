@@ -21,8 +21,11 @@ export type QueueItem = {
   stills?: EvidenceStill[];
   /** Clips recorded from the flag onward (#107). */
   clips?: EvidenceClip[];
-  /** System items: when the automatic checks stopped, and when they came back (server: signals.ts). */
-  alarm?: { kind: "worker_silent"; since: number; recovered_at: number | null };
+  /**
+   * System items (server: signals.ts): the automatic checks stopped (`worker_silent`), or live video
+   * stopped for most of the exam's candidates at once (`media_outage`, #144); when, and when it came back.
+   */
+  alarm?: { kind: "worker_silent" | "media_outage"; since: number; recovered_at: number | null };
   /**
    * Clock-hold items (#118): unconfirmed offline or interrupted time (#121), or a hold past the time-back
    * limit (`hold_reason`: a staff pause, or lost supervision, #121). Older servers omit the newer fields.
@@ -232,6 +235,12 @@ export function itemSummary(item: Pick<QueueItem, "kind" | "reason" | "findings"
       ? `Automatic checks are running again after ${formatDuration(back - since)} without them (from ${clock(since)}). Review what happened meanwhile, then acknowledge.`
       : `Automatic checks have not run for ${formatDuration(now - since)} (since ${clock(since)}). Watch candidates directly until this clears.`;
   }
+  if (item.alarm?.kind === "media_outage") {
+    const { since, recovered_at: back } = item.alarm;
+    return back != null
+      ? `Live video is back after ${formatDuration(back - since)} (from ${clock(since)}). Review what happened meanwhile, then acknowledge. Anyone whose video is still missing is flagged on their own.`
+      : `Live video stopped for most candidates at once ${formatDuration(now - since)} ago (since ${clock(since)}), a media server problem. Their streams are not flagged one by one: watch candidates directly until it is back.`;
+  }
   if (item.types.includes("CLOCK_HOLD_REVIEW")) {
     const facts = clockFacts(item);
     const parts: string[] = [];
@@ -365,7 +374,11 @@ function collapseCauses(findings: readonly QueueFinding[], now: number): Array<Q
  * (collapseFindings, #140): a whole-exam total merged into its leave's line never leads.
  */
 export function itemHeadline(item: Pick<QueueItem, "kind" | "types" | "findings" | "alarm" | "review" | "reason">, now = Date.now()): string {
-  if (item.kind === "system") return item.alarm?.recovered_at != null ? "Automatic checks were stopped" : "Automatic checks stopped";
+  if (item.kind === "system") {
+    const back = item.alarm?.recovered_at != null;
+    if (item.alarm?.kind === "media_outage") return back ? "Live video was lost" : "Live video lost";
+    return back ? "Automatic checks were stopped" : "Automatic checks stopped";
+  }
   if (item.types.includes("CLOCK_HOLD_REVIEW")) return clockFacts(item).pastCap ? "Paused past the time-back limit" : "Time waiting for your approval";
   if (item.kind === "spot_check") return "Random spot check";
   const findings = item.findings ?? [];

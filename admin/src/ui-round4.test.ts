@@ -167,13 +167,14 @@ test("#134 empty stills explain a missing or withdrawn camera consent", () => {
 
 test("#134 the Live desk exam list shows each exam's open items and an alarm marker", () => {
   assert.deepEqual(examAttention({ items: [item({}), item({})], total: 2, ai_worker: { state: "ok", last_seen_at: 1 } }), { count: 2, alarm: false });
-  assert.deepEqual(examAttention({ items: [], total: 0, ai_worker: { state: "down", last_seen_at: 1 } }), { count: 0, alarm: true });
+  assert.deepEqual(examAttention({ items: [], total: 0, ai_worker: { state: "down", last_seen_at: 1 } }), { count: 0, alarm: true, alarms: ["checks"] });
   assert.equal(examAttention({ items: [item({ session_id: null, kind: "system", alarm: { kind: "worker_silent", since: 1, recovered_at: null } })], total: 1 }).alarm, true);
   assert.equal(examAttention({ items: [item({ session_id: null, kind: "system", alarm: { kind: "worker_silent", since: 1, recovered_at: 5 } })], total: 1 }).alarm, false,
     "a recovered alarm still counts as an open item but is no longer an alarm");
   const page = read("./pages/LiveDesk.tsx");
   assert.match(page, /examAttention\(/);
-  assert.match(page, /Checks stopped/);
+  assert.match(page, /ALARM_MARKERS\[kind\]\.label/);
+  assert.match(read("./attention.ts"), /Checks stopped/);
 });
 
 test("#134 item headlines for the wall and the alert list", () => {

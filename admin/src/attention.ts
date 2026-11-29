@@ -38,11 +38,24 @@ export function queueOrder<T extends AttentionItem>(items: readonly T[]): T[] {
     .map(({ item }) => item);
 }
 
-/** An exam's line on the Live desk list (#134): its open items and whether an exam-wide alarm is on. */
-export function examAttention(list: Pick<QueueList, "items" | "total" | "ai_worker"> | undefined): { count: number; alarm: boolean } {
+/** The Live desk marker for each exam-wide alarm (#144: the automatic checks, or live video). */
+export const ALARM_MARKERS = {
+  checks: { label: "Checks stopped", title: "The automatic checks have stopped for this exam: watch candidates directly." },
+  media: { label: "Live video lost", title: "Live video stopped for most candidates of this exam at once: watch candidates directly." },
+} as const;
+
+/**
+ * An exam's line on the Live desk list (#134): its open items, whether an exam-wide alarm is on and,
+ * when one is, which (`alarms`, #144).
+ */
+export function examAttention(list: Pick<QueueList, "items" | "total" | "ai_worker"> | undefined):
+  { count: number; alarm: boolean; alarms?: (keyof typeof ALARM_MARKERS)[] } {
   if (!list) return { count: 0, alarm: false };
-  const alarm = list.ai_worker?.state === "down" || openItems(list.items).some((item) => item.kind === "system" && item.alarm?.recovered_at == null);
-  return { count: attentionCount(list), alarm };
+  const on = openItems(list.items).filter((item) => item.kind === "system" && item.alarm?.recovered_at == null);
+  const alarms: (keyof typeof ALARM_MARKERS)[] = [];
+  if (list.ai_worker?.state === "down" || on.some((item) => item.alarm?.kind !== "media_outage")) alarms.push("checks");
+  if (on.some((item) => item.alarm?.kind === "media_outage")) alarms.push("media");
+  return alarms.length ? { count: attentionCount(list), alarm: true, alarms } : { count: attentionCount(list), alarm: false };
 }
 
 export type TileBadge = {
