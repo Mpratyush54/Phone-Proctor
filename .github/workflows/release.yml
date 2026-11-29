@@ -176,7 +176,7 @@ jobs:
             docker tag "$LOCAL" "$REMOTE:$t"
             docker push --quiet "$REMOTE:$t"
           done
-          digest="$(docker image inspect --format '{{ index .RepoDigests 0 }}' "$REMOTE:$VERSION")"
+          digest="$(docker image inspect --format '{{ range .RepoDigests }}{{ println . }}{{ end }}' "$REMOTE:$VERSION" | grep -m1 "^$REMOTE@")"
           printf '%s\t%s\n' "$REMOTE:$VERSION" "$digest" > "image-${{ matrix.image }}.txt"
           echo "pushed ${tags[*]} -> $digest" >> "$GITHUB_STEP_SUMMARY"
       - name: Record the image (dry run)
@@ -233,8 +233,8 @@ jobs:
       - name: Assemble assets
         run: |
           set -euo pipefail
-          mkdir -p assets
-          cp dl/images/*.sbom.spdx.json assets/
+          mkdir -p release-assets
+          cp dl/images/*.sbom.spdx.json release-assets/
           # Desktop installers, renamed with the version and architecture (all unsigned; docs/releasing.md).
           if [[ -d dl/desktop ]]; then
             for dir in dl/desktop/*/; do
@@ -247,14 +247,14 @@ jobs:
               esac
               for f in "$dir"*; do
                 case "$f" in
-                  *-Setup.exe) cp "$f" "assets/Phone-Proctor-${VERSION}-${arch}-unsigned-Setup.exe" ;;
-                  *.dmg) cp "$f" "assets/Phone-Proctor-${VERSION}-${arch}-unsigned.dmg" ;;
+                  *-Setup.exe) cp "$f" "release-assets/Phone-Proctor-${VERSION}-${arch}-unsigned-Setup.exe" ;;
+                  *.dmg) cp "$f" "release-assets/Phone-Proctor-${VERSION}-${arch}-unsigned.dmg" ;;
                 esac
               done
             done
           fi
-          (cd assets && sha256sum -- * > SHA256SUMS)
-          ls -l assets
+          (cd release-assets && sha256sum -- * > SHA256SUMS)
+          ls -l release-assets
       - name: Release notes
         run: |
           set -euo pipefail
@@ -269,7 +269,7 @@ jobs:
             echo
             echo "Deploy with the **Deploy** workflow (environment + version \`$VERSION\`); see docs/releasing.md."
             echo
-            if ls assets/*.exe assets/*.dmg >/dev/null 2>&1; then
+            if ls release-assets/*.exe release-assets/*.dmg >/dev/null 2>&1; then
               echo "## Desktop installers"
               echo
               echo "Windows and macOS installers are **unsigned** (signing is a manual step, docs/releasing.md). Verify downloads with \`sha256sum -c SHA256SUMS\`."
@@ -287,7 +287,7 @@ jobs:
         with:
           name: release-bundle-${{ env.VERSION }}
           path: |
-            assets/
+            release-assets/
             notes.md
       - name: Create the GitHub Release
         if: needs.meta.outputs.publish == 'true'
@@ -300,8 +300,8 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             # Re-run of a release: refresh notes and assets.
             gh release edit "$TAG" --notes-file notes.md
-            gh release upload "$TAG" assets/* --clobber
+            gh release upload "$TAG" release-assets/* --clobber
           else
-            gh release create "$TAG" "${flags[@]}" assets/*
+            gh release create "$TAG" "${flags[@]}" release-assets/*
           fi
           echo "Release: $(gh release view "$TAG" --json url --jq .url)" >> "$GITHUB_STEP_SUMMARY"
