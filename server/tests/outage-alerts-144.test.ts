@@ -71,7 +71,7 @@ test("#144 L1 a LiveKit restart raises one exam-wide alarm and no per-candidate 
   assert.equal(signalsDue(store, listed + 41_000), false);
   // The console gets the alarm's facts.
   const view = listQueue(store, ctx, exam.id, "open", listed + 41_000).items.find((i) => i.kind === "system");
-  assert.deepEqual(view?.alarm, { kind: "media_outage", since: alarms[0].alarm!.since, recovered_at: null });
+  assert.deepEqual(view?.alarm, { kind: "media_outage", since: alarms[0].alarm!.since, recovered_at: null, ended: null });
 });
 
 test("#144 L1 the alarm clears when streams return; a candidate still dark is flagged on its own after the settle time", () => {

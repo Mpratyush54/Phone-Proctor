@@ -2,7 +2,7 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import type { Express, Request, RequestHandler } from "express";
 import { z } from "zod";
 import type { AppConfig } from "./config.js";
-import { ApiError, HEARTBEAT_TIMEOUT_MS, type Store } from "./store.js";
+import { ApiError, enrollmentErasedError, HEARTBEAT_TIMEOUT_MS, type Store } from "./store.js";
 import { requireDesktop } from "./desktop.js";
 import { describeIssues } from "./validation.js";
 import { answerEntryHash, answerGenesis, answerValueHash, computeReceipt, walkAnswerChain, type AnswerRevision } from "./integrity.js";
@@ -1044,6 +1044,7 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
     if (exam.status !== "OPEN" || !store.assessments.has(exam.id)) throw assessmentError("Open enrollment for a saved assessment first.");
     const enrollment = store.enrollments.get(req.body?.enrollmentId);
     if (!enrollment || enrollment.examId !== exam.id) throw new ApiError("NOT_FOUND", "Candidate not found for this exam", 404);
+    if (enrollment.erasedAt !== undefined) throw enrollmentErasedError();
     const code = randomBytes(16).toString("hex");
     const codeExpires = Date.now() + 30 * 60_000;
     // Reissuing access is an explicit authorization reset. A browser admitted
@@ -1171,6 +1172,7 @@ export function installAssessments(app: Express, store: Store, cfg: AppConfig, s
     if (typeof code !== "string" || !/^[a-f0-9]{32}$/.test(code)) throw new ApiError("AUTH_DENIED", "The code is invalid or expired.", 401);
     const digest = hash(store, "candidate-code", code);
     const enrollmentId = desktop.session.enrollmentId;
+    if (store.enrollments.get(enrollmentId)?.erasedAt !== undefined) throw enrollmentErasedError();
     const row = store.candidateAccess.get(enrollmentId);
     if (!row || !csrfMatch(row.codeHash, digest) || row.codeExpires <= Date.now()) {
       throw new ApiError("AUTH_DENIED", "The code is invalid, expired, used, or issued to a different enrollment.", 401);

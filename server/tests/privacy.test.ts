@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
@@ -181,8 +181,12 @@ test("crash between commit and file deletion: rows are gone, the orphan sweep re
   assert.deepEqual(await readdir(dir), [asset + ".bin"], "file left behind");
   // A file young enough to belong to an upload in flight is kept.
   assert.equal(await sweepOrphans(store, storage, async (w) => w(), 3600_000), 0);
-  // A referenced file is never swept, however old.
-  const kept = await addEvidence(store, storage, candidates[0].session.id, Buffer.from("other"));
+  // A referenced file is never swept, however old. (A purged session takes no new uploads, #150: the
+  // referenced row is placed directly.)
+  const kept = randomUUID();
+  store.media.set(kept, { id: kept, orgId: exam.orgId, sessionId: "other-session", key: `${exam.orgId}/other-session/${kept}`, type: "image/jpeg",
+    bytes: 5, sha256: createHash("sha256").update("other").digest("hex"), status: "verified", attempts: 0 });
+  await storage.put(kept, Buffer.from("other"));
   const old = new Date(Date.now() - 2 * 3600_000);
   for (const name of await readdir(dir)) await utimes(path.join(dir, name), old, old);
   await writeFile(path.join(dir, `${kept}.bin.0123456789ab.tmp`), "partial");

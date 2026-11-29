@@ -111,7 +111,13 @@ export const MEDIA_OUTAGE = { minSessions: 5, fraction: 0.5, windowMs: 60_000, s
    * colluding candidates in one exam cannot reach.
    */
   faultMs: 2 * 60_000, scopeMinSessions: 20,
-  /** A loss is held back at most this long (#146 item 1); after that it counts on its own, from then. */
+  /**
+   * A loss is held back at most this long (#146 item 1); after that it counts on its own, from then.
+   * #150 item 1: also each session's budget per alarm, the total time any of its losses were held
+   * back while that alarm was up (a stream that comes back and drops again does not start afresh),
+   * and how long the alarm itself lasts without fresh server evidence (a fault within `faultMs`, or a
+   * drop across the organisation or the server).
+   */
   maxHoldMs: 3 * 60_000 } as const;
 
 /**
@@ -196,6 +202,11 @@ export type SignalState = {
   /** Recent losses per watched stream (#128), for the intermittent rule. */
   streams?: Record<string, Span[]>;
   clipboard?: { episodeId: string; firstAt: number; lastAt: number; count: number };
+  /**
+   * Hold budget under one media-outage alarm (#150 item 1): `alarm` names it (item id and its start),
+   * `usedMs` the time its losses were held back before, `from` since when one is held back now.
+   */
+  outageHold?: { alarm: string; usedMs: number; from?: number };
 };
 
 const examOpen = (store: Store, s: SessionRow) => store.exams.get(s.examId)?.status === "OPEN";
@@ -269,7 +280,7 @@ function settle(store: Store, s: SessionRow, key: string, now: number, clock = t
   if (!c) return;
   const spec = specOf(key);
   // Held back by a media outage while the candidate left the exam (paused, ended): it never opens.
-  if (c.outage && !c.episodeId && !live(store, s)) { delete st.conditions[key]; return; }
+  if (c.outage && !c.episodeId && !live(store, s)) { delete st.conditions[key]; holdEnded(s, now); return; }
   if (!c.episodeId && c.clearedAt === undefined && !c.outage && now - c.since >= openAfter(key, c, clock)) {
     if (!live(store, s)) { delete st.conditions[key]; return; }
     // Offline in a gateway-wide outage the server confirmed (#144 G1): not the candidate's doing, no episode.
@@ -322,7 +333,7 @@ function release(store: Store, s: SessionRow, key: string, at: number) {
   // Its end is known: past the grace it opens now, whatever the clock was still waiting for (#139 J7-2).
   settle(store, s, key, at, false);
   if (!st.conditions[key]) return;
-  if (!c.episodeId) { delete st.conditions[key]; return; }
+  if (!c.episodeId) { delete st.conditions[key]; if (c.outage) holdEnded(s, at); return; }
   c.clearedAt ??= at;
   settle(store, s, key, at);
 }
@@ -1247,11 +1258,14 @@ function mediaWork(store: Store, now: number, apply: boolean) {
     if (item.kind === "system" && item.status === "open" && item.alarm?.kind === "media_outage" && !rooms.has(item.examId)) rooms.set(item.examId, []);
   }
   let due = false;
-  // A loss held back too long counts on its own from now (#146 item 1), whatever the alarm.
-  for (const sessions of rooms.values()) {
+  // A loss held back too long counts on its own from now (#146 item 1), whatever the alarm; so do a
+  // session's losses once its hold budget under the alarm is spent (#150 item 1).
+  for (const [examId, sessions] of rooms) {
+    const alarm = alarmKey(mediaItem(store, examId));
     for (const s of sessions) {
+      const spent = alarm !== undefined && holdUsed(s, alarm, now) >= MEDIA_OUTAGE.maxHoldMs;
       for (const [, c] of lostConditions(s)) {
-        if (!c.outage || now - (c.heldAt ?? now) < MEDIA_OUTAGE.maxHoldMs) continue;
+        if (!c.outage || (!spent && now - (c.heldAt ?? now) < MEDIA_OUTAGE.maxHoldMs)) continue;
         due = true;
         if (!apply) continue;
         delete c.outage;
@@ -1260,6 +1274,7 @@ function mediaWork(store: Store, now: number, apply: boolean) {
         c.capped = true;
         c.since = now;
       }
+      if (apply) holdEnded(s, now);
     }
   }
   // Per room, the sessions whose loss is part of the outage (held back) or recent enough to be (lost
@@ -1293,8 +1308,11 @@ function mediaWork(store: Store, now: number, apply: boolean) {
     const alarmOn = !!item && item.alarm!.recoveredAt === undefined;
     // Raised only on server-side evidence (#146 item 1). It lasts while losses are held back
     // together; once every hold has run out (maxHoldMs) the losses count one by one and it ends.
+    // Past maxHoldMs it needs fresh server evidence to go on (#150 item 1): candidates cycling their
+    // streams keep "most of the room" dark, but never the server's own evidence.
     const together = down.length >= MEDIA_OUTAGE.minSessions && down.length >= MEDIA_OUTAGE.fraction * sessions.length;
-    const holds = together && (alarmOn || evidence(examId));
+    const young = alarmOn && now - item!.alarm!.since < MEDIA_OUTAGE.maxHoldMs;
+    const holds = together && (young || evidence(examId));
     if (holds) {
       const fresh = down.flatMap((s) => lostConditions(s).filter(([, c]) => !c.outage && !c.capped && c.since >= now - MEDIA_OUTAGE.windowMs)
         .map(([key]) => [s, key] as const));
@@ -1303,8 +1321,14 @@ function mediaWork(store: Store, now: number, apply: boolean) {
       if (!apply) continue;
       // Dated from the first loss that is part of it.
       const since = Math.min(now, ...down.flatMap((s) => lostConditions(s).filter(([, c]) => c.outage || c.since >= now - MEDIA_OUTAGE.windowMs).map(([, c]) => c.since)));
-      for (const [s, key] of fresh) holdBack(store, s, key, now);
-      if (!alarmOn) raiseMediaAlarm(store, examId, item, since, now);
+      const alarm = alarmKey(alarmOn ? item : raiseMediaAlarm(store, examId, item, since, now))!;
+      for (const [s, key] of fresh) {
+        // A session that already spent its budget under this alarm (#150 item 1): a new loss is its own,
+        // flagged after the usual grace, and no longer counts toward the outage.
+        if (holdUsed(s, alarm, now) >= MEDIA_OUTAGE.maxHoldMs) { s.signals!.conditions[key].capped = true; continue; }
+        holdBack(store, s, key, now);
+        holdStarted(s, alarm, now);
+      }
     } else if (held || alarmOn) {
       due = true;
       if (!apply) continue;
@@ -1317,11 +1341,14 @@ function mediaWork(store: Store, now: number, apply: boolean) {
           c.since = now;
           c.waitMs = MEDIA_OUTAGE.settleMs;
         }
+        holdEnded(s, now);
       }
       if (alarmOn) {
         item!.alarm!.recoveredAt = now;
-        // Held too long (maxHoldMs): the streams still lost are flagged one by one from here.
-        const capped = sessions.some((s) => lostConditions(s).some(([, c]) => c.capped));
+        // Held too long (maxHoldMs, a spent hold budget, or no fresh server evidence past it, #150 item 1):
+        // the streams still lost are flagged one by one from here; the media server may still be down.
+        const capped = together || sessions.some((s) => lostConditions(s).some(([, c]) => c.capped));
+        item!.alarm!.ended = capped ? "capped" : "recovered";
         item!.reason = capped ? "Streams still lost are now flagged one by one. Review what happened meanwhile, then acknowledge."
           : "Live video is back. Review what happened meanwhile, then acknowledge.";
         item!.updatedAt = now;
@@ -1349,7 +1376,32 @@ function holdBack(store: Store, s: SessionRow, key: string, now: number) {
   if (!st.conditions[key] && streamLost(s, stream)) st.conditions[key] = { since: now, details: { stream }, outage: true, heldAt: now };
 }
 
-function raiseMediaAlarm(store: Store, examId: string, item: TriageItem | undefined, since: number, now: number) {
+/** Names one media-outage alarm (#150 item 1): re-raising the same item starts a new one. */
+const alarmKey = (item: TriageItem | undefined) => item?.alarm && item.alarm.recoveredAt === undefined ? `${item.id}:${item.alarm.since}` : undefined;
+
+/** Time the session's losses were held back under this alarm, the current hold included (#150 item 1). */
+function holdUsed(s: SessionRow, alarm: string, now: number) {
+  const h = s.signals?.outageHold;
+  if (!h || h.alarm !== alarm) return 0;
+  return h.usedMs + (h.from !== undefined ? Math.max(0, now - h.from) : 0);
+}
+
+/** One of the session's losses is held back under this alarm from `now`. */
+function holdStarted(s: SessionRow, alarm: string, now: number) {
+  const st = state(s);
+  if (st.outageHold?.alarm !== alarm) st.outageHold = { alarm, usedMs: 0 };
+  st.outageHold.from ??= now;
+}
+
+/** None of the session's losses is held back any more: the time since `from` is spent from its budget. */
+function holdEnded(s: SessionRow, at: number) {
+  const h = s.signals?.outageHold;
+  if (!h || h.from === undefined || lostConditions(s).some(([, c]) => c.outage)) return;
+  h.usedMs += Math.max(0, at - h.from);
+  delete h.from;
+}
+
+function raiseMediaAlarm(store: Store, examId: string, item: TriageItem | undefined, since: number, now: number): TriageItem {
   // No duration in the text: the console words it from `alarm.since` at view time.
   const reason = "Live video stopped for most candidates at once (media server). For the first few minutes their streams are not flagged one by one: watch candidates directly until it is back.";
   if (item) {
@@ -1358,7 +1410,7 @@ function raiseMediaAlarm(store: Store, examId: string, item: TriageItem | undefi
     item.severity = "high";
     item.updatedAt = now;
     persistItem(item);
-    return;
+    return item;
   }
   const exam = store.exams.get(examId)!;
   const created: TriageItem = {
@@ -1368,6 +1420,7 @@ function raiseMediaAlarm(store: Store, examId: string, item: TriageItem | undefi
   store.triageItems.set(created.id, created);
   store.audit.push({ orgId: exam.orgId, action: "media.outage", payload: { examId, itemId: created.id, since } });
   persistItem(created);
+  return created;
 }
 
 // ---------------------------------------------------------------- periodic work

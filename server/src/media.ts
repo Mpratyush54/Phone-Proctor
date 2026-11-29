@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import express, { type Express, type Request, type RequestHandler } from "express";
 import { mediaEnabled, type AppConfig } from "./config.js";
-import { ApiError, type BeaconChirp, type SessionMedia, type StaffContext, type Store } from "./store.js";
+import { ApiError, sessionErased, type BeaconChirp, type SessionMedia, type StaffContext, type Store } from "./store.js";
 import { managedFingerprint, requireDesktop } from "./desktop.js";
 import { candidateAdmission } from "./admission.js";
 import { noteParticipant, recordGrant, staffIdentity, tokenIdentity } from "./media-revoke.js";
@@ -296,6 +296,8 @@ function liveStreams(media: SessionMedia) {
  * `phone-front`, the room view (`phone:front`, auxiliary: never reported lost). A camera track
  * without a name (older apps) is the desk view.
  *
+ * Nothing is applied to an erased or purged session (#150 item 4).
+ *
  * `synthetic`: an event the room reconciliation inferred from a listing (media-reconcile.ts), not one
  * LiveKit sent. It never tombstones (#133): a track or participant it marks gone is not recorded as
  * removed or departed, so a later listing (or webhook) that still shows it brings it back.
@@ -314,6 +316,9 @@ export function applyWebhook(store: Store, event: WebhookEvent, now = Date.now()
   if (!session || session.examId !== room[1].toLowerCase() || !device || device.kind !== kind || device.enrollmentId !== session.enrollmentId) {
     return { applied: false, reason: "unknown participant" };
   }
+  // Erased or purged (#150 item 4): its media state was deleted and stays deleted, whatever LiveKit
+  // still reports (the eviction's own participant_left, a late event, a room listing).
+  if (sessionErased(store, session)) return { applied: false, reason: "erased" };
   const who = rawIdentity.toLowerCase();
   const media = session.media ??= { streams: {}, seen: [] };
   const tracks = media.tracks ??= {};

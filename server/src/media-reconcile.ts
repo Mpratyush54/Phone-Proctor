@@ -1,6 +1,6 @@
 import { applyWebhook, IDENTITY, mediaPolicy, roomName } from "./media.js";
 import { listedParticipantDue, noteListedParticipant, type ListedParticipant, type RoomService } from "./media-revoke.js";
-import type { Store } from "./store.js";
+import { sessionErased, type Store } from "./store.js";
 import { noteMediaFault } from "./signals.js";
 
 /**
@@ -44,7 +44,7 @@ const ended = (s: { desired: string; observed: string }) => s.desired === "ENDED
 export function reconcileTargets(store: Store): string[] {
   const exams = new Set<string>();
   for (const session of store.sessions.values()) {
-    if (ended(session) || exams.has(session.examId)) continue;
+    if (ended(session) || exams.has(session.examId) || sessionErased(store, session)) continue;
     if (store.exams.get(session.examId)?.status !== "OPEN" || mediaPolicy(store, session.examId).transport !== "livekit") continue;
     exams.add(session.examId);
   }
@@ -77,7 +77,7 @@ export type ReconcileResult = { published: number; unpublished: number; left: nu
  * Apply one room listing taken at `listedAt` (ms). Listed device tracks the server does not hold as
  * live are published; live tracks older than the listing (`settledBefore`) that the room no longer
  * has are unpublished (participant_left when the whole participant is gone and nothing about it is
- * newer than the listing).
+ * newer than the listing). Erased or purged sessions are left alone (#150 item 4).
  */
 export function reconcileRoom(store: Store, examId: string, participants: ListedParticipant[], listedAt: number): ReconcileResult {
   const room = { name: roomName(examId) };
@@ -96,7 +96,7 @@ export function reconcileRoom(store: Store, examId: string, participants: Listed
   }
   const createdAt = listedAt / 1000;
   for (const session of store.sessions.values()) {
-    if (session.examId !== examId || !session.media?.tracks) continue;
+    if (session.examId !== examId || !session.media?.tracks || sessionErased(store, session)) continue;
     const tracks = session.media.tracks;
     // Live tracks with a real SID that the room no longer has, grouped by participant.
     const missing = new Map<string, Array<[string, (typeof tracks)[string]]>>();
@@ -127,12 +127,18 @@ export function reconcileRoom(store: Store, examId: string, participants: Listed
   return result;
 }
 
+/** A listed device identity whose session was erased or purged (#150 item 4): its tracks are never replayed. */
+function erasedIdentity(store: Store, identity: string) {
+  const session = store.sessions.get(IDENTITY.exec(identity)?.[1]?.toLowerCase() ?? "");
+  return !!session && sessionErased(store, session);
+}
+
 /** True when reconcileRoom would change something (a read: decides whether a pass needs a write). */
 export function reconcileDue(store: Store, examId: string, participants: ListedParticipant[], listedAt: number) {
   const settled = settledBefore(listedAt);
   const live = new Map<string, number>();
   for (const session of store.sessions.values()) {
-    if (session.examId !== examId) continue;
+    if (session.examId !== examId || sessionErased(store, session)) continue;
     for (const [sid, track] of Object.entries(session.media?.tracks ?? {})) {
       if (track.real) live.set(sid, track.live ? track.at : track.removedAt !== undefined ? -1 : -2);
     }
@@ -143,7 +149,7 @@ export function reconcileDue(store: Store, examId: string, participants: ListedP
       listed.add(track.sid);
       // Listed but not live here: a missed publish, unless the SID was removed (never comes back).
       const at = live.get(track.sid);
-      if ((at === undefined || at === -2) && IDENTITY.test(p.identity)) return true;
+      if ((at === undefined || at === -2) && IDENTITY.test(p.identity) && !erasedIdentity(store, p.identity)) return true;
     }
   }
   for (const [sid, at] of live) if (at >= 0 && at < settled && !listed.has(sid)) return true;

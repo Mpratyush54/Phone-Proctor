@@ -6,8 +6,9 @@ import { ConfirmDialog, EmptyState, ErrorNotice, Icon, Loading, PageHeader, useR
 import { QUEUE_PAGE_SIZE, queueWindow } from "../queue-page";
 import { needsRefresh, usePush } from "../push";
 import { queueOrder } from "../attention";
-import { ACTION_LABELS, actionsFor, ago, canClaim, collapseFindings, describeEvidence, describeFinding, handledLabel, itemSummary, severityChip, type ActionSpec, type QueueItem, type QueueList } from "../queue";
+import { ACTION_LABELS, actionsFor, activeMediaOutage, ago, canClaim, collapseFindings, describeEvidence, describeFinding, handledLabel, itemSummary, severityChip, type ActionSpec, type QueueItem, type QueueList } from "../queue";
 import { AiChecksAlarm } from "../components/AiChecksAlarm";
+import { MediaOutageAlarm } from "../components/MediaOutageAlarm";
 import { ClipList, StillStrip } from "../components/EvidenceMedia";
 import "./queue.css";
 
@@ -39,6 +40,7 @@ export function Queue() {
   // Waiting items: exam-wide alarms first, then escalated and by severity (attention.ts, #134).
   const items = React.useMemo(() => view === "open" ? queueOrder(list.data?.items ?? []) : list.data?.items ?? [], [list.data, view]);
   const now = list.data?.server_time ?? Date.now();
+  const mediaOutage = activeMediaOutage(list.data?.items);
   // A link to one item (#item-<id>, from a candidate's timeline or the live desk) scrolls to it once it is listed.
   const target = useLocation().hash.replace(/^#item-/, "");
   const scrolled = React.useRef("");
@@ -88,6 +90,7 @@ export function Queue() {
       </div>}
       <ErrorNotice error={list.error} retry={list.retry}/>
       {list.data?.ai_worker?.state === "down" && <AiChecksAlarm silentS={list.data.ai_worker.silent_s}/>}
+      {view === "open" && mediaOutage?.alarm && <MediaOutageAlarm since={mediaOutage.alarm.since} now={now}/>}
       <ErrorNotice error={error}/>
       {notice && <div className="notice notice-success" role="status"><Icon name="check"/><span>{notice}</span></div>}
       {list.loading && !list.data ? <Loading label="Loading the queue…"/>

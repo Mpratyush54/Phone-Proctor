@@ -5,7 +5,7 @@ import { mediaEnabled, type AppConfig } from "./config.js";
 import { enqueuePersist, insertAiFinding, upsertTriageItem } from "./db/persist.js";
 import { accessToken, mediaPolicy, roomName, screenCode, SCREEN_CODE_WINDOW_MS, verifyScreenCode, WORKER_MEDIA_TOKEN_TTL_S } from "./media.js";
 import { reconcileGrants, recordGrant } from "./media-revoke.js";
-import { ApiError, type StaffContext, type Store } from "./store.js";
+import { ApiError, erasedError, sessionErased, type StaffContext, type Store } from "./store.js";
 import { parseBody } from "./validation.js";
 import { textFingerprint, workerChecks } from "./prechecks.js";
 import { baselineKinds } from "./worker-baselines.js";
@@ -236,7 +236,12 @@ export type TriageItem = {
   claimedBy?: string; claimUntil?: number; resolvedBy?: string; resolvedAt?: number; action?: TriageAction; note?: string;
   /** For `system` items: what the alarm is about, when it began and when it cleared. */
   /** `worker_silent`: the AI worker stopped polling (#118); `media_outage`: most of the room's streams dropped together (#144 L1). */
-  alarm?: { kind: "worker_silent" | "media_outage"; since: number; recoveredAt?: number };
+  /**
+   * `ended` (media_outage, #152 F2): why it ended. `recovered`: live video came back; `capped`: the
+   * holds ran out (or the server evidence stopped) while streams were still lost, which are now
+   * flagged one by one; the media server may still be down.
+   */
+  alarm?: { kind: "worker_silent" | "media_outage"; since: number; recoveredAt?: number; ended?: "recovered" | "capped" };
   /**
    * For CLOCK_HOLD_REVIEW items: the facts behind the decision (#118), so the console words it at view time.
    * `offlineMs`: unconfirmed offline time when raised (under any hold, #121); `interruptedMs`: unconfirmed
@@ -556,16 +561,9 @@ export function findingProblem(store: Store, examId: string, input: FindingInput
   return undefined;
 }
 
-/**
- * The candidate was erased, or the session's evidence purged (#146 item 3): a late finding or still
- * would recreate AI data, risk and an ai_finding row for them. Refused for good, whatever the spans.
- */
-export function sessionErased(store: Store, session: SessionRow) {
-  return store.enrollments.get(session.enrollmentId)?.erasedAt !== undefined || session.evidencePurgedAt !== undefined
-    || store.privacy.purged[session.id] !== undefined;
-}
-/** The refusal for an erased or purged session: final (`retryable: false` in a batch; 409 on its own, which the worker drops for good). */
-export const erasedError = () => new ApiError("SESSION_ERASED", "This candidate's data was erased or purged: nothing more is stored for them.", 409);
+// The erased-session check is shared with the store's human findings, appeals and uploads and with
+// the media webhooks (#150): a late finding or still would recreate AI data, risk and an ai_finding row.
+export { erasedError, sessionErased };
 
 /** Allowance at the edges of an in-exam span for the worker's frame clock (#144 F1). */
 const SPAN_SKEW_MS = 2_000;
@@ -706,7 +704,9 @@ export function listQueue(store: Store, ctx: StaffContext, examId: string, statu
       claim_until: claimed ? item.claimUntil : null,
       lifecycle: session?.observed, placement_accepted_at: session?.placementAcceptedAt ?? null,
       // Facts the console words at view time (durations are never baked into the reason text).
-      ...(item.alarm ? { alarm: { kind: item.alarm.kind, since: item.alarm.since, recovered_at: item.alarm.recoveredAt ?? null } } : {}),
+      ...(item.alarm ? { alarm: { kind: item.alarm.kind, since: item.alarm.since, recovered_at: item.alarm.recoveredAt ?? null,
+        // How a media alarm ended (#152 F2): null while it is on.
+        ...(item.alarm.kind === "media_outage" ? { ended: item.alarm.recoveredAt === undefined ? null : item.alarm.ended ?? "recovered" } : {}) } } : {}),
       ...(item.review ? { review: { offline_ms: item.review.offlineMs ?? null, interrupted_ms: item.review.interruptedMs ?? null,
         paused_since: item.review.pausedSince ?? null, cap_ms: item.review.capMs ?? null, hold_reason: item.review.holdReason ?? null } } : {}),
       ...(item.status === "resolved" ? { resolved_by: item.resolvedBy, resolved_at: item.resolvedAt, action: item.action, note: item.note } : {}),
