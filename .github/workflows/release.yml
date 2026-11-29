@@ -54,7 +54,7 @@ jobs:
       desktop_cert_windows: ${{ steps.d.outputs.cert_windows }}
       desktop_cert_macos: ${{ steps.d.outputs.cert_macos }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: v
         name: Resolve the version
         env:
@@ -121,7 +121,7 @@ jobs:
       contents: read
       packages: write
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         image: [control-plane, ai-worker]
     env:
@@ -129,7 +129,7 @@ jobs:
       LOCAL: phone-proctor-${{ matrix.image }}:ci
       REMOTE: ghcr.io/${{ needs.meta.outputs.owner }}/phone-proctor-${{ matrix.image }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-buildx-action@v3
       - name: Build
         uses: docker/build-push-action@v6
@@ -217,7 +217,7 @@ jobs:
       TAG: ${{ needs.meta.outputs.tag }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - uses: actions/download-artifact@v4

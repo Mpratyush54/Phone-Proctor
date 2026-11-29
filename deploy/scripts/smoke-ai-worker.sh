@@ -18,7 +18,7 @@ out="$(docker run --rm "$IMAGE" --exam smoke 2>&1)"; code=$?
 set -e
 [[ $code -eq 2 && "$out" == *WORKER_SERVICE_TOKEN* ]] || fail "expected a missing-credential error (exit 2), got $code: $out"
 
-docker run --rm --entrypoint python "$IMAGE" - <<'PY' || fail "dependency / model check failed"
+docker run --rm -i --entrypoint python "$IMAGE" - <<'PY' || fail "dependency / model check failed"
 import os
 import cv2, numpy as np
 import livekit.rtc  # noqa: F401  (native livekit_ffi must load)

@@ -47,6 +47,7 @@ def fetch(url: str, target: Path, expected: str, attempts: int = 4) -> None:
             actual = sha256(part)
             if actual != expected:
                 raise ValueError(f"SHA-256 mismatch for {target.name}: got {actual}, expected {expected}")
+            part.chmod(0o644)  # mkstemp creates 0600; the worker runs as another user
             part.replace(target)
             return
         except Exception as error:  # network errors and digest mismatches are retried, then fatal
