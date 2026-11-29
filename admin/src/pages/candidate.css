@@ -122,3 +122,7 @@ details.assessment-question > summary { cursor: pointer; font-weight: var(--weig
   .candidate-main { padding: var(--space-5) var(--space-4) var(--space-6); }
   .candidate-buttons button { flex: 1 1 auto; }
 }
+/* Signed in through the app: the candidate code is only another way in (candidate sign-in). */
+.candidate-code-other summary { cursor: pointer; font-weight: 600; }
+.candidate-code-other form { display: grid; gap: var(--space-3); margin-top: var(--space-3); }
+.candidate-code-other form label { display: grid; gap: var(--space-2); }

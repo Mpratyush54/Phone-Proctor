@@ -10,8 +10,10 @@ import { plural } from "../labels";
 import { ExamStaff } from "../components/ExamStaff";
 import { CloseExam } from "../components/CloseExam";
 import "../components/exam-tools.css";
+import { credentialsCsv, credentialSlipsHtml, signInLabel, type CredentialBatch, type SignInStatus } from "../credentials";
+import { publicApiOrigin } from "../pairing";
 type Exam = { id: string; code: string; title: string; status: string; version: number; policy?: { body: Record<string, unknown>; version: number; immutable: boolean }; has_question_paper?: boolean };
-type Enrollment = { id: string; studentExternalId: string; displayName: string };
+type Enrollment = { id: string; studentExternalId: string; displayName: string; erasedAt?: number | null; sign_in?: SignInStatus };
 export function ExamSetup({ embedded, onChanged }: { embedded?: boolean; onChanged?: () => void | Promise<unknown> }) {
   const { id = "" } = useParams(); const auth = useAuth(); const examList = React.useContext(ExamsContext);
   const exam = useResource<Exam>(() => api(`/api/v1/exams/${id}`), [id]);
@@ -26,6 +28,11 @@ export function ExamSetup({ embedded, onChanged }: { embedded?: boolean; onChang
   const [notice, setNotice] = React.useState(""); const [confirmation, setConfirmation] = React.useState(false);
   const [token, setToken] = React.useState<{ token: string; expires_at?: number | string; candidate: string } | null>(null);
   const [tokenFor, setTokenFor] = React.useState<Enrollment | null>(null);
+  /** Sign-in details: confirm generating for everyone without one, confirm one reset, and the one-time view. */
+  const [generateAsk, setGenerateAsk] = React.useState(false);
+  const [resetFor, setResetFor] = React.useState<Enrollment | null>(null);
+  const [issued, setIssued] = React.useState<CredentialBatch | null>(null);
+  const [tokenCandidate, setTokenCandidate] = React.useState("");
   const [policyDirty, setPolicyDirty] = React.useState(false);
   const dirty = csv.trim() !== "";
   useUnsavedChanges(dirty);
@@ -56,8 +63,28 @@ export function ExamSetup({ embedded, onChanged }: { embedded?: boolean; onChang
     try { const result = await api(`/api/v1/enrollments/${candidate.id}/token`, { method: "POST", body: "{}" }); setToken({ ...result, candidate: candidate.displayName }); }
     catch (e) { setError(e); } finally { setBusy(""); setTokenFor(null); }
   }
+  async function generateCredentials() {
+    setBusy("generate"); setError(null); setNotice("");
+    try {
+      const result = await api(`/api/v1/exams/${id}/candidate-credentials`, { method: "POST", body: "{}" });
+      if (result.items?.length) setIssued(result);
+      else setNotice("Every candidate on this roster already has sign-in details. Use Reset password for a candidate who lost theirs.");
+      roster.retry();
+    } catch (e) { setError(e); } finally { setBusy(""); setGenerateAsk(false); }
+  }
+  async function resetCredential(candidate: Enrollment) {
+    setBusy("reset:" + candidate.id); setError(null); setNotice("");
+    try {
+      const result = await api(`/api/v1/exams/${id}/candidate-credentials/${candidate.id}/reset`, { method: "POST", body: "{}" });
+      setIssued({ exam: result.exam, items: [{ enrollment_id: result.enrollment_id, user_id: result.user_id, display_name: result.display_name, password: result.password }] });
+      roster.retry();
+    } catch (e) { setError(e); } finally { setBusy(""); setResetFor(null); }
+  }
+  const canIssue = auth.can("roster.import") && exam.data?.status !== "CLOSED";
+  const rows = roster.data?.items ?? [];
+  const withoutSignIn = rows.filter((row) => !row.erasedAt && row.sign_in && !row.sign_in.issued).length;
   const content = <>
-    {auth.can("exam.write") && <section className="panel"><div className="panel-heading"><div><h2>Question paper</h2><p>Write the questions before opening enrollment. Afterwards, issue candidate codes and review submissions there.</p></div><Link className="button" to={`/exams/${id}/assessment`}>Open question paper</Link></div></section>}
+    {auth.can("exam.write") && <section className="panel"><div className="panel-heading"><div><h2>Question paper</h2><p>Write the questions before opening enrollment. Afterwards, review submissions there.</p></div><Link className="button" to={`/exams/${id}/assessment`}>Open question paper</Link></div></section>}
     <ErrorNotice error={exam.error} retry={exam.retry}/><ErrorNotice error={error}/>{notice && <div className="notice notice-success" role="status"><Icon name="check"/>{notice}</div>}
     {exam.loading ? <Loading label="Loading exam setup…"/> : exam.data && <>
     <section className="panel"><div className="panel-heading"><div><h2>Enrollment and policy</h2><p>Check these settings before inviting candidates.</p></div><Status value={exam.data.status}/></div>
@@ -68,10 +95,25 @@ export function ExamSetup({ embedded, onChanged }: { embedded?: boolean; onChang
     {auth.can("roster.import") && exam.data.status !== "CLOSED" && <section className="panel"><div className="panel-heading"><div><h2>Import candidates</h2><p>Paste a CSV with a unique candidate ID and a display name for each candidate.</p></div><Icon name="people"/></div><form className="panel-body" onSubmit={importRoster}><label htmlFor="roster-csv">Candidate CSV {dirty && <span className="unsaved-label">Unsaved</span>}</label><textarea id="roster-csv" className="csv-input" rows={5} spellCheck={false} value={csv} placeholder={`${ROSTER_HEADER}\nS1001,Ada Lovelace\nS1002,"Hopper, Grace"`} aria-invalid={csvProblems.length > 0} aria-describedby={csvProblems.length ? "roster-csv-help roster-csv-problems" : "roster-csv-help"} onChange={(e) => { setCsv(e.target.value); if (csvProblems.length) setCsvProblems([]); }}/>
       {csvProblems.length > 0 && <ul className="csv-problems" id="roster-csv-problems" role="alert">{csvProblems.map((problem) => <li key={problem} className="field-error">{problem}</li>)}</ul>}
       <div className="form-footer"><span className="field-help" id="roster-csv-help">First line: {ROSTER_HEADER}. Names containing commas can be quoted.</span><button disabled={!!busy || !dirty}>{busy === "import" ? "Importing…" : "Import candidates"}</button></div></form></section>}
-    <section className="panel"><div className="panel-heading"><h2>Candidate roster</h2><span className="muted">{roster.data ? plural(roster.data.items.length, "candidate") : "—"}</span></div><ErrorNotice error={roster.error} retry={roster.retry}/>{roster.loading ? <Loading label="Loading candidates…"/> : roster.data?.items.length ? <div className="table-scroll"><table><thead><tr><th>Candidate</th><th>Candidate ID</th>{auth.can("roster.import") && exam.data.status !== "CLOSED" && <th>Laptop token</th>}</tr></thead><tbody>{roster.data.items.map((candidate) => <tr key={candidate.id}><td>{candidate.displayName}</td><td className="mono">{candidate.studentExternalId}</td>{auth.can("roster.import") && exam.data?.status !== "CLOSED" && <td><button className="button-small" disabled={!!busy} onClick={() => setTokenFor(candidate)}>{busy === candidate.id ? "Issuing…" : "Issue laptop token"}</button></td>}</tr>)}</tbody></table></div> : !roster.error && <EmptyState title="No candidates yet" description="Import your roster above to add candidates to this exam."/>}</section>
+    <section className="panel"><div className="panel-heading"><div><h2>Candidate roster</h2>
+      {canIssue && <p>Candidates sign in to the Phone-Proctor app with their User ID (their candidate ID) and a password from you. Generate sign-in details, then hand each candidate their slip.</p>}</div>
+      <span className="heading-actions"><span className="muted">{roster.data ? plural(rows.length, "candidate") : "—"}</span>
+      {canIssue && rows.length > 0 && <button className="button-primary" disabled={!!busy || withoutSignIn === 0} onClick={() => setGenerateAsk(true)}>{busy === "generate" ? "Generating…" : "Generate sign-in details"}</button>}</span></div>
+      <ErrorNotice error={roster.error} retry={roster.retry}/>{roster.loading ? <Loading label="Loading candidates…"/> : rows.length ? <div className="table-scroll"><table><thead><tr><th>Candidate</th><th>User ID</th>{canIssue && <th>Sign-in</th>}{canIssue && <th><span className="sr-only">Actions</span></th>}</tr></thead><tbody>{rows.map((candidate) => <tr key={candidate.id}><td>{candidate.displayName}</td><td className="mono">{candidate.studentExternalId}</td>
+        {canIssue && <td>{candidate.erasedAt ? "Erased" : signInLabel(candidate.sign_in)}</td>}
+        {canIssue && <td>{!candidate.erasedAt && candidate.sign_in?.issued && <button className="button-small" disabled={!!busy} onClick={() => setResetFor(candidate)}>{busy === "reset:" + candidate.id ? "Resetting…" : "Reset password"}</button>}</td>}</tr>)}</tbody></table></div> : !roster.error && <EmptyState title="No candidates yet" description="Import your roster above to add candidates to this exam."/>}
+      {canIssue && rows.length > 0 && <details className="other-ways"><summary>Other ways to connect</summary>
+        <p className="field-help">For managed laptops set up by IT, or when sign-in isn't possible: a laptop token connects a laptop once (the candidate types it in the app under Other ways to connect), and the candidate then enters a candidate code on the exam page (issue it on the question paper page).</p>
+        <div className="form-footer"><label>Candidate<select value={tokenCandidate} onChange={(e) => setTokenCandidate(e.target.value)}>
+          <option value="">Select a candidate</option>{rows.filter((row) => !row.erasedAt).map((row) => <option key={row.id} value={row.id}>{row.displayName} ({row.studentExternalId})</option>)}</select></label>
+          <button disabled={!!busy || !tokenCandidate} onClick={() => setTokenFor(rows.find((row) => row.id === tokenCandidate) ?? null)}>{busy && busy === tokenCandidate ? "Issuing…" : "Issue laptop token"}</button></div>
+      </details>}</section>
     {exam.data.status === "OPEN" && auth.can("exam.end") && <CloseExam examId={id} title={exam.data.title} onClosed={async (message) => { setNotice(message); examList.reload(); await changed(); }}/>}
     </>}
     {token && <TokenDialog token={token.token} candidate={token.candidate} onClose={() => setToken(null)}/>}
+    {generateAsk && <ConfirmDialog title={`Generate sign-in details for ${plural(withoutSignIn, "candidate")}?`} description="Each candidate without sign-in details gets a password. The passwords are shown only now: download or print them before you close the next window. Candidates who already have sign-in details keep theirs." confirmLabel="Generate" busyLabel="Generating…" busy={busy === "generate"} onConfirm={() => void generateCredentials()} onCancel={() => setGenerateAsk(false)}/>}
+    {resetFor && <ConfirmDialog title={`Reset the password for ${resetFor.displayName}?`} description="Their old password stops working at once, in every exam of your institution, and any sign-in lockout is cleared. A laptop they have already signed in on keeps working." confirmLabel="Reset password" busyLabel="Resetting…" busy={busy === "reset:" + resetFor.id} onConfirm={() => void resetCredential(resetFor)} onCancel={() => setResetFor(null)}/>}
+    {issued && <IssuedDialog batch={issued} onClose={() => setIssued(null)}/>}
     {tokenFor && <ConfirmDialog title={`Issue a laptop token for ${tokenFor.displayName}?`} description="The token works once and links this candidate to their laptop. Share it only with this candidate." confirmLabel="Issue laptop token" busyLabel="Issuing…" busy={busy === tokenFor.id} onConfirm={() => void issueToken(tokenFor)} onCancel={() => setTokenFor(null)}/>}
     {confirmation && <ConfirmDialog title="Open enrollment?" description={paperMissing ? "This exam has no question paper. Opening locks the observation policy, and a paper can't be added afterwards." : "This locks the observation policy and the question paper."}
       confirmLabel={paperMissing ? "Open without a paper" : "Open enrollment"} busyLabel="Opening…" busy={busy === "open"} confirmDisabled={paperMissing && !openWithoutPaper}
@@ -102,6 +144,53 @@ function TokenDialog({ token, candidate, onClose }: { token: string; candidate: 
     <code ref={value} tabIndex={-1} className="token-value" aria-label="Laptop token" onFocus={select}>{token}</code>
     {copyFailed && <p className="field-help" role="status">Clipboard access is unavailable. The token is selected: copy it with Ctrl+C or ⌘C.</p>}
     <div className="dialog-actions"><button onClick={() => void copy()}>{copied ? "Copied" : "Copy laptop token"}</button><button className="button-primary" onClick={onClose}>Done</button></div>
+  </dialog>;
+}
+
+/**
+ * Just-generated or reset sign-in details. Passwords are shown only now (the server keeps a hash),
+ * so staff download them as CSV or print slips before closing.
+ */
+function IssuedDialog({ batch, onClose }: { batch: CredentialBatch; onClose: () => void }) {
+  const ref = React.useRef<HTMLDialogElement>(null);
+  const id = React.useId();
+  const [saved, setSaved] = React.useState(false);
+  const [note, setNote] = React.useState("");
+  const server = publicApiOrigin(import.meta.env.VITE_PUBLIC_API_ORIGIN, window.location.origin);
+  React.useEffect(() => { const dialog = ref.current; if (dialog && !dialog.open) dialog.showModal(); return () => dialog?.close(); }, []);
+  const fileName = (ext: string) => `sign-in-${(batch.exam.code || batch.exam.id).replace(/[^\w-]+/g, "_")}.${ext}`;
+  function download(content: string, type: string, name: string) {
+    const url = URL.createObjectURL(new Blob([content], { type }));
+    const link = document.createElement("a");
+    link.href = url; link.download = name; document.body.appendChild(link); link.click(); link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setSaved(true);
+  }
+  function printSlips() {
+    const html = credentialSlipsHtml(batch, server);
+    const view = window.open("", "_blank");
+    if (!view) {
+      download(html, "text/html", fileName("html"));
+      setNote("Pop-ups are blocked, so the slips were downloaded instead. Open the file and print it.");
+      return;
+    }
+    view.document.open(); view.document.write(html); view.document.close();
+    view.focus(); view.print();
+    setSaved(true);
+  }
+  const one = batch.items.length === 1;
+  return <dialog ref={ref} className="confirm-dialog token-dialog credentials-dialog" aria-labelledby={`${id}-title`} aria-describedby={`${id}-description`} onCancel={(e) => { e.preventDefault(); onClose(); }}>
+    <h2 id={`${id}-title`}>{one ? `New password for ${batch.items[0].display_name}` : `Sign-in details for ${plural(batch.items.length, "candidate")}`}</h2>
+    <p id={`${id}-description`}>These passwords are shown only now. Download or print them before closing; they can't be shown again (reset a password if one is lost). Share each one only with its candidate.</p>
+    <div className="table-scroll credentials-table"><table><thead><tr><th>Candidate</th><th>User ID</th><th>Password</th></tr></thead>
+      <tbody>{batch.items.map((item) => <tr key={item.enrollment_id}><td>{item.display_name}</td><td className="mono">{item.user_id}</td><td className="mono credential-password">{item.password}</td></tr>)}</tbody></table></div>
+    <p className="field-help">Server address on the slips: <span className="mono">{server}</span></p>
+    {note && <p className="field-help" role="status">{note}</p>}
+    <div className="dialog-actions">
+      <button onClick={() => download(credentialsCsv(batch, server), "text/csv", fileName("csv"))}>Download CSV</button>
+      <button onClick={printSlips}>Print slips</button>
+      <button className="button-primary" onClick={onClose}>{saved ? "Done" : "Close without saving"}</button>
+    </div>
   </dialog>;
 }
 

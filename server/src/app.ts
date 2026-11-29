@@ -1015,7 +1015,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     catch {
       // A browser gets a page explaining where to go instead (#120); other clients keep the short text.
       if (req.accepts(["text", "html"]) === "html") res.status(403).type("html").send(CANDIDATE_APP_PAGE);
-      else res.status(403).type("text").send("Open your exam in the installed Phone-Proctor app. Ask your invigilator for the app and your laptop token.");
+      else res.status(403).type("text").send("Open your exam in the installed Phone-Proctor app and sign in with your User ID and password. Ask your invigilator for the app and your sign-in details.");
       return;
     }
     res.sendFile(path.join(adminDir, "index.html"), (error) => { if (error) next(error); });

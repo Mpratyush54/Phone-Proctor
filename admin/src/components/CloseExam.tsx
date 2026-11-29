@@ -39,7 +39,7 @@ export function CloseExam({ examId, title, onClosed }: { examId: string; title: 
       confirmLabel={stillTaking ? "End exams and close" : "Close exam"} confirmDisabled={(!!stillTaking && !force) || stepUp || busy === "verify"}
       onConfirm={() => void close()} onCancel={reset}>
       <ul className="dialog-list">
-        <li>No one can be added to the roster, and no new laptop tokens, candidate codes or phone pairings can be issued.</li>
+        <li>No one can be added to the roster, and no new sign-in details, laptop tokens, candidate codes or phone pairings can be issued for this exam.</li>
         <li>Laptop tokens that have not been used stop working.</li>
         <li>Candidates who have not started cannot start.</li>
       </ul>
