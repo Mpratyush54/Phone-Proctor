@@ -152,10 +152,15 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
-          cache-dependency-path: server/package-lock.json
+          cache-dependency-path: |
+            server/package-lock.json
+            admin/package-lock.json
       - run: bash tools/ci/install-system-deps.sh
       - run: python -m pip install -r tools/ci/requirements-ci.txt
       - run: npm --prefix server ci
+      - run: npm --prefix admin ci
+      # The API serves the staff console from server/public, which the admin build writes (vite outDir).
+      - run: npm --prefix admin run build
       - name: server test:integration
         run: npm --prefix server run test:integration
         env:

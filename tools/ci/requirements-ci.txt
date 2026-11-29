@@ -4,3 +4,7 @@
 -r ../../requirements-worker.txt
 pytest==9.2.0
 jsonschema==4.26.0
+# ai/ml_model.py (tests/test_ml_model.py) needs scikit-learn; psutil matches the local venv so
+# tests/test_integrity.py covers the same process-table path as local runs.
+scikit-learn==1.9.1
+psutil==7.2.2
