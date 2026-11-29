@@ -113,7 +113,7 @@ test("staff generate credentials once per candidate, see them only in that respo
       assert.equal(row.sign_in.issued, true);
       assert.equal(row.sign_in.locked_until, null);
     }
-    const passwords = first.body.items.map((item: { password: string }) => item.password.replace("-", ""));
+    const passwords = first.body.items.flatMap((item: { password: string }) => [item.password, item.password.replace("-", "")]);
     const stored = JSON.stringify([...f.store.candidateCredentials.values()]) + JSON.stringify(f.store.audit) + JSON.stringify(roster.body);
     for (const password of passwords) assert.ok(!stored.includes(password), "the password is stored nowhere in plain text");
     const audit = f.store.audit.filter((row) => row.action === "candidate_credential.generated");
@@ -346,6 +346,24 @@ test("credentials are erased with the candidate and an erased candidate cannot s
     assert.equal(reset.body.code, "ENROLLMENT_ERASED");
     const bulk = await f.generate();
     assert.deepEqual(bulk.body.skipped, [{ enrollment_id: enrollment.id, reason: "erased" }]);
+  } finally { await f.close(); }
+});
+
+test("a password reset between the password check and the write wins: the sign-in is refused", async () => {
+  const f = await fixture();
+  try {
+    const { items: [issued] } = (await f.generate()).body;
+    const row = f.store.candidateCredentials.get(credentialKey(f.orgId, "s1001"))!;
+    const verifiedHash = row.hash;
+    // The check before the queue reads the hash it verifies (twice: to verify and to remember it); the
+    // write then sees a reset that landed in between.
+    let reads = 0;
+    Object.defineProperty(row, "hash", { configurable: true, enumerable: true, get: () => (++reads <= 2 ? verifiedHash : "scrypt$reset-in-between") });
+    const raced = await f.signIn({ user_id: "S1001", password: issued.password });
+    assert.ok(reads >= 3, "the write re-read the credential");
+    assert.equal(raced.status, 401);
+    assert.deepEqual(raced.body, { code: "AUTH_DENIED", error: SIGN_IN_FAILED });
+    assert.equal([...f.store.sessions.values()].length, 0, "nothing was enrolled");
   } finally { await f.close(); }
 });
 
