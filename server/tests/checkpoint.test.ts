@@ -49,3 +49,29 @@ test("PostgreSQL checkpoint rolls back failures, excludes second writer and surv
     assert.deepEqual(recovered.orgs.get(org.id), org);
   } finally { await reopened.close(); }
 });
+
+test("an upgrade starts on a checkpoint written before new state existed (maps and sets default empty, config is not state)", () => {
+  // Found on a real upgrade: the network-lock work added a config field to Store and every
+  // existing deployment failed to start with "checkpoint missing state: networkDevelopment".
+  const store = new Store("pepper");
+  const seeded = store.seedDev();
+  const old = captureStore(store) as Record<string, unknown>;
+  assert.equal("networkDevelopment" in old, false, "configuration is never checkpointed");
+  const added = Object.keys(old).filter((key) => {
+    const value = (store as unknown as Record<string, unknown>)[key];
+    return value instanceof Map || value instanceof Set;
+  });
+  assert.ok(added.length > 5);
+  for (const key of added.filter((key) => key !== "orgs")) delete old[key];
+  const fresh = new Store("pepper");
+  fresh.networkDevelopment = true;
+  restoreStore(fresh, old);
+  assert.equal(fresh.orgs.get(seeded.orgId)?.name, "Demo Org");
+  assert.equal(fresh.networkDevelopment, true, "restore leaves configuration alone");
+  const scalar = Object.keys(old).find((key) => typeof old[key] !== "object" || Array.isArray(old[key]));
+  if (scalar) {
+    const broken = { ...old };
+    delete broken[scalar];
+    assert.throws(() => restoreStore(new Store("pepper"), broken), /checkpoint missing state/);
+  }
+});

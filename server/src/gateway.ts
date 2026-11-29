@@ -443,6 +443,8 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
                   // network.ts: the laptop applies its network lock (and must, to start) and reports its hotspot.
                   network_lock_required: policy.open && policy.networkLockRequired,
                   hotspot_required: policy.open && policy.hotspotRequired,
+                  // Windows exam lockdown (desktop app): on while the exam runs; the assistive tools it leaves available.
+                  lockdown_enabled: policy.open && policy.lockdown, lockdown_assistive: policy.lockdownAssistive,
                   desired_lifecycle_state: session.desired, observed_lifecycle_state: session.observed,
                   control_generation: session.controlGen, pending_commands: store.pendingCommands(session.id).length } });
                 return;

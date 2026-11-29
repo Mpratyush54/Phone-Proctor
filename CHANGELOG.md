@@ -36,6 +36,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   `notices.v4.json` (v3 notices unchanged); `phone-status` reports `consent.sensors` and
   `sensors_enabled`; the candidate export adds `phone_sensors.json`. Thresholds in
   docs/detection-limits.md.
+- Windows exam lockdown, server side: exam policy flag `lockdown` (on by default for new exams;
+  console exam setup **Lock the laptop during the exam (Windows)**) and `lockdown_assistive`
+  (Narrator, Magnifier, On-Screen Keyboard; all three when absent). The gateway's `resumed`
+  message carries `lockdown_enabled` and `lockdown_assistive`. The laptop's `LOCKDOWN` events
+  (blocked shortcuts, forced returns, Ctrl+Alt+Del or the lock screen, an unavailable lock) become
+  the findings **Tried to leave the locked exam window** (grouped per 2 minutes) and **Laptop lock
+  could not be turned on**; the server keeps only counts and kinds of shortcut, and only with the
+  laptop.integrity consent. The keyboard and window lock is being built into the Rust + Tauri
+  candidate app; `agent/lockdown_windows.py` is its tested reference implementation (not wired
+  into the Python app) and `tools/lockdown_smoke.py` a log-only check of the real hook.
 - Candidate sign-in with User ID and password. Staff generate per-candidate sign-in details on the
   exam roster (User ID = roster ID; an 8-character password shown once, with CSV download and
   printable slips), reset a password (clearing a lockout), and see who has sign-in details. The

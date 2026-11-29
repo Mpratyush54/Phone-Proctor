@@ -12,11 +12,14 @@ import { accrueClock } from "../assessment.js";
 import { Dirty, StoreTracker, trackerOf, type Recorder } from "./tracking.js";
 import { assemble, IncrementalModel, isManifest, readRows, writePlan, type Manifest } from "./incremental.js";
 
-export const CHECKPOINT_EXCLUDED: ReadonlySet<string> = new Set(["pepper", "healthSnap", "redisDown", "presence", "liveViewers", "liveSignals"]);
+export const CHECKPOINT_EXCLUDED: ReadonlySet<string> = new Set(["pepper", "healthSnap", "redisDown", "presence", "liveViewers", "liveSignals",
+  // Configuration set from AppConfig at startup, not state (network.ts development bypass).
+  "networkDevelopment"]);
 // State added after checkpoints already existed: older checkpoints keep the defaults.
 const ADDITIVE_MAPS = new Set(["agentCapabilities", "assessments", "candidateAccess", "candidateCredentials", "examAttempts",
   "eventsIngested", "cameraFlags", "auditFlushed", "triageItems", "triageSampledAt",
-  "mediaGrants", "mediaRevocations", "mediaTombstones", "privacy", "resultMarks", "resultReleases", "workerBaselines", "workerCredentials", "clips"]);
+  "mediaGrants", "mediaRevocations", "mediaTombstones", "privacy", "resultMarks", "resultReleases", "workerBaselines", "workerCredentials", "clips",
+  "codeGrades", "codeRuns", "codeSimilarity"]);
 /** Audit rows kept in memory after they are committed to audit_action. */
 export const AUDIT_RETAIN = 2000;
 const QUEUE_LIMIT = 128;
@@ -81,8 +84,10 @@ export function restoreStore(store: Store, state: State, options: { owned?: bool
   for (const key of Object.keys(store)) {
     if (CHECKPOINT_EXCLUDED.has(key)) continue;
     if (!(key in state)) {
-      // Additive migration from checkpoints written before agent prechecks existed.
-      if (ADDITIVE_MAPS.has(key)) continue;
+      // Additive migration: a map or set added after this checkpoint was written keeps its empty
+      // default (an upgrade must never refuse to start on existing data). A missing scalar is still
+      // an error: it cannot be told apart from a corrupt checkpoint.
+      if (ADDITIVE_MAPS.has(key) || target[key] instanceof Map || target[key] instanceof Set) continue;
       throw new Error(`checkpoint missing state: ${key}`);
     }
     const current = target[key];
@@ -874,6 +879,9 @@ const SELF_MANAGED: Array<[string, RegExp]> = [
   ["POST", /^\/api\/v1\/auth\/logout$/],
   // Candidate export: snapshot on the read path, ZIP built outside the queue, audit as a short write (privacy.ts).
   ["POST", /^\/api\/v1\/enrollments\/[^/]+\/export$/],
+  // Code runs and hidden-test grading call the runner first, outside the queue; their logs and grades are short writes (coding.ts).
+  ["POST", /^\/api\/v1\/candidate\/run$/],
+  ["POST", /^\/api\/v1\/exams\/[^/]+\/results\/grade$/],
 ];
 /** POST routes that only read state (the AI worker's screen-code check, about once a second per phone). */
 const READ_ONLY_POSTS = [

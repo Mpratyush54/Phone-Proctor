@@ -9,18 +9,22 @@ import {
   arrangeResults, canReopen, formatPoints, neighbour, parsePoints, releasePlan, REOPEN_REASON, reopenReason, resultStatusLabel, resultStatusTone, scoreText,
   markable, type ResultCounts, type ResultFilter, type ResultRow, type ResultStatus,
 } from "../results";
+import { typeLabel, V2Answer, type MarkerAnswer } from "../questions/marking";
 import "./results.css";
 
 type ResultsPage = { items: ResultRow[]; total: number; counts: ResultCounts; max: number;
-  questions: { index: number; type: "choice" | "written"; max: number }[]; exam: { id: string; code: string; title: string; status: string } };
+  questions: { index: number; type: string; max: number }[]; exam: { id: string; code: string; title: string; status: string } };
 type Mark = { points: number; comment: string; markerId: string; markerName?: string; markedAt: number; version: number };
 type Answer =
   // prompt, rubric, the chosen option and `correct` are left out while the paper is secret (prompts_visible false, #122).
   | { index: number; type: "choice"; prompt?: string; max: number; answer?: string | null; correct?: boolean; points: number | null }
-  | { index: number; type: "written"; prompt?: string; rubric?: string; max: number; answer: string; mark: Mark | null };
+  | { index: number; type: "written"; prompt?: string; rubric?: string; max: number; answer: string; mark: Mark | null }
+  // schemaVersion 2 papers: every other type (admin/src/questions/marking.tsx renders it).
+  | (MarkerAnswer & { type: Exclude<string, "choice" | "written"> });
+const isV2Answer = (a: Answer): a is MarkerAnswer => a.type !== "choice" && a.type !== "written";
 type Detail = { enrollmentId: string; studentExternalId: string; displayName: string; status: ResultStatus; points: number; max: number;
   unmarked: number; submittedAt: number; receiptDigest?: string; released?: { at: number }; prompts_visible?: boolean; answers: Answer[] };
-type Draft = { points: string; comment: string; dirty: boolean };
+type Draft = { points: string; comment: string; dirty: boolean; criteria?: Record<string, string> };
 
 /** Every page of results; the console filters and sorts locally so next/previous works across the whole exam. */
 async function loadResults(examId: string): Promise<ResultsPage> {
@@ -40,7 +44,7 @@ function ResultStatusPill({ status }: { status: ResultStatus }) {
 
 const filters: [ResultFilter, string][] = [["all", "All"], ["to_mark", "To mark"], ["marked", "Marked"], ["released", "Released"], ["not_submitted", "Not submitted"]];
 
-export function Results() {
+export function Results({ embedded = false }: { embedded?: boolean }) {
   const { id = "" } = useParams(); const auth = useAuth();
   const [params, setParams] = useSearchParams();
   const selected = params.get("candidate");
@@ -76,6 +80,10 @@ export function Results() {
       setConfirm(null); results.refresh();
     } catch (e) { setError(e); setConfirm(null); } finally { setBusy(false); }
   }
+  async function act(work: () => Promise<void>) {
+    setBusy(true); setError(null); setNotice("");
+    try { await work(); } catch (e) { setError(e); } finally { setBusy(false); }
+  }
   function exportCsv() {
     setConfirm(null);
     // Same-origin download: the session cookie authenticates it and the server sends it as an attachment.
@@ -83,14 +91,23 @@ export function Results() {
   }
 
   const stepUpNeeded = error instanceof ApiError && error.code === "STEP_UP_REQUIRED";
-  return <main className="results-page">
-    <PageHeader eyebrow={exam?.code} title={exam ? `Results · ${exam.title}` : "Results"} crumb="Results"
-      description="Mark written answers, check scores and release results to candidates."
-      actions={<>
-        <Link className="button" to={`/exams/${id}`}>Live desk</Link>
-        {auth.can("results.export") && <button disabled={!results.data} onClick={() => setConfirm("export")}>Export CSV</button>}
-        {auth.can("results.release") && <button className="button-primary" disabled={!results.data || !plan.possible || busy} onClick={() => setConfirm("release")}>Release results</button>}
-      </>}/>
+  const actions = <>
+    {auth.can("results.mark") && results.data?.questions.some((q) => q.type === "coding" || q.type === "sql") && <>
+          <button disabled={busy} title="Run hidden tests and hidden SQL data on submitted answers" onClick={() => void act(async () => {
+            const r = await api(`/api/v1/exams/${id}/results/grade`, { method: "POST", body: "{}" });
+            setNotice(`Hidden tests ran on ${plural(r.graded, "answer")}${r.failed ? `; ${r.failed} could not run, try again` : ""}.`); results.refresh();
+          })}>Run hidden tests</button>
+          <button disabled={busy} title="Compare code answers across candidates (a reason to look, never a mark)" onClick={() => void act(async () => {
+            const r = await api(`/api/v1/exams/${id}/results/similarity`, { method: "POST", body: "{}" });
+            setNotice(r.pairs.length ? `${plural(r.pairs.length, "pair")} of very similar code answers: they are in the review queue and on each answer. Similarity never changes a mark.` : "No very similar code answers found.");
+          })}>Check code similarity</button></>}
+    {auth.can("results.export") && <button disabled={!results.data} onClick={() => setConfirm("export")}>Export CSV</button>}
+    {auth.can("results.release") && <button className="button-primary" disabled={!results.data || !plan.possible || busy} title={plan.possible ? undefined : "Nothing is ready to release yet: mark the submitted answers first."} onClick={() => setConfirm("release")}>Release results</button>}
+  </>;
+  return <main className={`results-page ${embedded ? "is-embedded" : ""}`}>
+    {embedded ? <div className="tab-toolbar"><p className="muted">Mark written answers, check scores and release results to candidates.</p><div className="heading-actions">{actions}</div></div>
+      : <PageHeader eyebrow={exam?.code} title={exam ? `Results · ${exam.title}` : "Results"} crumb="Results"
+      description="Mark written answers, check scores and release results to candidates." actions={actions}/>}
     <ErrorNotice error={error}/>
     {stepUpNeeded && <div className="notice notice-warning" role="status"><Icon name="lock"/><span>Releasing results needs a recent identity check.</span><button className="button-small" disabled={busy} onClick={() => void stepUp()}>{busy ? "Verifying…" : "Verify identity"}</button></div>}
     {notice && <div className="notice notice-success" role="status"><Icon name="check"/><span>{notice}</span></div>}
@@ -165,9 +182,12 @@ function Marking({ examId, enrollmentId, rows, onOpen, onSaved }: { examId: stri
     setDrafts((current) => {
       const nextDrafts: Record<number, Draft> = {};
       for (const answer of detail.data!.answers) {
-        if (answer.type !== "written") continue;
+        // Answers a marker marks: v1 written questions, and v2 answers with a manual part (they carry `mark`).
+        if (answer.type === "choice" || !("mark" in answer) || answer.mark === undefined) continue;
+        const criteria = answer.mark && "criteria" in answer.mark && answer.mark.criteria
+          ? Object.fromEntries(Object.entries(answer.mark.criteria).map(([k, v]) => [k, formatPoints(v)])) : undefined;
         nextDrafts[answer.index] = current[answer.index]?.dirty ? current[answer.index]
-          : { points: answer.mark ? formatPoints(answer.mark.points) : "", comment: answer.mark?.comment ?? "", dirty: false };
+          : { points: answer.mark ? formatPoints(answer.mark.points) : "", comment: answer.mark?.comment ?? "", dirty: false, ...(criteria ? { criteria } : {}) };
       }
       return nextDrafts;
     });
@@ -190,14 +210,26 @@ function Marking({ examId, enrollmentId, rows, onOpen, onSaved }: { examId: stri
     return () => window.removeEventListener("keydown", onKey);
   }, [previous, next, go]);
 
-  async function save(answer: Extract<Answer, { type: "written" }>) {
+  async function save(answer: { index: number; max: number; manualMax?: number; criteria?: { id: string; points: number }[]; mark?: { version: number } | null }) {
     const draft = drafts[answer.index];
-    const parsed = parsePoints(draft?.points ?? "", answer.max);
-    if (!parsed.ok) { setErrors((e) => ({ ...e, [answer.index]: new Error(parsed.message) })); return; }
+    // Rubric criteria: points per criterion, each within its own maximum; the server adds them up.
+    let body: Record<string, unknown>;
+    if (answer.criteria?.length) {
+      const criteria: Record<string, number> = {};
+      for (const c of answer.criteria) {
+        const parsed = parsePoints(draft?.criteria?.[c.id] ?? "", c.points);
+        if (!parsed.ok) { setErrors((e) => ({ ...e, [answer.index]: new Error(parsed.message) })); return; }
+        criteria[c.id] = parsed.value;
+      }
+      body = { criteria, comment: draft?.comment ?? "", version: answer.mark?.version ?? 0 };
+    } else {
+      const parsed = parsePoints(draft?.points ?? "", answer.manualMax ?? answer.max);
+      if (!parsed.ok) { setErrors((e) => ({ ...e, [answer.index]: new Error(parsed.message) })); return; }
+      body = { points: parsed.value, comment: draft?.comment ?? "", version: answer.mark?.version ?? 0 };
+    }
     setSaving(answer.index); setErrors((e) => ({ ...e, [answer.index]: null }));
     try {
-      await api(`/api/v1/exams/${examId}/results/${enrollmentId}/marks/${answer.index}`, { method: "PUT",
-        body: JSON.stringify({ points: parsed.value, comment: draft.comment, version: answer.mark?.version ?? 0 }) });
+      await api(`/api/v1/exams/${examId}/results/${enrollmentId}/marks/${answer.index}`, { method: "PUT", body: JSON.stringify(body) });
       setDrafts((d) => ({ ...d, [answer.index]: { ...d[answer.index], dirty: false } }));
       detail.refresh(); onSaved();
     } catch (e) {
@@ -263,9 +295,14 @@ function Marking({ examId, enrollmentId, rows, onOpen, onSaved }: { examId: stri
       <ErrorNotice error={revealError}/>
       <ol className="results-answers">{data.answers.map((answer) => <li key={answer.index} className="results-answer">
         <div className="results-question"><span className="results-qnum">Question {answer.index + 1}</span>
-          <span className="muted">{answer.type === "choice" ? "Multiple choice" : "Written"} · {plural(answer.max, "point")}</span></div>
+          <span className="muted">{answer.type === "choice" ? "Multiple choice" : answer.type === "written" ? "Written" : typeLabel(answer.type)} · {plural(answer.max, "point")}</span></div>
         {answer.prompt !== undefined && <p className="results-prompt">{answer.prompt}</p>}
-        {answer.type === "choice"
+        {isV2Answer(answer)
+          ? <V2Answer a={answer} runsUrl={`/api/v1/exams/${examId}/results/${enrollmentId}/runs`} draft={drafts[answer.index]} disabled={released || saving !== null}
+            saving={saving === answer.index} error={errors[answer.index]} errorView={(e) => <ErrorNotice error={e}/>}
+            onChange={(change) => setDrafts((d) => ({ ...d, [answer.index]: { ...(d[answer.index] ?? { points: "", comment: "" }), ...change, dirty: true } }))}
+            onSave={() => void save(answer)}/>
+        : answer.type === "choice"
           ? <div className="results-choice">{answer.correct !== undefined && <>
             <span>Answer: {answer.answer ?? <em className="muted">No answer</em>}</span>
             <span className={`status ${answer.correct ? "status-good" : "status-bad"}`}><span aria-hidden="true"/>{answer.correct ? "Correct" : "Incorrect"}</span></>}

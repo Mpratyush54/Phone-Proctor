@@ -46,7 +46,7 @@ export function loadDraft(storage: DraftStorage | undefined, sessionId: string |
     const raw = storage.getItem(draftKey(sessionId));
     if (!raw) return undefined;
     const draft = JSON.parse(raw) as Partial<StoredDraft>;
-    if (!Number.isInteger(draft.number) || draft.number! < 0 || typeof draft.value !== "string" || draft.value.length > 8000) return undefined;
+    if (!Number.isInteger(draft.number) || draft.number! < 0 || typeof draft.value !== "string" || draft.value.length > 200_000) return undefined;
     if (draft.version !== undefined && !Number.isInteger(draft.version)) return undefined;
     return { number: draft.number!, version: draft.version, value: draft.value, savedAt: Number(draft.savedAt) || 0 };
   } catch { return undefined; }

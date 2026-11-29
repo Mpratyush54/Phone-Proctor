@@ -1,21 +1,30 @@
 import React from "react";
-import { Link, useParams } from "react-router-dom";
+import { useParams, useSearchParams } from "react-router-dom";
 import { api } from "../api/client";
-import { useAuth } from "../auth";
 import { ExamsContext } from "../exams";
 import { parseRosterCsv, ROSTER_HEADER, rosterRowErrors } from "../roster";
 import { useUnsavedChanges } from "../unsaved";
-import { ConfirmDialog, EmptyState, ErrorNotice, Icon, Loading, PageHeader, Status, useResource } from "../components/ui";
+import { ConfirmDialog, EmptyState, ErrorNotice, Icon, Loading, useResource } from "../components/ui";
 import { plural } from "../labels";
 import { ExamStaff } from "../components/ExamStaff";
 import { CloseExam } from "../components/CloseExam";
 import "../components/exam-tools.css";
 import { credentialsCsv, credentialSlipsHtml, signInLabel, type CredentialBatch, type SignInStatus } from "../credentials";
 import { publicApiOrigin } from "../pairing";
+import { isSetupStep, setupSteps, type SetupStepId } from "../navigation";
+import { AssessmentSetup } from "./AssessmentSetup";
+import { useWorkspace } from "./ExamWorkspace";
 type Exam = { id: string; code: string; title: string; status: string; version: number; policy?: { body: Record<string, unknown>; version: number; immutable: boolean }; has_question_paper?: boolean };
 type Enrollment = { id: string; studentExternalId: string; displayName: string; erasedAt?: number | null; sign_in?: SignInStatus };
-export function ExamSetup({ embedded, onChanged }: { embedded?: boolean; onChanged?: () => void | Promise<unknown> }) {
-  const { id = "" } = useParams(); const auth = useAuth(); const examList = React.useContext(ExamsContext);
+/**
+ * The Setup tab: a stepper. 1 Question paper (the paper editor, unchanged), 2 Candidates & sign-in,
+ * 3 Rules (only settings that work), 4 Open enrollment. Each step says what is still missing.
+ */
+export function ExamSetup() {
+  const { id = "" } = useParams(); const examList = React.useContext(ExamsContext);
+  const workspace = useWorkspace();
+  const can = workspace.can;
+  const [params, setParams] = useSearchParams();
   const exam = useResource<Exam>(() => api(`/api/v1/exams/${id}`), [id]);
   const roster = useResource<{ items: Enrollment[] }>(() => api(`/api/v1/exams/${id}/enrollments`), [id]);
   /** Opening without a question paper needs an explicit choice; a paper can't be added afterwards. */
@@ -37,10 +46,10 @@ export function ExamSetup({ embedded, onChanged }: { embedded?: boolean; onChang
   const dirty = csv.trim() !== "";
   useUnsavedChanges(dirty);
   React.useEffect(() => { if (!dirty) return; const warn = (e: BeforeUnloadEvent) => { e.preventDefault(); }; window.addEventListener("beforeunload", warn); return () => window.removeEventListener("beforeunload", warn); }, [dirty]);
-  async function changed() { exam.retry(); roster.retry(); if (onChanged) await onChanged(); }
+  async function changed() { exam.retry(); roster.retry(); workspace.reload(); }
   async function open() {
     setBusy("open"); setError(null); setNotice("");
-    try { await api(`/api/v1/exams/${id}/open`, { method: "POST", body: "{}" }); setConfirmation(false); setNotice("Enrollment is open. The observation policy is now locked."); await changed(); } catch (e) { setConfirmation(false); setError(e); } finally { setBusy(""); }
+    try { await api(`/api/v1/exams/${id}/open`, { method: "POST", body: "{}" }); setConfirmation(false); setNotice("Enrollment is open. The rules and the question paper are now locked."); examList.reload(); await changed(); } catch (e) { setConfirmation(false); setError(e); } finally { setBusy(""); }
   }
   async function importRoster(e: React.FormEvent) {
     e.preventDefault(); setError(null); setNotice(""); setCsvProblems([]);
@@ -69,7 +78,7 @@ export function ExamSetup({ embedded, onChanged }: { embedded?: boolean; onChang
       const result = await api(`/api/v1/exams/${id}/candidate-credentials`, { method: "POST", body: "{}" });
       if (result.items?.length) setIssued(result);
       else setNotice("Every candidate on this roster already has sign-in details. Use Reset password for a candidate who lost theirs.");
-      roster.retry();
+      roster.retry(); workspace.reload();
     } catch (e) { setError(e); } finally { setBusy(""); setGenerateAsk(false); }
   }
   async function resetCredential(candidate: Enrollment) {
@@ -80,49 +89,86 @@ export function ExamSetup({ embedded, onChanged }: { embedded?: boolean; onChang
       roster.retry();
     } catch (e) { setError(e); } finally { setBusy(""); setResetFor(null); }
   }
-  const canIssue = auth.can("roster.import") && exam.data?.status !== "CLOSED";
+  const status = exam.data?.status ?? workspace.data?.exam.status ?? "DRAFT";
+  const canIssue = can("roster.import") && status !== "CLOSED";
   const rows = roster.data?.items ?? [];
   const withoutSignIn = rows.filter((row) => !row.erasedAt && row.sign_in && !row.sign_in.issued).length;
-  const content = <>
-    {auth.can("exam.write") && <section className="panel"><div className="panel-heading"><div><h2>Question paper</h2><p>Write the questions before opening enrollment. Afterwards, review submissions there.</p></div><Link className="button" to={`/exams/${id}/assessment`}>Open question paper</Link></div></section>}
-    <ErrorNotice error={exam.error} retry={exam.retry}/><ErrorNotice error={error}/>{notice && <div className="notice notice-success" role="status"><Icon name="check"/>{notice}</div>}
-    {exam.loading ? <Loading label="Loading exam setup…"/> : exam.data && <>
-    <section className="panel"><div className="panel-heading"><div><h2>Enrollment and policy</h2><p>Check these settings before inviting candidates.</p></div><Status value={exam.data.status}/></div>
-      <div className="policy-summary"><div><Icon name="shield"/><div><strong>Observation policy · version {exam.data.policy?.version ?? exam.data.version}</strong><p>Settings lock when enrollment opens. Outcomes are always decided by people.</p>{paperMissing && exam.data.status === "DRAFT" && <p className="field-help" data-testid="paper-missing"><Icon name="alert" size={14}/> No question paper yet. <Link className="text-link" to={`/exams/${id}/assessment`}>Add the questions</Link> before opening enrollment, or confirm that this exam runs without one.</p>}</div></div>{auth.can("exam.write") && <button className="button-primary" disabled={!!busy || policyDirty || exam.data.status.toLowerCase() !== "draft"} onClick={() => setConfirmation(true)}>{exam.data.status.toLowerCase() === "draft" ? policyDirty ? "Save policy first" : "Open enrollment" : exam.data.status.toLowerCase() === "closed" ? "Exam closed" : "Enrollment is open"}</button>}</div>
-      {exam.data.policy && <PolicyEditor key={exam.data.policy.version} id={id} policy={exam.data.policy} editable={auth.can("exam.write") && exam.data.status === "DRAFT" && !exam.data.policy.immutable} onChanged={changed} onDirtyChange={setPolicyDirty}/>}
-    </section>
-    <ExamStaff examId={id} canManage={auth.can("exam.write")}/>
-    {auth.can("roster.import") && exam.data.status !== "CLOSED" && <section className="panel"><div className="panel-heading"><div><h2>Import candidates</h2><p>Paste a CSV with a unique candidate ID and a display name for each candidate.</p></div><Icon name="people"/></div><form className="panel-body" onSubmit={importRoster}><label htmlFor="roster-csv">Candidate CSV {dirty && <span className="unsaved-label">Unsaved</span>}</label><textarea id="roster-csv" className="csv-input" rows={5} spellCheck={false} value={csv} placeholder={`${ROSTER_HEADER}\nS1001,Ada Lovelace\nS1002,"Hopper, Grace"`} aria-invalid={csvProblems.length > 0} aria-describedby={csvProblems.length ? "roster-csv-help roster-csv-problems" : "roster-csv-help"} onChange={(e) => { setCsv(e.target.value); if (csvProblems.length) setCsvProblems([]); }}/>
+  const ws = workspace.data;
+  const steps = setupSteps({ status, question_paper: ws?.setup.question_paper ?? !paperMissing, question_count: ws?.exam.question_count ?? 0,
+    roster: ws?.setup.roster ?? rows.length, sign_in_issued: ws?.setup.sign_in_issued ?? null, policy_locked: ws?.setup.policy_locked ?? false });
+  const requested = params.get("step");
+  const firstMissing = steps.find((step) => !step.done)?.id ?? "candidates";
+  const step: SetupStepId = isSetupStep(requested) ? requested : status === "DRAFT" ? firstMissing : "candidates";
+  const index = steps.findIndex((s) => s.id === step);
+  const go = (next: SetupStepId) => { const query = new URLSearchParams(params); query.set("step", next); setParams(query); document.querySelector(".workspace-content")?.scrollTo(0, 0); };
+  const draft = status === "DRAFT";
+
+  const paperStep = <div className="setup-paper">
+    {can("exam.write") || can("paper.read") ? <AssessmentSetup/> : <EmptyState title="The question paper is for exam administrators" description="Your role on this exam does not include the question paper."/>}
+  </div>;
+
+  const candidatesStep = <>
+    {canIssue && <section className="panel"><div className="panel-heading"><div><h2>Add candidates</h2><p>Paste a CSV with a unique candidate ID and a display name for each candidate.</p></div><Icon name="people"/></div><form className="panel-body" onSubmit={importRoster}><label htmlFor="roster-csv">Candidate CSV {dirty && <span className="unsaved-label">Unsaved</span>}</label><textarea id="roster-csv" className="csv-input" rows={4} spellCheck={false} value={csv} placeholder={`${ROSTER_HEADER}\nS1001,Ada Lovelace\nS1002,"Hopper, Grace"`} aria-invalid={csvProblems.length > 0} aria-describedby={csvProblems.length ? "roster-csv-help roster-csv-problems" : "roster-csv-help"} onChange={(e) => { setCsv(e.target.value); if (csvProblems.length) setCsvProblems([]); }}/>
       {csvProblems.length > 0 && <ul className="csv-problems" id="roster-csv-problems" role="alert">{csvProblems.map((problem) => <li key={problem} className="field-error">{problem}</li>)}</ul>}
       <div className="form-footer"><span className="field-help" id="roster-csv-help">First line: {ROSTER_HEADER}. Names containing commas can be quoted.</span><button disabled={!!busy || !dirty}>{busy === "import" ? "Importing…" : "Import candidates"}</button></div></form></section>}
-    <section className="panel"><div className="panel-heading"><div><h2>Candidate roster</h2>
+    <section className="panel"><div className="panel-heading"><div><h2>Candidates and sign-in</h2>
       {canIssue && <p>Candidates sign in to the Phone-Proctor app with their User ID (their candidate ID) and a password from you. Generate sign-in details, then hand each candidate their slip.</p>}</div>
-      <span className="heading-actions"><span className="muted">{roster.data ? plural(rows.length, "candidate") : "—"}</span>
-      {canIssue && rows.length > 0 && <button className="button-primary" disabled={!!busy || withoutSignIn === 0} onClick={() => setGenerateAsk(true)}>{busy === "generate" ? "Generating…" : "Generate sign-in details"}</button>}</span></div>
-      <ErrorNotice error={roster.error} retry={roster.retry}/>{roster.loading ? <Loading label="Loading candidates…"/> : rows.length ? <div className="table-scroll"><table><thead><tr><th>Candidate</th><th>User ID</th>{canIssue && <th>Sign-in</th>}{canIssue && <th><span className="sr-only">Actions</span></th>}</tr></thead><tbody>{rows.map((candidate) => <tr key={candidate.id}><td>{candidate.displayName}</td><td className="mono">{candidate.studentExternalId}</td>
+      <span className="heading-actions"><span className="muted">{roster.data ? plural(rows.length, "candidate") : "—"}{canIssue && rows.length > 0 ? ` · ${plural(withoutSignIn, "without sign-in details", "without sign-in details")}` : ""}</span>
+      {canIssue && rows.length > 0 && withoutSignIn > 0 && <button className="button-primary" disabled={!!busy} onClick={() => setGenerateAsk(true)}>{busy === "generate" ? "Generating…" : "Generate sign-in details"}</button>}</span></div>
+      <ErrorNotice error={roster.error} retry={roster.retry}/>{roster.loading ? <Loading label="Loading candidates…"/> : rows.length ? <div className="table-scroll setup-roster"><table><thead><tr><th>Candidate</th><th>User ID</th>{canIssue && <th>Sign-in</th>}{canIssue && <th><span className="sr-only">Actions</span></th>}</tr></thead><tbody>{rows.map((candidate) => <tr key={candidate.id}><td>{candidate.displayName}</td><td className="mono">{candidate.studentExternalId}</td>
         {canIssue && <td>{candidate.erasedAt ? "Erased" : signInLabel(candidate.sign_in)}</td>}
-        {canIssue && <td>{!candidate.erasedAt && candidate.sign_in?.issued && <button className="button-small" disabled={!!busy} onClick={() => setResetFor(candidate)}>{busy === "reset:" + candidate.id ? "Resetting…" : "Reset password"}</button>}</td>}</tr>)}</tbody></table></div> : !roster.error && <EmptyState title="No candidates yet" description="Import your roster above to add candidates to this exam."/>}
+        {canIssue && <td>{!candidate.erasedAt && candidate.sign_in?.issued && <button className="button-small" disabled={!!busy} onClick={() => setResetFor(candidate)}>{busy === "reset:" + candidate.id ? "Resetting…" : "Reset password"}</button>}</td>}</tr>)}</tbody></table></div> : !roster.error && <EmptyState title="No candidates yet" description="Paste your roster above to add candidates to this exam."/>}
       {canIssue && rows.length > 0 && <details className="other-ways"><summary>Other ways to connect</summary>
-        <p className="field-help">For managed laptops set up by IT, or when sign-in isn't possible: a laptop token connects a laptop once (the candidate types it in the app under Other ways to connect), and the candidate then enters a candidate code on the exam page (issue it on the question paper page).</p>
+        <p className="field-help">For managed laptops set up by IT, or when sign-in isn't possible: a laptop token connects a laptop once (the candidate types it in the app under Other ways to connect), and the candidate then enters a candidate code on the exam page (issue it in step 1, Question paper).</p>
         <div className="form-footer"><label>Candidate<select value={tokenCandidate} onChange={(e) => setTokenCandidate(e.target.value)}>
           <option value="">Select a candidate</option>{rows.filter((row) => !row.erasedAt).map((row) => <option key={row.id} value={row.id}>{row.displayName} ({row.studentExternalId})</option>)}</select></label>
           <button disabled={!!busy || !tokenCandidate} onClick={() => setTokenFor(rows.find((row) => row.id === tokenCandidate) ?? null)}>{busy && busy === tokenCandidate ? "Issuing…" : "Issue laptop token"}</button></div>
       </details>}</section>
-    {exam.data.status === "OPEN" && auth.can("exam.end") && <CloseExam examId={id} title={exam.data.title} onClosed={async (message) => { setNotice(message); examList.reload(); await changed(); }}/>}
-    </>}
+  </>;
+
+  const rulesStep = exam.data?.policy ? <section className="panel"><div className="panel-heading"><div><h2>Rules</h2><p>{exam.data.policy.immutable ? "These rules are locked: enrollment is open." : "What candidates are asked to allow, and what must hold before their exam can start. Candidates consent to each rule that is on."}</p></div><Icon name="shield"/></div>
+    <PolicyEditor key={exam.data.policy.version} id={id} policy={exam.data.policy} editable={can("exam.write") && draft && !exam.data.policy.immutable} onChanged={changed} onDirtyChange={setPolicyDirty}/></section>
+    : exam.loading ? <Loading label="Loading the rules…"/> : null;
+
+  const openStep = <>
+    <section className="panel"><div className="panel-heading"><div><h2>{draft ? "Open enrollment" : status === "OPEN" ? "Enrollment is open" : "This exam is closed"}</h2>
+      <p>{draft ? "Opening lets candidates sign in and locks the rules and the question paper." : status === "OPEN" ? "Candidates can sign in. Start them from the Live tab or the Candidates tab." : "No one can join or start this exam. Results stay available."}</p></div>
+      {can("exam.write") && draft && <button className="button-primary" disabled={!!busy || policyDirty} onClick={() => setConfirmation(true)}>{policyDirty ? "Save the rules first" : "Open enrollment"}</button>}</div>
+      <ul className="setup-checklist">{steps.filter((s) => s.id !== "open").map((s) => <li key={s.id} className={s.done ? "is-done" : "is-missing"}>
+        <span className="setup-check" aria-hidden="true">{s.done ? <Icon name="check" size={14}/> : <Icon name="alert" size={14}/>}</span>
+        <span><strong>{s.label}</strong>{s.missing ? <small>{s.missing}</small> : <small>Done</small>}</span>
+        {!s.done && <button className="button-small" onClick={() => go(s.id)}>Go to step</button>}</li>)}</ul>
+      {paperMissing && draft && <p className="field-help panel-caption" data-testid="paper-missing"><Icon name="alert" size={14}/> No question paper yet. Add the questions in step 1 before opening enrollment, or confirm that this exam runs without one.</p>}
+    </section>
+    <ExamStaff examId={id} canManage={can("exam.write")}/>
+    {status === "OPEN" && can("exam.end") && <CloseExam examId={id} title={exam.data?.title ?? ""} onClosed={async (message) => { setNotice(message); examList.reload(); await changed(); }}/>}
+  </>;
+
+  return <main className="setup-tab">
+    <ol className="stepper" aria-label="Setup steps">{steps.map((s, i) => <li key={s.id}>
+      <button className={`stepper-step ${s.id === step ? "active" : ""} ${s.done ? "is-done" : ""}`} aria-current={s.id === step ? "step" : undefined} onClick={() => go(s.id)}>
+        <span className="stepper-index" aria-hidden="true">{s.done ? <Icon name="check" size={13}/> : i + 1}</span>
+        <span className="stepper-text"><strong>{s.label}</strong><small>{s.missing ?? (s.id === "rules" ? (exam.data?.policy?.immutable ? "Locked" : "Review before opening") : "Done")}</small></span>
+      </button></li>)}</ol>
+    <ErrorNotice error={exam.error} retry={exam.retry}/><ErrorNotice error={error}/>{notice && <div className="notice notice-success" role="status"><Icon name="check"/>{notice}</div>}
+    <div className={`setup-step setup-step-${step}`}>
+      {step === "paper" ? paperStep : step === "candidates" ? candidatesStep : step === "rules" ? rulesStep : openStep}
+    </div>
+    <div className="stepper-nav">
+      {index > 0 ? <button onClick={() => go(steps[index - 1].id)}><Icon name="back" size={15}/>{steps[index - 1].label}</button> : <span/>}
+      {index < steps.length - 1 && <button onClick={() => go(steps[index + 1].id)}>Next: {steps[index + 1].label}<Icon name="arrow" size={15}/></button>}
+    </div>
     {token && <TokenDialog token={token.token} candidate={token.candidate} onClose={() => setToken(null)}/>}
     {generateAsk && <ConfirmDialog title={`Generate sign-in details for ${plural(withoutSignIn, "candidate")}?`} description="Each candidate without sign-in details gets a password. The passwords are shown only now: download or print them before you close the next window. Candidates who already have sign-in details keep theirs." confirmLabel="Generate" busyLabel="Generating…" busy={busy === "generate"} onConfirm={() => void generateCredentials()} onCancel={() => setGenerateAsk(false)}/>}
     {resetFor && <ConfirmDialog title={`Reset the password for ${resetFor.displayName}?`} description="Their old password stops working at once, in every exam of your institution, and any sign-in lockout is cleared. A laptop they have already signed in on keeps working." confirmLabel="Reset password" busyLabel="Resetting…" busy={busy === "reset:" + resetFor.id} onConfirm={() => void resetCredential(resetFor)} onCancel={() => setResetFor(null)}/>}
     {issued && <IssuedDialog batch={issued} onClose={() => setIssued(null)}/>}
     {tokenFor && <ConfirmDialog title={`Issue a laptop token for ${tokenFor.displayName}?`} description="The token works once and links this candidate to their laptop. Share it only with this candidate." confirmLabel="Issue laptop token" busyLabel="Issuing…" busy={busy === tokenFor.id} onConfirm={() => void issueToken(tokenFor)} onCancel={() => setTokenFor(null)}/>}
-    {confirmation && <ConfirmDialog title="Open enrollment?" description={paperMissing ? "This exam has no question paper. Opening locks the observation policy, and a paper can't be added afterwards." : "This locks the observation policy and the question paper."}
+    {confirmation && <ConfirmDialog title="Open enrollment?" description={paperMissing ? "This exam has no question paper. Opening locks the rules, and a paper can't be added afterwards." : "This locks the rules and the question paper."}
       confirmLabel={paperMissing ? "Open without a paper" : "Open enrollment"} busyLabel="Opening…" busy={busy === "open"} confirmDisabled={paperMissing && !openWithoutPaper}
       onConfirm={() => void open()} onCancel={() => { setConfirmation(false); setOpenWithoutPaper(false); }}>
       {paperMissing && <label className="dialog-check"><input type="checkbox" checked={openWithoutPaper} onChange={(e) => setOpenWithoutPaper(e.target.checked)}/><span>Open without a question paper. Candidates won't answer questions in Phone-Proctor.</span></label>}
     </ConfirmDialog>}
-  </>;
-  const draft = exam.data?.status === "DRAFT";
-  return embedded ? <div className="setup-content">{content}</div> : <main>{draft ? <Link className="back-link" to="/exams"><Icon name="back" size={15}/>Exams</Link> : <Link className="back-link" to={`/exams/${id}`}><Icon name="back" size={15}/>Live desk</Link>}<PageHeader eyebrow={exam.data?.code} title={exam.data ? exam.data.title : "Exam setup"} description="Set the observation policy, add candidates and open enrollment."/>{content}</main>;
+  </main>;
 }
 
 /** The issued laptop token, in a dialog with focus on the token so it is seen and easy to copy (#120). */
@@ -194,19 +240,18 @@ function IssuedDialog({ batch, onClose }: { batch: CredentialBatch; onClose: () 
   </dialog>;
 }
 
-const capabilityLabels: Record<string, { title: string; description: string; unavailable?: boolean }> = {
-  camera: { title: "Camera", description: "Observe face presence and the exam environment." },
-  microphone: { title: "Microphone", description: "Not available yet.", unavailable: true },
-  screen: { title: "Live screen sharing", description: "Candidates use one display and grant screen access before their session can start." },
-  keystrokes: { title: "Keystroke signals", description: "Not available yet.", unavailable: true },
-  network_monitor: { title: "Network signals", description: "Not available yet.", unavailable: true },
-  phone_evidence: { title: "Phone evidence", description: "Allow evidence from a paired companion phone." },
-  prechecks: { title: "Checks before the exam", description: "Candidates show their ID, room, desk and phone placement before the exam can start." },
+const capabilityLabels: Record<string, { title: string; description: string }> = {
+  camera: { title: "Camera", description: "Watch the candidate's face and room through the laptop webcam." },
+  screen: { title: "Live screen", description: "Candidates share one display; staff see it live." },
+  phone_evidence: { title: "Phone evidence", description: "A paired phone films the desk and sends evidence." },
+  lockdown: { title: "Lock the laptop during the exam (Windows)", description: "While the exam runs, the Windows desktop app blocks Alt+Tab, the Windows key and other ways out of the exam window, keeps it in front and reports attempts. Released when the exam is paused or ends. Narrator, Magnifier and the On-Screen Keyboard stay available. Mac laptops are not locked; leaving the exam window is still reported." },
+  prechecks: { title: "Checks before the exam", description: "ID, room, desk and phone placement are checked before the exam can start." },
   network_lock_required: { title: "Block other internet access on the laptop during the exam (Windows)",
-    description: "Only the exam app can reach the internet while the exam runs. Laptops that cannot apply the block (macOS, or Windows without the institution's installer) cannot start the exam; staff are alerted if the block is removed." },
+    description: "Only the exam app can reach the internet. Laptops that can't apply the block (macOS, Windows without the installer) can't start." },
   hotspot_required: { title: "Require the laptop to use the phone's hotspot",
-    description: "The laptop must be on the candidate's phone hotspot over Wi-Fi to start. Staff are alerted if it leaves the hotspot or other devices join it. Off by default." },
+    description: "The laptop must be on the candidate's phone hotspot to start; staff are alerted if it leaves." },
 };
+/** Settings the server knows but the console does not offer (not available yet): kept as they are when saving. */
 /** Policy settings stored at the top level of the policy body rather than under `capabilities`. */
 const topLevel = new Set(["prechecks"]);
 const enabledPrechecks = (value: unknown) => value === true || (!!value && typeof value === "object" && (value as { enabled?: unknown }).enabled !== false);
@@ -231,5 +276,5 @@ function PolicyEditor({ id, policy, editable, onChanged, onDirtyChange }: { id: 
       await onChanged();
     } catch (e) { setError(e); } finally { setBusy(false); setConfirm(false); }
   }
-  return <div className="policy-editor"><ErrorNotice error={error}/><div className="capability-grid">{Object.entries(capabilityLabels).map(([key, label]) => <label className="capability-option" key={key}><input type="checkbox" checked={values[key]} disabled={!editable || busy || label.unavailable} onChange={(e) => setValues({ ...values, [key]: e.target.checked })}/><span><strong>{label.title}</strong><small>{label.description}</small></span><span className="capability-state">{label.unavailable ? "Not available" : values[key] ? "On" : "Off"}</span></label>)}</div><div className="form-footer"><span className="field-help">{policy.immutable ? "Policy locked. These settings cannot change after enrollment opens." : dirty ? "Unsaved changes. Save the policy before opening enrollment." : "Saved. Candidates are asked to consent to each setting that is on."}</span>{editable && <button disabled={!dirty || busy} onClick={() => setConfirm(true)}>{busy ? "Saving…" : "Save policy"}</button>}</div>{confirm && <ConfirmDialog title="Save observation policy?" description="These settings determine which observation capabilities candidates will be asked to consent to. Review every enabled capability before saving." confirmLabel="Save policy" busyLabel="Saving…" busy={busy} onConfirm={() => void save()} onCancel={() => setConfirm(false)}/>}</div>;
+  return <div className="policy-editor"><ErrorNotice error={error}/><div className="capability-grid">{Object.entries(capabilityLabels).map(([key, label]) => <label className="capability-option" key={key}><input type="checkbox" checked={values[key]} disabled={!editable || busy} onChange={(e) => setValues({ ...values, [key]: e.target.checked })}/><span><strong>{label.title}</strong><small>{label.description}</small></span><span className="capability-state">{values[key] ? "On" : "Off"}</span></label>)}</div><div className="form-footer"><span className="field-help">{policy.immutable ? "Locked. Rules cannot change after enrollment opens." : dirty ? "Unsaved changes. Save the rules before opening enrollment." : "Saved. Candidates are asked to consent to each rule that is on."}</span>{editable && <button disabled={!dirty || busy} onClick={() => setConfirm(true)}>{busy ? "Saving…" : "Save rules"}</button>}</div>{confirm && <ConfirmDialog title="Save the rules?" description="These rules decide what candidates are asked to consent to. Review every rule that is on before saving." confirmLabel="Save rules" busyLabel="Saving…" busy={busy} onConfirm={() => void save()} onCancel={() => setConfirm(false)}/>}</div>;
 }

@@ -33,11 +33,13 @@ test("#125 each candidate's tile badge shows the most urgent open item and how m
 });
 
 test("#125 Home, the live desk and the Queue button all use the shared definition", () => {
-  const home = readFileSync(new URL("./pages/Home.tsx", import.meta.url), "utf8");
+  // Home is gone (console redesign): the Exams list shows each exam's flags waiting, counted by the
+  // server as the exam's open queue items (the queue's own total), and sums them for "flags waiting".
+  const list = readFileSync(new URL("./pages/Exams.tsx", import.meta.url), "utf8");
   const desk = readFileSync(new URL("./pages/CommandCenter.tsx", import.meta.url), "utf8");
-  // Home loads every open exam through home-attention.ts (#145), which counts with attentionCount.
-  assert.match(home, /loadAttention\(/);
-  assert.match(readFileSync(new URL("./home-attention.ts", import.meta.url), "utf8"), /attentionCount\(queue\)/);
+  assert.match(list, /flags_waiting/);
+  assert.match(list, /totalWaiting\(all\)/);
+  assert.match(readFileSync(new URL("../../server/src/console-views.ts", import.meta.url), "utf8"), /status === "open"/);
   assert.match(desk, /attentionCount\(queue\)/);
   assert.doesNotMatch(desk, /risk \|\| 0\) >= 4/, "the Queue button no longer counts risk scores");
   assert.match(desk, /Needs attention/);

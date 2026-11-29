@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { examCrumb, isExamsSection, isLiveDeskSection } from "./navigation.ts";
+import { navSection, workspaceOf } from "./navigation.ts";
 import { joinedLabel, liveIndicatorLabel, messageUnavailableReason, readinessReason, resumeUnavailableReason, startUnavailableReason, whoIsUnsettled } from "./desk-status.ts";
 import { formatDuration, nameList, parseReference } from "./labels.ts";
 import { seatState } from "./desk-status.ts";
@@ -8,23 +8,15 @@ import { parseRosterCsv, ROSTER_HEADER, rosterRowErrors } from "./roster.ts";
 import { serviceRows } from "./platform.ts";
 import { lastRunLine, PRIVACY_GUIDE_URL, RETENTION_FIELDS, type RetentionRun } from "./privacy.ts";
 
-test("the sidebar highlights Live desk on an exam's Checks and Queue, and Exams on its setup pages", () => {
-  for (const path of ["/live", "/exams/e1", "/exams/e1/checks", "/exams/e1/queue", "/sessions/s1"]) assert.ok(isLiveDeskSection(path), path);
-  for (const path of ["/exams", "/exams/e1/setup", "/exams/e1/assessment", "/exams/e1/results"]) {
-    assert.ok(isExamsSection(path), path);
-    assert.ok(!isLiveDeskSection(path), path);
+test("the sidebar highlights Exams anywhere inside an exam (every tab, candidate records, references)", () => {
+  for (const path of ["/exams", "/exams/e1", "/exams/e1/live", "/exams/e1/flags", "/exams/e1/setup", "/exams/e1/results", "/exams/e1/candidates/s1", "/sessions/s1", "/find/C2599F2D"]) {
+    assert.equal(navSection(path), "/exams", path);
   }
-  assert.ok(!isExamsSection("/exams/e1/checks"));
-  assert.ok(!isExamsSection("/exams/e1"));
-});
-
-test("exam sub-pages get an exam crumb; drafts link to setup, open exams to the live desk", () => {
-  const exams = [{ id: "e1", title: "Statistics", status: "OPEN" }, { id: "e2", title: "Chemistry", status: "DRAFT" }];
-  for (const page of ["checks", "queue", "assessment", "results"]) assert.deepEqual(examCrumb(`/exams/e1/${page}`, exams), { label: "Statistics", to: "/exams/e1" });
-  assert.deepEqual(examCrumb("/exams/e2/assessment", exams), { label: "Chemistry", to: "/exams/e2/setup" });
-  assert.equal(examCrumb("/exams/e1/setup", exams), null, "setup is already titled with the exam");
-  assert.equal(examCrumb("/exams/e1", exams), null);
-  assert.equal(examCrumb("/exams/unknown/queue", exams), null);
+  assert.equal(navSection("/review/appeals"), "/review");
+  assert.equal(navSection("/settings/privacy"), "/settings");
+  assert.deepEqual(workspaceOf("/exams/e1/flags"), { examId: "e1", tab: "flags" });
+  assert.deepEqual(workspaceOf("/exams/e1"), { examId: "e1", tab: undefined });
+  assert.equal(workspaceOf("/review"), null);
 });
 
 test("the live desk counts joined candidates against the roster", () => {

@@ -82,6 +82,12 @@ test("findings read as plain sentences with their details, never raw JSON", () =
   assert.equal(describeFindingDetails("REMOTE_CONTROL", { tools: ["anydesk.exe"], remote_session: true }), "remote desktop session; running: anydesk.exe");
   assert.equal(describeFindingDetails("EXAM_WINDOW_LEFT", { how: ["hidden", "fullscreen_left"] }), "page hidden or another window in front and left full screen");
   assert.equal(describeFindingDetails("CLIPBOARD_ATTEMPT", { attempts: 3 }), "3 attempts");
+  // Windows exam lockdown (server signals.ts noteLockdownEvent).
+  assert.equal(describeFindingDetails("LOCKDOWN_ATTEMPT", { attempts: 3, keys: ["alt_tab", "windows_key"], returns: 1, secure_desktop: 1, ctrl_alt_del: 1 }),
+    "3 shortcuts blocked (Alt+Tab, Windows key); another app brought forward 1 time, exam window brought back; Ctrl+Alt+Del or lock screen 1 time");
+  assert.equal(describeFindingDetails("LOCKDOWN_ATTEMPT", { attempts: 1, keys: [], returns: 0, secure_desktop: 0, ctrl_alt_del: 0 }), "1 shortcut blocked");
+  assert.equal(describeFindingDetails("LOCKDOWN_UNAVAILABLE", { reason: "hook_refused" }), "Windows refused the keyboard lock");
+  assert.equal(describeFindingDetails("LOCKDOWN_UNAVAILABLE", { reason: "other" }), "");
   assert.equal(describeFindingDetails("HINTS_UNAVAILABLE", { reason: "stopped" }), "reports stopped arriving while the laptop was online");
   assert.equal(describeFindingDetails("HINTS_INCONSISTENT", { fields: ["monitor_count", "remote_tools"] }), "about number of displays, remote-access apps");
   assert.equal(describeFindingDetails("STREAM_LOST", { stream: "laptop:screen_share" }), "Screen share");

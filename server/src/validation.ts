@@ -20,6 +20,15 @@ const capabilityShape = {
   network_lock_required: z.boolean().optional(),
   /** The laptop must be connected over Wi-Fi to the paired phone's hotspot (network.ts). Off by default. */
   hotspot_required: z.boolean().optional(),
+  /**
+   * Windows exam lockdown in the candidate desktop app: while the exam runs the app blocks the shortcuts
+   * that leave the exam window, keeps it on top and reports attempts (LOCKDOWN events, signals.ts).
+   * Default on for new exams (SECURE_DEFAULT_POLICY); absent on an older policy means off.
+   */
+  lockdown: z.boolean().optional(),
+  /** Windows' assistive technology whose shortcuts stay available while locked. Absent: all three. */
+  lockdown_assistive: z.array(z.enum(["narrator", "magnifier", "on_screen_keyboard"])).max(3)
+    .refine((tools) => new Set(tools).size === tools.length, "tools must not repeat").optional(),
   /** Time added back for pauses and outages (assessment clock). */
   max_clock_extension_minutes: z.number().finite().min(0).max(240).optional(),
   /** An outage at least this long requires a fresh room scan and placement check before the paper reopens (0 = never, #118). */
@@ -57,9 +66,9 @@ export const policySchema = z.object({
 
 /**
  * Policy for an exam created without one (#118), and the console's default: camera and screen,
- * phone evidence, the audio beacon, the default pre-exam checks and the laptop network lock.
+ * phone evidence, the audio beacon, the Windows laptop lock, the laptop network lock and the default pre-exam checks.
  */
-export const SECURE_DEFAULT_POLICY = Object.freeze({ camera: true, screen: true, phone_evidence: true, audio_beacon: true, prechecks: true, network_lock_required: true });
+export const SECURE_DEFAULT_POLICY = Object.freeze({ camera: true, screen: true, phone_evidence: true, audio_beacon: true, lockdown: true, prechecks: true, network_lock_required: true });
 
 export const examCreateSchema = z.object({
   code: z.string().trim().min(1).max(64),

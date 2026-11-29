@@ -1,0 +1,4 @@
+# Shell scripts and the runner's sources run on Linux (in containers): always LF.
+*.sh text eol=lf
+runner/** text eol=lf
+deploy/docker/* text eol=lf

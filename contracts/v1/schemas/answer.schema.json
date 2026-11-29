@@ -1,0 +1,35 @@
+{
+  "$id": "https://phone-proctor.local/contracts/v1/answer.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Candidate answer (`value` of PATCH /api/v1/candidate/answer)",
+  "description": "Legacy choice/written questions take a string (option id or text; \"\" clears). Every other type takes an object of the shape for its type, or null to clear. Option, item and pair ids are the opaque ids from the question view. Handwritten answers are set by the paired phone (POST /api/v1/sessions/{id}/answer-sheets), never by the exam page.",
+  "oneOf": [
+    { "type": ["string", "null"], "maxLength": 8000 },
+    { "title": "mcq, math (mcq mode)", "type": "object", "additionalProperties": false, "required": ["selected"], "properties": { "selected": { "type": "array", "maxItems": 12, "items": { "type": "string", "maxLength": 64 } } } },
+    { "title": "numeric, math (numeric mode)", "type": "object", "additionalProperties": false, "required": ["value"], "properties": { "value": { "type": "string", "maxLength": 100 } } },
+    { "title": "short_text, long_text, math (manual mode)", "type": "object", "additionalProperties": false, "required": ["text"], "properties": { "text": { "type": "string", "maxLength": 20000 } } },
+    { "title": "math (expression mode)", "type": "object", "additionalProperties": false, "required": ["expression"], "properties": { "expression": { "type": "string", "maxLength": 500 } } },
+    { "title": "coding (stdio, function)", "type": "object", "additionalProperties": false, "required": ["language", "code"], "properties": {
+      "language": { "$ref": "question.schema.json#/$defs/language" }, "code": { "type": "string", "maxLength": 64000 } } },
+    { "title": "coding (project)", "type": "object", "additionalProperties": false, "required": ["language", "files"], "properties": {
+      "language": { "$ref": "question.schema.json#/$defs/language" },
+      "files": { "type": "array", "maxItems": 30, "items": { "type": "object", "additionalProperties": false, "required": ["path", "content"], "properties": {
+        "path": { "type": "string", "pattern": "^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$", "maxLength": 200 }, "content": { "type": "string", "maxLength": 50000 } } } } } },
+    { "title": "sql", "type": "object", "additionalProperties": false, "required": ["sql"], "properties": { "sql": { "type": "string", "maxLength": 20000 } } },
+    { "title": "match", "type": "object", "additionalProperties": false, "required": ["pairs"], "properties": { "pairs": { "type": "object", "maxProperties": 20, "additionalProperties": { "type": "string", "maxLength": 64 } } } },
+    { "title": "ordering", "type": "object", "additionalProperties": false, "required": ["order"], "properties": { "order": { "type": "array", "maxItems": 20, "items": { "type": "string", "maxLength": 64 } } } },
+    { "title": "fill_blanks", "type": "object", "additionalProperties": false, "required": ["blanks"], "properties": { "blanks": { "type": "array", "maxItems": 20, "items": { "type": "string", "maxLength": 200 } } } },
+    { "title": "system_design", "type": "object", "additionalProperties": false, "required": ["diagram", "sections"], "properties": {
+      "diagram": { "type": "object", "additionalProperties": false, "required": ["nodes", "edges"], "properties": {
+        "nodes": { "type": "array", "maxItems": 60, "items": { "type": "object", "additionalProperties": false, "required": ["id", "type", "label"], "properties": {
+          "id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,40}$" },
+          "type": { "enum": ["client", "service", "db", "cache", "queue", "lb", "cdn", "storage", "external"] },
+          "label": { "type": "string", "maxLength": 80 }, "x": { "type": "number", "minimum": 0, "maximum": 5000 }, "y": { "type": "number", "minimum": 0, "maximum": 5000 } } } },
+        "edges": { "type": "array", "maxItems": 120, "items": { "type": "object", "additionalProperties": false, "required": ["from", "to"], "properties": {
+          "from": { "type": "string" }, "to": { "type": "string" }, "label": { "type": "string", "maxLength": 80 }, "protocol": { "type": "string", "maxLength": 40 } } } } } },
+      "sections": { "type": "object", "additionalProperties": false, "properties": {
+        "requirements": { "type": "string", "maxLength": 10000 }, "apis": { "type": "string", "maxLength": 10000 }, "dataModel": { "type": "string", "maxLength": 10000 },
+        "scaling": { "type": "string", "maxLength": 10000 }, "tradeoffs": { "type": "string", "maxLength": 10000 } } },
+      "estimates": { "type": "string", "maxLength": 5000 } } }
+  ]
+}

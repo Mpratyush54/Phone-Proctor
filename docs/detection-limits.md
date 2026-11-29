@@ -45,6 +45,51 @@ does none of these. The laptop reports windows hidden from screen capture, but a
 visible in the screen share is not singled out: **the screen share is shown to invigilators but is
 not analysed by the automatic checks**.
 
+### The Windows laptop lock
+
+An exam policy can lock the candidate's Windows laptop to the exam window while the exam runs
+(`lockdown`, on by default for new exams; console: **Lock the laptop during the exam (Windows)**).
+The server side is in place: the policy reaches the laptop app when it connects, and the app's
+reports become findings. The keyboard and window lock itself is being built into the new Rust +
+Tauri candidate app; the current Python app does not lock yet and keeps its leave detection.
+`agent/lockdown_windows.py` is the reference implementation of the rules below (not wired in).
+
+What it stops, without administrator rights and without changing any system setting: the Windows
+keys and every Win+ shortcut (Start, search, Task view, show desktop, virtual desktops), Alt+Tab,
+Alt+Shift+Tab, Alt+Esc, Ctrl+Esc, Ctrl+Shift+Esc (Task Manager), Alt+F4 and Alt+Space on the exam
+window, PrintScreen and the keyboard's app-launch keys. The exam window stays on top and is
+brought back within about 200 ms when another app takes the foreground. Each blocked shortcut,
+each forced return and each switch to the secure desktop is reported (**Tried to leave the locked
+exam window**, grouped per 2 minutes). If the lock cannot be turned on, staff see **Laptop lock
+could not be turned on** and the laptop behaves as without it. A real leave is still reported by
+the leave detection as before. Narrator (Win+Ctrl+Enter), Magnifier (Win+Plus, Win+Minus, Win+Esc)
+and the On-Screen Keyboard (Win+Ctrl+O) stay available unless the policy's `lockdown_assistive`
+list leaves them out.
+
+What it cannot stop:
+
+- **Ctrl+Alt+Del.** Windows never lets an app block it; from there the candidate can open Task
+  Manager, sign out, switch user or lock the laptop. It is detected (the secure desktop takes the
+  input) and reported, and leaving the exam window that way is a leave like any other. It is also
+  the candidate's way out of a broken app, which is why it must stay.
+- **Win+L, the lock screen, UAC prompts and other secure-desktop screens**: reported, not blocked.
+- **Touch and pen gestures** (edge swipes on a touchscreen) and the mouse are not filtered; the
+  window coming back to the front is what limits them, and each return is reported.
+- **A second device**: a phone, tablet or second computer next to the laptop. The phone's desk
+  view and the room scan are the checks for the desk and the room.
+- **Virtual machines and remote access**: the lock runs inside whatever Windows it is given. A
+  laptop app running in a virtual machine locks only the virtual machine; the integrity hints
+  report a hypervisor and remote-access apps, with the limits described above.
+- **Hardware**: a second keyboard or display through a KVM switch or a capture device, keyboard
+  macros in hardware, or another monitor showing a different computer.
+- **A modified or replaced laptop app**, an administrator on the laptop, or software with
+  kernel-level access: the lock is client-side like every other laptop signal.
+- **macOS**: not locked. The app keeps the leave detection and reports the lock as unavailable.
+
+The lock is released at once on pause, end, removal from the exam, sign-out, the app closing or
+crashing, a lost connection to the exam service for more than 30 s, or when the app stops
+responding for 3 s, so a candidate is never trapped in a broken app.
+
 ### A second monitor
 
 Whether a second display is connected comes from the laptop's own report (the integrity hint). A
@@ -295,6 +340,15 @@ which is why short leaves also add up (see "Leaving the exam page").
 | Leaving often | 5 leaves within 5 minutes, or more than 30 s away over at least 3 leaves within 5 minutes |
 | Whole exam | More than 10 leaves, or more than 60 s away in total, over the whole exam |
 | Dating | A leave is dated from the moment the page lost the focus (the page's own clock, at most 30 s back; batched brief switches up to 2 minutes back, which can only add leaves, never shorten one). A "leaving often" or whole-exam flag is dated when its threshold was crossed, so its counts read "by then"; the first leave behind it is a detail ("the first at 10:42") |
+
+### Laptop lock reports
+
+| Rule | Threshold |
+| --- | --- |
+| Attempts grouped | Blocked shortcuts, forced returns and Ctrl+Alt+Del or lock-screen switches within 2 minutes of the previous one are one **Tried to leave the locked exam window** flag with running totals |
+| Only while live | Lock reports count only while the exam is running for the candidate (not paused, not ended) |
+| Released when offline | The laptop releases the lock after 30 s without the exam service (the same grace as a laptop disconnect) |
+| Released when not responding | The laptop releases the lock when its window has not answered for 3 s |
 
 ### Streams and devices
 
