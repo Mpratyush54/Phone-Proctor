@@ -5,7 +5,7 @@ name: Pages
 
 on:
   push:
-    branches: [master, phase0/hardening]
+    branches: [master, phase0/hardening, site/landing]
     paths:
       - "site/**"
       - ".github/workflows/pages.yml"
