@@ -54,6 +54,8 @@ export function candidateStatus(store: Store, s: SessionRow | undefined): Candid
 /** Why a joined candidate cannot start yet, in plain words (empty when nothing is missing). */
 function waitingFor(store: Store, s: SessionRow): string[] {
   const missing: string[] = [];
+  // Start requested: the laptop has not confirmed it yet.
+  if (s.desired === "IN_EXAM" && s.observed === "READY") return ["starting: waiting for the laptop"];
   if (s.observed === "BLOCKED") missing.push("blocked");
   const phone = phoneReadiness(store, s);
   if (phone.required && !phone.ready) missing.push(phone.state === "not_paired" ? "phone not paired" : "phone not connected");

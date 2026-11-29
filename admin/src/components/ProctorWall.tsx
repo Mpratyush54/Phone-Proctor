@@ -123,12 +123,12 @@ export function ProctorWall({ seats: rosterSeats, actions, chips, menu, status, 
     <header className="wall-statusbar">
       <div className="wall-chips">{chips}</div>
       <div className="wall-tools">
-        <span role="status" className="wall-status">{status}</span>
+        <span role="status" className={`wall-status ${status === "Viewing off" ? "sr-only" : ""}`}>{status}</span>
         {actions}
         <div className="segmented" role="group" aria-label="Tile size">{SIZES.map((option) => <button key={option.id} aria-pressed={size === option.id} className={size === option.id ? "is-on" : ""} onClick={() => onSize?.(option.id)} title={`${option.label === "S" ? "Small" : option.label === "M" ? "Medium" : "Large"} tiles`}>{option.label}</button>)}</div>
         <label className="toggle-chip"><input type="checkbox" checked={attentionOnly} onChange={(e) => onAttentionOnly?.(e.target.checked)}/>Needs attention only</label>
         {menu}
-        {!panelOpen && <button className={`button-small ${railOpen ? "is-on" : ""}`} aria-expanded={railOpen} aria-controls="wall-alerts" onClick={() => onRail?.(!railOpen)}><Icon name="alert" size={15}/>Alerts <span className="wall-count">{alertCount}</span></button>}
+        {!panelOpen && !railOpen && <button className="button-small" aria-expanded={railOpen} aria-controls="wall-alerts" onClick={() => onRail?.(!railOpen)}><Icon name="alert" size={15}/>Alerts <span className="wall-count">{alertCount}</span></button>}
       </div>
     </header>
     <div className="wall-body">

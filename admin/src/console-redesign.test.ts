@@ -27,6 +27,8 @@ test("an exam's tabs follow the roles on that exam, and /exams/:id opens what ma
   assert.deepEqual(workspaceTabs(ADMIN).map((tab) => tab.id), ["setup", "candidates", "live", "flags", "results"]);
   assert.deepEqual(workspaceTabs(INVIGILATOR).map((tab) => tab.id), ["setup", "candidates", "live", "flags"]);
   assert.deepEqual(workspaceTabs(REVIEWER).map((tab) => tab.id), ["setup", "candidates", "results"]);
+  assert.deepEqual(workspaceTabs(ADMIN, "DRAFT").map((tab) => tab.id), ["setup", "candidates"], "a draft has no one live, no flags, no results");
+  assert.deepEqual(workspaceTabs(ADMIN, "CLOSED").map((tab) => tab.id), ["setup", "candidates", "flags", "results"]);
   assert.equal(defaultTab("DRAFT", ADMIN), "setup");
   assert.equal(defaultTab("OPEN", ADMIN), "live");
   assert.equal(defaultTab("OPEN", REVIEWER), "candidates", "no live view: the candidates");

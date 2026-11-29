@@ -17,14 +17,21 @@ export const TABS: { id: TabId; label: string; permission: string }[] = [
   { id: "results", label: "Results", permission: "results.mark" },
 ];
 
-/** The tabs this person can open on one exam (permissions are the roles assigned on that exam). */
-export function workspaceTabs(can: Can): typeof TABS {
-  return TABS.filter((tab) => can(tab.permission));
+/** Tabs with nothing to show in a state: a draft has no one live, no flags and no results; a closed exam has no one live. */
+const HIDDEN_IN: Record<string, TabId[]> = { DRAFT: ["live", "flags", "results"], CLOSED: ["live"] };
+
+/**
+ * The tabs this person can open on one exam (permissions are the roles assigned on that exam), less
+ * those with nothing to show in the exam's state. Their addresses still work when typed.
+ */
+export function workspaceTabs(can: Can, status?: string): typeof TABS {
+  const hidden = HIDDEN_IN[(status ?? "").toUpperCase()] ?? [];
+  return TABS.filter((tab) => can(tab.permission) && !hidden.includes(tab.id));
 }
 
 /** Where /exams/:id lands: what matters in the exam's current state, among the tabs this person has. */
 export function defaultTab(status: string | undefined, can: Can): TabId {
-  const tabs = workspaceTabs(can).map((tab) => tab.id);
+  const tabs = workspaceTabs(can, status).map((tab) => tab.id);
   const state = (status ?? "").toUpperCase();
   const wanted: TabId[] = state === "DRAFT" ? ["setup"] : state === "OPEN" ? ["live", "candidates"] : ["results", "candidates"];
   return wanted.find((tab) => tabs.includes(tab)) ?? tabs[0] ?? "setup";

@@ -1,7 +1,7 @@
 /* Exam workspace, Review and Settings tabs, Candidates, Flags and Setup (console redesign). Tokens only, see DESIGN.md. */
 
 /* ---------- Header in the top bar: exam name, code, status ---------- */
-.breadcrumb li.crumb-workspace { flex-shrink: 1; min-width: 0; max-width: none; gap: var(--space-2); }
+.breadcrumb li.crumb-exam.crumb-workspace { flex-shrink: 1; min-width: 0; max-width: none; gap: var(--space-2); }
 .crumb-workspace .workspace-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-weight: var(--weight-semibold); }
 .crumb-workspace .workspace-code { flex-shrink: 0; color: var(--text-muted); font-size: var(--text-xs); }
 .crumb-workspace .status { flex-shrink: 0; }
@@ -46,6 +46,7 @@
 .num { text-align: right; font-variant-numeric: tabular-nums; }
 th.num { text-align: right; }
 .cell-stack { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.cell-stack > .status { align-self: flex-start; }
 .cell-stack small { color: var(--text-muted); font-size: var(--text-xs); }
 tr.is-clickable { cursor: pointer; }
 tr.is-selected td { background: var(--accent-soft); }
@@ -135,6 +136,7 @@ button.flag-row:hover:not(:disabled) { background: var(--surface-hover); border:
 .flag-detail-actions { display: flex; flex-direction: column; gap: var(--space-1); padding: var(--space-3) var(--space-4); border-top: 1px solid var(--border); background: var(--surface-subtle); font-size: var(--text-sm); }
 .flag-detail-actions .control-actions { padding: 0; }
 main.is-embedded { padding-top: 0; }
+.workspace-tab-content > main.results-page.is-embedded { padding-top: var(--space-4); }
 
 /* ---------- Setup tab: stepper ---------- */
 .setup-tab { max-width: 1280px; }

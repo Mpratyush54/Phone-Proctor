@@ -204,17 +204,17 @@ export function CommandCenter() {
     unsettled: sessions.filter((s) => active(s) && (s.connectivity !== "online" || s.lifecycle === "DEGRADED")).length,
     offlineNames: rosterOrder(sessions).filter((s) => active(s) && s.connectivity !== "online").map(nameOf),
     interruptedNames: rosterOrder(sessions).filter((s) => active(s) && s.connectivity === "online" && s.lifecycle === "DEGRADED").map(nameOf) }) : null;
-  const inExam = sessions.filter((s) => s.lifecycle === "IN_EXAM" && s.desired !== "ENDED").length;
+  // In the exam and online: the server's Candidates count (an offline laptop counts as offline, an interrupted one as interrupted).
+  const inExam = sessions.filter((s) => s.lifecycle === "IN_EXAM" && s.desired !== "ENDED" && s.connectivity === "online").length;
   const chips = <>
     <span className="chip"><strong>{joined}</strong>{rosterSize != null ? ` of ${rosterSize}` : ""} joined</span>
     <span className="chip"><strong>{inExam}</strong> in exam</span>
-    {ready.length > 0 && <span className="chip is-info"><strong>{ready.length}</strong> ready</span>}
     {/* Needs attention: the exam's open queue items (attention.ts), the same count as Alerts and the Flags tab. */}
     <Link className={`chip ${attention ? "is-attention" : ""}`} to={`/exams/${id}/flags`} title="Needs attention: flags waiting in this exam"><strong>{attention ?? "—"}</strong> needs attention</Link>
-    <span className={`live-indicator is-${indicator}`} data-testid="connection-state" data-push={live ? "live" : "polling"} data-state={indicator}><span aria-hidden="true"/>{liveIndicatorLabel(indicator)}</span>
+    <span className={`live-indicator is-${indicator}`} data-testid="connection-state" data-push={live ? "live" : "polling"} data-state={indicator} title={liveIndicatorLabel(indicator)}><span aria-hidden="true"/><span className={indicator === "connected" ? "sr-only" : ""}>{liveIndicatorLabel(indicator)}</span></span>
   </>;
   const menu = <>
-    {can("session.command") && !resumeReason && <button className="button-small" disabled={busy} onClick={() => setRecoverBatch({ ids: recoverable.map((row) => row.session_id), key: crypto.randomUUID() })}>{`Resume ${plural(recoverable.length, "interrupted candidate")}`}</button>}
+    {can("session.command") && !resumeReason && <button className="button-small" disabled={busy} onClick={() => setRecoverBatch({ ids: recoverable.map((row) => row.session_id), key: crypto.randomUUID() })}>{`Resume ${recoverable.length} interrupted`}</button>}
     {can("session.warn") && !messageReason && <button className="button-small" disabled={busy} onClick={() => setConfirm(true)}>Message all</button>}
     <button className="icon-button" aria-label="Refresh the wall" title="Refresh" onClick={() => setRevision((n) => n + 1)}><Icon name="refresh" size={16}/></button>
   </>;

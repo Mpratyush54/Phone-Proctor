@@ -72,9 +72,12 @@ export function ExamWorkspace() {
       action={<Link className="button" to="/exams">Back to Exams</Link>}/></main>;
   if (!data) return <main>{workspace.loading ? <Loading label="Opening the exam…"/> : <ErrorNotice error={workspace.error} retry={workspace.retry}/>}</main>;
 
-  const tabs = workspaceTabs(can);
   const status = data.exam.status;
-  const action = primaryAction(status, data.counts, can);
+  const tabs = workspaceTabs(can, status);
+  const here = location.pathname.split("/")[3] ?? "";
+  const proposed = primaryAction(status, data.counts, can);
+  // The header's action is not repeated where the page itself is that action (Results on the Results tab).
+  const action = proposed?.kind === "results" && here === "results" ? null : proposed;
   const counts = data.counts;
   const base = `/exams/${id}`;
   function runAction() {
@@ -87,7 +90,7 @@ export function ExamWorkspace() {
   const tabCount = (tab: TabId) => tab === "candidates" ? <TabCount value={counts.roster}/>
     : tab === "live" ? <TabCount value={counts.in_exam}/>
     : tab === "flags" ? <TabCount value={(counts.flags_waiting ?? 0) + counts.checks_review} tone="attention"/>
-    : tab === "setup" && status === "DRAFT" ? null : null;
+    : null;
   const index = defaultTab(status, can);
   return <WorkspaceContext.Provider value={value}>
     <TopbarCrumb><Link to={base} className="workspace-title" title={data.exam.title}>{data.exam.title}</Link><span className="workspace-code mono">{data.exam.code}</span><Status value={status}/>
@@ -97,7 +100,7 @@ export function ExamWorkspace() {
       {tabs.map((tab) => <NavLink key={tab.id} to={`${base}/${tab.id}`} className={({ isActive }) => `workspace-tab ${isActive ? "active" : ""}`}>{tab.label}{tabCount(tab.id)}</NavLink>)}
     </nav>
     {notice && <div className="notice notice-success workspace-notice" role="status"><Icon name="check"/><span>{notice}</span><button className="icon-button" aria-label="Dismiss" onClick={() => setNotice("")}><Icon name="close" size={14}/></button></div>}
-    <div className="workspace-tab-content" key={location.pathname.split("/")[3] ?? ""}>
+    <div className="workspace-tab-content" key={here}>
       <Routes>
         <Route index element={<Navigate to={`${base}/${index}${location.search}${location.hash}`} replace/>}/>
         <Route path="setup" element={<ExamSetup/>}/>
