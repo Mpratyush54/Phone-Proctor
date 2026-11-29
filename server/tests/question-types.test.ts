@@ -156,6 +156,13 @@ test("a timed section closes at its own deadline (plus the save grace), moves th
     const paper = store.assessments.get(c.exam.id)!;
     const deadline = sectionDeadline(store, attempt, paper, 1)!;
     assert.ok(Math.abs(deadline - (attempt.sections![1].startedAt! + 30 * 60_000)) < 1000);
+    // Before the worker closes it, a section past its time (and grace) already refuses answers.
+    const started = attempt.sections![1].startedAt!;
+    attempt.sections![1].startedAt = started - 31 * 60_000;
+    const late = await save(b, { text: "too late" });
+    assert.equal(late.status, 409, "past the section's time and grace, no answer is taken");
+    assert.equal((await c.candidate(`assessment?number=${b}`)).json.sectionClosing, true);
+    attempt.sections![1].startedAt = started;
     settleAssessments(store, deadline + ANSWER_GRACE_MS - 1);
     assert.equal(attempt.sections![1].closed, undefined, "not before deadline + grace");
     settleAssessments(store, deadline + ANSWER_GRACE_MS);
@@ -288,6 +295,15 @@ test("run limits are per attempt: one at a time and a few a minute; another cand
     assert.ok(statuses.includes(429), "the per-minute limit applies");
     statuses = statuses.filter((s) => s === 200);
     assert.ok(statuses.length <= 9);
+    // Another candidate behind the same address (the whole college shares one) runs while this one is busy.
+    const other = await startedCandidate(t.store, t.server.base, paper());
+    const otherAttempt = t.store.examAttempts.get(other.enrollment.id)!;
+    for (const index of [1, 2]) await other.candidate("section", "POST", { index, version: otherAttempt.version });
+    for (let n = otherAttempt.layout![2].start; n <= otherAttempt.layout![2].start + 5; n++) await other.candidate("open", "POST", { number: n });
+    const otherBody = { number: otherAttempt.order.indexOf(flatten(ALL_TYPES).leaves.find((l) => l.question.id === "code1")!.index), answer: body.answer };
+    await new Promise((r) => setTimeout(r, 61_000 / 60));
+    const [mine, theirs] = await Promise.all([c.candidate("run", "POST", body), new Promise((r) => setTimeout(r, 50)).then(() => other.candidate("run", "POST", otherBody))]);
+    assert.equal(theirs.status, 200, `another attempt is never limited by this one (${mine.status})`);
   } finally { await t.server.close(); }
 });
 
@@ -414,6 +430,29 @@ test("handwritten: the paired phone uploads answer-sheet photos; the laptop sees
     if (previous === undefined) delete process.env.EVIDENCE_DIR; else process.env.EVIDENCE_DIR = previous;
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("shuffle differs between candidates and stays the same for one candidate (keyed by the server secret and the attempt)", async () => {
+  const store = new Store("question-types-pepper");
+  const server = await serve(store, null);
+  try {
+    const orders = new Set<string>(), options = new Set<string>();
+    for (let i = 0; i < 6; i++) {
+      const c = await startedCandidate(store, server.base, paper());
+      const attempt = store.examAttempts.get(c.enrollment.id)!;
+      orders.add(attempt.order.slice(0, 10).join(","));
+      const first = (await c.candidate("assessment")).json.question;
+      const again = (await c.candidate("assessment")).json.question;
+      assert.deepEqual(again, first, "the same candidate sees the same question and option order on every read");
+      // The same question (mcq1) for every candidate: its option ids and order are the candidate's own.
+      const pos = attempt.order.indexOf(flatten(ALL_TYPES).leaves.find((l) => l.question.id === "mcq1")!.index);
+      for (let n = 1; n <= pos; n++) await c.candidate("open", "POST", { number: n });
+      const mcq = (await c.candidate(`assessment?number=${pos}`)).json.question;
+      options.add(mcq.options.map((o: { id: string }) => o.id).join(","));
+    }
+    assert.ok(orders.size >= 4, "question order differs between candidates");
+    assert.equal(options.size, 6, "option ids differ between candidates");
+  } finally { await server.close(); }
 });
 
 test("v1 papers and their attempts work exactly as before (no sections in the view)", async () => {

@@ -10,6 +10,34 @@ The installed candidate desktop, Android companion and staff console share the c
 6. Authorized staff select **Start live viewing** on the exam’s candidate wall. Up to 100 candidates have a display preview, webcam preview, and latest consented phone snapshot in roster order. Enlarge a candidate directly or from a review alert. Open the session record when historical evidence is needed.
 7. Confirmation, the deadline, staff ending the session, or staff removing the candidate (**KICK**, receipt reason `removed`; the session stays blocked and the candidate page says they were removed) finalizes the saved answers. The candidate receives a durable receipt. Submitting is idempotent: a repeated submit returns the stored receipt and changes nothing, also after the session or the exam has closed. In an end-of-exam burst a submit may wait up to 20 s in the server's write queue (`SUBMIT_QUEUE_MAX_WAIT_MS`, other writes 7 s) before it is refused with 503 `OVERLOADED` and `Retry-After` (#154); the candidate page then retries it by itself with backoff (at least Retry-After, as autosave does), also after a network failure, and shows **Submitting…** with a note that many candidates are submitting at once and the answers are saved. Only a failure that needs the candidate (answers changed in another window, access ended) is shown as a message. If the page gives up or is closed, the deadline still submits the saved answers on the server. Submission queues the terminal laptop command and disables live and phone capture. Multiple-choice scoring runs automatically. Staff can fetch written answers and review monitoring evidence separately.
 
+## Question types, sections and code questions
+
+Papers can use sections (own time limit, no going back, negative marking, shuffles, question pools)
+and every question type: multiple choice (single and multiple answer, partial credit), numeric, short
+and long answers, passages, coding (programs, LeetCode-style functions, multi-file low-level design
+projects), SQL (PostgreSQL or SQLite), math (expressions, numbers, choices or manual), match,
+ordering, fill in the blanks, handwritten answers photographed by the paired phone, and system design
+(diagram plus written sections). On **Question paper**, select **Use sections and more question
+types** to switch a paper over; the editor previews every question exactly as a candidate gets it.
+The rules, the API and the JSON contract are in `docs/question-types.md`.
+
+- **Running code.** Candidates run their code on the visible samples, or with their own input, and
+  can open a terminal; the code runs on the code runner (`docs/code-runner.md`), never on the laptop.
+  Runs are limited per candidate (one at a time, 10 a minute), not per network address. Every run and
+  terminal session is kept with its input and output for staff (Results → the answer → **Runs and
+  terminal sessions**). Without a configured runner (`RUNNER_URL`, `RUNNER_SECRET`) **Run** answers
+  that running code is unavailable and answers are still saved.
+- **Hidden tests** run after submission: on **Results**, select **Run hidden tests** (again after a
+  late submission). Coding and SQL answers stay "to mark" until then. A coding question with review
+  marks (low-level design) also needs a marker's mark, given per rubric criterion.
+- **Code similarity**: **Check code similarity** compares submitted code of the same question and
+  language (renamed variables do not hide copying; starter code is ignored) and raises a low-severity
+  **Code similarity** item in the review queue for each candidate involved, also shown on the answer.
+  It is a reason to compare the two answers, never a mark or a finding: it changes no score.
+- **Handwritten answers**: the candidate photographs the sheet with the paired phone (the phone lists
+  the handwritten questions open now, `GET /api/v1/sessions/{id}/answer-sheets`); the exam page shows
+  how many photos arrived. Markers see the photos in Results; every view is in the access log.
+
 ## Candidate sign-in
 
 - **User ID** is the candidate's roster ID (`student_external_id`, for example a roll number), matched without regard to capitals or surrounding spaces. A candidate has one sign-in per organisation: in several exams they use the same User ID and password, and generating sign-in details on a second roster skips them (they already have one). If more than one exam is open for them when they sign in, the app asks which one.

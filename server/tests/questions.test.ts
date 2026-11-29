@@ -84,6 +84,12 @@ test("shuffles and pools are deterministic per attempt and differ between attemp
   assert.ok(orders.size > 20, "question order differs per candidate");
   assert.equal(picks.size, 2, "both pool questions get picked across candidates");
   assert.ok(options.size > 5, "option order differs per candidate");
+  // The same candidate gets the same option, item and pair order on every read.
+  const key = keyer("stable");
+  for (const id of ["mcq1", "match1", "order1"]) {
+    const flat = flatten(ALL_TYPES);
+    assert.deepEqual(viewQuestion(leafById(id), { key, flat }), viewQuestion(leafById(id), { key, flat }), `${id} is stable`);
+  }
   // Sections that turn shuffling off keep the authored order.
   const fixed = copy(); fixed.sections[0].shuffleQuestions = false; fixed.sections[0].shuffleOptions = false;
   const plan = planAttempt(fixed, keyer("x"));
