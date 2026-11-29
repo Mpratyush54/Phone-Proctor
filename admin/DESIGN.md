@@ -9,7 +9,7 @@ Calm, quiet, and dense where it matters. The visual references are modern CRM wo
 - **Hairlines, not shadows.** Panels, tables and cards use `--border`. Shadows (`--shadow-popover`, `--shadow-dialog`) are only for menus, the command palette and dialogs.
 - **One accent.** `--accent` marks the single primary action in a view, links (`--accent-text`) and focus (`--focus-ring`). Everything else is grey.
 - **Colour means attention.** Status colours (success/warning/danger/info) appear only in status pills, notices and candidate tiles that need attention. The live desk wall is neutral until a candidate has an alert.
-- **Small, medium-weight section headings** (`--text-md`, 500, muted) with a count pill and a "View all" link on the right, like the Home sections.
+- **Small, medium-weight section headings** (`--text-md`, 500, muted) with the count as a plain muted number (`--text-subtle`, no pill) and a "View all" link on the right, like the Home sections.
 - **Empty states** are centred: one short title, one line of help, and at most one outlined button.
 
 ## Tokens
@@ -26,7 +26,7 @@ Calm, quiet, and dense where it matters. The visual references are modern CRM wo
 | QR | `--qr-light`, `--qr-dark`, `--qr-caption` (always dark-on-light so codes scan) |
 | Radius | `--radius-sm` 6, `--radius-md` 8, `--radius-lg` 12, `--radius-xl` 16, `--radius-full` |
 | Spacing | `--space-1..7` = 4, 8, 12, 16, 24, 32, 48 px |
-| Type | `--font-sans` (Inter, then system UI), `--font-mono`; sizes `--text-xs` 12, `--text-sm` 13, `--text-base` 14, `--text-md` 15, `--text-lg` 18, `--text-xl` 22, `--text-2xl` 26; weights 400/500/600 |
+| Type | `--font-sans` (Inter, then system UI), `--font-mono`; sizes `--text-xs` 12, `--text-sm` 13, `--text-base` 14, `--text-md` 15, `--text-lg` 18, `--text-xl` 22, `--text-2xl` 26, `--text-greeting` 20 (the Home greeting); weights 400/500/600 |
 | Elevation | `--shadow-popover`, `--shadow-dialog` |
 
 No interface text is smaller than 12px (`--text-xs`), record-icon initials and avatars included. The candidate exam page uses a 16px base. The decorative sample rooms (the product page and the sample exam screens on the observation demo) may go to 10px and drop detail on small screens.
@@ -37,8 +37,9 @@ No interface text is smaller than 12px (`--text-xs`), record-icon initials and a
 
 ## Shell
 
-- **Sidebar** (`--sidebar`, 248px): workspace switcher (name + menu with sign out), a search button with the ⌘K / Ctrl+K hint that opens the command palette, plain nav (Home, Exams, Live desk, Review, Appeals, Platform health, Privacy), a collapsible "Active exams" group with coloured square icons, and Help plus the signed-in person (initials avatar from name, else email) at the bottom.
-- **Top bar**: breadcrumb `Workspace / Section / Page` on the left; page actions (rendered by `PageHeader` through a portal) on the right.
+- **Sidebar** (`--sidebar`, 248px): workspace switcher (name + menu with sign out), a search button with the ⌘K / Ctrl+K hint that opens the command palette, plain nav rows 28px high (Home, Exams, Live desk, Review, Appeals, Platform health, Privacy), a collapsible "Active exams" group with coloured square icons, and Help plus the signed-in person (initials avatar from name, else email) at the bottom.
+- **Top bar** (`--topbar-height`, 48px): breadcrumb on the left that starts with the section's icon and name, "⌂ Home", then the exam and page ("Live desk / Biology midterm / Queue"); no workspace crumb, the sidebar names the workspace. Page actions (rendered by `PageHeader` through a portal) on the right.
+- **Home** is one centred column (700px) with a 20px semibold greeting; other pages use the full 1120px width.
 - **Mobile (< 650px)**: the sidebar becomes a modal drawer with a focus trap, Esc to close and focus returned to the menu button. Page actions render under the heading.
 - **Command palette**: dialog with a combobox and listbox; arrows move, Enter opens, Esc closes.
 

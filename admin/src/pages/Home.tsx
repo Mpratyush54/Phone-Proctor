@@ -51,7 +51,7 @@ export function Home() {
   const name = firstName(auth.staff?.name, auth.staff?.email);
   const hello = `${greeting(new Date().getHours())}${name ? ", " + name : ""}.`;
 
-  return <main>
+  return <main className="home">
     <h1 className="greeting">{hello}</h1>
     <Section title="Open exams" count={open.length} link={{ to: "/exams", label: "View all" }}>
       {open.length ? <ul className="row-list">{open.slice(0, 6).map((exam) => <li key={exam.id}>

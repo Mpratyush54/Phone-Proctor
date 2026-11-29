@@ -180,8 +180,8 @@ function Shell() {
         <header className="topbar">
           <button className="icon-button mobile-menu" aria-label="Open navigation" aria-controls="workspace-sidebar" aria-expanded={menuOpen} onClick={() => setMenuOpen(true)}><Icon name="menu"/></button>
           <nav aria-label="Breadcrumb" style={{ minWidth: 0, flex: 1 }}><ol className="breadcrumb">
-            <li><Link to="/home">{workspaceName}</Link></li>
-            {active && (showTitle ? <li><Link to={active.path}>{active.label}</Link></li> : <li><span aria-current="page"><Icon name={active.icon} size={16}/>{active.label}</span></li>)}
+            {/* "⌂ Home": the section's icon and name first, no workspace crumb (the sidebar names the workspace). */}
+            {active && (showTitle ? <li><Link className="crumb-section" to={active.path}><Icon name={active.icon} size={16}/>{active.label}</Link></li> : <li><span aria-current="page"><Icon name={active.icon} size={16}/>{active.label}</span></li>)}
             {examLink && <li className="crumb-exam"><Link to={examLink.to} title={examLink.label}>{examLink.label}</Link></li>}
             {showTitle && <li><span aria-current="page" className="crumb-page" title={pageTitle!}>{pageTitle}</span></li>}
           </ol></nav>

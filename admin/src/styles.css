@@ -90,6 +90,7 @@
   --text-lg: 18px;
   --text-xl: 22px;
   --text-2xl: 26px;
+  --text-greeting: 20px;
   --weight-regular: 400;
   --weight-medium: 500;
   --weight-semibold: 600;
@@ -99,7 +100,7 @@
   --shadow-dialog: 0 24px 64px rgba(16, 24, 40, 0.18), 0 4px 12px rgba(16, 24, 40, 0.08);
 
   --sidebar-width: 248px;
-  --topbar-height: 52px;
+  --topbar-height: 48px;
 
   font-family: var(--font-sans);
   font-feature-settings: "cv11", "ss01";
@@ -442,11 +443,12 @@ legend { font-size: var(--text-sm); font-weight: var(--weight-medium); padding: 
   display: flex;
   align-items: center;
   gap: 10px;
-  min-height: 32px;
-  padding: 5px var(--space-2);
+  min-height: 28px;
+  padding: 3px var(--space-2);
   border-radius: var(--radius-sm);
   color: var(--text);
   font-size: var(--text-base);
+  line-height: 20px;
 }
 .nav-link svg { flex-shrink: 0; color: var(--text-muted); }
 .nav-link:hover { background: var(--surface-hover); }
@@ -578,6 +580,7 @@ legend { font-size: var(--text-sm); font-weight: var(--weight-medium); padding: 
 .breadcrumb li.crumb-exam { flex-shrink: 1; min-width: 64px; max-width: 280px; }
 .breadcrumb li + li::before { content: "/"; color: var(--border-strong); }
 .breadcrumb a { color: var(--text-muted); }
+.breadcrumb a.crumb-section { display: flex; align-items: center; gap: var(--space-2); }
 .breadcrumb a:hover { color: var(--text); }
 .breadcrumb .crumb-exam a, .breadcrumb .crumb-page { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .breadcrumb [aria-current="page"] { display: flex; align-items: center; gap: var(--space-2); font-weight: var(--weight-medium); overflow: hidden; text-overflow: ellipsis; }
@@ -642,7 +645,9 @@ main { max-width: 1120px; margin: 0 auto; padding: var(--space-6) 0 var(--space-
 .heading-actions { display: flex; align-items: center; gap: var(--space-2); flex-shrink: 0; flex-wrap: wrap; }
 .back-link { display: inline-flex; align-items: center; gap: 6px; color: var(--text-muted); font-size: var(--text-sm); margin-bottom: var(--space-4); }
 .back-link:hover { color: var(--text); }
-.greeting { font-size: var(--text-2xl); letter-spacing: -0.02em; margin-bottom: var(--space-6); }
+/* Home is one centred column, like the reference workspace home (#145). */
+main.home { max-width: 700px; padding-top: 40px; }
+.greeting { font-size: var(--text-greeting); font-weight: var(--weight-semibold); letter-spacing: -0.015em; margin-bottom: var(--space-6); }
 
 .section { margin-bottom: var(--space-6); }
 .section-heading {
@@ -654,7 +659,8 @@ main { max-width: 1120px; margin: 0 auto; padding: var(--space-6) 0 var(--space-
   margin-bottom: var(--space-2);
 }
 .section-heading h2 { color: var(--text-muted); font-size: var(--text-md); font-weight: var(--weight-medium); }
-.section-heading h2 .count { margin-left: 6px; }
+/* Section counts are plain muted numbers, not pills. */
+.section-heading h2 .count { min-width: 0; margin-left: 6px; padding: 0; background: none; color: var(--text-subtle); font-size: var(--text-sm); font-weight: var(--weight-regular); }
 .section-heading a { color: var(--text-muted); font-size: var(--text-sm); }
 .section-heading a:hover { color: var(--text); }
 
@@ -1066,7 +1072,8 @@ a.status:hover { filter: brightness(0.96); }
   .workspace-content { padding: 0 var(--space-4); }
   main { padding: var(--space-5) 0 var(--space-6); }
   .page-heading { flex-direction: column; align-items: flex-start; }
-  .greeting { font-size: var(--text-xl); margin-bottom: var(--space-5); }
+  main.home { padding-top: var(--space-5); }
+  .greeting { margin-bottom: var(--space-5); }
   .list-toolbar { flex-wrap: wrap; }
   .list-search { order: 3; width: 100%; margin-left: 0; }
   .list-search input { width: 100%; }

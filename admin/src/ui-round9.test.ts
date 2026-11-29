@@ -189,5 +189,19 @@ test("r9 no interface text under 12px in the console stylesheet", () => {
 
 test("r9 DESIGN.md lists Privacy in the nav and the Home layout", () => {
   const doc = readFileSync(new URL("../DESIGN.md", import.meta.url), "utf8");
-  assert.match(doc, /plain nav \(Home, Exams, Live desk, Review, Appeals, Platform health, Privacy\)/);
+  assert.match(doc, /plain nav rows 28px high \(Home, Exams, Live desk, Review, Appeals, Platform health, Privacy\)/);
+});
+
+// ---- 6. Layout measured against the reference workspace screens
+test("r9 shell and Home layout follow the reference measurements", () => {
+  const css = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+  assert.match(css, /--topbar-height: 48px;/);
+  assert.match(css, /--text-greeting: 20px;/);
+  assert.match(css, /\.nav-link \{[^}]*min-height: 28px;/);
+  assert.match(css, /main\.home \{ max-width: 700px;/);
+  assert.match(css, /\.section-heading h2 \.count \{[^}]*background: none;/);
+  const shell = readFileSync(new URL("./main.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(shell, /<li><Link to="\/home">\{workspaceName\}<\/Link><\/li>/, "no workspace crumb");
+  assert.match(shell, /className="crumb-section"/);
+  assert.match(readFileSync(new URL("./pages/Home.tsx", import.meta.url), "utf8"), /<main className="home">/);
 });
