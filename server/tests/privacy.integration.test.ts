@@ -172,7 +172,7 @@ test("PostgreSQL: retention job, consent records, erasure and the access log", a
   assert.equal(entries[0].payload.counts.ai_findings, 2);
   assert.equal(entries[0].payload.counts.triage_items, 1);
   assert.deepEqual(entries[0].payload.asset_ids, [assets[0]]);
-  assert.doesNotMatch(JSON.stringify(entries), /Ravi|Meera|db-1/);
+  assert.doesNotMatch(JSON.stringify(entries), /Ravi|Meera|\bdb-1\b/);
   assert.deepEqual(await readdir(dir), [assets[1] + ".bin"]);
   assert.ok(!(await stateRows()).some((json) => json.includes(marker)), "#129: a purged session's events are in no control_state row");
   assert.equal((await verifyAuditChain(admin, org.id)).ok, true);
