@@ -2,6 +2,7 @@
 import argparse
 import json
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -89,7 +90,10 @@ def main():
     parser.add_argument("--codesign-identity", help="macOS Developer ID identity; Windows signing is a separate release step")
     parser.add_argument("--osx-entitlements", type=Path, help="approved entitlements for a signed macOS build")
     parser.add_argument("--inno", type=Path, help="ISCC.exe to create a Windows setup installer")
+    parser.add_argument("--app-version", help="release version X.Y.Z[-pre] stamped into the installer (default 0.1.0)")
     args = parser.parse_args()
+    if args.app_version and not re.fullmatch(r"\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?", args.app_version):
+        parser.error("--app-version must look like X.Y.Z or X.Y.Z-pre")
     if sys.platform not in {"win32", "darwin"}:
         parser.error("Run this build on Windows or macOS for its native package format.")
     try:
@@ -146,7 +150,8 @@ def main():
         subprocess.run([*options, str(entry)], cwd=ROOT, check=True)
 
     if sys.platform == "win32" and args.inno:
-        subprocess.run([str(args.inno.resolve()), f"/DAppName={app_name}", f"/DSourceDir={out / app_name}",
+        version = [f"/DAppVersion={args.app_version}"] if args.app_version else []
+        subprocess.run([str(args.inno.resolve()), f"/DAppName={app_name}", f"/DSourceDir={out / app_name}", *version,
                         f"/O{out}", str(ROOT / "tools" / "phone-proctor.iss")], check=True)
     if sys.platform == "darwin":
         bundle = out / f"{app_name}.app"
@@ -154,6 +159,9 @@ def main():
         with plist.open("rb") as stream:
             info = plistlib.load(stream)
         info["NSCameraUsageDescription"] = "Phone-Proctor uses the camera with your consent while your exam is active."
+        if args.app_version:
+            # Bundle versions must be numeric: the pre-release suffix stays out.
+            info["CFBundleShortVersionString"] = info["CFBundleVersion"] = args.app_version.split("-", 1)[0]
         info["NSMicrophoneUsageDescription"] = "Phone-Proctor uses the microphone only when your exam asks for it and you agree."
         with plist.open("wb") as stream:
             plistlib.dump(info, stream)
