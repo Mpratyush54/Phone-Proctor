@@ -22,7 +22,7 @@ import { Keyring } from "./keyring.js";
 import type { AnswerRevision } from "./integrity.js";
 import { accrueClock } from "./assessment.js";
 import { assertPrechecksPassed, checksSummary, noteBeaconPlayed } from "./prechecks.js";
-import { assertPhoneReady, phoneReadiness, publishPhoneReady, sweepPhoneReady } from "./phone-pairing.js";
+import { assertPhoneReady, notePhonePolled, phoneReadiness, publishPhoneReady, sweepPhoneReady } from "./phone-pairing.js";
 import type { Assessment, CandidateAccess, ExamAttempt } from "./assessment.js";
 import type { SessionAi, SessionRisk, TriageItem, WorkerCredentialRecord } from "./triage.js";
 import { aiWorkerStatus, noteIntegrityHint, notePhoneBack, noteServerSignal, prepareIntegrityHint, type SignalState } from "./signals.js";
@@ -2145,7 +2145,7 @@ export class Store {
       this.recordServerEvent(sessionId, "PHONE_RESTORED", { device_credential_id: deviceId }, now);
     }
     notePhoneBack(this, sessionId, now);
-    publishPhoneReady(this, session, now);
+    notePhonePolled(this, sessionId);
   }
 
   /** Active exam sessions whose paired phone has stopped polling and is not yet flagged. */

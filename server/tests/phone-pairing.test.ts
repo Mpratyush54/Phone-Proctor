@@ -207,6 +207,9 @@ test("the laptop sees its phone: not paired, paired, connected, lost; the start 
     const stream = () => (f.store as unknown as { streamIndex(): { byExam: Map<string, { payload: unknown }[]> } }).streamIndex();
     const pushed = () => (stream().byExam.get(f.exam.id) ?? []).map((row) => row.payload as { session_id?: string; patch?: { phone_ready?: boolean } })
       .filter((p) => p.session_id === a.session_id && p.patch && "phone_ready" in p.patch).map((p) => p.patch!.phone_ready);
+    // phone-status is a read: the next worker tick (a durable write) publishes it, never the read itself.
+    assert.notEqual(pushed().at(-1), true);
+    f.store.sweepPhones();
     assert.equal(pushed().at(-1), true);
 
     // Silent past the phone-lost window: lost, and the start is refused again.

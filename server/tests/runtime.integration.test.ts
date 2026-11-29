@@ -170,9 +170,7 @@ test("unified API and gateway commit events and retain staff, credentials, comma
       assert.equal(issued.status, 201);
       const code = await issued.json();
       assert.match(code.pairing_uri, new RegExp(`^phoneproctor://pair\\?v=1&o=[^&]+&s=${laptop.session_id}&c=${code.code}$`));
-      await runtime.close();
-      runtime = await startRuntime();
-      // The code was committed before the answer: it still redeems after a restart.
+      // (No restart here: the gateway socket opened above must stay connected for the checks below.)
       const phone = (await api(`/api/v1/sessions/${laptop.session_id}/phone-pair`, { token: code.code })).data;
       assert.equal((await fetch(`${base}/api/v1/sessions/${laptop.session_id}/phone-status`, { headers: { authorization: `Bearer ${phone.refresh_token}`, "x-device-credential-id": phone.device_credential_id } })).status, 200);
       assert.equal((await phoneState()).state, "connected");

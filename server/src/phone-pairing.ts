@@ -77,8 +77,30 @@ export function publishPhoneReady(store: Store, session: SessionRow, now = Date.
   store.appendStream(session.examId, { op: "upsert", session_id: session.id, patch: { phone_ready: ready } });
 }
 
-/** Worker tick: a phone shown ready that has since gone quiet is shown not ready (cheap: only those shown ready). */
+// Sessions whose phone polled phone-status (a read): published by the next worker tick, which is a
+// durable write, never from the read path itself.
+const polled = new WeakMap<Store, Set<string>>();
+
+/** The phone polled (phone-status, a GET): remember it for the next tick (process-local, not store state). */
+export function notePhonePolled(store: Store, sessionId: string) {
+  let set = polled.get(store);
+  if (!set) polled.set(store, set = new Set());
+  set.add(sessionId);
+}
+
+/**
+ * Worker tick: publish the phones that polled since the last tick, and show a phone shown ready that
+ * has since gone quiet as not ready (cheap: only those polled or shown ready).
+ */
 export function sweepPhoneReady(store: Store, now = Date.now()) {
+  const recent = polled.get(store);
+  if (recent?.size) {
+    for (const sessionId of recent) {
+      const session = store.sessions.get(sessionId);
+      if (session) publishPhoneReady(store, session, now);
+    }
+    recent.clear();
+  }
   const shown = shownReady.get(store);
   if (!shown) return;
   for (const [sessionId, ready] of shown) {
