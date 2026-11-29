@@ -14,7 +14,7 @@ npm run dev
 
 Open the [product landing page](http://127.0.0.1:8080/) for the workflow and workspace links. Open the [observation demo](http://127.0.0.1:8080/demo/observation) to try the live desk with simulated sessions. For the [staff console](http://127.0.0.1:8080/exams), select **Open development workspace** on the sign-in page. The command starts a private PostgreSQL instance on loopback and applies migrations. Stop the preview with `npm run stop`. The database and evidence stay under `.local/`. Keep `server/.env` available to decrypt this workspace after a restart.
 
-Staff configure the paper under **Exam setup → Assessment** and issue a laptop token and a separate candidate code. Students enter both in the installed app. Open the exam and select **Start live viewing** on the candidate wall. See [assessment operations](docs/assessment-operations.md) for the workflow and [desktop deployment](docs/managed-desktop.md) for installers and managed-device setup.
+Staff configure the paper under **Exam setup → Assessment**, then select **Generate sign-in details** on the candidate roster and hand each student their slip. Students sign in to the installed app with that User ID and password; the exam page opens already signed in. Open the exam and select **Start live viewing** on the candidate wall. See [assessment operations](docs/assessment-operations.md) for the workflow and [desktop deployment](docs/managed-desktop.md) for installers and managed-device setup.
 
 On Linux or macOS, start PostgreSQL with `docker compose -f infra/docker-compose.yml up -d postgres`, set `DATABASE_URL`, then run `npm --prefix server ci`, `npm --prefix admin ci`, `npm run build`, and `npm --prefix server start`.
 
@@ -28,6 +28,8 @@ Students use a Windows setup executable or a macOS disk image supplied by the in
 python -m pip install -r requirements-desktop.txt
 python -m agent.desktop_client --development
 ```
+
+The candidate signs in with the **User ID** (their roster ID, such as a roll number) and the **password** on the sign-in slip from their institution (8 letters and numbers like `K7QM-3XHP`; capitals, spaces and dashes don't matter). The first sign-in connects that laptop to the exam, and the exam page inside the app opens already signed in: there is no code to type on it. If more than one exam is open for the candidate, the app asks which one. Staff generate, reset and print sign-in details on **Exam setup → Candidate roster**; laptop tokens and candidate codes remain under **Other ways to connect** for managed deployments. See [candidate sign-in](docs/assessment-operations.md#candidate-sign-in).
 
 The desktop app opens the camera after an authorized start and releases it on pause, end, or disconnect. An invigilator starts or stops live viewing independently. The app offers **Reconnect to my exam**, and staff authorize recovery after an interrupted active session.
 
