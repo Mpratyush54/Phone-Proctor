@@ -68,15 +68,16 @@ jobs:
           [[ "$NO_LIVE_EXAM" == "true" ]] || errors+=("tick 'no_live_exam': the deploy restarts the control plane, so it must not run during an exam")
           missing=()
           for name in DEPLOY_HOST DEPLOY_USER DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS CONTROL_PLANE_ENV; do
-            [[ -n "${!name//[[:space:]]/}" ]] || missing+=("$name")
+            value="${!name:-}"
+            [[ -n "${value//[[:space:]]/}" ]] || missing+=("$name")
           done
           if (( ${#missing[@]} )); then
             errors+=("secret(s) not configured for environment '$TARGET': ${missing[*]} (Settings -> Environments -> $TARGET; see docs/releasing.md#configuration)")
           fi
-          if [[ -n "${CONTROL_PLANE_ENV//[[:space:]]/}" ]] && ! grep -qE '^[[:space:]]*DATABASE_URL=.+' <<< "$CONTROL_PLANE_ENV"; then
+          if [[ -n "${CONTROL_PLANE_ENV:-}" ]] && ! grep -qE '^[[:space:]]*DATABASE_URL=.+' <<< "$CONTROL_PLANE_ENV"; then
             errors+=("CONTROL_PLANE_ENV has no DATABASE_URL line")
           fi
-          if [[ -n "$GHCR_PULL_TOKEN" && -z "$GHCR_PULL_USER" ]]; then
+          if [[ -n "${GHCR_PULL_TOKEN:-}" && -z "${GHCR_PULL_USER:-}" ]]; then
             errors+=("GHCR_PULL_TOKEN is set but the GHCR_PULL_USER variable is not")
           fi
           if (( ${#errors[@]} )); then
