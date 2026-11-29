@@ -3,7 +3,7 @@ import { loadConfig, mediaEnabled } from "./config.js";
 import { createLogger } from "./log.js";
 import { globalStore, type Store } from "./store.js";
 import { isMain } from "./entrypoint.js";
-import { settleAssessments, settleDue } from "./assessment.js";
+import { OUTAGE_GAP_MS, settleAssessments, settleDue } from "./assessment.js";
 import { triageDue, triageTick } from "./triage.js";
 import { evidenceStorage, retentionDue, runRetention } from "./retention.js";
 import { checksDue, checksTick } from "./prechecks.js";
@@ -65,6 +65,20 @@ export function startWorker(store = globalStore, opts?: WorkerOptions) {
   const spotCheckMs = cfg.TRIAGE_SPOT_CHECK_MINUTES * 60_000;
   const clips = clipSettings(cfg);
   let lastSuccessfulTick = 0;
+  /**
+   * A stalled or slow database with no restart (#144 C3): answer saves fail while the exam clock
+   * runs. `lastGoodTick` is when durable work last completed: with a durable store, a committed
+   * tick or heartbeat (an idle tick is an in-memory read, which also succeeds while the database
+   * is stalled); without one, any completed tick. It is not reset by a failure, so the first durable
+   * success after a stall sees the whole gap. A gap of at least OUTAGE_GAP_MS is `stalledSince`
+   * until a tick has credited it, from the last good tick, as after a restart.
+   */
+  let lastGoodTick = 0;
+  let stalledSince: number | undefined;
+  const durableSuccess = (at: number) => {
+    if (lastGoodTick > 0 && at - lastGoodTick >= OUTAGE_GAP_MS) stalledSince ??= lastGoodTick;
+    lastGoodTick = Math.max(lastGoodTick, at);
+  };
   let failed = false;
   let workingSince = 0;
   /**
@@ -93,10 +107,14 @@ export function startWorker(store = globalStore, opts?: WorkerOptions) {
 
   let working = false;
   let aliveAt = 0;
+  /** The stall the running tick credits (cleared once its write commits). */
+  let crediting: number | undefined;
   const tick = () => {
     // Heartbeat timeouts first, so the exam clock stops in this same mutation.
     store.expirePresence();
-    settleAssessments(store);
+    // A gap with no durable work (a stalled database, no restart) is the server's outage (#144 C3).
+    crediting = stalledSince;
+    settleAssessments(store, Date.now(), crediting);
     store.expireStaleCommands();
     store.pruneSettledCommands();
     store.pruneStaffSessions();
@@ -122,17 +140,24 @@ export function startWorker(store = globalStore, opts?: WorkerOptions) {
     if (working) return;
     working = true;
     workingSince = Date.now();
-    // Idle ticks are reads: only a tick with due work enters the checkpoint queue.
+    // Idle ticks are reads: only a tick with due work enters the checkpoint queue. A stall not yet
+    // credited (#144 C3) makes the tick a write.
     const inspect = opts?.inspect || (async <T>(work: () => T) => work());
-    Promise.resolve().then(() => inspect(() => tickDue(store, Date.now(), spotCheckMs, clips) || opts?.pending?.() === true))
-      .then((due) => { if (due) return opts?.mutate ? opts.mutate(tick) : tick(); })
+    let wrote = false;
+    crediting = undefined;
+    Promise.resolve().then(() => inspect(() => stalledSince !== undefined || tickDue(store, Date.now(), spotCheckMs, clips) || opts?.pending?.() === true))
+      .then((due) => { if (due) return Promise.resolve(opts?.mutate ? opts.mutate(tick) : tick()).then(() => { wrote = true; }); })
       .then(async () => {
         const now = Date.now();
         lastSuccessfulTick = now;
         failed = false;
         // In-process liveness: a later clock check never mistakes healthy time for an outage.
         store.serverAliveAt = now;
-        if (opts?.alive && now - aliveAt >= ALIVE_INTERVAL_MS) { aliveAt = now; await opts.alive(now); }
+        // The stall this tick credited is committed; then this write (or, without a durable store, the
+        // tick) is the proof the store works again, which reveals any new gap.
+        if (wrote && crediting !== undefined && stalledSince === crediting) stalledSince = undefined;
+        if (wrote || !opts?.alive) durableSuccess(now);
+        if (opts?.alive && now - aliveAt >= ALIVE_INTERVAL_MS) { aliveAt = now; await opts.alive(now); durableSuccess(Date.now()); }
       })
       .catch((error) => {
         // A full write queue is overload: the tick simply runs again next second.

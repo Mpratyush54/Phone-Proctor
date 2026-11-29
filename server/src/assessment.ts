@@ -2,7 +2,7 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import type { Express, Request, RequestHandler } from "express";
 import { z } from "zod";
 import type { AppConfig } from "./config.js";
-import { ApiError, type Store } from "./store.js";
+import { ApiError, HEARTBEAT_TIMEOUT_MS, type Store } from "./store.js";
 import { requireDesktop } from "./desktop.js";
 import { describeIssues } from "./validation.js";
 import { answerEntryHash, answerGenesis, answerValueHash, computeReceipt, walkAnswerChain, type AnswerRevision } from "./integrity.js";
@@ -69,7 +69,9 @@ export type ExamAttempt = {
    */
   hold?: { since: number; reason: ClockStopReason; confirmed?: boolean; reviewAt?: number; capAt?: number; offline?: boolean;
     /** `device_interrupted`: staff denied the time up to here while it was in progress (#131); only later time counts. */
-    deniedUntil?: number };
+    deniedUntil?: number;
+    /** `device_interrupted` confirmed by a server outage: only up to here, the end of the reconnect window (#144 C2). */
+    confirmedUntil?: number };
   /**
    * The laptop's loss of connectivity, tracked apart from the top hold (#121 J1): a phone gate or a
    * staff pause may pre-empt `device_offline`, but its time is still offline time, credited only when
@@ -78,7 +80,11 @@ export type ExamAttempt = {
    */
   offline?: { since: number; confirmed?: boolean; reviewAt?: number;
     /** Staff denied this outage up to here while it was in progress (#131): only later offline time counts. */
-    deniedUntil?: number };
+    deniedUntil?: number;
+    /** Confirmed by a server outage: only up to here, the end of the reconnect window (#144 C2). */
+    confirmedUntil?: number;
+    /** The outage stopped being confirmed here (end of the reconnect window): its review counts from then (#144 C2). */
+    reviewFrom?: number };
   lastAccruedAt?: number;
   adjustments?: { from: number; to: number; creditedMs: number; reason: ClockStopReason; capReached: boolean; pendingMs?: number; approvedBy?: string }[];
   /** Unconfirmed offline or interrupted time that is added back only when staff approve it (#118, #121). */
@@ -101,8 +107,19 @@ export type ClockStopReason = "paused_by_staff" | "device_offline" | "device_int
 export const ANSWER_GRACE_MS = 5_000;
 /** Default limit on time added back for pauses and outages. Policy: max_clock_extension_minutes. */
 export const DEFAULT_CLOCK_EXTENSION_MINUTES = 30;
-/** A gap this long between clock checks across a restart means the server was unavailable. */
-const OUTAGE_GAP_MS = 10_000;
+/**
+ * A gap this long between clock checks across a restart, or between two durable worker ticks
+ * without one (a stalled database, #144 C3), means the server was unavailable.
+ */
+export const OUTAGE_GAP_MS = 10_000;
+/**
+ * After a server outage, a laptop still offline (or interrupted) is counted as part of the outage
+ * only this long after the server is back (#144 C2): laptops reconnect with a full-jitter backoff
+ * capped at 30 s (agent/remote.py), so a working laptop retries at least four times in the window.
+ * Past it the outage is the candidate's own: unconfirmed, held for staff approval and reviewed as
+ * usual, unless a gateway-wide drop (MASS_OUTAGE) still confirms it.
+ */
+export const RECONNECT_WINDOW_MS = 120_000;
 /** An unconfirmed outage (or unconfirmed outages adding up to) this long puts an item in the staff queue. */
 export const HOLD_REVIEW_AFTER_MS = 60_000;
 /**
@@ -315,13 +332,78 @@ function confirmGatewayOutage(store: Store, orgId: string, now: number) {
   const dropped = (scope: typeof server) => scope.down.length >= MASS_OUTAGE.minSessions && scope.down.length >= MASS_OUTAGE.fraction * scope.active;
   const scope = dropped(server) ? server : dropped(org) ? org : undefined;
   if (!scope) return;
+  // The drop starts when enough of the scope had gone down (#144 C1), widened to the outages that
+  // began up to a heartbeat timeout before that: the laptops a drop takes down are seen to go
+  // offline one by one, over up to one heartbeat timeout (HEARTBEAT_TIMEOUT_MS).
+  const sinces = scope.down.map(downSince).sort((a, b) => a - b);
+  const needed = Math.max(MASS_OUTAGE.minSessions, Math.ceil(MASS_OUTAGE.fraction * scope.active));
+  const reached = sinces[Math.min(needed, sinces.length) - 1];
+  const dropStart = sinces.find((since) => since >= reached - HEARTBEAT_TIMEOUT_MS)!;
   for (const attempt of scope.down) {
     if (deviceConfirmed(attempt)) continue;
-    if (attempt.offline) attempt.offline.confirmed = true;
-    if (isDeviceHold(attempt.hold?.reason)) attempt.hold!.confirmed = true;
+    // A candidate's own earlier outage is not the gateway's: the stretch before the drop stays pending
+    // staff approval (the hold is split at the drop); only the time from the drop on is confirmed.
+    const hold = attempt.hold;
+    if (hold && (isDeviceHold(hold.reason) || offlineHold(hold)) && hold.since < dropStart) splitHold(store, attempt, dropStart);
+    if (attempt.offline) { attempt.offline.confirmed = true; delete attempt.offline.confirmedUntil; }
+    if (isDeviceHold(attempt.hold?.reason)) { attempt.hold!.confirmed = true; delete attempt.hold!.confirmedUntil; }
     const reason = attempt.offline ? "device_offline" : attempt.hold!.reason;
     store.recordServerEvent(attempt.sessionId, "EXAM_OUTAGE_CONFIRMED", { reason, offline: scope.down.length, active: scope.active,
-      scope: scope === server ? "server" : "org", since: attempt.offline?.since ?? attempt.hold!.since }, now);
+      scope: scope === server ? "server" : "org", since: Math.max(downSince(attempt), dropStart) }, now);
+  }
+}
+
+/** When the device condition a gateway-wide drop confirms began: the loss of connectivity, else the device hold. */
+const downSince = (attempt: ExamAttempt) => attempt.offline?.since ?? attempt.hold!.since;
+
+/**
+ * Close the open hold at `at` (credited or left pending by its own rule) and reopen it from there,
+ * so the time on each side is settled by its own rule (#144: a gateway drop or the end of the
+ * reconnect window falls inside a hold). The reopened hold is unconfirmed.
+ */
+function splitHold(store: Store, attempt: ExamAttempt, at: number) {
+  const hold = attempt.hold!;
+  closeHold(store, attempt, at);
+  attempt.hold = { since: at, reason: hold.reason, ...(hold.capAt !== undefined ? { capAt: hold.capAt } : {}),
+    ...(hold.offline ? { offline: true } : {}), ...(hold.deniedUntil !== undefined && hold.deniedUntil > at ? { deniedUntil: hold.deniedUntil } : {}) };
+}
+
+/** The reconnect window after a server outage has ended for the laptop's outage or its interruption (#144 C2). Must not mutate. */
+const windowEnded = (attempt: ExamAttempt, now: number) =>
+  (attempt.offline?.confirmedUntil !== undefined && now >= attempt.offline.confirmedUntil)
+  || (attempt.hold?.reason === "device_interrupted" && attempt.hold.confirmedUntil !== undefined && now >= attempt.hold.confirmedUntil);
+
+/**
+ * Past the reconnect window (#144 C2) a laptop still offline or interrupted is no longer part of
+ * the server's outage: the time up to the window's end is credited, the rest waits for staff
+ * approval and is reviewed as usual, unless a gateway-wide drop still confirms it.
+ */
+function endReconnectWindow(store: Store, attempt: ExamAttempt, now: number) {
+  let ended = false;
+  const offline = attempt.offline;
+  if (offline?.confirmedUntil !== undefined && now >= offline.confirmedUntil) {
+    const at = offline.confirmedUntil;
+    const hold = attempt.hold;
+    // Settle the hold while the outage is still confirmed, then reopen it unconfirmed.
+    if (hold && offlineHold(hold)) {
+      if (hold.since < at) splitHold(store, attempt, at);
+      else if (hold.reason === "device_offline") delete hold.confirmed;
+    }
+    delete offline.confirmed;
+    offline.reviewFrom = at;
+    delete offline.confirmedUntil;
+    ended = true;
+  }
+  const hold = attempt.hold;
+  if (hold?.reason === "device_interrupted" && hold.confirmedUntil !== undefined && now >= hold.confirmedUntil) {
+    const at = hold.confirmedUntil;
+    if (hold.since < at) splitHold(store, attempt, at);
+    else { delete hold.confirmed; delete hold.confirmedUntil; }
+    ended = true;
+  }
+  if (ended) {
+    store.recordServerEvent(attempt.sessionId, "EXAM_RECONNECT_WINDOW_ENDED", { window_ms: RECONNECT_WINDOW_MS }, now);
+    confirmGatewayOutage(store, store.sessions.get(attempt.sessionId)?.orgId ?? "", now);
   }
 }
 
@@ -372,18 +454,24 @@ function releaseGate(store: Store, attempt: ExamAttempt, reason: GateReason, now
   return true;
 }
 
-/** Stop and restart the exam clock as the session is paused, interrupted or restored. */
-export function accrueClock(store: Store, attempt: ExamAttempt, now = Date.now()) {
+/**
+ * Stop and restart the exam clock as the session is paused, interrupted or restored.
+ * `stalledSince` (worker only, #144 C3): the last durable tick before a gap of at least
+ * OUTAGE_GAP_MS with none (a stalled database, no restart); the gap is the server's outage.
+ */
+export function accrueClock(store: Store, attempt: ExamAttempt, now = Date.now(), stalledSince?: number) {
   if (attempt.receipt) return;
   /** The hold that was open when the server went down (its cap review carries over if it resumes). */
   let interrupted: { reason: ClockStopReason; capAt?: number } | undefined;
-  if (!seenAttempts.has(attempt)) {
+  const restarted = !seenAttempts.has(attempt);
+  if (restarted || stalledSince !== undefined) {
     seenAttempts.add(attempt);
     // First check after a restart: the gap since the last durable check was server downtime.
     // The outage starts when the server was last known alive (its durable heartbeat),
     // not at the last clock check, which may be much older on an idle healthy server.
-    const lastAlive = Math.max(attempt.lastAccruedAt ?? 0, store.serverAliveAt ?? 0);
-    if (attempt.lastAccruedAt !== undefined && now - lastAlive > OUTAGE_GAP_MS) {
+    // After a stall it starts at the last durable tick (or this attempt's last check, if later).
+    const lastAlive = Math.max(attempt.lastAccruedAt ?? 0, (restarted ? store.serverAliveAt : stalledSince) ?? 0);
+    if (attempt.lastAccruedAt !== undefined && (restarted ? now - lastAlive > OUTAGE_GAP_MS : now - lastAlive >= OUTAGE_GAP_MS)) {
       // A hold open when the server went down (a pause, an outage, a gate) ends there (#131): from
       // then on the time is the server's own outage, credited automatically whatever the hold was.
       if (attempt.hold && attempt.hold.reason !== "server_unavailable") {
@@ -395,11 +483,16 @@ export function accrueClock(store: Store, attempt: ExamAttempt, now = Date.now()
         store.recordServerEvent(attempt.sessionId, "EXAM_CLOCK_STOPPED", { reason: "server_unavailable", stopped_at: lastAlive }, now);
       }
       // A laptop that was offline when the server went down and is still offline now: from here on its
-      // outage is part of the server's own (as for one that went offline during it), so it is confirmed.
-      // The time before the server went down was settled above by the rule of the hold it was under.
-      if (attempt.offline) attempt.offline.confirmed = true;
+      // outage is part of the server's own (as for one that went offline during it), so it is confirmed,
+      // for the reconnect window only (#144 C2). The time before the server went down was settled above
+      // by the rule of the hold it was under. An outage a gateway-wide drop confirmed stays confirmed.
+      if (attempt.offline && (!attempt.offline.confirmed || attempt.offline.confirmedUntil !== undefined)) {
+        attempt.offline.confirmed = true;
+        attempt.offline.confirmedUntil = Math.max(attempt.offline.confirmedUntil ?? 0, now + RECONNECT_WINDOW_MS);
+      }
     }
   }
+  endReconnectWindow(store, attempt, now);
   applyGates(store, attempt, now);
   const offlineNow = laptopOffline(store, attempt);
   let reason = interruption(store, attempt, now);
@@ -417,7 +510,7 @@ export function accrueClock(store: Store, attempt: ExamAttempt, now = Date.now()
   if (offlineNow && !attempt.offline) {
     // Still offline when the server comes back: part of the server's own outage.
     attempt.offline = { since: attempt.hold?.reason === "device_offline" ? attempt.hold.since : now,
-      ...(closed === "server_unavailable" ? { confirmed: true } : {}) };
+      ...(closed === "server_unavailable" ? { confirmed: true, confirmedUntil: now + RECONNECT_WINDOW_MS } : {}) };
     newlyDown = true;
   } else if (!offlineNow && attempt.offline) {
     endOffline(store, attempt, now);
@@ -431,7 +524,7 @@ export function accrueClock(store: Store, attempt: ExamAttempt, now = Date.now()
     // A laptop still interrupted when the server comes back is part of the server's own outage too.
     attempt.hold = { since: now, reason, ...carried,
       ...(reason === "device_offline" && attempt.offline?.confirmed ? { confirmed: true } : {}),
-      ...(reason === "device_interrupted" && closed === "server_unavailable" ? { confirmed: true } : {}),
+      ...(reason === "device_interrupted" && closed === "server_unavailable" ? { confirmed: true, confirmedUntil: now + RECONNECT_WINDOW_MS } : {}),
       ...(!isDeviceHold(reason) && offlineNow ? { offline: true } : {}) };
     if (!continuing) store.recordServerEvent(attempt.sessionId, "EXAM_CLOCK_STOPPED", { reason, stopped_at: now }, now);
     if (isDeviceHold(reason) && !continuing) newlyDown = true;
@@ -465,7 +558,7 @@ function reviewsDue(store: Store, attempt: ExamAttempt, now: number) {
   const out: ("offline" | "interrupted" | "cap")[] = [];
   // Laptop offline, whatever hold is on top (#121 J1).
   const offline = unconfirmedOffline(attempt);
-  if (offline && offline.reviewAt === undefined && now - offline.since >= HOLD_REVIEW_AFTER_MS) out.push("offline");
+  if (offline && offline.reviewAt === undefined && now - (offline.reviewFrom ?? offline.since) >= HOLD_REVIEW_AFTER_MS) out.push("offline");
   const interrupted = unconfirmedInterruption(attempt);
   if (interrupted && interrupted.reviewAt === undefined && now - interrupted.since >= HOLD_REVIEW_AFTER_MS) out.push("interrupted");
   if (hold && STAFF_HOLDS.has(hold.reason) && hold.capAt === undefined && now - hold.since >= roomLeft(store, attempt)) out.push("cap");
@@ -553,6 +646,7 @@ function finalizeReason(store: Store, attempt: ExamAttempt, now: number): NonNul
 export function clockDue(store: Store, attempt: ExamAttempt, now = Date.now()) {
   if (attempt.receipt) return false;
   if (!seenAttempts.has(attempt)) return true;
+  if (windowEnded(attempt, now)) return true;
   const gates = gateChanges(store, attempt);
   if (gates.set.length || gates.clear.length) return true;
   const offlineNow = laptopOffline(store, attempt);
@@ -585,11 +679,11 @@ function finalize(store: Store, attempt: ExamAttempt, reason: NonNullable<ExamAt
   return attempt.receipt;
 }
 
-function settle(store: Store, attempt: ExamAttempt, now: number) {
+function settle(store: Store, attempt: ExamAttempt, now: number, stalledSince?: number) {
   if (attempt.receipt) return;
   // Staff ending an attempt they held (paused) ends it, whatever the clock says: never "time_limit".
   const held = isStaffHold(attempt);
-  accrueClock(store, attempt, now);
+  accrueClock(store, attempt, now, stalledSince);
   raiseReviews(store, attempt, now);
   // Answers already in flight at the deadline are accepted during a short server-time grace.
   let reason = finalizeReason(store, attempt, now);
@@ -611,11 +705,14 @@ export function finalizeForExamClose(store: Store, examId: string, now = Date.no
   return receipts;
 }
 
-/** Worker tick: phone supervision, exam clocks, gates, staff queue items and auto-submit. */
-export function settleAssessments(store: Store, now = Date.now()) {
+/**
+ * Worker tick: phone supervision, exam clocks, gates, staff queue items and auto-submit.
+ * `stalledSince`: the last durable tick, when this one comes at least OUTAGE_GAP_MS after it (#144 C3).
+ */
+export function settleAssessments(store: Store, now = Date.now(), stalledSince?: number) {
   // Phones first, so a phone found lost in this tick locks its candidate's paper in the same tick.
   store.sweepPhones(now);
-  for (const attempt of store.examAttempts.values()) settle(store, attempt, now);
+  for (const attempt of store.examAttempts.values()) settle(store, attempt, now, stalledSince);
 }
 
 export type ClockAction = "approve_credit" | "deny_credit" | "release_phone" | "release_rescan";
@@ -649,9 +746,10 @@ export function decideClock(store: Store, attempt: ExamAttempt, action: ClockAct
       // An outage still in progress is credited when it ends, like a confirmed one.
       if (offline) {
         offline.confirmed = true;
+        delete offline.confirmedUntil;
         if (attempt.hold?.reason === "device_offline") attempt.hold.confirmed = true;
       }
-      if (interrupted) interrupted.confirmed = true;
+      if (interrupted) { interrupted.confirmed = true; delete interrupted.confirmedUntil; }
       store.recordServerEvent(attempt.sessionId, "EXAM_CLOCK_ADJUSTED", { reason, approved_by: by, credited_ms: credit,
         total_credited_ms: attempt.creditedMs, cap_reached: credit < ms, deadline: attempt.deadline, ...(open ? { open_hold_since: open.since } : {}) }, now);
     } else {
