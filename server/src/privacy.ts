@@ -220,6 +220,13 @@ export async function buildCandidateExport(store: Store, enrollment: Enrollment,
   json("hints.json", sessions.map((s) => ({ session_id: s.id,
     latest: s.signals?.hints?.last ?? null, latest_at: isoAt(s.signals?.hints?.lastAt),
     reports: events.filter((e) => e.session_id === s.id && (e.payload as { event_type?: string })?.event_type === "INTEGRITY_HINT") })));
+  // Phone lockdown mode: what the server holds of the phone's sensor telemetry (the recent per-second
+  // features while the session runs; only the counts once it has ended).
+  json("phone_sensors.json", sessions.filter((s) => s.signals?.sensors).map((s) => {
+    const t = s.signals!.sensors!;
+    return { session_id: s.id, sensors: t.sensors, batches: t.batches, missing_batches: t.missing, dropped_batches: t.dropped,
+      last_at: isoAt(t.lastAt), recent: t.recent.map(({ at, ...features }) => ({ at: isoAt(at), ...features })) };
+  }));
   const findings = [...store.findings.values()].filter((f) => ids.has(f.sessionId));
   const durableAi = (await listAiFindings(enrollment.orgId, [...ids])) ?? undefined;
   json("flags.json", {

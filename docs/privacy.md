@@ -32,6 +32,7 @@ Under India's Digital Personal Data Protection Act, 2023 (DPDP Act):
 | Staff | Marks and marking comments (every version), released results, withdrawn (reopened) results with the reason | Yes | Exam staff, reviewers; the candidate sees the released score |
 | Phone (paired) | Still photos of the desk and screen (with consent) | Yes, encrypted (AES-256-GCM) | Invigilators, reviewers |
 | Phone | Live video from both cameras (with consent, `phone.live_video.v3`): the back camera shows the desk and laptop, the front camera the room and the candidate, viewed live including at random moments | Not recorded, except: video of the room scan, desk check, ear check and phone placement; a clip that starts at a flag (usually 30 s, at most 2 min); the frame that raised a flag | Invigilators assigned to the exam |
+| Phone | Sensor features while the exam runs (phone lockdown mode, with consent, `phone.sensors.v1`): the accelerometer, gyroscope, proximity, light and magnetometer are read on the phone at 25 Hz and reduced there to a few numbers per second: motion (m/s²) and its variance, turn rate (°/s), degrees turned since the exam started, proximity near or far, a light bucket (0-4), magnetic field change (µT). Raw readings and location are never sent | The latest 30 seconds of features and the batch counts, in the session's signal state; the samples are deleted when the session ends (the counts stay). Flags derived from them (phone moved, held to the ear, covered, magnetic anomaly, telemetry missing) are triage findings | Exam staff (the tile shows only the conclusion: moved, at the ear, covered, magnetic, not reporting) |
 | Server (AI worker) | AI findings: type, confidence, time, pointers to the media moment, and the frame that raised each finding (downscaled JPEG, encrypted) | Yes | Exam staff (findings are reasons to look, never decisions) |
 | Staff | Triage queue items, review findings, appeals and their notes | Yes | Exam staff, reviewers |
 | Staff | Guardian consent reference of a candidate under 18 (often a parent's name and an ID or form number) | Yes, on the roster entry; erased with the candidate | Staff who can import the roster or manage privacy (exam admins); other exam staff see only whether one is recorded |
@@ -65,16 +66,17 @@ same region. It is recorded only for evidence clips and the recorded checks (see
 
 Each device shows a notice before it starts collecting, and the server keeps a consent record:
 notice id and version, the SHA-256 of the exact text shown, the capabilities it covers, the answer,
-the time and the device. The texts live in versioned files: `server/consent/notices.v3.json` is
-published (English); `notices.v1.json` and `notices.v2.json` stay unchanged so records made under
-them still verify. Translations can be added under the same notice id with a new locale; changing a
+the time and the device. The texts live in versioned files: `server/consent/notices.v4.json` is
+published (English); `notices.v1.json`, `notices.v2.json` and `notices.v3.json` stay unchanged so
+records made under them still verify. v4 adds `phone.sensors.v1` (phone lockdown mode); every v3
+notice is carried over unchanged, so a session that answered v3 keeps its records. Translations can be added under the same notice id with a new locale; changing a
 text needs a new notice id in a new file version. The server refuses a notice text it did not
 publish. A replaced notice (for example `laptop.microphone.v1`, which wrongly promised "short clips
 around a moment the system flags", or `laptop.camera.v2`, which did not mention the face template)
 is accepted only from a session that already answered it; new consent must be given to the current
 text (409 `NOTICE_RETIRED`).
 
-Published notices (v3, #123):
+Published notices (v4: the v3 notices of #123 plus the phone sensor notice):
 
 | Notice | Device | Covers |
 | --- | --- | --- |
@@ -84,6 +86,7 @@ Published notices (v3, #123):
 | `laptop.integrity.v1` | Laptop | Display count, remote session and remote-access app names, VM sign, virtual camera names, app names of capture-hidden windows (no titles), the managed-computer certificate fingerprint; purpose and retention |
 | `phone.snapshot.v1` | Phone | Still photos |
 | `phone.live_video.v3` | Phone | Live video from **both** cameras (back: desk and laptop; front: room and candidate, viewed live including at random moments); recorded checks; flag stills and clips; the **phone placement reference** |
+| `phone.sensors.v1` | Phone | Phone lockdown mode: motion, orientation, proximity, light and magnetic sensors, read at most 50 times a second and reduced on the phone to a few numbers per second; why (picked up or moved, held to the ear, covered or put away, near another device); no location, sound or raw readings; reasons to look, never proof; who sees it; recent numbers deleted when the session ends, flags kept with the evidence; stops at pause and end |
 
 **The server enforces the answers** (`server/src/consent-gate.ts`). For each session, device and
 capability the latest record decides: a yes allows, a no refuses, and a no after a yes is a
@@ -92,6 +95,7 @@ withdrawal. Without a yes the server refuses (403 `CONSENT_REQUIRED`):
 - a media token, source by source (laptop camera, screen and microphone; phone live video): a token
   carries only the sources the candidate agreed to;
 - phone snapshots and device uploads;
+- phone sensor telemetry (`POST /sessions/:id/phone-sensors`) without a yes to `phone.sensors.v1`;
 - starting or completing a pre-exam check that captures media (laptop camera checks need
   `camera`, the voice sample `microphone`, phone checks `live_video`);
 - evidence clips: a track whose notice is not a yes is never recorded;
@@ -111,8 +115,12 @@ notice keeps sending hints.
   candidate to check the connection and select *Reconnect to my exam*. A microphone yes turns the
   microphone on only once the answer is stored. The app also keeps its own allowed list as a
   client-side gate (no integrity probe, camera or microphone without the matching answer).
-- **Phone:** snapshot and live-video notices (API below). `GET /api/v1/sessions/:id/phone-status`
-  reports `consent: { snapshot, live_video }` and `guardian_consent_required`.
+- **Phone:** snapshot, live-video and sensor notices (API below), shown together with one
+  agreement. `GET /api/v1/sessions/:id/phone-status` reports `consent: { snapshot, live_video,
+  sensors }`, `guardian_consent_required` and `sensors_enabled` (send sensor telemetry now). The
+  sensor notice is required for exams that take phone evidence: withdrawing it mid-exam raises
+  CONSENT_WITHDRAWN like the camera notices, and a phone app that answers the v4 phone notices
+  without it (an outdated or altered app) is flagged "phone sensors not reporting".
 - **Candidates under 18:** mark the roster row `minor: true`. Until staff record the parent or
   guardian consent reference (`guardian_consent_ref` in the roster import, or *Record guardian
   consent* via `POST /api/v1/enrollments/:id/guardian-consent`), nothing about that candidate is
@@ -170,6 +178,7 @@ the exam closes if a flag was not cleared, otherwise about 90 days"):
 | Evidence of a flagged candidate: flag stills, flag clips, check videos, phone snapshots, AI findings (`ai_finding`, with each finding's details), triage queue items | 365 days | 30-1095 days per organisation; per exam with the policy's `retention_days`, clamped to the organisation's per-exam bounds (default 30-730) |
 | Evidence of a cleared candidate (no flag, or every flag dismissed), including check videos and the stills and clips of dismissed flags | 90 days | 7-365 days, never longer than the flagged period |
 | Integrity hints and exam-page leaves (raw values and leave timings in the session's signal state, and in the event log) | Same as the session's evidence (365 or 90 days) | With the evidence periods |
+| Phone sensor features (phone lockdown mode): the latest 30 seconds of per-second features | Deleted when the candidate's session ends; the batch counts stay in the session's signal state with the evidence periods. Findings derived from them follow the evidence periods | No |
 | Laptop events: the in-memory window, the `event` table and the raw export outbox | Same as the session's evidence | With the evidence periods |
 | Pre-exam check records: attempts, windows, device notes, staff notes and redo reasons (on the session and in `precheck_step`) | Same as the session's evidence | With the evidence periods |
 | Server timeline of the session (connection, phone, stream, clock and check events, with staff's reasons for exam clock decisions) | Same as the session's evidence | With the evidence periods |

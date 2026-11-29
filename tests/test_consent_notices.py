@@ -1,8 +1,8 @@
 """Laptop consent notices must match the server's published notice file (#104).
 
 The server stores the SHA-256 of the exact text the candidate saw and refuses any text it did
-not publish, so the laptop's strings and the current notice file (server/consent/notices.v3.json,
-#107, #123) may never drift.
+not publish, so the laptop's strings and the current notice file (server/consent/notices.v4.json,
+#107, #123, phone lockdown mode) may never drift.
 """
 import ast
 import hashlib
@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-NOTICES = json.loads((ROOT / "server" / "consent" / "notices.v3.json").read_text("utf-8"))
+NOTICES = json.loads((ROOT / "server" / "consent" / "notices.v4.json").read_text("utf-8"))
 V1 = json.loads((ROOT / "server" / "consent" / "notices.v1.json").read_text("utf-8"))
 
 
@@ -76,7 +76,7 @@ def test_v3_notices_name_the_face_template_and_the_integrity_data():
 def test_notice_file_shape():
     ids = [n["id"] for n in NOTICES["notices"]]
     assert len(ids) == len(set(ids))
-    assert {"phone.snapshot.v1", "phone.live_video.v3", "laptop.camera.v3", "laptop.microphone.v2", "laptop.integrity.v1"} <= set(ids)
+    assert {"phone.snapshot.v1", "phone.live_video.v3", "phone.sensors.v1", "laptop.camera.v3", "laptop.microphone.v2", "laptop.integrity.v1"} <= set(ids)
     for n in NOTICES["notices"]:
         assert n["text"][NOTICES["default_locale"]].strip()
         assert n["capabilities"]

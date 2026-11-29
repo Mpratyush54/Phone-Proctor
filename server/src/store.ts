@@ -24,7 +24,7 @@ import { accrueClock } from "./assessment.js";
 import { assertPrechecksPassed, checksSummary, noteBeaconPlayed } from "./prechecks.js";
 import type { Assessment, CandidateAccess, ExamAttempt } from "./assessment.js";
 import type { SessionAi, SessionRisk, TriageItem, WorkerCredentialRecord } from "./triage.js";
-import { aiWorkerStatus, noteIntegrityHint, notePhoneBack, noteServerSignal, prepareIntegrityHint, type SignalState } from "./signals.js";
+import { aiWorkerStatus, noteIntegrityHint, notePhoneBack, noteServerSignal, phoneSensorState, prepareIntegrityHint, type SignalState } from "./signals.js";
 import { emptyPrivacyState, type PrivacyState } from "./privacy-state.js";
 import type { SessionBaselines } from "./worker-baselines.js";
 import type { ClipState } from "./clips.js";
@@ -380,6 +380,8 @@ export class Store {
   presence = new Map<string, { online: boolean; ts: number }>();
   /** In-memory signal clocks (signals.ts): AI worker polls and when watching began. Never checkpointed. */
   liveSignals = { workerSeen: new Map<string, number>(), workerWatch: new Map<string, number>(), hintWatch: new Map<string, number>(),
+    /** When this session's phone was first expected to send sensor telemetry (signals.ts, phone lockdown mode). */
+    sensorWatch: new Map<string, number>(),
     /**
      * Sharded AI workers (#127): per exam, one generation per shard count, with when it began (its
      * first poll, #144 S1) and each shard's last poll.
@@ -1542,6 +1544,8 @@ export class Store {
         connection_signal: s.connectionSignal,
         phone_signal: s.phoneSignal,
         stream_signal: s.streamSignal,
+        /** Phone lockdown mode: the open sensor conditions (moved, to_ear, covered, magnetic, unavailable), signals.ts. */
+        phone_sensors: phoneSensorState(s),
         desktop_ready: this.assessmentReady(s.id),
         claim_owner: (s.claimUntil ?? 0) > Date.now() ? s.claimOwner ?? null : null,
         thumbnail_available: withThumbnail.has(s.id),

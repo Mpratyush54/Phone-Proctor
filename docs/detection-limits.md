@@ -201,6 +201,29 @@ room scan cannot prove:
 - people: more than one face in at least two frames fails the scan, but a person who stays out of
   the camera's way, or whose face is not visible, is not seen.
 
+### The phone's sensors (phone lockdown mode)
+
+While the exam runs, the paired phone sends a few numbers per second from its accelerometer,
+gyroscope, proximity, light and magnetometer (see "Phone sensors" below for the thresholds). The
+server alone decides what they mean, but the numbers themselves come from the candidate's phone:
+
+- a modified or emulated app can send any numbers it likes. The server checks their shape and range,
+  dates them on its own clock, and treats missing, stopped or sensorless telemetry as a signal, but it
+  cannot prove that a phone lying still is the phone on the desk. The independent views are the
+  phone's cameras: "covered" is raised only when the AI worker also sees the phone camera dark;
+- "turned" is measured against where the phone lay in the first seconds after the exam started (the
+  placement check had passed); a phone set up turned from the start is not flagged. The reference
+  stays for the pairing, also across a pause, so a phone moved during a pause reads as moved;
+- slow drifts under 20°, a phone lifted gently and put back within 3 s, or held to the ear for under
+  2 s are not flagged; a knock on the desk is not "moved" unless the motion lasts 3 s;
+- magnetic readings change near laptops, speakers, metal desks and chargers. The reference is taken
+  with the phone in place, so only a change of 40 µT or more for 5 s counts; a candidate who keeps a
+  second phone next to it from the start is not flagged by this;
+- iOS has no public light sensor: an iOS phone is judged "covered" on its proximity sensor and the
+  dark camera alone (there is no iOS build in this repository yet);
+- proximity sensors on many phones only say near or far (about 5 cm); a hand hovering over the screen
+  reads as near. "Held to the ear" also needs the phone raised at least 35° from where it lay.
+
 ## Thresholds in use
 
 These are the defaults. A candidate who stays under every one of them is not flagged by that rule,
@@ -239,6 +262,23 @@ which is why short leaves also add up (see "Leaving the exam page").
 | Automatic checks behind | A worker shard that cannot keep up says so with its state poll (#154): for 15 s its light checks (face count, frozen and dark pictures, screen code, placement) took fewer than 70 % of their samples, or it had to shed the heavier checks (objects, head pose, identity) to keep them, or its stall watchdog ran 2 s late. Then an exam-wide warning, "Automatic checks behind" (medium), until every shard has kept up for 30 s. The light checks keep their rate first: the heavier ones run less often, or not at all, while a shard is overloaded, so flags of that kind may come late or be missed. A silent shard is "stopped", not "behind" |
 | Findings delivered late | A finding from the automatic checks counts if it was observed while the candidate was in the exam (by the server's record of when they entered, paused, resumed and ended), even when it arrives after a pause, after the end, or up to 15 minutes after the exam closed. One observed before the exam, in a pause or after the end is refused for good. A candidate already in the exam before this record was kept is judged by their state when the finding arrives |
 | Same event from two worker shards | While the worker is resharded, an old and a new shard can watch the same candidate for a few seconds and each report what they see under their own finding and episode ids, so one event can appear twice. The ids are not derived from the event: two shards date the same event from their own frames, so derived ids would differ anyway, and one worker could merge two real episodes that start in the same second. Reshard between exams where possible |
+
+### Phone sensors
+
+All are review signals from the candidate's own phone (confidence 0.8): none opens a queue item on
+its own and none is ever a fail. A condition must hold on the samples' own time for its open time
+before it opens, and stay clear for its clear time before it ends (a return within that time is the
+same flag). Thresholds: `PHONE_SENSORS` in `server/src/signals.ts`; weights in `server/src/triage.ts`.
+
+| Rule | Threshold |
+| --- | --- |
+| Phone moved | Turned more than 20° from its position in the first 3 s after the exam started, or moving (linear acceleration RMS above 1.5 m/s²), for 3 s. Ends after 30 s back in place and still |
+| Phone held to the ear | Proximity near and the phone raised at least 35° from its position, for 2 s. Ends after 10 s |
+| Phone covered or put away | Light under 5 lx and proximity near (each sensor the phone has must agree), **and** the AI worker sees the phone camera dark ("Frozen, dark" above), for 10 s. Ends after 15 s |
+| Magnetic anomaly | The magnetic field's magnitude changed by more than 40 µT from its value at the start, for 5 s. Ends after 30 s |
+| Phone sensors not reporting | The phone is paired and polling, the candidate is in a phone-evidence exam with the laptop online, and no telemetry arrived for 60 s after it should have started (exam start, resume, laptop back), or none for 30 s after the last batch, or the phone reports no sensor at all, or its app answered the current phone notices without the sensor notice. A lost or unpaired phone has its own flag instead |
+| Dating | The phone sends a batch about every 5 s and queues up to 5 minutes while offline. Samples are dated on the server's clock (arrival less how long before sending the phone took them), never later than arrival, never before a sample already taken and never more than 10 minutes back. A pause ends any open sensor flag; samples during a pause raise nothing |
+| Combinations | Phone moved + phone camera view changed (boost 2); held to the ear + speech (boost 3); covered + a stalled stream (boost 1) |
 
 ## Recommended mitigations
 

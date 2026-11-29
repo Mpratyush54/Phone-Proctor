@@ -264,7 +264,7 @@ test("consent records: device credential, published notice hash, device kind enf
     const record = (await ok.json()).records[0];
     assert.equal(record.device_kind, "laptop");
     assert.deepEqual(record.capabilities, ["camera"]);
-    assert.equal(record.notice_version, "v3");
+    assert.equal(record.notice_version, "v4");
     assert.ok(store.audit.some((a) => a.action === "consent.recorded"));
     // The phone uses the same endpoint with its own credential.
     const pairing = store.issuePairingToken(store.lookupStaff(store.createStaffSession(session.orgId, [...store.users.keys()][0]).raw)!, session.id);
@@ -322,7 +322,7 @@ test("candidate export: JSON timeline, consent, answers, flags, evidence hashes;
     assert.equal(plain.headers.get("content-type"), "application/zip");
     const files = readZip(Buffer.from(await plain.arrayBuffer()));
     assert.deepEqual([...files.keys()].sort(), ["answers.json", "candidate.json", "clips.json", "consent.json", "devices.json", "events.json", "evidence.json",
-      "exam_clock.json", "exam_page.json", "exam_window.json", "flags.json", "hints.json", "manifest.json", "marks.json",
+      "exam_clock.json", "exam_page.json", "exam_window.json", "flags.json", "hints.json", "manifest.json", "marks.json", "phone_sensors.json",
       "prechecks.json", "result_releases.json", "result_withdrawals.json", "sessions.json", "warnings.json", "worker_baselines.json"]);
     const evidence = JSON.parse(files.get("evidence.json")!.toString());
     assert.equal(evidence[0].asset_id, asset);

@@ -37,7 +37,7 @@ export type NoticeFile = { version: string; default_locale: string; notices: Not
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 /** Every notice file, oldest first. The last one is published. */
-export const NOTICE_FILES = ["notices.v1.json", "notices.v2.json", "notices.v3.json"].map((name) => path.resolve(here, "../consent", name));
+export const NOTICE_FILES = ["notices.v1.json", "notices.v2.json", "notices.v3.json", "notices.v4.json"].map((name) => path.resolve(here, "../consent", name));
 /** The published (current) notice file. */
 export const NOTICES_PATH = NOTICE_FILES[NOTICE_FILES.length - 1];
 

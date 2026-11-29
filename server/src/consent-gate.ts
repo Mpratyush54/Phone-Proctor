@@ -11,11 +11,12 @@ import { ApiError, type Store } from "./store.js";
  * answer, because the server accepts a retired notice only from a session that already answered it,
  * and every new answer must be to the current text (consent.ts, NOTICE_RETIRED).
  *
- * Capabilities: laptop `camera`, `screen`, `microphone`, `integrity`; phone `snapshot`, `live_video`.
+ * Capabilities: laptop `camera`, `screen`, `microphone`, `integrity`; phone `snapshot`, `live_video`, `sensors`
+ * (phone lockdown telemetry, phone.sensors.v1).
  */
 
 export type ConsentDevice = "laptop" | "phone";
-export type ConsentCapability = "camera" | "screen" | "microphone" | "integrity" | "snapshot" | "live_video";
+export type ConsentCapability = "camera" | "screen" | "microphone" | "integrity" | "snapshot" | "live_video" | "sensors";
 
 type Row = { id: string; sessionId: string; deviceKind: ConsentDevice; capabilities: string[]; granted: boolean; recordedAt: number; noticeVersion: string };
 type Index = { ref: Map<string, unknown>; size: number; bySession: Map<string, Row[]> };
@@ -64,7 +65,7 @@ export function consentGranted(store: Store, sessionId: string, kind: ConsentDev
 
 const NAMES: Record<ConsentCapability, string> = {
   camera: "camera", screen: "screen sharing", microphone: "microphone", integrity: "integrity checks",
-  snapshot: "phone photos", live_video: "phone video",
+  snapshot: "phone photos", live_video: "phone video", sensors: "phone sensor",
 };
 
 /**
