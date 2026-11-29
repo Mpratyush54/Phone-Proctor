@@ -22,6 +22,7 @@ import { Keyring } from "./keyring.js";
 import type { AnswerRevision } from "./integrity.js";
 import { accrueClock } from "./assessment.js";
 import { assertPrechecksPassed, checksSummary, noteBeaconPlayed } from "./prechecks.js";
+import { assertPhoneReady, notePhonePolled, phoneReadiness, publishPhoneReady, sweepPhoneReady } from "./phone-pairing.js";
 import type { Assessment, CandidateAccess, ExamAttempt } from "./assessment.js";
 import type { SessionAi, SessionRisk, TriageItem, WorkerCredentialRecord } from "./triage.js";
 import { aiWorkerStatus, noteIntegrityHint, notePhoneBack, noteServerSignal, phoneSensorState, prepareIntegrityHint, type SignalState } from "./signals.js";
@@ -1160,6 +1161,17 @@ export class Store {
     if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, session.orgId);
     this.requireOnExam(ctx, "session.command", session.examId);
+    return this.issueSessionPairingToken(sessionId);
+  }
+
+  /**
+   * A phone pairing code for a session (5 minutes, single use; earlier unused codes stop working).
+   * Callers authorise first: staff with session.command (above), or the session's own laptop
+   * (phone-pairing.ts).
+   */
+  issueSessionPairingToken(sessionId: string) {
+    const session = this.sessions.get(sessionId);
+    if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
     if (this.enrollments.get(session.enrollmentId)?.erasedAt !== undefined) throw enrollmentErasedError();
     if (session.desired === "ENDED" || session.observed === "ENDED") throw new ApiError("CONFLICT", "ended sessions cannot pair devices", 409);
     if (this.exams.get(session.examId)?.status === "CLOSED") throw new ApiError("CONFLICT", "This exam is closed.", 409);
@@ -1194,6 +1206,7 @@ export class Store {
       d.revoked = true;
       revoked.push(d.id);
     }
+    publishPhoneReady(this, session);
     return { revoked: true, device_credential_ids: revoked, can_register_agent: false };
   }
 
@@ -1221,6 +1234,7 @@ export class Store {
     this.devices.set(deviceId, { id: deviceId, enrollmentId: session.enrollmentId, kind: "phone", familyId });
     const refresh = randomBytes(16).toString("hex");
     this.refreshTokens.set(familyId, { hash: pepperHash(refresh, this.pepper), familyId });
+    publishPhoneReady(this, session);
     return { session_id: sessionId, device_credential_id: deviceId, refresh_token: refresh, kind: "phone", can_register_agent: false };
   }
 
@@ -1438,6 +1452,9 @@ export class Store {
     const recovery = session.desired === "IN_EXAM" && ["IN_EXAM", "DEGRADED"].includes(session.observed) && proof === session.controlGen;
     // Pre-exam checks (#101): every required step must have passed before the exam starts or
     // resumes. Recovering an interrupted, running session is not a new start and is not gated.
+    // The phone the policy requires must be paired and talking to the server before a start (phone-pairing.ts).
+    // In the exam, losing it is the phone gate's business (assessment.ts), not a start rule.
+    if (["EXAM_START", "START"].includes(type)) assertPhoneReady(this, session);
     if (["EXAM_START", "START"].includes(type) || (["EXAM_RESUME", "RESUME"].includes(type) && !recovery)) assertPrechecksPassed(this, sessionId);
     // The phone's hotspot and the network lock, when the policy requires them (network.ts).
     if (["EXAM_START", "START"].includes(type) || (["EXAM_RESUME", "RESUME"].includes(type) && !recovery)) assertNetworkReady(this, sessionId);
@@ -1568,6 +1585,8 @@ export class Store {
         /** Phone lockdown mode: the open sensor conditions (moved, to_ear, covered, magnetic, unavailable), signals.ts. */
         phone_sensors: phoneSensorState(s),
         desktop_ready: this.assessmentReady(s.id),
+        /** False while the policy requires a phone that is not paired and connected: the start is refused. */
+        phone_ready: phoneReadiness(this, s).ready,
         claim_owner: (s.claimUntil ?? 0) > Date.now() ? s.claimOwner ?? null : null,
         thumbnail_available: withThumbnail.has(s.id),
         /** Server-side risk score from AI findings (triage.ts); 0 when nothing was flagged. */
@@ -2151,6 +2170,7 @@ export class Store {
       this.recordServerEvent(sessionId, "PHONE_RESTORED", { device_credential_id: deviceId }, now);
     }
     notePhoneBack(this, sessionId, now);
+    notePhonePolled(this, sessionId);
   }
 
   /** Active exam sessions whose paired phone has stopped polling and is not yet flagged. */
@@ -2166,6 +2186,7 @@ export class Store {
 
   /** Emit PHONE_LOST for active exams whose paired phone stopped polling. */
   sweepPhones(now = Date.now()) {
+    sweepPhoneReady(this, now);
     for (const session of this.phonesLost(now)) {
       session.phoneLost = true;
       this.recordServerEvent(session.id, "PHONE_LOST", { last_seen_at: session.phoneSeenAt, silent_ms: now - (session.phoneSeenAt ?? now) }, now);
@@ -2183,6 +2204,7 @@ export class Store {
     session.phoneLost = false;
     this.recordServerEvent(sessionId, "PHONE_UNPAIRED", { device_credential_id: deviceId, by: "phone" });
     this.audit.push({ orgId: session.orgId, action: "phone.unpaired", payload: { sessionId, deviceId } });
+    publishPhoneReady(this, session);
   }
 
   freezeLegalHold(sessionId: string, actorId?: string) {

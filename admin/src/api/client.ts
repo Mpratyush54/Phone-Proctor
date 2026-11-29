@@ -68,6 +68,7 @@ export function errorMessage(error: unknown): string {
     if (error.status === 401) return "Your session has expired. Sign in again to continue.";
     if (error.code === "STEP_UP_REQUIRED") return "Verify your identity before performing this sensitive action.";
     if (error.code === "PRECHECK_INCOMPLETE") return "This candidate hasn't finished the checks before the exam. Open Checks to see what is left.";
+    if (error.code === "PHONE_NOT_PAIRED") return "Phone not paired. Ask the candidate to scan the code shown in the desktop app with the Phone Proctor app, then start again.";
     if (error.code === "ATTEMPTS_EXHAUSTED") return "This step was tried three times. It can now only be approved.";
     if (error.code === "CSRF_DENIED") return "This security check has expired. Reload the page and try again.";
     if (error.status === 403 && error.code === "TENANT_DENIED" && error.message && !/^[a-z]/.test(error.message)) return error.message;

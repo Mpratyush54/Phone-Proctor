@@ -2,6 +2,18 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { canApprove, canRedo, checkState, counts, describeReasons, reviewFirst, stepName, tileChecks, windowText, type SessionChecks } from "./checks";
 import { describeOutcome } from "./bulk";
+import { ApiError, errorMessage } from "./api/client";
+import { startUnavailableReason } from "./desk-status";
+
+test("a start refused for a missing phone reads plainly: bulk outcome, single error and the start hint", () => {
+  const text = describeOutcome("Start", { accepted: 0, total: 1, rejected: [{ session_id: "b", ok: false, error: "PHONE_NOT_PAIRED" }] }, new Map([["b", "Ben"]]));
+  assert.match(text.failures, /Ben: phone not paired/);
+  assert.match(errorMessage(new ApiError(409, "PHONE_NOT_PAIRED", "Phone not paired.")), /^Phone not paired\. Ask the candidate to scan the code shown in the desktop app/);
+  const facts = { connected: true, examStatus: "OPEN", joined: 3, ready: 0, startable: 0, liveRequired: false };
+  assert.match(startUnavailableReason({ ...facts, phoneMissing: 2 })!, /^Phone not paired for 2 candidates\./);
+  assert.match(startUnavailableReason({ ...facts, phoneMissing: 1 })!, /^Phone not paired for 1 candidate\./);
+  assert.match(startUnavailableReason(facts)!, /No candidate is ready yet/);
+});
 
 const session = (id: string, candidate: string, states: string[], ready = false): SessionChecks =>
   ({ session_id: id, candidate, ready, steps: states.map((state, i) => ({ step: `s${i}`, state: state as never, attempt: 1, required: true })) });

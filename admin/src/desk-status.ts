@@ -92,6 +92,8 @@ export type StartFacts = {
   ready: number;
   startable: number;
   liveRequired: boolean;
+  /** Online laptops held back only because the phone the policy requires is not paired and connected. */
+  phoneMissing?: number;
 };
 
 /** Why "Start ready candidates" is unavailable, or null when it can be used. */
@@ -102,6 +104,7 @@ export function startUnavailableReason(facts: StartFacts): string | null {
   if (!facts.connected) return "Waiting for the live desk to connect.";
   if (facts.joined === 0) return "No candidate has joined yet.";
   if (facts.liveRequired && facts.ready > 0) return "Start live viewing first.";
+  if (facts.phoneMissing) return `Phone not paired for ${facts.phoneMissing === 1 ? "1 candidate" : `${facts.phoneMissing} candidates`}. They scan the code shown in the desktop app with the Phone Proctor app.`;
   return "No candidate is ready yet. A laptop is ready when it is online and its checks before the exam have passed.";
 }
 

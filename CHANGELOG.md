@@ -48,6 +48,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   `POST /desktop/{id}/candidate-handoff`, `POST /exams/{id}/candidate-credentials`,
   `POST /exams/{id}/candidate-credentials/{enrollmentId}/reset`; `POST /candidate/join` also accepts
   `{ "handoff" }`.
+- Phone pairing from the candidate's laptop. When the policy uses the phone camera, the exam
+  cannot start until a phone is paired and has polled the server in the last 20 seconds (on
+  LiveKit: its camera is live): `EXAM_START` is refused with `PHONE_NOT_PAIRED` ("Phone not
+  paired"), and the live desk leaves those candidates out of **Start ready candidates** and counts
+  them. New API for the desktop app: `POST /desktop/{id}/phone-pairing` (one-time code plus the
+  `phoneproctor://pair` QR deep link, at most 10 per session in 10 minutes, counted per session)
+  and `GET /desktop/{id}/phone` (not paired / paired / connected / lost). New setting
+  `PUBLIC_API_ORIGIN` for the address in the code. In-exam phone loss keeps the existing phone gate.
 - Release pipeline: container images for the control plane (with the admin console) and the AI
   worker (models baked in, SHA-256 verified), `release.yml` (GHCR images, desktop installers,
   SHA256SUMS, SBOMs, GitHub Release), `deploy.yml` (staging / production over SSH with migrations,

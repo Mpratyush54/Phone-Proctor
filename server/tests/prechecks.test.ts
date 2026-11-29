@@ -396,6 +396,9 @@ test("gating: EXAM_START and EXAM_RESUME refused with PRECHECK_INCOMPLETE; bulk 
     for (const c of f.candidates) {
       c.session.observed = "READY";
       f.store.agentCapabilities.set(c.session.id, { allowed: ["camera"], observationMode: "desktop-v1" });
+      // The policy uses the phone: a paired, polling phone is required before the start (phone-pairing.ts).
+      f.store.devices.set(`phone-${c.session.id}`, { id: `phone-${c.session.id}`, enrollmentId: c.session.enrollmentId, kind: "phone", familyId: `family-${c.session.id}` });
+      c.session.phoneSeenAt = Date.now();
     }
     const refused = await call("POST", `/sessions/${a.session.id}/commands`, f.adminHeaders, { type: "EXAM_START", idempotency_key: "s1" });
     assert.equal(refused.status, 409);

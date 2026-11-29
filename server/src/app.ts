@@ -14,6 +14,7 @@ import { installClips } from "./clips.js";
 import { finalizeForExamClose, installAssessments } from "./assessment.js";
 import { installSupervision } from "./supervision.js";
 import { installResults } from "./results.js";
+import { installPhonePairing } from "./phone-pairing.js";
 import { installDesktop, managedFingerprint, readDesktop, requireDesktop, safeEqual } from "./desktop.js";
 import { CANDIDATE_APP_PAGE } from "./candidate-page.js";
 import { AttemptLimiter } from "./rate-limit.js";
@@ -54,6 +55,8 @@ const OPENAPI = {
     "/api/v1/enroll": { post: { summary: "Redeem enrollment" } },
     "/api/v1/candidate/sign-in": { post: { summary: "Candidate signs in on the laptop with User ID and password (enrolls the laptop)" } },
     "/api/v1/desktop/{id}/candidate-handoff": { post: { summary: "Signed-in laptop gets a one-time handoff that authorises its exam page" } },
+    "/api/v1/desktop/{id}/phone-pairing": { post: { summary: "Laptop gets a phone pairing code and QR deep link for its own session (rate-limited per session)" } },
+    "/api/v1/desktop/{id}/phone": { get: { summary: "Laptop reads its phone's state: paired, connected, lost" } },
     "/api/v1/exams/{id}/candidate-credentials": { post: { summary: "Generate sign-in credentials for candidates without one (passwords shown once)" } },
     "/api/v1/exams/{id}/candidate-credentials/{enrollmentId}/reset": { post: { summary: "Reset one candidate's password (shown once) and clear a lockout" } },
     "/api/v1/sessions/{id}": { get: { summary: "Student drawer" } },
@@ -423,6 +426,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   });
 
   installDesktop(app, store, cfg);
+  installPhonePairing(app, store, cfg);
   installCandidateLogin(app, store, cfg, staffFrom);
   const covered = (id: string) => !cfg.production || live.hasCoverage(id);
   // After an attempt starts, a coverage gap only stops the clock once its grace runs out (supervision.ts).
