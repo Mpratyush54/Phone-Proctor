@@ -6,6 +6,7 @@ import { candidateMessage, CONNECTION_LOST, CONNECTION_LOST_NOTHING_SAVED } from
 import { pausedMessage, receiptMessage, supervisionMessage, type ReceiptReason } from "../candidate-copy";
 import { plural, shortDigest, shortReference } from "../labels";
 import { classifySaveFailure, clearDraft, loadDraft, saveLabel, saveRetryDelay, savedNote, storeDraft } from "../autosave";
+import { submitWithRetry, SUBMITTING_SLOWLY } from "../submit-retry";
 import { reportPageAway, watchWindowFocus, type ExamPageSignal, type SignalExtra } from "../window-focus";
 import "./candidate.css";
 
@@ -40,22 +41,31 @@ const guidance: Record<string, [string, string]> = {
 };
 
 class CandidateError extends Error {
-  constructor(readonly status: number, message: string, readonly code?: string, readonly network = false) { super(message); }
+  constructor(readonly status: number, message: string, readonly code?: string, readonly network = false, readonly retryAfterS?: number) { super(message); }
 }
 function describe(err: unknown, context: "join" | "exam" = "exam") {
   return err instanceof CandidateError ? candidateMessage(err, context) : CONNECTION_LOST;
 }
-async function request<T>(route: string, method = "GET", body?: unknown, csrf = ""): Promise<T> {
+const failureOf = (err: unknown) => err instanceof CandidateError
+  ? { status: err.status, code: err.code, message: err.message, network: err.network, retryAfterS: err.retryAfterS } : { status: 0, network: true };
+/**
+ * A submit may wait in the server's write queue up to SUBMIT_QUEUE_MAX_WAIT_MS (20 s, #154), longer
+ * than other writes: the page waits for it rather than giving up at the usual 8 s.
+ */
+const SUBMIT_TIMEOUT_MS = 30_000;
+async function request<T>(route: string, method = "GET", body?: unknown, csrf = "", timeoutMs = 8_000): Promise<T> {
   let response: Response;
   try {
     response = await fetch("/api/v1/candidate/" + route, {
-      method, credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(8_000),
+      method, credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(timeoutMs),
       headers: { "content-type": "application/json", "x-candidate-csrf": csrf },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch { throw new CandidateError(0, CONNECTION_LOST, "NETWORK", true); }
   const result = response.status === 204 ? null : await response.json().catch(() => null);
-  if (!response.ok) throw new CandidateError(response.status, result?.error || "The exam service could not complete this request.", result?.code);
+  const retryAfter = Number(response.headers.get("retry-after"));
+  if (!response.ok) throw new CandidateError(response.status, result?.error || "The exam service could not complete this request.", result?.code, false,
+    Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : undefined);
   return result as T;
 }
 
@@ -84,6 +94,10 @@ export function Candidate() {
   /** Autosave retries after transient failures (0: none pending); `conflict` while the candidate must choose. */
   const [retry, setRetry] = React.useState(0);
   const [conflict, setConflict] = React.useState(false);
+  /** A submit refused under load is being retried (#154): the dialog says so calmly. */
+  const [submitRetrying, setSubmitRetrying] = React.useState(false);
+  const mounted = React.useRef(true);
+  React.useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const restored = React.useRef(false);
   const storage = React.useMemo(() => { try { return window.localStorage; } catch { return undefined; } }, []);
 
@@ -264,7 +278,7 @@ export function Candidate() {
       setRetry(0);
       setConflict(false);
     } catch (err) {
-      outcome = classifySaveFailure(err instanceof CandidateError ? { status: err.status, code: err.code, message: err.message, network: err.network } : { status: 0, network: true });
+      outcome = classifySaveFailure(failureOf(err));
       if (outcome === "retry") {
         setRetry((count) => count + 1);
         if (!(err instanceof CandidateError) || err.network) setConnectionLost(true);
@@ -303,12 +317,23 @@ export function Candidate() {
       receive(next);
     });
   }
+  /**
+   * Submit, retried by itself after 503 OVERLOADED (Retry-After) or a network failure (#154): an
+   * end-of-exam burst can refuse it for a while. Only the submit is repeated, with the version the
+   * save returned; the server returns the same receipt to a repeated submit. The dialog stays on a
+   * calm "Submitting…" meanwhile; the busy lock (act) keeps a second submit from starting.
+   */
   function finish() {
     void act(async () => {
       const saved = await save();
-      const { receipt } = await request<{ receipt: View["receipt"] }>("submit", "POST", { version: saved?.version }, current.current.csrf);
-      if (saved) receive({ ...saved, serverTime: Date.now() + current.current.offset, state: "submitted", question: undefined, receipt });
-      setConfirm(false);
+      try {
+        const { receipt } = await submitWithRetry({
+          send: () => request<{ receipt: View["receipt"] }>("submit", "POST", { version: saved?.version }, current.current.csrf, SUBMIT_TIMEOUT_MS),
+          failureOf, onRetry: () => setSubmitRetrying(true), stopped: () => !mounted.current,
+        });
+        if (saved) receive({ ...saved, serverTime: Date.now() + current.current.offset, state: "submitted", question: undefined, receipt });
+        setConfirm(false);
+      } finally { setSubmitRetrying(false); }
     });
   }
   // While the clock is stopped, show the time left at the last server update instead of counting down.
@@ -389,7 +414,8 @@ export function Candidate() {
       </>}
       {error && <div className="notice notice-warning" role="alert"><span>{error}</span>{view && <button onClick={() => { setError(""); void load(); }}>Try again</button>}</div>}
       {!view && connectionLost && <div className="notice notice-warning" role="alert"><span>Can't reach the exam service. Check your internet connection.</span><button onClick={() => void load()}>Try again</button></div>}
-      {confirm && <ConfirmDialog title="Submit your exam?" description={`You have answered ${view?.completed.length ?? 0} of ${plural(view?.total ?? 0, "question")}. After submitting you can't change your answers.`} confirmLabel="Submit exam" busyLabel="Submitting…" busy={busy} onCancel={() => setConfirm(false)} onConfirm={finish}/>}
+      {confirm && <ConfirmDialog title="Submit your exam?" description={`You have answered ${view?.completed.length ?? 0} of ${plural(view?.total ?? 0, "question")}. After submitting you can't change your answers.`} confirmLabel="Submit exam" busyLabel="Submitting…" busy={busy} onCancel={() => setConfirm(false)} onConfirm={finish}>
+        {submitRetrying && <p className="field-help" role="status">{SUBMITTING_SLOWLY}</p>}</ConfirmDialog>}
     </main>
   </div>;
 }
