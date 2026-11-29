@@ -86,8 +86,15 @@ export function startWorker(store = globalStore, opts?: WorkerOptions) {
   let lastGoodTick = 0;
   let stalledSince: number | undefined;
   const publish = () => { if (lastGoodTick > 0) store.lastDurableAt = stalledSince ?? lastGoodTick; };
+  /**
+   * #153 item 1: `stalledSince` is being kept only so the next tick credits the tail of a stall
+   * already credited (its write waited out the rest of the stall). The tail is credited once:
+   * after that tick commits, the stall is over, however long its own commit took, unless that
+   * commit is itself a new gap of at least OUTAGE_GAP_MS (durableSuccess then starts a new stall).
+   */
+  let tailing = false;
   const durableSuccess = (at: number) => {
-    if (lastGoodTick > 0 && at - lastGoodTick >= OUTAGE_GAP_MS) stalledSince ??= lastGoodTick;
+    if (stalledSince === undefined && lastGoodTick > 0 && at - lastGoodTick >= OUTAGE_GAP_MS) { stalledSince = lastGoodTick; tailing = false; }
     lastGoodTick = Math.max(lastGoodTick, at);
     publish();
   };
@@ -176,8 +183,11 @@ export function startWorker(store = globalStore, opts?: WorkerOptions) {
         if (wrote && crediting !== undefined && (stalledSince === undefined || stalledSince === crediting)) {
           // Credited up to when the tick ran. If its write then waited out the rest of the stall, the
           // stall goes on to the next tick, which credits that tail (#147 item 1); else it is over.
-          stalledSince = now - creditedAt >= STALL_TAIL_MS ? crediting : undefined;
-          if (stalledSince === undefined) lastGoodTick = Math.max(lastGoodTick, creditedAt);
+          // A tail is credited once (#153 item 1): after the tail tick, the stall is over even if its
+          // commit was slow too, so slow but working commits never keep the clock crediting. A tail
+          // commit of OUTAGE_GAP_MS or more is a new stall, from where this credit ended (durableSuccess).
+          if (!tailing && now - creditedAt >= STALL_TAIL_MS) { stalledSince = crediting; tailing = true; }
+          else { stalledSince = undefined; tailing = false; lastGoodTick = Math.max(lastGoodTick, creditedAt); }
           publish();
         }
         if (wrote || !opts?.alive) durableSuccess(now);

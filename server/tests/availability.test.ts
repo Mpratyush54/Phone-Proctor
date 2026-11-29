@@ -446,7 +446,9 @@ test("PostgreSQL: a stall whose first durable tick is due work is still credited
     const deadline0 = a.deadline;
     // Candidate B's time runs out at the start of the stall: from then on every worker tick is due work,
     // so the first durable success after the stall is a write tick, not the idle heartbeat.
-    await durable.run(() => { b.deadline = Date.now() + 500; });
+    // Re-fetched inside the job (#153): a job changes rows it reads from the store, not a reference
+    // an earlier job returned, or the checkpoint misses the change (CHECKPOINT-VERIFY-MISMATCH).
+    await durable.run(() => { store.examAttempts.get(b.enrollmentId)!.deadline = Date.now() + 500; });
     const bDeadline0 = b.deadline;
     await blocker.query("BEGIN");
     await blocker.query("LOCK TABLE control_checkpoint IN ACCESS EXCLUSIVE MODE");

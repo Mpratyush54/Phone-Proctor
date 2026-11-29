@@ -220,10 +220,17 @@ const live = (store: Store, s: SessionRow) => s.desired === "IN_EXAM" && !ended(
 function gatewayOutage(store: Store, s: SessionRow) {
   return confirmedOffline(store, s) !== undefined;
 }
-/** The attempt's confirmed offline record, if the laptop's outage is server-confirmed now. */
+/**
+ * The attempt's confirmed offline record, if the laptop's outage is server-confirmed now. Staff
+ * approving the time (approve_credit) also sets `confirmed`, for the clock only (#153 item 2): it is
+ * not the server's confirmation, which always comes with a gateway drop (`drop`), a reconnect window
+ * (`confirmedUntil`) or its start (`confirmedFrom`). An approved outage keeps its risk.
+ */
 function confirmedOffline(store: Store, s: SessionRow) {
   const attempt = store.examAttempts.get(s.enrollmentId);
-  return attempt && attempt.sessionId === s.id && !attempt.receipt && attempt.offline?.confirmed === true ? attempt.offline : undefined;
+  const offline = attempt && attempt.sessionId === s.id && !attempt.receipt ? attempt.offline : undefined;
+  return offline?.confirmed === true && (offline.drop === true || offline.confirmedUntil !== undefined || offline.confirmedFrom !== undefined)
+    ? offline : undefined;
 }
 /** When a phone or re-scan gate began on the session's attempt: the candidate page then shows "paused" (assessment.ts viewAttempt). */
 function gatedSince(store: Store, s: SessionRow): number | undefined {
@@ -280,7 +287,7 @@ function settle(store: Store, s: SessionRow, key: string, now: number, clock = t
   if (!c) return;
   const spec = specOf(key);
   // Held back by a media outage while the candidate left the exam (paused, ended): it never opens.
-  if (c.outage && !c.episodeId && !live(store, s)) { delete st.conditions[key]; holdEnded(s, now); return; }
+  if (c.outage && !c.episodeId && !live(store, s) && !keptOffline(key, c, s)) { delete st.conditions[key]; holdEnded(s, now); return; }
   if (!c.episodeId && c.clearedAt === undefined && !c.outage && now - c.since >= openAfter(key, c, clock)) {
     if (!live(store, s)) { delete st.conditions[key]; return; }
     // Offline in a gateway-wide outage the server confirmed (#144 G1): not the candidate's doing, no episode.
@@ -302,8 +309,15 @@ function settleDue(store: Store, s: SessionRow, key: string, c: Condition, now: 
   const spec = specOf(key);
   return (!c.episodeId && c.clearedAt === undefined && !c.outage && now - c.since >= openAfter(key, c))
     || (!!c.episodeId && c.clearedAt !== undefined && now - c.clearedAt >= spec.closeAfterMs)
-    || ended(s) || (!c.episodeId && !live(store, s));
+    || ended(s) || (!c.episodeId && !live(store, s) && !keptOffline(key, c, s));
 }
+
+/**
+ * A LAPTOP_DISCONNECTED held while the server confirms the laptop's outage survives a staff pause
+ * (#153 item 3): the laptop sends no new DISCONNECTED, so it is kept until the confirmation lapses
+ * with the candidate back in the exam (then it counts as usual), the laptop returns, or the session ends.
+ */
+const keptOffline = (key: string, c: Condition, s: SessionRow) => key === "LAPTOP_DISCONNECTED" && !!c.outage && !c.episodeId && !ended(s);
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -1495,10 +1509,10 @@ function sessionWork(store: Store, s: SessionRow, now: number, apply: boolean) {
       const st = state(s);
       if (s.connectivity !== "online" && !st.conditions.LAPTOP_DISCONNECTED) st.conditions.LAPTOP_DISCONNECTED = { since: now, details, outage: true };
     }
-  } else if (offline?.outage && !offline.episodeId && !confirmed) {
+  } else if (offline?.outage && !offline.episodeId && !confirmed && live(store, s)) {
     // The confirmation lapsed (#147 item 3, #148 item 2: the reconnect window after a restart or stall
     // ended, or a gateway drop is no longer confirmed) and the laptop is still offline: its own outage
-    // from then, after the usual grace.
+    // from then, after the usual grace. While staff pause the exam it waits, held (#153 item 3).
     due = true;
     if (apply) {
       const attempt = store.examAttempts.get(s.enrollmentId);
