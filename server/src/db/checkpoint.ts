@@ -361,6 +361,9 @@ export class DurableStore {
       await this.run(() => {
         for (const session of this.store.sessions.values()) session.connectivity = "offline";
         const now = Date.now();
+        // The restart itself dropped every laptop (#154 item 2): each one still offline is the
+        // server's outage for the reconnect window, even when the restart was shorter than OUTAGE_GAP_MS.
+        this.store.restartedAt = now;
         for (const attempt of this.store.examAttempts.values()) if (!attempt.receipt) accrueClock(this.store, attempt, now);
       });
       this.startWatchdog();

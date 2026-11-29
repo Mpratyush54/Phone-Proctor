@@ -558,6 +558,10 @@ export function accrueClock(store: Store, attempt: ExamAttempt, now = Date.now()
   // rolls the credit back with it and no check accrues past an uncredited gap.
   const durable = store.lastDurableAt;
   const stall = stalledSince ?? (durable !== undefined && now - durable >= OUTAGE_GAP_MS ? durable : undefined);
+  // First check of an attempt that was running when this process started (#154 item 2): the restart
+  // dropped its laptop, whether or not the restart was long enough to count as a server outage.
+  const acrossRestart = store.restartedAt !== undefined && attempt.lastAccruedAt !== undefined && attempt.lastAccruedAt < store.restartedAt;
+  let serverOutage = false;
   if (restarted || stall !== undefined) {
     seenAttempts.add(attempt);
     // First check after a restart: the gap since the last durable check was server downtime.
@@ -568,6 +572,7 @@ export function accrueClock(store: Store, attempt: ExamAttempt, now = Date.now()
     // write waited out the rest of the stall) is credited too, however short.
     const lastAlive = Math.max(attempt.lastAccruedAt ?? 0, (restarted ? store.serverAliveAt : stall) ?? 0);
     if (attempt.lastAccruedAt !== undefined && (restarted ? now - lastAlive > OUTAGE_GAP_MS : now - stall! >= OUTAGE_GAP_MS && now > lastAlive)) {
+      serverOutage = true;
       // A hold open when the server went down (a pause, an outage, a gate) ends there (#131): from
       // then on the time is the server's own outage, credited automatically whatever the hold was.
       if (attempt.hold && attempt.hold.reason !== "server_unavailable") {
@@ -589,6 +594,21 @@ export function accrueClock(store: Store, attempt: ExamAttempt, now = Date.now()
       }
     }
   }
+  // A restart too short to be a server outage (under OUTAGE_GAP_MS, #154 item 2) has no downtime to
+  // credit, but a laptop already offline is still offline when the server comes back: from the restart
+  // on it is treated as above, for the reconnect window. The time before the restart stays under the
+  // rule of its hold (split here). Laptops the restart itself took offline are confirmed below.
+  if (acrossRestart && !serverOutage && attempt.offline && (!attempt.offline.confirmed || attempt.offline.confirmedUntil !== undefined)) {
+    const offline = attempt.offline;
+    if (!offline.confirmed) {
+      const hold = attempt.hold;
+      if (hold && offlineHold(hold) && hold.since < now) splitHold(store, attempt, now);
+      offline.confirmedFrom = Math.max(offline.since, now);
+    }
+    offline.confirmed = true;
+    offline.confirmedUntil = Math.max(offline.confirmedUntil ?? 0, now + RECONNECT_WINDOW_MS);
+    if (attempt.hold?.reason === "device_offline") attempt.hold.confirmed = true;
+  }
   endReconnectWindow(store, attempt, now);
   applyGates(store, attempt, now);
   const offlineNow = laptopOffline(store, attempt);
@@ -604,13 +624,17 @@ export function accrueClock(store: Store, attempt: ExamAttempt, now = Date.now()
   }
   // The laptop's connectivity, tracked apart from the top hold (#121 J1).
   let newlyDown = false;
+  /** The laptop's outage that ends in this check (it is back), if any. */
+  let backFrom: ExamAttempt["offline"];
   if (offlineNow && !attempt.offline) {
-    // Still offline when the server comes back: part of the server's own outage.
+    // Still offline when the server comes back (or taken offline by the restart itself, #154 item 2):
+    // part of the server's own outage, for the reconnect window.
     attempt.offline = { since: attempt.hold?.reason === "device_offline" ? attempt.hold.since : now,
-      ...(closed === "server_unavailable" ? { confirmed: true, confirmedUntil: now + RECONNECT_WINDOW_MS } : {}) };
+      ...(closed === "server_unavailable" || acrossRestart ? { confirmed: true, confirmedUntil: now + RECONNECT_WINDOW_MS } : {}) };
     if (attempt.offline.confirmed) attempt.offline.confirmedFrom = attempt.offline.since;
     newlyDown = true;
   } else if (!offlineNow && attempt.offline) {
+    backFrom = attempt.offline;
     endOffline(store, attempt, now);
   }
   // A hold that just closed or an outage that just ended (re-scan gate) may change the reason.
@@ -622,7 +646,7 @@ export function accrueClock(store: Store, attempt: ExamAttempt, now = Date.now()
     // A laptop still interrupted when the server comes back is part of the server's own outage too.
     attempt.hold = { since: now, reason, ...carried,
       ...(reason === "device_offline" && attempt.offline?.confirmed ? { confirmed: true } : {}),
-      ...(reason === "device_interrupted" && closed === "server_unavailable" ? { confirmed: true, confirmedUntil: now + RECONNECT_WINDOW_MS } : {}),
+      ...(reason === "device_interrupted" ? reconnectConfirmation(closed, backFrom, now) : {}),
       ...(!isDeviceHold(reason) && offlineNow ? { offline: true } : {}) };
     if (!continuing) store.recordServerEvent(attempt.sessionId, "EXAM_CLOCK_STOPPED", { reason, stopped_at: now }, now);
     if (isDeviceHold(reason) && !continuing) newlyDown = true;
@@ -630,6 +654,23 @@ export function accrueClock(store: Store, attempt: ExamAttempt, now = Date.now()
   // Offline (under any hold) or interrupted: confirmed only by a gateway-wide drop (#124).
   if (newlyDown) confirmGatewayOutage(store, store.sessions.get(attempt.sessionId)?.orgId ?? "", now);
   attempt.lastAccruedAt = now;
+}
+
+/**
+ * How far a `device_interrupted` hold opened now is server-confirmed. Still interrupted when the server
+ * comes back: for the reconnect window (#144 C2). Back from an outage the server confirmed (its own
+ * outage or restart, or a gateway-wide drop) and DEGRADED until resumed (#154 item 2): the reconnect is
+ * part of that outage, so the interruption inherits its confirmation, for the same reconnect window
+ * (`confirmedUntil`), or while the drop lasts (`drop`, then endGatewayDrops gives it the window).
+ * An outage confirmed only by staff approval passes nothing on. Must not mutate.
+ */
+function reconnectConfirmation(closed: ClockStopReason | undefined, back: ExamAttempt["offline"], now: number):
+  { confirmed?: true; confirmedUntil?: number; drop?: true } {
+  if (closed === "server_unavailable") return { confirmed: true, confirmedUntil: now + RECONNECT_WINDOW_MS };
+  if (!back?.confirmed) return {};
+  if (back.drop) return { confirmed: true, drop: true };
+  if (back.confirmedUntil !== undefined && now < back.confirmedUntil) return { confirmed: true, confirmedUntil: back.confirmedUntil };
+  return {};
 }
 
 /** The laptop is offline while the candidate's exam is still running. */
