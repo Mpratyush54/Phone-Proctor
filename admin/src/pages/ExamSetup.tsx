@@ -201,6 +201,7 @@ const capabilityLabels: Record<string, { title: string; description: string; una
   keystrokes: { title: "Keystroke signals", description: "Not available yet.", unavailable: true },
   network_monitor: { title: "Network signals", description: "Not available yet.", unavailable: true },
   phone_evidence: { title: "Phone evidence", description: "Allow evidence from a paired companion phone." },
+  lockdown: { title: "Lock the laptop during the exam (Windows)", description: "While the exam runs, the Windows desktop app blocks Alt+Tab, the Windows key and other ways out of the exam window, keeps it in front and reports attempts. Released when the exam is paused or ends. Narrator, Magnifier and the On-Screen Keyboard stay available. Mac laptops are not locked; leaving the exam window is still reported." },
   prechecks: { title: "Checks before the exam", description: "Candidates show their ID, room, desk and phone placement before the exam can start." },
 };
 /** Policy settings stored at the top level of the policy body rather than under `capabilities`. */

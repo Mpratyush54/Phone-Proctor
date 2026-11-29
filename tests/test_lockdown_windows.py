@@ -1,4 +1,7 @@
-"""Windows exam lockdown (agent/lockdown_windows.py) with a fake Win32 API: runs on any OS.
+"""Windows exam lockdown reference implementation (agent/lockdown_windows.py) with a fake Win32 API: runs on any OS.
+
+The module is not wired into the Python desktop app (the app is being rewritten in Rust + Tauri);
+these tests pin the behaviour the Rust port must keep (key table, engage/release, never trapped).
 
 No test here installs a real keyboard hook: the Win32 calls are behind `Win32Api`, and the app
 picks the real one only on a Windows desktop session (never on Qt's offscreen platform).
@@ -360,6 +363,23 @@ def test_a_refused_hook_is_reported_once_keeps_detection_and_retries_later():
     assert lockdown.engaged and actions(reports) == ["unavailable", "engaged"]
 
 
+def test_a_hook_refused_again_after_the_retry_is_not_reported_again():
+    lockdown, api, clock, reports = make(FakeApi(refuse=True))
+    for _ in range(3):
+        lockdown.update(True, EXAM)
+        clock.now += lw.RETRY_S + 1
+    assert reports == [{"action": "unavailable", "reason": "hook_refused"}]
+
+
+def test_a_tick_after_release_ends_the_hook_loop():
+    lockdown, api, clock, reports = make()
+    lockdown.update(True, EXAM)
+    tick = api.on_tick
+    lockdown.release("paused")
+    wait_unhooked(lockdown, api)
+    assert tick() is False  # even if WM_QUIT were lost, the next timer tick unhooks
+
+
 def test_unsupported_platform_reports_unavailable_once_per_exam_period():
     lockdown, api, clock, reports = make(FakeApi(supported=False))
     for _ in range(3):
@@ -683,64 +703,3 @@ def test_candidate_copy_says_what_is_locked_and_how_it_is_released():
     assert "Alt+Tab" in lw.CONNECT_NOTICE and "Windows key" in lw.CONNECT_NOTICE
     assert "paused or ends" in lw.CONNECT_NOTICE and "reported" in lw.CONNECT_NOTICE
     assert "pauses or ends" in lw.EXAM_NOTICE
-
-
-# ---------------------------------------------------------------- the real window (offscreen Qt)
-
-@pytest.fixture(scope="module")
-def qt_window_module():
-    import os
-    import subprocess
-    import sys
-    environment = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
-    probe = subprocess.run([sys.executable, "-c",
-        "from PySide6.QtWidgets import QApplication; from PySide6.QtWebEngineCore import QWebEnginePage; "
-        "app = QApplication([]); print('offscreen-ready')"], env=environment, capture_output=True, text=True, timeout=20)
-    if probe.returncode or "offscreen-ready" not in probe.stdout:
-        pytest.skip("Offscreen PySide6/Qt is unavailable in this Python runtime")
-    os.environ["QT_QPA_PLATFORM"] = "offscreen"
-    from agent import desktop_client
-    application = desktop_client.QApplication.instance() or desktop_client.QApplication([])
-    yield desktop_client, application
-
-
-def test_the_desktop_window_engages_with_the_exam_and_releases_on_close(qt_window_module, monkeypatch):
-    import argparse
-    desktop_client, application = qt_window_module
-
-    class Settings:
-        def __init__(self, *_): pass
-        def value(self, *_): return None
-        def setValue(self, *_): pass
-    monkeypatch.setattr(desktop_client, "QSettings", Settings)
-    window = desktop_client.DesktopWindow(argparse.Namespace(api="http://localhost", development=True, cert_dir=None))
-    try:
-        # Offscreen (tests): never the real Win32 API.
-        assert isinstance(window.lockdown.lockdown.api, lw.UnsupportedApi)
-        labels = [label.text() for label in window.findChildren(desktop_client.QLabel)]
-        assert lw.CONNECT_NOTICE in labels
-        api = FakeApi()
-        window.lockdown = DesktopLockdown(window, api)
-        fake = FakeWindow()
-        window.agent = fake.agent
-        window.view = object()
-        window.show()
-        application.processEvents()
-        window.sync_lockdown()
-        assert window.lockdown.engaged and window.isFullScreen()
-        fake.supervisor.desired_lifecycle_state = types.SimpleNamespace(value="ENDED")
-        window.sync_lockdown()
-        wait_unhooked(window.lockdown.lockdown, api)
-        assert not window.lockdown.engaged
-        fake.supervisor.desired_lifecycle_state = types.SimpleNamespace(value="IN_EXAM")
-        window.sync_lockdown()
-        assert window.lockdown.engaged
-        window.close()
-        application.processEvents()
-        wait_unhooked(window.lockdown.lockdown, api)
-        assert fake.wal.rows[-1][1]["action"] == "released" and fake.wal.rows[-1][1]["reason"] == "app_exit"
-    finally:
-        window.agent = None
-        window.lockdown.release("app_exit")
-        window.deleteLater()
-        application.processEvents()

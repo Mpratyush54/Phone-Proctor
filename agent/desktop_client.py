@@ -29,7 +29,6 @@ from agent.bootstrap import build_runtime, parse_args
 from agent.credential_store import CredentialStore
 from agent.integrity import set_qt_screen_count
 from agent.live_publisher import fetch_media_token
-from agent.lockdown_windows import CONNECT_NOTICE as LOCKDOWN_CONNECT_NOTICE, EXAM_NOTICE as LOCKDOWN_EXAM_NOTICE, DesktopLockdown
 from agent.prechecks import ChecksClient, PrechecksPanel
 from agent.remote import (MISSING_SIGN_IN_TEXT, RemoteAgent, WorkspacePresence, enroll, exam_page_url, fetch_candidate_handoff,
                           load_credentials, sign_in_folder, signed_in_enrollment, validate_endpoints, websocket_connector)
@@ -528,11 +527,6 @@ class DesktopWindow(QMainWindow):
         self.checks_client: ChecksClient | None = None
         self.prechecks_panel: PrechecksPanel | None = None
         self.checks_ready = False
-        # --- Windows exam lockdown (agent/lockdown_windows.py): on while the exam runs, released on
-        # pause, end, kick, disconnect beyond the grace, exit or a hung GUI thread.
-        self.lockdown = DesktopLockdown(self)
-        application.aboutToQuit.connect(lambda: self.lockdown.release("app_exit"))
-        # --- end lockdown
         self.show_enrollment()
 
     def show_enrollment(self):
@@ -627,9 +621,6 @@ class DesktopWindow(QMainWindow):
         integrity_details.setStyleSheet("color: palette(placeholder-text); margin-left: 24px")
         for control in (self.camera, camera_details, self.integrity, integrity_details, self.screen):
             layout.addWidget(control)
-        lockdown_notice = QLabel(LOCKDOWN_CONNECT_NOTICE)  # Windows exam lockdown
-        lockdown_notice.setWordWrap(True)
-        layout.addWidget(lockdown_notice)
         self.notice = QLabel("Live sharing follows the exam policy. Use one display for a screen-sharing exam.")
         self.notice.setWordWrap(True)
         layout.addWidget(self.notice)
@@ -1142,11 +1133,6 @@ class DesktopWindow(QMainWindow):
         self.banner = QLabel("Secure exam workspace")
         self.banner.setStyleSheet("padding: 8px 16px; background: #17283f; color: white; font-weight: 600")
         layout.addWidget(self.banner)
-        self.lockdown_notice = QLabel(LOCKDOWN_EXAM_NOTICE)  # Windows exam lockdown: shown while locked
-        self.lockdown_notice.setWordWrap(True)
-        self.lockdown_notice.setStyleSheet("padding: 4px 16px; background: #17283f; color: white")
-        self.lockdown_notice.hide()
-        layout.addWidget(self.lockdown_notice)
         self.return_fullscreen = QPushButton("Return to full screen")
         self.return_fullscreen.clicked.connect(self.showFullScreen)
         self.return_fullscreen.hide()
@@ -1184,17 +1170,8 @@ class DesktopWindow(QMainWindow):
         if event.type() == QEvent.Type.WindowStateChange:
             self.refresh_workspace()
 
-    def sync_lockdown(self):
-        """Windows exam lockdown: engage or release with the exam state; renews its heartbeat."""
-        self.lockdown.sync()
-        if hasattr(self, "lockdown_notice"):
-            self.lockdown_notice.setVisible(self.lockdown.engaged)
-        if self.lockdown.engaged and not self.isFullScreen():
-            self.showFullScreen()
-
     @Slot()
     def refresh_workspace(self, *_):
-        self.sync_lockdown()
         if not hasattr(self, "view") or self.cancel.is_set():
             return
         foreground = QApplication.applicationState() == Qt.ApplicationState.ApplicationActive
@@ -1355,7 +1332,6 @@ class DesktopWindow(QMainWindow):
 
     @Slot()
     def worker_finished(self):
-        self.lockdown.release("disconnected")
         if not hasattr(self, "view"):
             self.connect_button.setEnabled(True)
             self.resume_button.setEnabled(True)
@@ -1368,7 +1344,6 @@ class DesktopWindow(QMainWindow):
                 event.ignore()
                 return
         self.cancel.set()
-        self.lockdown.release("app_exit")
         if self.prechecks_panel is not None:
             self.prechecks_panel.stop_polling()
         self.screen_code_wanted.clear()

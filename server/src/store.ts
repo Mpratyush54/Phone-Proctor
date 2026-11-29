@@ -24,7 +24,8 @@ import { accrueClock } from "./assessment.js";
 import { assertPrechecksPassed, checksSummary, noteBeaconPlayed } from "./prechecks.js";
 import type { Assessment, CandidateAccess, ExamAttempt } from "./assessment.js";
 import type { SessionAi, SessionRisk, TriageItem, WorkerCredentialRecord } from "./triage.js";
-import { aiWorkerStatus, noteIntegrityHint, notePhoneBack, noteServerSignal, prepareIntegrityHint, type SignalState } from "./signals.js";
+import { aiWorkerStatus, lockdownAssistive, noteIntegrityHint, noteLockdownEvent, notePhoneBack, noteServerSignal, prepareIntegrityHint,
+  prepareLockdownEvent, type SignalState } from "./signals.js";
 import { emptyPrivacyState, type PrivacyState } from "./privacy-state.js";
 import type { SessionBaselines } from "./worker-baselines.js";
 import type { ClipState } from "./clips.js";
@@ -1045,6 +1046,9 @@ export class Store {
       /** Play the beacon's 2-4 kHz fallback tones instead of near-ultrasonic ones (server policy only). */
       audioBeaconAudible: capabilities?.audio_beacon_audible === true,
       livekit: body?.media_transport === "livekit",
+      /** Windows exam lockdown in the desktop app, and the assistive tools it leaves available (absent: all). */
+      lockdown: capabilities?.lockdown === true,
+      lockdownAssistive: lockdownAssistive(capabilities?.lockdown_assistive ?? body?.lockdown_assistive),
     };
   }
 
@@ -1245,6 +1249,11 @@ export class Store {
     // Integrity hints: consent and data minimisation before anything is stored (#123). Replays
     // compare the client's hash, never the payload, so the reduced payload stays consistent.
     let applyHint = false;
+    if ((payload as { event_type?: unknown }).event_type === "LOCKDOWN") {
+      const prepared = prepareLockdownEvent(this, sessionId, payload as Record<string, unknown>);
+      payload = prepared.payload;
+      applyHint = prepared.apply;
+    }
     if ((payload as { event_type?: unknown }).event_type === "INTEGRITY_HINT") {
       const prepared = prepareIntegrityHint(this, sessionId, payload as Record<string, unknown>);
       payload = prepared.payload;
@@ -1314,6 +1323,7 @@ export class Store {
     const kind = (payload as { event_type?: string }).event_type;
     if (kind === "BEACON_PLAYED") noteBeaconPlayed(this, sessionId);
     if (kind === "INTEGRITY_HINT" && applyHint) noteIntegrityHint(this, sessionId, seq, payload);
+    if (kind === "LOCKDOWN" && applyHint) noteLockdownEvent(this, sessionId, payload);
     if (kind && ["FACE_ABSENT", "MULTIPLE_FACES", "OBSERVATION_UNAVAILABLE"].includes(kind)) {
       session.observationSignal = { kind, at: Date.now() };
       this.appendStream(session.examId, { op: "upsert", session_id: sessionId, patch: { observation_signal: session.observationSignal } });

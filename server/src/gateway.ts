@@ -440,6 +440,8 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
                   camera_enabled: policy.open && policy.camera, screen_enabled: policy.open && policy.screen, acked_through: store.cursors.get(session.id) || 0,
                   microphone_enabled: policy.open && policy.microphone, media_transport: policy.transport,
                   audio_beacon_enabled: policy.open && policy.audioBeacon,
+                  // Windows exam lockdown (desktop app): on while the exam runs; the assistive tools it leaves available.
+                  lockdown_enabled: policy.open && policy.lockdown, lockdown_assistive: policy.lockdownAssistive,
                   desired_lifecycle_state: session.desired, observed_lifecycle_state: session.observed,
                   control_generation: session.controlGen, pending_commands: store.pendingCommands(session.id).length } });
                 return;

@@ -1,5 +1,10 @@
 """Windows exam lockdown for the candidate desktop app (BYOD, no administrator rights).
 
+REFERENCE IMPLEMENTATION, NOT WIRED IN: the candidate desktop app is being rewritten in Rust +
+Tauri and the lock is implemented there. This module and tests/test_lockdown_windows.py pin the
+behaviour the port must keep; `DesktopLockdown` shows how the Python app would have used it.
+The server side (policy flag `lockdown`, LOCKDOWN events, findings) is live: server/src/signals.ts.
+
 While the exam is running (lifecycle IN_EXAM, the exam window shown, the exam policy's `lockdown`
 on) the app:
 

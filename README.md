@@ -31,6 +31,8 @@ python -m agent.desktop_client --development
 
 The candidate signs in with the **User ID** (their roster ID, such as a roll number) and the **password** on the sign-in slip from their institution (8 letters and numbers like `K7QM-3XHP`; capitals, spaces and dashes don't matter). The first sign-in connects that laptop to the exam, and the exam page inside the app opens already signed in: there is no code to type on it. If more than one exam is open for the candidate, the app asks which one. Staff generate, reset and print sign-in details on **Exam setup → Candidate roster**; laptop tokens and candidate codes remain under **Other ways to connect** for managed deployments. See [candidate sign-in](docs/assessment-operations.md#candidate-sign-in).
 
+When the exam policy's laptop lock is on (the default), the Windows app keeps the candidate in the exam window while the exam runs and reports attempts to leave; pausing or ending the exam releases it (being built into the Rust + Tauri app; see [the Windows laptop lock](docs/detection-limits.md#the-windows-laptop-lock)).
+
 The desktop app opens the camera after an authorized start and releases it on pause, end, or disconnect. An invigilator starts or stops live viewing independently. The app offers **Reconnect to my exam**, and staff authorize recovery after an interrupted active session.
 
 Production mode requires HTTPS, WSS, and an institution-issued device certificate. The [Android companion repository](https://github.com/Mpratyush54/exam-protector-mobile) contains its native build and setup instructions.
