@@ -129,6 +129,10 @@ export async function eraseCandidate(store: Store, ctx: StaffContext, enrollment
   store.examAttempts.delete(enrollment.id);
   store.resultMarks.delete(enrollment.id);
   store.resultReleases.delete(enrollment.id);
+  store.codeGrades.delete(enrollment.id);
+  store.codeRuns.delete(enrollment.id);
+  // Similarity pairs name both candidates: pairs with the erased one go.
+  for (const report of store.codeSimilarity.values()) report.pairs = report.pairs.filter((p) => p.a !== enrollment.id && p.b !== enrollment.id);
   store.candidateAccess.delete(enrollment.id);
   let consents = 0;
   for (const record of consentsFor(store, enrollment.id)) { store.consents.delete(record.id); consents += 1; }

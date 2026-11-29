@@ -1118,6 +1118,112 @@ paths:
           $ref: "#/components/responses/Error"
         "409":
           $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/results/grade:
+    post:
+      tags: [Results]
+      summary: Run hidden tests (coding) and hidden data variants (SQL) on submitted answers
+      description: |
+        Needs `results.mark`. Body `{ force?, enrollmentId? }`. Grades submitted answers not graded yet
+        (all with `force`) in the isolated runner service, then stores the gradings. Audited as
+        `results.code_graded`. Returns `{ graded, failed, pending }`.
+      operationId: gradeCode
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: Counts
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  graded: { type: integer }
+                  failed: { type: integer }
+                  pending: { type: integer }
+        "403":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/results/similarity:
+    post:
+      tags: [Results]
+      summary: Check code similarity across candidates (winnowing)
+      description: |
+        Needs `results.mark`. Body `{ threshold? }` (0.5 to 1, default 0.8). Compares submitted code and
+        SQL answers of the same question and language, ignoring starter code. Raises a low-severity
+        `CODE_SIMILARITY` review item per candidate involved. Similarity never changes a mark and never
+        fails anyone: it is a reason for a person to compare. Returns `{ at, threshold, pairs: [{ question, language, a, b, score, shared }] }`.
+      operationId: checkSimilarity
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: Similar pairs
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  at: { type: integer }
+                  threshold: { type: number }
+                  pairs: { type: array, items: { type: object } }
+        "403":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/results/{enrollmentId}/runs:
+    get:
+      tags: [Results]
+      summary: A candidate's code runs and terminal sessions (evidence)
+      description: Needs `results.mark`. Each run with its code (when changed), input, results and terminal transcript (capped).
+      operationId: listCodeRuns
+      security:
+        - staffCookie: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/EnrollmentId"
+      responses:
+        "200":
+          description: Runs
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { type: object } }
+        "404":
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/results/{enrollmentId}/sheets/{assetId}:
+    get:
+      tags: [Results]
+      summary: A photo of a handwritten answer sheet, for marking
+      description: Needs `results.mark` on the exam. JPEG; every view is audited (`answer_sheet.viewed`).
+      operationId: getAnswerSheet
+      security:
+        - staffCookie: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/EnrollmentId"
+        - in: path
+          name: assetId
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The photo
+          content:
+            image/jpeg:
+              schema: { type: string, format: binary }
+        "404":
+          $ref: "#/components/responses/Error"
   /api/v1/exams/{id}/results/{enrollmentId}/marks/{questionIndex}:
     put:
       tags: [Results]
@@ -1976,10 +2082,80 @@ paths:
           $ref: "#/components/responses/Error"
         "409":
           $ref: "#/components/responses/Error"
+  /api/v1/candidate/section:
+    post:
+      tags: [Sessions]
+      summary: Move to another section (schemaVersion 2 papers)
+      description: |
+        Body `{ index, version }`. Forward one section at a time; leaving a `noGoingBack` section submits
+        it. Back only into a section still open (not submitted, within its own time). A section's
+        questions are released when it starts; the response is the candidate view at the section's
+        first question. A checkpointed write.
+      operationId: candidateSection
+      security:
+        - candidateCookie: []
+          desktopProof: []
+          candidateCsrf: []
+      responses:
+        "200":
+          description: The candidate view
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/candidate/run:
+    post:
+      tags: [Sessions]
+      summary: Run code or SQL against the visible sample tests (or custom input)
+      description: |
+        Body `{ number, answer, stdin? }` where `answer` has the answer.schema.json shape of a coding or
+        SQL question. Runs in the isolated runner service, never on the laptop. Only the visible samples
+        (or the candidate's own `stdin`) run: hidden tests, hidden SQL variants and the expected query
+        never do here, and their text never reaches the candidate. Limited per attempt (one at a time,
+        10 a minute, 300 an exam: 429), never per address. Every run is logged for staff.
+        Coding: `{ kind: "program", compile: { ok, output }, results: [{ id, status, passed?, input?, expected?, stdout, returned?, stderr, exitCode, timeMs, memoryKb }] }`.
+        SQL: `{ kind: "sql", status, error?, result: { columns, rows }, expected: { columns, rows }, matches, timeMs }` on the visible data.
+      operationId: candidateRun
+      security:
+        - candidateCookie: []
+          desktopProof: []
+          candidateCsrf: []
+      responses:
+        "200":
+          description: Results of the visible tests
+        "429":
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/candidate/terminal:
+    post:
+      tags: [Sessions]
+      summary: Get a one-time ticket for the coding terminal socket
+      description: |
+        Body `{ number }` (a coding or SQL question of the open section). Returns `{ ticket, url, expires, limits }`;
+        the ticket works once within 30 s. Then open a WebSocket to `url` (same path, `?ticket=`) and speak
+        contracts/v1/schemas/terminal.schema.json: first `start`, then `stdin` / `eof` / `resize` / `kill`;
+        the server sends `ready`, `compile`, `stdout`, `stderr`, `exit` and `killed`. The program runs in the
+        isolated runner; sessions are limited in length, input and output and count against the attempt's
+        run limit; each session's input and output is logged for staff.
+      operationId: candidateTerminal
+      security:
+        - candidateCookie: []
+          desktopProof: []
+          candidateCsrf: []
+      responses:
+        "201":
+          description: Terminal ticket
+        default:
+          $ref: "#/components/responses/Error"
   /api/v1/candidate/answer:
     patch:
       tags: [Sessions]
       summary: Save an answer (optimistic version)
+      description: |
+        Body `{ number, version, value }`. v1 papers: `value` is a string (an option id, or text). v2 papers:
+        `value` has the shape of contracts/v1/schemas/answer.schema.json for the question's type, or null to
+        clear. Refused when the question's section is closed (submitted, or past its own time and grace).
       operationId: candidateAnswer
       security:
         - candidateCookie: []
@@ -2794,6 +2970,56 @@ paths:
         names and compares them with the laptop's NETWORK_STATUS report (server/src/network.ts). Send
         `null` for what the phone cannot read. Repeat on change and at least every 5 minutes.
       operationId: phoneNetwork
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "204":
+          description: Recorded
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/sessions/{id}/answer-sheets:
+    get:
+      tags: [Sessions]
+      summary: Handwritten questions the paired phone may photograph now
+      description: |
+        The candidate's handwritten questions (question type `handwritten`) already reached in an
+        open section: `{ items: [{ number, max_images, images, prompt }] }`. Empty when the paper is
+        locked, paused or submitted. The laptop's exam page shows the count of photos received.
+      operationId: answerSheetsOpen
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: Open handwritten questions
+        default:
+          $ref: "#/components/responses/Error"
+    post:
+      tags: [Sessions]
+      summary: Phone uploads a photo of the answer sheet (or removes one)
+      description: |
+        Body `{ number, content_type: "image/jpeg", data_base64, sha256 }` (one JPEG, at most 1.5 MB and
+        8 megapixels) or `{ number, remove: "<asset id>" }`. The photo is stored encrypted with the
+        evidence, and the answer (the list of photo ids) is saved with a new answer version and an
+        answer-chain entry. 409 when the question is not open; 429 faster than one photo every 2 s.
+      operationId: answerSheetUpload
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "201":
+          description: "`{ asset_id, number, images, version }`"
+        "200":
+          description: "Removed: `{ number, images, version }`"
+        default:
+          $ref: "#/components/responses/Error"
   /api/v1/sessions/{id}/phone-sensors:
     post:
       tags: [Sessions]

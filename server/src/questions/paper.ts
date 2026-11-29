@@ -129,7 +129,7 @@ export function viewQuestion(leaf: Leaf, ctx: ViewContext): Record<string, unkno
       break;
     case "ordering": base.items = listOf(ctx.key, leaf.index, "item", q.items, true).map(({ id, text }) => ({ id, text })); break;
     case "fill_blanks": base.segments = blankSegments(q.text); break;
-    case "handwritten": base.maxImages = q.maxImages ?? 4; base.images = ctx.images ?? 0; break;
+    case "handwritten": base.maxImages = q.maxImages ?? 4; base.images = ctx.images ?? ((parseStored(ctx.stored)?.images as unknown[] | undefined)?.length ?? 0); break;
     case "system_design":
       if (q.requirements?.length) base.requirements = q.requirements;
       base.componentTypes = [...COMPONENT_TYPES]; base.sections = [...DESIGN_SECTIONS]; base.estimates = !!q.estimates;

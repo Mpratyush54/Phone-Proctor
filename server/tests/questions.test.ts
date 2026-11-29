@@ -14,7 +14,7 @@ import { buildProgram, compareOutput, splitResult, starterFor } from "../src/que
 import { parseCsv, sameResult, sqlIssue } from "../src/questions/sql.js";
 import { similarPairs } from "../src/questions/winnow.js";
 
-export const ALL_TYPES: PaperV2 = JSON.parse(readFileSync(new URL("../../contracts/v1/examples/paper__all-types.json", import.meta.url), "utf8"));
+import { ALL_TYPES } from "./helpers/papers.js";
 const keyer = (seed: string): Keyer => (label) => createHmac("sha256", "secret").update(seed + ":" + label).digest("hex");
 const ajv = loadAjv();
 const viewSchema = ajv.getSchema("https://phone-proctor.local/contracts/v1/question-view.schema.json")!;

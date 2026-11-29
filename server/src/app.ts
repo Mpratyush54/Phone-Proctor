@@ -14,6 +14,8 @@ import { installClips } from "./clips.js";
 import { finalizeForExamClose, installAssessments } from "./assessment.js";
 import { installSupervision } from "./supervision.js";
 import { installResults } from "./results.js";
+import { installCoding, runnerFromEnv, type RunnerClient } from "./coding.js";
+import { installAnswerSheets } from "./answer-sheets.js";
 import { installPhonePairing } from "./phone-pairing.js";
 import { installDesktop, managedFingerprint, readDesktop, requireDesktop, safeEqual } from "./desktop.js";
 import { CANDIDATE_APP_PAGE } from "./candidate-page.js";
@@ -110,6 +112,14 @@ const OPENAPI = {
     "/api/v1/exams/{id}/results/{enrollmentId}": { get: { summary: "One candidate's answers and marks (results.mark)" } },
     "/api/v1/exams/{id}/results/{enrollmentId}/marks/{questionIndex}": { put: { summary: "Mark a written answer (results.mark, optimistic version)" } },
     "/api/v1/exams/{id}/results/release": { post: { summary: "Release marked results (results.release, recent step-up)" } },
+    "/api/v1/exams/{id}/results/grade": { post: { summary: "Run hidden tests and hidden SQL variants on submitted answers (results.mark)" } },
+    "/api/v1/exams/{id}/results/similarity": { post: { summary: "Code similarity across candidates: review items, never a verdict (results.mark)" } },
+    "/api/v1/exams/{id}/results/{enrollmentId}/runs": { get: { summary: "A candidate's code runs and terminal sessions (results.mark)" } },
+    "/api/v1/exams/{id}/results/{enrollmentId}/sheets/{assetId}": { get: { summary: "A handwritten answer-sheet photo for marking (results.mark, audited)" } },
+    "/api/v1/candidate/section": { post: { summary: "Move to another section (v2 papers)" } },
+    "/api/v1/candidate/run": { post: { summary: "Run code or SQL on the visible samples (limited per attempt)" } },
+    "/api/v1/candidate/terminal": { post: { summary: "One-time ticket for the coding terminal WebSocket" } },
+    "/api/v1/sessions/{id}/answer-sheets": { get: { summary: "Handwritten questions the phone may photograph" }, post: { summary: "Phone uploads an answer-sheet photo" } },
     "/api/v1/exams/{id}/results/{enrollmentId}/reopen": { post: { summary: "Reopen a released result with a reason (results.release, recent step-up)" } },
     "/api/v1/models/{alias}": { put: { summary: "Model registry alias rollback" } },
     "/api/v1/media/inventory": { get: { summary: "Reconcile media inventory" } },
@@ -139,6 +149,8 @@ export interface AppOptions {
   mutate?: <T>(work: () => T | Promise<T>, lane?: Lane, options?: RunOptions) => Promise<T>;
   /** Consistent read of the in-memory state (never waits behind queued writes; see DurableStore.read). */
   inspect?: <T>(work: () => T) => Promise<T>;
+  /** The code runner (coding.ts); null disables runs; undefined reads RUNNER_URL / RUNNER_SECRET. */
+  runner?: RunnerClient | null;
   /** Set when the caller already mounted this guard before queue admission (see createAttemptGuard). */
   attemptGuard?: RequestHandler;
 }
@@ -240,7 +252,10 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     try { return isLoopbackHost(new URL(origin).hostname); } catch { return false; }
   }
   app.disable("x-powered-by");
-  app.use(express.json({ limit: "512kb" }));
+  // Papers carry embedded images (up to 8 MB in all); answer-sheet photos are up to 1.5 MB. Everything else: 512 KB.
+  const bigBodies: [RegExp, string][] = [[/^\/api\/v1\/exams\/[^/]+\/assessment$/, "8mb"], [/^\/api\/v1\/sessions\/[^/]+\/answer-sheets$/, "2mb"]];
+  const parsers = new Map(["512kb", ...bigBodies.map(([, limit]) => limit)].map((limit) => [limit, express.json({ limit })]));
+  app.use((req, res, next) => parsers.get(bigBodies.find(([re]) => re.test(req.path))?.[1] ?? "512kb")!(req, res, next));
   app.use((req, _res, next) => {
     if (["POST", "PUT", "PATCH", "DELETE"].includes(req.method) && req.body === undefined) req.body = {};
     next();
@@ -396,7 +411,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   // Handlers still authenticate, check CSRF and permissions; this resolves the owning exam only.
   // Matched case-insensitively as a second line of defence; the routes themselves are exact.
   const scopedResource = /^\/api\/v1\/(exams|sessions|enrollments|findings|appeals|commands|media)\/([^/]+)/i;
-  const deviceRoute = /^\/api\/v1\/sessions\/[^/]+\/(?:phone-(?:pair|unpair|status|snapshots|sensors)|media\/uploads)$/i;
+  const deviceRoute = /^\/api\/v1\/sessions\/[^/]+\/(?:phone-(?:pair|unpair|status|snapshots|sensors)|media\/uploads|answer-sheets)$/i;
   function owningExam(kind: string, id: string): string | undefined {
     const sessionExam = (sessionId?: string) => sessionId ? store.sessions.get(sessionId)?.examId : undefined;
     const findingExam = (findingId?: string) => findingId ? sessionExam(store.findings.get(findingId)?.sessionId) : undefined;
@@ -431,7 +446,10 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   const covered = (id: string) => !cfg.production || live.hasCoverage(id);
   // After an attempt starts, a coverage gap only stops the clock once its grace runs out (supervision.ts).
   installSupervision(store, covered);
-  installAssessments(app, store, cfg, staffFrom, covered);
+  const candidateRoutes = installAssessments(app, store, cfg, staffFrom, covered);
+  // Code and SQL runs, terminals, hidden-test grading and similarity (coding.ts); the runtime routes terminal upgrades here.
+  app.locals.terminalUpgrade = installCoding(app, store, cfg, staffFrom, candidateRoutes,
+    { runner: opts.runner === undefined ? runnerFromEnv() : opts.runner ?? undefined, mutate }).upgrade;
   installResults(app, store, staffFrom);
   installLiveDesk(app, store, live, staffFrom);
   installMedia(app, store, cfg, staffFrom, { staffMedia: (identity, examId, joined) => live.staffMedia(identity, examId, joined) });
@@ -446,8 +464,8 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   app.use("/api", (req, _res, next) => {
     try {
       const publicTokenRoute = (req.method === "POST" && (req.path === "/v1/enroll" || /^\/v1\/sessions\/[^/]+\/phone-(?:pair|unpair)$/.test(req.path)));
-      const deviceUpload = req.method === "POST" && /^\/v1\/sessions\/[^/]+\/(?:media\/uploads|phone-snapshots|phone-network|phone-sensors)$/.test(req.path);
-      const phoneStatus = req.method === "GET" && /^\/v1\/sessions\/[^/]+\/phone-status$/.test(req.path);
+      const deviceUpload = req.method === "POST" && /^\/v1\/sessions\/[^/]+\/(?:media\/uploads|phone-snapshots|phone-network|phone-sensors|answer-sheets)$/.test(req.path);
+      const phoneStatus = req.method === "GET" && /^\/v1\/sessions\/[^/]+\/(?:phone-status|answer-sheets)$/.test(req.path);
       if (!publicTokenRoute && !deviceUpload && !phoneStatus) req.staff = staffFrom(req);
       // GET /v1/findings uses an opaque keyset cursor and checks it (and its limit) itself.
       const keyset = req.method === "GET" && req.path === "/v1/findings";
@@ -463,6 +481,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   store.networkDevelopment = !cfg.production;
   installNetwork(app, store);
   installPhoneSensors(app, store);
+  installAnswerSheets(app, store, cfg);
 
   function examFrom(req: Request, id: string, permission = "exam.read") {
     const ctx = req.staff || staffFrom(req);

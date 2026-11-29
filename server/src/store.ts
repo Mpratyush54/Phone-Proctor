@@ -32,6 +32,8 @@ import type { SessionBaselines } from "./worker-baselines.js";
 import type { ClipState } from "./clips.js";
 import type { CandidateCredential } from "./candidate-login.js";
 import type { AnswerMarkRow, ResultMark, ResultRelease } from "./results.js";
+import type { Grading } from "./questions/paper.js";
+import type { CodeRunLog, SimilarityReport } from "./coding.js";
 
 export type Role = "invigilator" | "lead_invigilator" | "exam_admin" | "reviewer" | "platform_ops";
 
@@ -411,6 +413,12 @@ export class Store {
   resultMarks = new Map<string, Record<string, ResultMark>>();
   /** Results released to candidates, by enrollment id (#88). */
   resultReleases = new Map<string, ResultRelease>();
+  /** Hidden-test (coding) and hidden-variant (SQL) grading after submission: enrollment id -> leaf index -> grading. */
+  codeGrades = new Map<string, Record<string, Grading>>();
+  /** Every code or SQL run and terminal session of a candidate, with its input and output (evidence for staff), by enrollment id. */
+  codeRuns = new Map<string, CodeRunLog[]>();
+  /** The latest code-similarity check of an exam (review items for staff, never a verdict), by exam id. */
+  codeSimilarity = new Map<string, SimilarityReport>();
   legalHold = new Set<string>();
   /** Retention policies, retention runs and pending erasure confirmations (retention.ts, privacy.ts). */
   privacy: PrivacyState = emptyPrivacyState();

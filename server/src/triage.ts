@@ -50,7 +50,7 @@ export type FindingType = typeof FINDING_TYPES[number];
  * CLOCK_HOLD_REVIEW: offline time the server could not confirm waits for staff approval, or a
  * staff hold went past the time-back cap (assessment.ts).
  */
-export const REVIEW_TYPES = ["CLOCK_HOLD_REVIEW"] as const;
+export const REVIEW_TYPES = ["CLOCK_HOLD_REVIEW", "CODE_SIMILARITY"] as const;
 export type ReviewType = typeof REVIEW_TYPES[number];
 export type TriageLevel = "high" | "medium" | "low";
 

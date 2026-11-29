@@ -113,7 +113,10 @@ export async function startRuntime(options: RuntimeOptions = {}) {
   // Same-origin console push without a reverse proxy (development, single host): a /console upgrade on
   // the API port is handed to the gateway, which authenticates it exactly as on its own port.
   api.on("upgrade", (req: http.IncomingMessage, socket: import("node:stream").Duplex, head: Buffer) => {
-    if ((req.url || "").split("?")[0] === "/console") gateway.emit("upgrade", req, socket, head);
+    const route = (req.url || "").split("?")[0];
+    if (route === "/console") gateway.emit("upgrade", req, socket, head);
+    // A candidate's coding terminal (coding.ts): authenticated by its one-time ticket.
+    else if (route === "/api/v1/candidate/terminal" && typeof application.locals.terminalUpgrade === "function") application.locals.terminalUpgrade(req, socket, head);
     else socket.destroy();
   });
   api.requestTimeout = 30_000;
