@@ -94,6 +94,10 @@ class Episode:
         return self.id is not None
 
     def start(self, at: int, confidence: float, evidence: list[Evidence], details: dict[str, Any] | None = None) -> Finding:
+        # Random on purpose (#144 S1): ids derived from the event (session, kind, start) would not dedupe
+        # an old and a new shard reporting the same event during a reshard, since each dates it from its
+        # own frames, and one worker could merge two real episodes starting in the same second. The
+        # overlap is documented in docs/detection-limits.md ("Same event from two worker shards").
         self.id = f"ep-{self.kind.lower()}-{uuid.uuid4().hex[:16]}"
         self.started_at = at
         self.confidence = confidence
