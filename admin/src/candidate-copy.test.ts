@@ -56,6 +56,7 @@ test("#118 console exams default to phone evidence, the full checks and the beac
   assert.equal(SECURE_DEFAULT_POLICY.phone_evidence, true);
   assert.equal(SECURE_DEFAULT_POLICY.audio_beacon, true);
   assert.equal(SECURE_DEFAULT_POLICY.prechecks, true);
+  assert.equal(SECURE_DEFAULT_POLICY.lockdown, true); // Windows exam lockdown, default on for new exams
   const server = readFileSync(new URL("../../server/src/validation.ts", import.meta.url), "utf8");
   const match = /SECURE_DEFAULT_POLICY = Object\.freeze\((\{[^}]*\})\)/.exec(server);
   assert.ok(match, "server default found");

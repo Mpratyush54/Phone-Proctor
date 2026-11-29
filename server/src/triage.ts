@@ -41,7 +41,9 @@ export const SIGNAL_FINDING_TYPES = ["MULTI_MONITOR", "REMOTE_CONTROL", "VM", "V
   // Laptop network lock and phone hotspot (network.ts).
   "NETWORK_LOCK_OFF", "NETWORK_LOCK_TAMPERED", "NETWORK_LOCK_UNAVAILABLE", "NOT_ON_HOTSPOT", "HOTSPOT_EXTRA_DEVICES", "NETWORK_DATA_SPIKE",
   // Phone lockdown mode (SDD §12.6): the paired phone's sensor telemetry, judged by the server (signals.ts PHONE_SENSORS).
-  "PHONE_MOVED", "PHONE_TO_EAR", "PHONE_COVERED", "MAGNETIC_ANOMALY", "PHONE_SENSORS_UNAVAILABLE"] as const;
+  "PHONE_MOVED", "PHONE_TO_EAR", "PHONE_COVERED", "MAGNETIC_ANOMALY", "PHONE_SENSORS_UNAVAILABLE",
+  // Windows exam lockdown in the desktop app (signals.ts noteLockdownEvent).
+  "LOCKDOWN_ATTEMPT", "LOCKDOWN_UNAVAILABLE"] as const;
 export const FINDING_TYPES = [...WORKER_FINDING_TYPES, ...SIGNAL_FINDING_TYPES] as const;
 export type FindingType = typeof FINDING_TYPES[number];
 /**
@@ -86,6 +88,8 @@ export type TriageLevel = "high" | "medium" | "low";
  * | VM                    | 2        | no             | laptop: looks like a virtual machine            |
  * | EXAM_WINDOW_LEFT      | 2        | no             | exam page hidden, out of full screen or unfocused > 5 s, often or long in total in short bursts (#128), or > 10 leaves or > 60 s away over the exam (#133) |
  * | CLIPBOARD_ATTEMPT     | 1        | no             | blocked copy/paste attempts, grouped per 2 min  |
+ * | LOCKDOWN_ATTEMPT      | 1        | no             | locked laptop: shortcuts blocked, exam window pulled back, Ctrl+Alt+Del; per 2 min |
+ * | LOCKDOWN_UNAVAILABLE  | 1        | no             | the laptop lock could not engage or stopped (leave detection only) |
  * | HINTS_INCONSISTENT    | 1.5      | no             | laptop hints contradict themselves              |
  * | HINTS_UNAVAILABLE     | 1        | no             | laptop hints missing, stopped or all unknown    |
  * | STREAM_STALLED        | 2        | no             | a watched camera, screen share or microphone muted, silent, frozen or missing |
@@ -159,6 +163,8 @@ export const RISK = {
     VM: { weight: 2, immediate: false },
     EXAM_WINDOW_LEFT: { weight: 2, immediate: false },
     CLIPBOARD_ATTEMPT: { weight: 1, immediate: false },
+    LOCKDOWN_ATTEMPT: { weight: 1, immediate: false },
+    LOCKDOWN_UNAVAILABLE: { weight: 1, immediate: false },
     HINTS_INCONSISTENT: { weight: 1.5, immediate: false },
     HINTS_UNAVAILABLE: { weight: 1, immediate: false },
     STREAM_STALLED: { weight: 2, immediate: false },
@@ -226,6 +232,8 @@ export const FINDING_LABELS: Record<FindingType, string> = {
   VM: "Laptop reports a virtual machine",
   EXAM_WINDOW_LEFT: "Exam page not in view",
   CLIPBOARD_ATTEMPT: "Copy or paste attempt (blocked)",
+  LOCKDOWN_ATTEMPT: "Tried to leave the locked exam window (blocked)",
+  LOCKDOWN_UNAVAILABLE: "Laptop lock could not be turned on",
   HINTS_INCONSISTENT: "Laptop checks reported conflicting values",
   HINTS_UNAVAILABLE: "Laptop checks not reporting",
   STREAM_STALLED: "A camera, microphone or screen share stopped working",

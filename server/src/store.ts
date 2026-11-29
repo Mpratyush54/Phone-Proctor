@@ -25,7 +25,8 @@ import { assertPrechecksPassed, checksSummary, noteBeaconPlayed } from "./preche
 import { assertPhoneReady, notePhonePolled, phoneReadiness, publishPhoneReady, sweepPhoneReady } from "./phone-pairing.js";
 import type { Assessment, CandidateAccess, ExamAttempt } from "./assessment.js";
 import type { SessionAi, SessionRisk, TriageItem, WorkerCredentialRecord } from "./triage.js";
-import { aiWorkerStatus, noteIntegrityHint, notePhoneBack, noteServerSignal, phoneSensorState, prepareIntegrityHint, type SignalState } from "./signals.js";
+import { aiWorkerStatus, lockdownAssistive, noteIntegrityHint, noteLockdownEvent, notePhoneBack, noteServerSignal, phoneSensorState,
+  prepareIntegrityHint, prepareLockdownEvent, type SignalState } from "./signals.js";
 import { assertNetworkReady, noteNetworkLock, noteNetworkStatus, prepareNetworkStatus } from "./network.js";
 import { emptyPrivacyState, type PrivacyState } from "./privacy-state.js";
 import type { SessionBaselines } from "./worker-baselines.js";
@@ -1058,6 +1059,9 @@ export class Store {
       /** The laptop must be on the paired phone's Wi-Fi hotspot (network.ts). */
       hotspotRequired: capabilities?.hotspot_required === true,
       livekit: body?.media_transport === "livekit",
+      /** Windows exam lockdown in the desktop app, and the assistive tools it leaves available (absent: all). */
+      lockdown: capabilities?.lockdown === true,
+      lockdownAssistive: lockdownAssistive(capabilities?.lockdown_assistive ?? body?.lockdown_assistive),
     };
   }
 
@@ -1271,6 +1275,11 @@ export class Store {
     // Integrity hints: consent and data minimisation before anything is stored (#123). Replays
     // compare the client's hash, never the payload, so the reduced payload stays consistent.
     let applyHint = false;
+    if ((payload as { event_type?: unknown }).event_type === "LOCKDOWN") {
+      const prepared = prepareLockdownEvent(this, sessionId, payload as Record<string, unknown>);
+      payload = prepared.payload;
+      applyHint = prepared.apply;
+    }
     if ((payload as { event_type?: unknown }).event_type === "INTEGRITY_HINT") {
       const prepared = prepareIntegrityHint(this, sessionId, payload as Record<string, unknown>);
       payload = prepared.payload;
@@ -1349,6 +1358,7 @@ export class Store {
     if (kind === "INTEGRITY_HINT" && applyHint) noteIntegrityHint(this, sessionId, seq, payload);
     if (kind === "NETWORK_LOCK") noteNetworkLock(this, sessionId, seq, payload);
     if (kind === "NETWORK_STATUS" && applyNetwork) noteNetworkStatus(this, sessionId, seq, payload);
+    if (kind === "LOCKDOWN" && applyHint) noteLockdownEvent(this, sessionId, payload);
     if (kind && ["FACE_ABSENT", "MULTIPLE_FACES", "OBSERVATION_UNAVAILABLE"].includes(kind)) {
       session.observationSignal = { kind, at: Date.now() };
       this.appendStream(session.examId, { op: "upsert", session_id: sessionId, patch: { observation_signal: session.observationSignal } });

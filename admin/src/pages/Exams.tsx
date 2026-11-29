@@ -45,7 +45,7 @@ export function Exams() {
         <label>Exam title<input required maxLength={200} value={title} placeholder="e.g. Introduction to computer science" onChange={(e) => setTitle(e.target.value)}/></label>
         <button className="button-primary" disabled={busy || !code.trim() || !title.trim()}>{busy ? "Creating…" : "Create exam"}</button>
       </form>
-      <p className="field-help">Starts as a draft with camera, screen and phone evidence on, the audio beacon, and the full checks before the exam. Review the roster and policy before opening enrollment.</p>
+      <p className="field-help">Starts as a draft with camera, screen and phone evidence on, the audio beacon, the Windows laptop lock, and the full checks before the exam. Review the roster and policy before opening enrollment.</p>
     </section>}
     <section className="panel">
       <div className="list-toolbar">

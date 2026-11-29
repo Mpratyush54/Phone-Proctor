@@ -201,6 +201,7 @@ const capabilityLabels: Record<string, { title: string; description: string; una
   keystrokes: { title: "Keystroke signals", description: "Not available yet.", unavailable: true },
   network_monitor: { title: "Network signals", description: "Not available yet.", unavailable: true },
   phone_evidence: { title: "Phone evidence", description: "Allow evidence from a paired companion phone." },
+  lockdown: { title: "Lock the laptop during the exam (Windows)", description: "While the exam runs, the Windows desktop app blocks Alt+Tab, the Windows key and other ways out of the exam window, keeps it in front and reports attempts. Released when the exam is paused or ends. Narrator, Magnifier and the On-Screen Keyboard stay available. Mac laptops are not locked; leaving the exam window is still reported." },
   prechecks: { title: "Checks before the exam", description: "Candidates show their ID, room, desk and phone placement before the exam can start." },
   network_lock_required: { title: "Block other internet access on the laptop during the exam (Windows)",
     description: "Only the exam app can reach the internet while the exam runs. Laptops that cannot apply the block (macOS, or Windows without the institution's installer) cannot start the exam; staff are alerted if the block is removed." },

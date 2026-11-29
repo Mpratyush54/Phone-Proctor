@@ -63,6 +63,7 @@ export const FINDING_LABELS: Record<string, string> = {
   // Phone lockdown mode: the paired phone's sensors, judged by the server.
   PHONE_MOVED: "Phone moved from its place", PHONE_TO_EAR: "Phone held to the ear", PHONE_COVERED: "Phone covered or put away",
   MAGNETIC_ANOMALY: "Phone senses a magnet or device nearby", PHONE_SENSORS_UNAVAILABLE: "Phone sensors not reporting",
+  LOCKDOWN_ATTEMPT: "Tried to leave the locked exam window (blocked)", LOCKDOWN_UNAVAILABLE: "Laptop lock could not be turned on",
 };
 
 const LOOK_DIRECTIONS: Record<string, string> = { left: "to their left", right: "to their right", down: "down" };
@@ -198,6 +199,23 @@ const HOTSPOT_REASONS: Record<string, string> = {
 const mbps = (kbps: number) => `${Math.round(kbps / 100) / 10} Mbit/s`;
 const list = (value:FindingDetailValue | undefined) => Array.isArray(value) ? value.map(String) : [];
 const plain = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+/** Kinds of shortcut the Windows exam lock swallowed (server: signals.ts LOCKDOWN_KEYS). */
+const LOCKDOWN_KEYS: Record<string, string> = {
+  windows_key: "Windows key", windows_shortcut: "Windows key shortcut", task_view: "Task view", show_desktop: "show desktop", search: "Windows search",
+  virtual_desktop: "virtual desktops", alt_tab: "Alt+Tab", alt_esc: "Alt+Esc", ctrl_esc: "Ctrl+Esc", task_manager: "Task Manager shortcut",
+  alt_f4: "Alt+F4", alt_space: "Alt+Space", print_screen: "PrintScreen", launch_key: "app key",
+};
+const LOCKDOWN_UNAVAILABLE: Record<string, string> = {
+  hook_refused: "Windows refused the keyboard lock", hook_failed: "the keyboard lock stopped working", hook_removed: "Windows removed the keyboard lock",
+  unsupported_platform: "not a Windows laptop", not_responding: "the exam app stopped responding",
+};
+function lockdownDetail(details: Record<string, FindingDetailValue>) {
+  const n = (key: string) => typeof details[key] === "number" ? details[key] as number : 0;
+  const keys = list(details.keys).map((k) => LOCKDOWN_KEYS[k]).filter(Boolean);
+  return [n("attempts") ? `${plain(n("attempts"), "shortcut")} blocked${keys.length ? ` (${keys.join(", ")})` : ""}` : "",
+    n("returns") ? `another app brought forward ${plain(n("returns"), "time")}, exam window brought back` : "",
+    n("secure_desktop") ? `Ctrl+Alt+Del or lock screen ${plain(n("secure_desktop"), "time")}` : ""].filter(Boolean).join("; ");
+}
 const clock = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 
 /**
@@ -251,6 +269,8 @@ export function describeFindingDetails(type: string, details: Record<string, Fin
     case "HINTS_INCONSISTENT": return list(details.fields).length ? `about ${list(details.fields).map((f) => HINT_FIELDS[f] ?? "another value").join(", ")}` : "";
     case "STREAM_LOST": return [STREAMS[String(details.stream)] ?? "", STREAM_LOSS[String(details.reason)] ?? ""].filter(Boolean).join(", ")
       + (details.reason === "intermittent" && typeof details.losses === "number" ? ` (${details.losses} ${details.losses === 1 ? "loss" : "losses"} in 5 minutes)` : "");
+    case "LOCKDOWN_ATTEMPT": return lockdownDetail(details);
+    case "LOCKDOWN_UNAVAILABLE": return LOCKDOWN_UNAVAILABLE[String(details.reason)] ?? "";
     case "CONSENT_WITHDRAWN": return [CAPABILITIES[String(details.capability)] ?? "", details.device === "phone" ? "on the phone" : ""].filter(Boolean).join(" ");
     // The label is the sentence (findingLabel); the details add the worker's quality facts (#136).
     case "STREAM_STALLED": return stallQuality(details, stream);

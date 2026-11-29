@@ -286,6 +286,9 @@ export type SignalState = {
   /** Recent losses per watched stream (#128), for the intermittent rule. */
   streams?: Record<string, Span[]>;
   clipboard?: { episodeId: string; firstAt: number; lastAt: number; count: number };
+  /** Windows exam lockdown attempts, grouped per 2 minutes (noteLockdownEvent). */
+  lockdown?: { episodeId: string; firstAt: number; lastAt: number; version: number; attempts: number; keys: string[]; returns: number;
+    secureDesktop: number; ctrlAltDel: number };
   /**
    * Hold budget under one media-outage alarm (#150 item 1): `alarm` names it (item id and its start),
    * `usedMs` the time its losses were held back before, `from` since when one is held back now.
@@ -650,6 +653,99 @@ export function noteIntegrityHint(store: Store, sessionId: string, seq: number, 
   const session = known("remote_session") ? values.remote_session as boolean : undefined;
   if (session === true || (tools && tools.length)) hold(store, s, "REMOTE_CONTROL", at, { tools: tools ?? [], remote_session: session === true }, now);
   else if (session === false && tools) release(store, s, "REMOTE_CONTROL", at);
+}
+
+// ---------------------------------------------------------------- Windows exam lockdown
+
+/** Assistive tools a policy may leave available while the laptop is locked (validation.ts lockdown_assistive). */
+export const LOCKDOWN_ASSISTIVE = ["narrator", "magnifier", "on_screen_keyboard"] as const;
+/** The policy's list, or all three when it names none (accessibility first). */
+export function lockdownAssistive(value: unknown): string[] {
+  if (!Array.isArray(value)) return [...LOCKDOWN_ASSISTIVE];
+  return LOCKDOWN_ASSISTIVE.filter((tool) => value.includes(tool));
+}
+
+/**
+ * What the desktop app sends while the laptop is locked (LOCKDOWN events, docs/detection-limits.md):
+ * - `blocked`: shortcuts swallowed since the last event (`attempts`, `keys`: which kinds);
+ * - `returned`: another app took the foreground and the exam window was brought back (`count`);
+ * - `secure_desktop`: Ctrl+Alt+Del, the lock screen or a UAC prompt took the input (`count`), and how
+ *   often Ctrl+Alt+Del itself was seen (`ctrl_alt_del`); no app can block it;
+ * - `unavailable`: the lock could not engage or stopped working (`reason`); the app then behaves as
+ *   without the lock (leave detection only);
+ * - `engaged` (`assistive`), `released` (`reason`), `assistive` (`tools`), `would_block` (a log-only test): timeline only.
+ */
+export const LOCKDOWN_ACTIONS = ["engaged", "released", "blocked", "would_block", "returned", "secure_desktop", "unavailable", "assistive"] as const;
+export const LOCKDOWN_KEYS = ["windows_key", "windows_shortcut", "task_view", "show_desktop", "search", "virtual_desktop", "alt_tab", "alt_esc",
+  "ctrl_esc", "task_manager", "alt_f4", "alt_space", "print_screen", "launch_key"] as const;
+export const LOCKDOWN_REASONS = ["paused", "ended", "blocked", "not_in_exam", "policy_off", "offline", "window_hidden", "app_exit", "disconnected",
+  "not_responding", "hook_removed", "hook_failed", "hook_refused", "unsupported_platform", "window_changed", "error"] as const;
+/** Lockdown attempts this close together are one episode (like copy/paste attempts). */
+export const LOCKDOWN_MERGE_MS = 2 * 60_000;
+
+const tally = (value: unknown) => typeof value === "number" && Number.isInteger(value) && value >= 0 ? Math.min(value, 100_000) : 0;
+const knownValue = <T extends string>(list: readonly T[], value: unknown) =>
+  typeof value === "string" && (list as readonly string[]).includes(value) ? value as T : undefined;
+
+/**
+ * What the server keeps of a LOCKDOWN event: known fields with known values only (counts, kinds of
+ * shortcut, reasons; never which keys were typed). Like integrity hints, they need the candidate's
+ * laptop.integrity consent (#123); without it only a stub keeps the event sequence intact.
+ */
+export function prepareLockdownEvent(store: Store, sessionId: string, payload: Record<string, unknown>): { payload: Record<string, unknown>; apply: boolean } {
+  if (!integrityAllowed(store, sessionId)) return { payload: { event_type: "LOCKDOWN", withheld: "no_consent" }, apply: false };
+  const action = knownValue(LOCKDOWN_ACTIONS, payload.action);
+  const kept: Record<string, unknown> = { event_type: "LOCKDOWN", capability: "workspace", action: action ?? "unknown" };
+  if (typeof payload.observed_at === "number" && Number.isFinite(payload.observed_at)) kept.observed_at = payload.observed_at;
+  if (action === "blocked" || action === "would_block") {
+    kept.attempts = tally(payload.attempts);
+    kept.keys = Array.isArray(payload.keys)
+      ? [...new Set(payload.keys.map((k) => knownValue(LOCKDOWN_KEYS, k)).filter((k): k is typeof LOCKDOWN_KEYS[number] => !!k))].sort() : [];
+  }
+  if (action === "returned" || action === "secure_desktop") kept.count = tally(payload.count);
+  if (action === "secure_desktop") kept.ctrl_alt_del = tally(payload.ctrl_alt_del);
+  if (action === "released" || action === "unavailable") kept.reason = knownValue(LOCKDOWN_REASONS, payload.reason) ?? "other";
+  if (action === "assistive" && Array.isArray(payload.tools)) kept.tools = lockdownAssistive(payload.tools);
+  if (action === "engaged" && Array.isArray(payload.assistive)) kept.assistive = lockdownAssistive(payload.assistive);
+  return { payload: kept, apply: !!action };
+}
+
+/**
+ * One LOCKDOWN event (store.ingestEvent, after prepareLockdownEvent), only while the exam is live:
+ * blocked shortcuts, forced returns and the secure desktop are one LOCKDOWN_ATTEMPT episode per 2
+ * minutes with running totals; a lock that cannot engage or stops is a LOCKDOWN_UNAVAILABLE instant.
+ * A real leave is still reported by the laptop's leave detection (LAPTOP_DEGRADED, EXAM_WINDOW_LEFT).
+ */
+export function noteLockdownEvent(store: Store, sessionId: string, payload: unknown, now = Date.now()) {
+  const s = store.sessions.get(sessionId);
+  if (!s || ended(s) || !live(store, s)) return;
+  const body = (payload ?? {}) as Record<string, unknown>;
+  if (body.action === "unavailable") {
+    instant(store, s, "LOCKDOWN_UNAVAILABLE", "laptop", "laptop-lockdown", now, { reason: String(body.reason ?? "other") }, now, 0.9);
+    return;
+  }
+  const blocked = body.action === "blocked" ? tally(body.attempts) : 0;
+  const returns = body.action === "returned" ? tally(body.count) : 0;
+  const ctrlAltDel = body.action === "secure_desktop" ? tally(body.ctrl_alt_del) : 0;
+  const secure = body.action === "secure_desktop" ? Math.max(tally(body.count), ctrlAltDel) : 0;
+  if (!blocked && !returns && !secure) return;
+  const st = state(s);
+  const group = st.lockdown && now - st.lockdown.lastAt <= LOCKDOWN_MERGE_MS ? st.lockdown
+    : st.lockdown = { episodeId: `sig-LOCKDOWN_ATTEMPT-${now}-${randomUUID().slice(0, 8)}`, firstAt: now, lastAt: now, version: 0,
+      attempts: 0, keys: [], returns: 0, secureDesktop: 0, ctrlAltDel: 0 };
+  group.version += 1;
+  group.lastAt = Math.max(group.lastAt, now);
+  group.attempts += blocked;
+  group.returns += returns;
+  group.secureDesktop += secure;
+  group.ctrlAltDel += ctrlAltDel;
+  if (blocked && Array.isArray(body.keys)) {
+    group.keys = [...new Set([...group.keys, ...body.keys.filter((k): k is string => typeof k === "string")])].sort();
+  }
+  recordEpisode(store, s, { findingKey: `${group.episodeId}:${group.version}`, episodeId: group.episodeId, type: "LOCKDOWN_ATTEMPT", phase: "instant",
+    confidence: 0.9, startedAt: group.firstAt, endedAt: group.lastAt, detector: "laptop-lockdown", detectorVersion: DETECTOR_VERSION,
+    details: { attempts: group.attempts, keys: group.keys, returns: group.returns, secure_desktop: group.secureDesktop, ctrl_alt_del: group.ctrlAltDel },
+    source: "laptop" }, now);
 }
 
 // ---------------------------------------------------------------- exam page
@@ -1899,9 +1995,9 @@ function sessionWork(store: Store, s: SessionRow, now: number, apply: boolean) {
         if (c.episodeId) { c.clearedAt ??= now; delete st.conditions[key]; report(store, s, key, c, "end", now); } else delete st.conditions[key];
       } else settle(store, s, key, now);
     }
-    if (ended(s) && (st.window || st.clipboard || st.streams)) {
+    if (ended(s) && (st.window || st.clipboard || st.streams || st.lockdown)) {
       due = true;
-      if (apply) { delete st.window; delete st.clipboard; delete st.streams; }
+      if (apply) { delete st.window; delete st.clipboard; delete st.streams; delete st.lockdown; }
     }
   }
   // A laptop in the exam reporting itself DEGRADED (#121): held from the first tick that sees it.
