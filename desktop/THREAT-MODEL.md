@@ -20,7 +20,11 @@ Rust owns every secret and every connection:
 - the gateway WebSocket;
 - pinned TLS without any system proxy.
 
-The exam page can only call `candidate_call` with a closed, validated shape (`CandidateCall`: assessment / open / answer / submit / signal / screen_code / join_code). A tampered page can change what the candidate sees. It can never change what the server accepts beyond that shape.
+The exam window runs the reference exam page bundled into the app: `admin/src/pages/Candidate.tsx` and the per-type renderers in `admin/src/questions`. Its `fetch` is replaced by an IPC shim (`src/exam/fetch-shim.ts`), and it can only call `candidate_call` with a closed, validated shape. `CandidateCall` allows:
+- assessment, open, answer (structured, bounded size), section, run and submit;
+- signal, screen_code and join_code.
+
+Any other URL fails as a network error. The real one-time handoff is redeemed in Rust, so the page holds only a placeholder. A tampered page can change what the candidate sees. It can never change what the server accepts beyond that shape, and the server validates every answer shape again. Code runs only on the server's sandboxed runner, never on the laptop.
 
 Each window gets only its own commands. Capabilities (`src-tauri/capabilities`) enforce this, and every command re-checks the caller's window label.
 
@@ -61,6 +65,8 @@ In the table:
 - **No lockdown backends.** `pp-lockdown` evaluates the rule table and reports `unavailable/unsupported_platform` once per wanted period, so the server knows the lock is off.
 - **No network lock.** `NETWORK_LOCK` is reported `unavailable` (`service_missing` on Windows, `unsupported_os` elsewhere, `development` in development deployments). An exam with `network_lock_required` is therefore refused at `EXAM_START` by the server (`NETWORK_LOCK_UNAVAILABLE`), and the waiting screen tells the candidate why.
 - **No live publishing to LiveKit.** Webcam and screen go to invigilators as on-demand previews over the gateway (`live-frame`). LiveKit publishing from Rust is Phase 2.
+- **No coding terminal yet.** The page is told the terminal is unavailable; "Run against sample tests" works through Rust. In Phase 2, Rust relays the terminal WebSocket (`terminal.schema.json`) over IPC, so the page still never opens a socket.
+- **Development deployments exist only in debug builds and the separately built `e2e` feature binary** (loopback plaintext, synthetic camera, WebDriver). A shipped release build refuses `development: true`. Otherwise a candidate could point the app at a loopback proxy to the real server and feed it a generated camera picture.
 - **No laptop pre-exam check steps** (ID photo, gaze calibration, voice sample). The app shows which checks are pending and opens the exam only when the server says they are done.
 - **Local face counting is absent** (`CAMERA_OBSERVATION.method = "none"`). The server-side worker analyses the camera.
 
