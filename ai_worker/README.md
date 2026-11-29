@@ -47,7 +47,9 @@ Most phones cannot stream both cameras at once: they show the front camera in gl
 every 45-120 s and keep its track muted in between (and mute the back track during a glance).
 A muted track is not judged (the back camera's screen-code timer keeps running; 45 s covers a
 glance). `PHONE_VIEW_CHANGED` needs 10 s of observed change: gaps and mutes stop that clock
-without resetting it, and the first second after one is not judged. A `SECOND_PERSON` run ends at
+without resetting it, and the first second after one is not judged. It is also raised when the view
+differed for more than 30 % of the last 2 minutes over at least 2 stretches (`details.reason =
+changed_often`, `changed_share`, #151): turned away and back again and again. A `SECOND_PERSON` run ends at
 a mute or gap, and an open episode then ends at the last observation. Each camera's reference is
 stored separately (`camera: back|front`, see below).
 

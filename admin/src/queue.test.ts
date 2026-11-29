@@ -91,6 +91,13 @@ test("findings read as plain sentences with their details, never raw JSON", () =
   assert.equal(describeFindingDetails("CONSENT_WITHDRAWN", { device: "laptop", capability: "integrity" }), "laptop integrity checks");
   assert.equal(describeFindingDetails("EXAM_WINDOW_LEFT", { reason: "frequent", leaves: 6, away_s: 29 }), "left 6 times within 5 minutes, 29 s away in total");
   assert.equal(describeFindingDetails("EXAM_WINDOW_LEFT", { how: ["hidden"], reason: "brief" }), "page hidden or another window in front, back within 5 s");
+  // #151: the phone's desk view turned away again and again says so, with the share of the last 2 minutes.
+  assert.equal(findingLabel("PHONE_VIEW_CHANGED", { reason: "changed_often", changed_share: 0.75 }), "Phone camera turned away from its accepted view again and again");
+  assert.equal(findingLabel("PHONE_VIEW_CHANGED"), FINDING_LABELS.PHONE_VIEW_CHANGED);
+  assert.equal(describeFindingDetails("PHONE_VIEW_CHANGED", { reason: "changed_often", changed_share: 0.75 }), "away from it 75% of the last 2 minutes");
+  assert.equal(describeFindingDetails("PHONE_VIEW_CHANGED", {}), "");
+  assert.equal(describeFinding({ type: "PHONE_VIEW_CHANGED", source: "worker", started_at: now, ended_at: null, details: { reason: "changed_often", changed_share: 0.42 } }, now),
+    "Phone camera turned away from its accepted view again and again: away from it 42% of the last 2 minutes · ongoing");
   // #134: a stall's whole sentence is its label (findingLabel), so the details add nothing.
   assert.equal(describeFindingDetails("STREAM_STALLED", { reason: "silent" }), "");
   assert.equal(describeFinding({ type: "STREAM_STALLED", source: "worker", started_at: now, ended_at: null, details: { reason: "missing", stream: "laptop:screen_share" } }, now),

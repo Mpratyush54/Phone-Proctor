@@ -3,8 +3,11 @@
 The phone's back camera should keep the view accepted at setup. ``ViewComparator`` compares
 a grayscale, downscaled frame with a reference: ORB features and a RANSAC homography when
 the scene has texture (robust to lighting), structural similarity otherwise.
-``PlacementMonitor`` flags PHONE_VIEW_CHANGED once the view has differed for 10 s, and takes
-a new reference after an invigilator accepts the new placement.
+``PlacementMonitor`` flags PHONE_VIEW_CHANGED once the view has differed for 10 s, or for more than
+30 % of the last 2 minutes over at least 2 stretches (``changed_often``, #151: turned away for 9 s and
+back for 3 s, over and over, never reached 10 s), and takes a new reference after an invigilator
+accepts the new placement. A changed_often episode stays open across short returns, until the view is
+back and the share has fallen.
 
 The phone's two cameras (#115) each have a monitor and a reference: the back camera's desk view
 and the front camera's room view. The front camera is often muted between glances of a few
@@ -25,6 +28,11 @@ GAP_MS = 8_000
 #: After a gap or a mute, frames within this time are not judged.
 SETTLE_MS = 1_000
 CLEAR_RUN = 3
+#: Changed for more than this share of the last CHANGED_SHARE_WINDOW_MS, over at least CHANGED_SHARE_MIN_STRETCHES
+#: stretches: PHONE_VIEW_CHANGED (`changed_often`, #151), however short each stretch was.
+CHANGED_SHARE_WINDOW_MS = 120_000
+CHANGED_SHARE = 0.3
+CHANGED_SHARE_MIN_STRETCHES = 2
 WIDTH = 160
 MIN_FEATURES = 40
 MIN_INLIER_RATIO = 0.35
@@ -200,6 +208,12 @@ class PlacementMonitor:
         self.normal_run: list[int] = []
         self.needs_reference = True
         self.baseline_at = 0
+        #: Recent stretches of observed change, [start, last changed frame], for the changed share (#151).
+        self.stretches: list[list[int]] = []
+        #: The last stretch is still running (no CLEAR_RUN of clear frames, gap or mute since).
+        self.in_stretch = False
+        #: When the last episode ended: a changed_often episode never starts before it.
+        self.last_end = 0
 
     def _evidence(self, start: int, end: int) -> list[Evidence]:
         return [Evidence(self.track_sid, self.stream, start, end)] if self.track_sid else []
@@ -215,9 +229,30 @@ class PlacementMonitor:
         if self.resume or gap:
             self.resume = False
             self.last_changed = None  # the time in between is not observed
+            self.in_stretch = False
             self.settle_until = at + SETTLE_MS
             return False
         return at >= self.settle_until
+
+    def changed_share(self, at: int) -> tuple[float, int, int | None]:
+        """(share of the last CHANGED_SHARE_WINDOW_MS the view was seen changed, stretches in it, start of the first)."""
+        floor = at - CHANGED_SHARE_WINDOW_MS
+        spans = [(start, min(end, at)) for start, end in self.stretches if end > floor and end > start and start <= at]
+        total = sum(max(0, end - max(start, floor)) for start, end in spans)
+        return total / CHANGED_SHARE_WINDOW_MS, len(spans), (max(spans[0][0], floor) if spans else None)
+
+    def _often(self, at: int) -> tuple[float, int | None] | None:
+        share, count, first = self.changed_share(at)
+        return (share, first) if count >= CHANGED_SHARE_MIN_STRETCHES and share > CHANGED_SHARE else None
+
+    def _note_change(self, at: int) -> None:
+        if self.in_stretch and self.stretches:
+            self.stretches[-1][1] = at
+        else:
+            self.stretches.append([at, at])
+            self.in_stretch = True
+        floor = at - CHANGED_SHARE_WINDOW_MS
+        self.stretches = [s for s in self.stretches if s[1] > floor or s is self.stretches[-1]][-200:]
 
     def observe(self, at: int, changed: bool, confidence: float = 0.8) -> list[Finding]:
         out: list[Finding] = []
@@ -225,6 +260,7 @@ class PlacementMonitor:
             return out
         if changed:
             self.normal_run.clear()
+            self._note_change(at)
             if self.changed_since is None:
                 self.changed_since = at
                 self.changed_ms = 0
@@ -235,12 +271,21 @@ class PlacementMonitor:
             self.peak = max(self.peak, confidence)
             if not self.episode.open and self.changed_ms >= SUSTAIN_MS:
                 out.append(self.episode.start(self.changed_since, self.peak, self._evidence(self.changed_since, at)))
+            elif not self.episode.open and (often := self._often(at)) is not None:
+                # Turned away again and again, each time back for a moment (#151): the share of the window counts.
+                share, first = often
+                since = max(first if first is not None else at, self.last_end)  # never before the last episode ended
+                out.append(self.episode.start(since, self.peak, self._evidence(since, at),
+                                              details={"reason": "changed_often", "changed_share": round(share, 2)}))
         else:
             self.normal_run.append(at)
             if len(self.normal_run) >= CLEAR_RUN:
-                if self.episode.open:
+                self.in_stretch = False
+                # An open episode ends once the view is back and has not been away much of the last minutes.
+                if self.episode.open and self._often(at) is None:
                     end = self.normal_run[0]
                     out.append(self.episode.end(end, self._evidence(self.episode.started_at, end)))
+                    self.last_end = end
                 self.changed_since = None
         return out
 
@@ -251,6 +296,8 @@ class PlacementMonitor:
             out.append(self.episode.end(at, self._evidence(self.episode.started_at, at)))
         self.changed_since = None
         self.normal_run.clear()
+        self.stretches.clear()
+        self.in_stretch = False
         self.needs_reference = True
         self.baseline_at = at
         return out
@@ -261,5 +308,7 @@ class PlacementMonitor:
             out.append(self.episode.end(at, self._evidence(self.episode.started_at, at)))
         self.changed_since = None
         self.normal_run.clear()
+        self.stretches.clear()
+        self.in_stretch = False
         self.needs_reference = True
         return out

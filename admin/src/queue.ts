@@ -116,6 +116,8 @@ export function findingLabel(type: string, details: Record<string, FindingDetail
     return `${findingLabel(type, rest)} (Phone – room view)`;
   }
   if (type === "EXAM_WINDOW_LEFT") return windowLabel(details);
+  // #151: turned away and back again and again, rather than moved once.
+  if (type === "PHONE_VIEW_CHANGED" && details.reason === "changed_often") return "Phone camera turned away from its accepted view again and again";
   if (type === "IDENTITY_MISMATCH" && (details.main_face === 1 || details.main_face === true)) {
     return "The person at the keyboard doesn't match the check-in photo; another face in view does";
   }
@@ -216,6 +218,8 @@ export function describeFindingDetails(type: string, details: Record<string, Fin
     case "CONSENT_WITHDRAWN": return [CAPABILITIES[String(details.capability)] ?? "", details.device === "phone" ? "on the phone" : ""].filter(Boolean).join(" ");
     // The label is the sentence (findingLabel); the details add the worker's quality facts (#136).
     case "STREAM_STALLED": return stallQuality(details, stream);
+    case "PHONE_VIEW_CHANGED": return typeof details.changed_share === "number"
+      ? `away from it ${Math.round(Math.min(1, Math.max(0, details.changed_share)) * 100)}% of the last 2 minutes` : "";
     case "PHONE_LOST": return typeof details.silent_s === "number" ? `no contact for ${formatDuration(details.silent_s * 1000)}` : "";
     case "LOOKING_AWAY_PATTERN": return details.direction
       ? `${Number(details.excursions || 0)} times ${LOOK_DIRECTIONS[String(details.direction)] || String(details.direction)} within 2 minutes` : "";
