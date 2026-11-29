@@ -1,0 +1,6 @@
+# CI Python environment: everything the full pytest run, the e2e Python fixtures and the LiveKit
+# tests import (desktop client + agent + AI worker), plus the test runner and contract validator.
+-r ../../requirements-desktop.txt
+-r ../../requirements-worker.txt
+pytest==9.2.0
+jsonschema==4.26.0
