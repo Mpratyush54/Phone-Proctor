@@ -4,6 +4,28 @@ import { mediaPolicy } from "./media.js";
 import { consentWithdrawn, integrityAllowed, type ConsentCapability, type ConsentDevice } from "./consent-gate.js";
 import { supervisionLapsedAt } from "./supervision.js";
 import { persistItem, recordEpisode, type FindingDetails, type FindingSource, type FindingType, type TriageItem } from "./triage.js";
+import { networkWork, type NetworkState } from "./network.js";
+
+/**
+ * Network lock and hotspot timing (network.ts). Here rather than in network.ts, which imports this
+ * module: the condition specs below need them while the modules load.
+ */
+export const NETWORK_TIMING = {
+  /** A lock that should be on and is not counts after this long (a release racing a staff pause does not). */
+  lockOffGraceMs: 30_000,
+  /** A required lock must report within this long of the exam going live, or the server notes it. */
+  lockFirstReportMs: 2 * 60_000,
+  /** A hotspot report older than this is not used to allow a start. */
+  statusStaleMs: 3 * 60_000,
+  /** Not on the phone's hotspot counts after this long (a Wi-Fi roam does not). */
+  hotspotGraceMs: 30_000,
+  /** Extra devices on the hotspot count after this long (ARP entries of a device that just left linger). */
+  extraDevicesAfterMs: 60_000,
+  /** A data spike counts when the laptop reports it sustained this long. */
+  spikeSustainMs: 60_000,
+  /** A cleared hotspot, device or spike condition must stay clear this long before its episode ends. */
+  networkCloseAfterMs: 60_000,
+} as const;
 
 /**
  * Signals the AI worker cannot see, turned into triage findings (#115 gap 2, #118).
@@ -155,6 +177,18 @@ const SPECS: Record<string, Spec> = {
   EXAM_WINDOW_CUMULATIVE: { type: "EXAM_WINDOW_LEFT", source: "exam_page", detector: "exam-page", openAfterMs: 0, closeAfterMs: 0, confidence: 0.9 },
   // Granted again and withdrawn again within 2 minutes stays one episode (no flood of findings).
   CONSENT_WITHDRAWN: { type: "CONSENT_WITHDRAWN", source: "server", detector: "consent", openAfterMs: 0, closeAfterMs: 2 * 60_000, confidence: 1 },
+  // Laptop network lock and phone hotspot (network.ts). The laptop's own reports, so below full confidence;
+  // a required lock that never reports is the server's own observation.
+  NETWORK_LOCK_UNAVAILABLE: { type: "NETWORK_LOCK_UNAVAILABLE", source: "laptop", detector: "network-lock", openAfterMs: 0, closeAfterMs: 0, confidence: 0.9 },
+  NETWORK_LOCK_OFF: { type: "NETWORK_LOCK_OFF", source: "laptop", detector: "network-lock", openAfterMs: NETWORK_TIMING.lockOffGraceMs, closeAfterMs: 0, confidence: 0.9 },
+  NETWORK_LOCK_UNREPORTED: { type: "NETWORK_LOCK_OFF", source: "server", detector: "network-lock", openAfterMs: 0, closeAfterMs: 0, confidence: 1 },
+  NETWORK_LOCK_TAMPERED: { type: "NETWORK_LOCK_TAMPERED", source: "laptop", detector: "network-lock", openAfterMs: 0, closeAfterMs: 0, confidence: 0.9 },
+  NOT_ON_HOTSPOT: { type: "NOT_ON_HOTSPOT", source: "laptop", detector: "network-hotspot", openAfterMs: NETWORK_TIMING.hotspotGraceMs,
+    closeAfterMs: NETWORK_TIMING.networkCloseAfterMs, confidence: 0.8 },
+  HOTSPOT_EXTRA_DEVICES: { type: "HOTSPOT_EXTRA_DEVICES", source: "laptop", detector: "network-hotspot", openAfterMs: NETWORK_TIMING.extraDevicesAfterMs,
+    closeAfterMs: NETWORK_TIMING.networkCloseAfterMs, confidence: 0.7 },
+  NETWORK_DATA_SPIKE: { type: "NETWORK_DATA_SPIKE", source: "laptop", detector: "network-traffic", openAfterMs: NETWORK_TIMING.spikeSustainMs,
+    closeAfterMs: NETWORK_TIMING.networkCloseAfterMs, confidence: 0.6 },
 };
 const DETECTOR_VERSION = "1";
 const specOf = (key: string) => SPECS[key.split(":")[0]];
@@ -207,6 +241,8 @@ export type SignalState = {
    * `usedMs` the time its losses were held back before, `from` since when one is held back now.
    */
   outageHold?: { alarm: string; usedMs: number; from?: number };
+  /** Network lock and hotspot reports from the laptop, and the phone's hotspot (network.ts). Network names are kept hashed only. */
+  network?: NetworkState;
 };
 
 const examOpen = (store: Store, s: SessionRow) => store.exams.get(s.examId)?.status === "OPEN";
@@ -259,6 +295,10 @@ const pageActive = (store: Store, s: SessionRow, now: number) => live(store, s) 
   && supervisionWaitSince(store, s, now) === undefined;
 const inExam = (store: Store, s: SessionRow) => s.desired === "IN_EXAM" && s.observed === "IN_EXAM" && examOpen(store, s);
 const state = (s: SessionRow): SignalState => s.signals ??= { conditions: {} };
+/** For network.ts: the same condition machinery as the laptop hints (hold, release). */
+export const signalState = state;
+export const signalLive = live;
+export const signalInExam = inExam;
 
 // ---------------------------------------------------------------- condition episodes
 
@@ -322,7 +362,7 @@ const keptOffline = (key: string, c: Condition, s: SessionRow) => key === "LAPTO
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
 /** The condition holds (from `since`, when it is new). New conditions open only while the candidate is taking the exam. */
-function hold(store: Store, s: SessionRow, key: string, since: number, details: FindingDetails, now = since) {
+export function hold(store: Store, s: SessionRow, key: string, since: number, details: FindingDetails, now = since) {
   const st = state(s);
   let c = st.conditions[key];
   if (!c) {
@@ -340,7 +380,7 @@ function hold(store: Store, s: SessionRow, key: string, since: number, details: 
 }
 
 /** The condition no longer holds at `at`. Before its grace period it leaves no trace. */
-function release(store: Store, s: SessionRow, key: string, at: number) {
+export function release(store: Store, s: SessionRow, key: string, at: number) {
   const st = state(s);
   const c = st.conditions[key];
   if (!c) return;
@@ -1623,6 +1663,8 @@ function sessionWork(store: Store, s: SessionRow, now: number, apply: boolean) {
     store.recordServerEvent(s.id, "STREAM_LOST", { kind, source, stream, reason: "absent_on_resume" }, now);
   }
   if (noteConsentChange(store, s, now, apply)) due = true;
+  // A required network lock the laptop has not reported on (network.ts).
+  if (networkWork(store, s, now, apply)) due = true;
   // Windows that moved on: toggling and frequent leaves open or end with the clock too (#128).
   for (const [stream, spans] of Object.entries(s.signals?.streams ?? {})) {
     const facts = intermittentFacts(spans, now);

@@ -22,7 +22,9 @@
         "network_monitor": { "type": "boolean" },
         "phone_evidence": { "type": "boolean" },
         "audio_beacon": { "type": "boolean" },
-        "audio_beacon_audible": { "type": "boolean" }
+        "audio_beacon_audible": { "type": "boolean" },
+        "network_lock_required": { "type": "boolean" },
+        "hotspot_required": { "type": "boolean" }
       }
     }
   }

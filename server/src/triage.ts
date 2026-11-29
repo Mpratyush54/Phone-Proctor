@@ -37,7 +37,9 @@ export const WORKER_FINDING_TYPES = ["FACE_ABSENT", "MULTIPLE_FACES", "SCREEN_CO
  * server observes (#118). The AI worker can never report these.
  */
 export const SIGNAL_FINDING_TYPES = ["MULTI_MONITOR", "REMOTE_CONTROL", "VM", "VIRTUAL_CAMERA", "HIDDEN_OVERLAY", "EXAM_WINDOW_LEFT",
-  "CLIPBOARD_ATTEMPT", "HINTS_UNAVAILABLE", "HINTS_INCONSISTENT", "PHONE_LOST", "PHONE_UNPAIRED", "LAPTOP_DISCONNECTED", "STREAM_LOST", "LAPTOP_DEGRADED", "CONSENT_WITHDRAWN"] as const;
+  "CLIPBOARD_ATTEMPT", "HINTS_UNAVAILABLE", "HINTS_INCONSISTENT", "PHONE_LOST", "PHONE_UNPAIRED", "LAPTOP_DISCONNECTED", "STREAM_LOST", "LAPTOP_DEGRADED", "CONSENT_WITHDRAWN",
+  // Laptop network lock and phone hotspot (network.ts).
+  "NETWORK_LOCK_OFF", "NETWORK_LOCK_TAMPERED", "NETWORK_LOCK_UNAVAILABLE", "NOT_ON_HOTSPOT", "HOTSPOT_EXTRA_DEVICES", "NETWORK_DATA_SPIKE"] as const;
 export const FINDING_TYPES = [...WORKER_FINDING_TYPES, ...SIGNAL_FINDING_TYPES] as const;
 export type FindingType = typeof FINDING_TYPES[number];
 /**
@@ -85,6 +87,12 @@ export type TriageLevel = "high" | "medium" | "low";
  * | HINTS_INCONSISTENT    | 1.5      | no             | laptop hints contradict themselves              |
  * | HINTS_UNAVAILABLE     | 1        | no             | laptop hints missing, stopped or all unknown    |
  * | STREAM_STALLED        | 2        | no             | a watched camera, screen share or microphone muted, silent, frozen or missing |
+ * | NETWORK_LOCK_TAMPERED | 3.5      | yes (high)     | laptop: the network lock was removed mid-exam (service stopped, filters gone, heartbeat lost) |
+ * | NETWORK_LOCK_OFF      | 2        | yes (medium)   | laptop: the lock should be on and is not (failed, released mid-exam, required but unavailable or never reported) |
+ * | NETWORK_LOCK_UNAVAILABLE | 0.5   | no             | laptop: no lock on this laptop and the exam does not require it |
+ * | NOT_ON_HOTSPOT        | 2.5      | yes (medium)   | laptop not on the phone's hotspot > 30 s (hotspot exams only) |
+ * | HOTSPOT_EXTRA_DEVICES | 2        | no             | other devices on the phone's hotspot > 60 s      |
+ * | NETWORK_DATA_SPIKE    | 1.5      | no             | laptop traffic far above the exam's own for > 60 s |
  *
  * Laptop and exam-page findings are reported by the candidate's own device, so they are review
  * signals: confidence is below 1, none queues at once on its own, and a missing or contradictory
@@ -144,9 +152,15 @@ export const RISK = {
     HINTS_INCONSISTENT: { weight: 1.5, immediate: false },
     HINTS_UNAVAILABLE: { weight: 1, immediate: false },
     STREAM_STALLED: { weight: 2, immediate: false },
+    NETWORK_LOCK_TAMPERED: { weight: 3.5, immediate: true },
+    NETWORK_LOCK_OFF: { weight: 2, immediate: false },
+    NETWORK_LOCK_UNAVAILABLE: { weight: 0.5, immediate: false },
+    NOT_ON_HOTSPOT: { weight: 2.5, immediate: false },
+    HOTSPOT_EXTRA_DEVICES: { weight: 2, immediate: false },
+    NETWORK_DATA_SPIKE: { weight: 1.5, immediate: false },
   } satisfies Record<FindingType, { weight: number; immediate: boolean }>,
   /** An episode of this type open (or lasting) at least this long queues a medium item on its own. */
-  queueAfterMs: { SPEECH_DETECTED: 2 * 60_000, LAPTOP_DEGRADED: 0, CONSENT_WITHDRAWN: 0 } as Partial<Record<FindingType, number>>,
+  queueAfterMs: { SPEECH_DETECTED: 2 * 60_000, LAPTOP_DEGRADED: 0, CONSENT_WITHDRAWN: 0, NETWORK_LOCK_OFF: 0, NOT_ON_HOTSPOT: 0 } as Partial<Record<FindingType, number>>,
   duration: { floor: 0.5, perMinute: 1, cap: 3 },
   halfLifeMs: 10 * 60_000,
   /** Episodes that touch within this gap count as overlapping (instant findings have no length). */
@@ -195,6 +209,12 @@ export const FINDING_LABELS: Record<FindingType, string> = {
   HINTS_INCONSISTENT: "Laptop checks reported conflicting values",
   HINTS_UNAVAILABLE: "Laptop checks not reporting",
   STREAM_STALLED: "A camera, microphone or screen share stopped working",
+  NETWORK_LOCK_TAMPERED: "Laptop's internet block was removed during the exam",
+  NETWORK_LOCK_OFF: "Laptop's internet block is not on",
+  NETWORK_LOCK_UNAVAILABLE: "Laptop cannot block other internet access",
+  NOT_ON_HOTSPOT: "Laptop not on the phone's hotspot",
+  HOTSPOT_EXTRA_DEVICES: "Other devices on the phone's hotspot",
+  NETWORK_DATA_SPIKE: "Unusually high network traffic on the laptop",
 };
 
 export const CLAIM_TTL_MS = 3 * 60_000;

@@ -2704,6 +2704,40 @@ paths:
           description: OK
         default:
           $ref: "#/components/responses/Error"
+  /api/v1/sessions/{id}/phone-network:
+    post:
+      tags: [Sessions]
+      summary: Phone reports its hotspot
+      description: |
+        For exams with `hotspot_required` and the candidate's laptop.integrity consent. The paired
+        phone says whether its Wi-Fi hotspot (tethering) is on and, when the operating system lets it
+        read them, the hotspot's SSID and BSSID. The server keeps only per-session keyed hashes of the
+        names and compares them with the laptop's NETWORK_STATUS report (server/src/network.ts). Send
+        `null` for what the phone cannot read. Repeat on change and at least every 5 minutes.
+      operationId: phoneNetwork
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                tethering: { type: [boolean, "null"], description: The phone's hotspot is on (null when unknown) }
+                ssid: { type: [string, "null"], maxLength: 64, description: The hotspot's network name }
+                bssid: { type: [string, "null"], maxLength: 32, description: "The hotspot's access point MAC, aa:bb:cc:dd:ee:ff" }
+      responses:
+        "204":
+          description: Recorded
+        "409":
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
   /api/v1/sessions/{id}/phone-snapshots:
     post:
       tags: [Media]
@@ -3201,9 +3235,11 @@ components:
         (MULTI_MONITOR, REMOTE_CONTROL, VM, VIRTUAL_CAMERA, HIDDEN_OVERLAY), exam-page signals
         (EXAM_WINDOW_LEFT, CLIPBOARD_ATTEMPT), the hint stream itself (HINTS_UNAVAILABLE,
         HINTS_INCONSISTENT), and stream and device loss (PHONE_LOST, PHONE_UNPAIRED,
-        LAPTOP_DISCONNECTED, STREAM_LOST, LAPTOP_DEGRADED), and consent withdrawn mid-exam
-        (CONSENT_WITHDRAWN).
-      enum: [FACE_ABSENT, MULTIPLE_FACES, SCREEN_CODE_MISSING, SCREEN_CODE_MISMATCH, PHONE_VIEW_CHANGED, SPEECH_DETECTED, SECOND_PERSON, PHONE_ON_DESK, BOOK_OR_PAPER, IDENTITY_MISMATCH, LOOKING_AWAY_PATTERN, STREAM_STALLED, MULTI_MONITOR, REMOTE_CONTROL, VM, VIRTUAL_CAMERA, HIDDEN_OVERLAY, EXAM_WINDOW_LEFT, CLIPBOARD_ATTEMPT, HINTS_UNAVAILABLE, HINTS_INCONSISTENT, PHONE_LOST, PHONE_UNPAIRED, LAPTOP_DISCONNECTED, STREAM_LOST, LAPTOP_DEGRADED, CONSENT_WITHDRAWN]
+        LAPTOP_DISCONNECTED, STREAM_LOST, LAPTOP_DEGRADED), consent withdrawn mid-exam
+        (CONSENT_WITHDRAWN), and the laptop's network lock and the phone's hotspot (NETWORK_LOCK_OFF,
+        NETWORK_LOCK_TAMPERED, NETWORK_LOCK_UNAVAILABLE, NOT_ON_HOTSPOT, HOTSPOT_EXTRA_DEVICES,
+        NETWORK_DATA_SPIKE; from the laptop's NETWORK_LOCK and NETWORK_STATUS journal events).
+      enum: [FACE_ABSENT, MULTIPLE_FACES, SCREEN_CODE_MISSING, SCREEN_CODE_MISMATCH, PHONE_VIEW_CHANGED, SPEECH_DETECTED, SECOND_PERSON, PHONE_ON_DESK, BOOK_OR_PAPER, IDENTITY_MISMATCH, LOOKING_AWAY_PATTERN, STREAM_STALLED, MULTI_MONITOR, REMOTE_CONTROL, VM, VIRTUAL_CAMERA, HIDDEN_OVERLAY, EXAM_WINDOW_LEFT, CLIPBOARD_ATTEMPT, HINTS_UNAVAILABLE, HINTS_INCONSISTENT, PHONE_LOST, PHONE_UNPAIRED, LAPTOP_DISCONNECTED, STREAM_LOST, LAPTOP_DEGRADED, CONSENT_WITHDRAWN, NETWORK_LOCK_OFF, NETWORK_LOCK_TAMPERED, NETWORK_LOCK_UNAVAILABLE, NOT_ON_HOTSPOT, HOTSPOT_EXTRA_DEVICES, NETWORK_DATA_SPIKE]
     TriageFinding:
       type: object
       required: [type, source, started_at, ended_at]

@@ -25,6 +25,7 @@ import { assertPrechecksPassed, checksSummary, noteBeaconPlayed } from "./preche
 import type { Assessment, CandidateAccess, ExamAttempt } from "./assessment.js";
 import type { SessionAi, SessionRisk, TriageItem, WorkerCredentialRecord } from "./triage.js";
 import { aiWorkerStatus, noteIntegrityHint, notePhoneBack, noteServerSignal, prepareIntegrityHint, type SignalState } from "./signals.js";
+import { assertNetworkReady, noteNetworkLock, noteNetworkStatus, prepareNetworkStatus } from "./network.js";
 import { emptyPrivacyState, type PrivacyState } from "./privacy-state.js";
 import type { SessionBaselines } from "./worker-baselines.js";
 import type { ClipState } from "./clips.js";
@@ -278,6 +279,11 @@ function noteExamSpan(session: { desired: string; observed: string; examSpans?: 
 
 export class Store {
   pepper: string;
+  /**
+   * A non-production server (createApp): a laptop app in development mode may report the network lock
+   * unavailable for that reason without it counting against `network_lock_required` (network.ts).
+   */
+  networkDevelopment = false;
   orgs = new Map<string, { id: string; name: string; slug: string }>();
   users = new Map<string, { id: string; email: string; issuer: string; subject: string; name: string }>();
   memberships = new Map<string, { orgId: string; userId: string }>();
@@ -1044,6 +1050,10 @@ export class Store {
       audioBeacon: capabilities?.audio_beacon === true,
       /** Play the beacon's 2-4 kHz fallback tones instead of near-ultrasonic ones (server policy only). */
       audioBeaconAudible: capabilities?.audio_beacon_audible === true,
+      /** Block every other app's internet traffic on the (Windows) laptop while the exam runs; refuse a start where it cannot (network.ts). */
+      networkLockRequired: capabilities?.network_lock_required === true,
+      /** The laptop must be on the paired phone's Wi-Fi hotspot (network.ts). */
+      hotspotRequired: capabilities?.hotspot_required === true,
       livekit: body?.media_transport === "livekit",
     };
   }
@@ -1250,6 +1260,13 @@ export class Store {
       payload = prepared.payload;
       applyHint = prepared.apply;
     }
+    // Network status (network.ts): names hashed, addresses reduced to a subnet class, before storing.
+    let applyNetwork = false;
+    if ((payload as { event_type?: unknown }).event_type === "NETWORK_STATUS") {
+      const prepared = prepareNetworkStatus(this, sessionId, payload as Record<string, unknown>);
+      payload = prepared.payload;
+      applyNetwork = prepared.apply;
+    }
     const index = this.eventIndex();
     const seen = index.bySession.get(sessionId);
     const dup = seen?.get(seq);
@@ -1314,6 +1331,8 @@ export class Store {
     const kind = (payload as { event_type?: string }).event_type;
     if (kind === "BEACON_PLAYED") noteBeaconPlayed(this, sessionId);
     if (kind === "INTEGRITY_HINT" && applyHint) noteIntegrityHint(this, sessionId, seq, payload);
+    if (kind === "NETWORK_LOCK") noteNetworkLock(this, sessionId, seq, payload);
+    if (kind === "NETWORK_STATUS" && applyNetwork) noteNetworkStatus(this, sessionId, seq, payload);
     if (kind && ["FACE_ABSENT", "MULTIPLE_FACES", "OBSERVATION_UNAVAILABLE"].includes(kind)) {
       session.observationSignal = { kind, at: Date.now() };
       this.appendStream(session.examId, { op: "upsert", session_id: sessionId, patch: { observation_signal: session.observationSignal } });
@@ -1418,6 +1437,8 @@ export class Store {
     // Pre-exam checks (#101): every required step must have passed before the exam starts or
     // resumes. Recovering an interrupted, running session is not a new start and is not gated.
     if (["EXAM_START", "START"].includes(type) || (["EXAM_RESUME", "RESUME"].includes(type) && !recovery)) assertPrechecksPassed(this, sessionId);
+    // The phone's hotspot and the network lock, when the policy requires them (network.ts).
+    if (["EXAM_START", "START"].includes(type) || (["EXAM_RESUME", "RESUME"].includes(type) && !recovery)) assertNetworkReady(this, sessionId);
     if (["EXAM_START", "START"].includes(type) && !["READY", "DEGRADED"].includes(session.desired) && !startRetry) throw new ApiError("CONFLICT", "session is not ready to start; pending commands cannot be duplicated", 409);
     if (["EXAM_PAUSE", "PAUSE"].includes(type) && session.desired !== "IN_EXAM" && !pauseRetry) throw new ApiError("CONFLICT", "only an active session can pause", 409);
     if (["EXAM_RESUME", "RESUME"].includes(type) && session.desired !== "PAUSED" && !resumeRetry && !recovery) throw new ApiError("CONFLICT", "resume requires a paused session or the current control generation for explicit recovery", 409);
