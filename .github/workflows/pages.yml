@@ -1,0 +1,62 @@
+# Publishes the public landing page in site/ to GitHub Pages.
+# The site is plain HTML and CSS, so there is no build step: the folder is uploaded as is.
+# Custom domain: see site/README.md.
+name: Pages
+
+on:
+  push:
+    branches: [master, phase0/hardening]
+    paths:
+      - "site/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# One deployment at a time; a newer push replaces a queued one but never cancels a running deploy.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the site
+        run: |
+          set -eu
+          for f in index.html privacy.html 404.html favicon.svg favicon.png static/site.css static/site.js static/og-image.png; do
+            test -s "site/$f" || { echo "::error::site/$f is missing"; exit 1; }
+          done
+          # Every local href/src in the pages must point to a file that exists.
+          status=0
+          for page in site/index.html site/privacy.html; do
+            for ref in $(grep -oE '(href|src)="[^"#]+' "$page" | sed -E 's/^(href|src)="//' | sort -u); do
+              case "$ref" in ./|/*|*:*) continue ;; esac
+              test -e "site/$ref" || { echo "::error file=$page::broken link: $ref"; status=1; }
+            done
+          done
+          exit $status
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

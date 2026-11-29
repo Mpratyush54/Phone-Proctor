@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://mpratyush54.github.io/Phone-Proctor/sitemap.xml
