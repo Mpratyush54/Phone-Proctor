@@ -451,6 +451,90 @@ paths:
         "409":
           description: "ENROLLMENT_ERASED: the candidate's data was erased (re-add them to the roster to admit them again); CONFLICT: the code was already used, enrollment is not open, or the session ended"
           $ref: "#/components/responses/Error"
+  /api/v1/candidate/sign-in:
+    post:
+      tags: [Enrollments]
+      summary: Candidate signs in on the laptop with User ID and password (enrolls the laptop)
+      description: |
+        The primary way a candidate connects. The User ID is the candidate's roster ID
+        (`student_external_id`, case-insensitive); the password is the one staff generated
+        (8 Crockford base32 characters, case-insensitive, spaces and dashes ignored).
+        The password is checked before the request enters the write queue. Failed attempts
+        are limited per User ID only (5 free, then 30 s doubling to 5 minutes; staff clear a
+        lockout by resetting the password); there is no per-address limit, so a whole room can
+        sign in from one network address. Wrong passwords and unknown User IDs get the same
+        401 answer.
+
+        On success the laptop is enrolled exactly as with a laptop token (a new device
+        credential; any earlier laptop of the candidate is revoked), unless `devices` holds this
+        laptop's saved, still valid credential for the chosen exam, which is kept (`reused`). When
+        more than one exam is open for the candidate and `exam_id` is absent, the response lists
+        them in `choose_exam` and nothing is enrolled.
+      security: []
+      operationId: candidateSignIn
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user_id, password]
+              properties:
+                user_id: { type: string, maxLength: 200 }
+                password: { type: string, maxLength: 64 }
+                exam_id: { type: string, description: The exam chosen from `choose_exam` }
+                fingerprint: { type: string, description: Diagnostic only, never authentication }
+                devices:
+                  type: array
+                  maxItems: 5
+                  description: This laptop's saved device credentials for the candidate, to keep instead of enrolling again
+                  items:
+                    type: object
+                    properties:
+                      session_id: { type: string }
+                      device_credential_id: { type: string }
+                      refresh_token: { type: string }
+      responses:
+        "200":
+          description: Signed in (device credential, `refresh_token` only when newly enrolled) or an exam to choose
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  exam:
+                    type: object
+                    properties:
+                      id: { type: string }
+                      title: { type: string }
+                      code: { type: string }
+                  session_id: { type: string }
+                  device_credential_id: { type: string }
+                  refresh_token: { type: string }
+                  family_id: { type: string }
+                  reused: { type: boolean }
+                  choose_exam:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        exam_id: { type: string }
+                        title: { type: string }
+                        code: { type: string }
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          description: "AUTH_DENIED: the User ID or password is incorrect (the same answer for an unknown User ID)"
+          $ref: "#/components/responses/Error"
+        "409":
+          description: "NO_OPEN_EXAM: no exam is open for this candidate (or not the chosen one); CONFLICT: the candidate's session ended"
+          $ref: "#/components/responses/Error"
+        "429":
+          description: "QUOTA: too many failed attempts for this User ID; wait for Retry-After"
+          $ref: "#/components/responses/Error"
+        "503":
+          description: "OVERLOADED: too many sign-ins are being checked at once; retry after Retry-After"
+          $ref: "#/components/responses/Error"
   /api/v1/sessions/{id}:
     get:
       tags: [Sessions]
@@ -1403,6 +1487,97 @@ paths:
           $ref: "#/components/responses/Error"
         default:
           $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/candidate-credentials:
+    post:
+      tags: [Enrollments]
+      summary: Generate sign-in credentials for candidates without one (passwords shown once)
+      description: |
+        Generates a password for each listed candidate (or every roster candidate when
+        `enrollment_ids` is absent) who has no sign-in credential in the organisation yet. A
+        candidate on several exam rosters has one credential, so they are skipped
+        (`has_credential`) on the others. Passwords are in this response only; the server keeps a
+        salted scrypt hash. Audited as `candidate_credential.generated` (never the password).
+        Requires `roster.import`; the exam must not be closed.
+      operationId: generateCandidateCredentials
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                enrollment_ids: { type: array, maxItems: 1000, items: { type: string } }
+      responses:
+        "201":
+          description: The passwords generated now, and the candidates skipped
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  exam:
+                    type: object
+                    properties:
+                      id: { type: string }
+                      title: { type: string }
+                      code: { type: string }
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        enrollment_id: { type: string }
+                        user_id: { type: string }
+                        display_name: { type: string }
+                        password: { type: string, description: "Shown once, grouped as XXXX-XXXX" }
+                  skipped:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        enrollment_id: { type: string }
+                        reason: { type: string, enum: [has_credential, erased, invalid_user_id] }
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/candidate-credentials/{enrollmentId}/reset:
+    post:
+      tags: [Enrollments]
+      summary: Reset one candidate's password (shown once) and clear a lockout
+      description: |
+        Replaces the candidate's password (or creates their credential) and clears a sign-in
+        lockout for the User ID. An enrolled laptop keeps working. Audited as
+        `candidate_credential.reset` (never the password). Requires `roster.import`.
+      operationId: resetCandidateCredential
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - in: path
+          name: enrollmentId
+          required: true
+          schema: { type: string }
+      responses:
+        "201":
+          description: The new password
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  enrollment_id: { type: string }
+                  user_id: { type: string }
+                  display_name: { type: string }
+                  password: { type: string }
+        "409":
+          description: "ENROLLMENT_ERASED: the candidate's data was erased; CONFLICT: the exam is closed"
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
   /api/v1/exams/{id}/submissions:
     get:
       tags: [Results]
@@ -1623,10 +1798,49 @@ paths:
           description: OK
         default:
           $ref: "#/components/responses/Error"
+  /api/v1/desktop/{id}/candidate-handoff:
+    post:
+      tags: [Sessions]
+      summary: Signed-in laptop gets a one-time handoff that authorises its exam page
+      description: |
+        Only for a laptop the candidate signed in on with User ID and password
+        (`SIGN_IN_REQUIRED` for a laptop enrolled with a laptop token). The app passes the
+        handoff to its embedded exam page (`/candidate#handoff=...`), which redeems it once at
+        `POST /candidate/join` with this laptop's desktop proof. Valid for 60 seconds and only on
+        this laptop; minting a new one replaces the previous one.
+      operationId: candidateHandoff
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "201":
+          description: One-time handoff
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  handoff: { type: string, description: 64 hex characters }
+                  expires_at: { type: string, format: date-time }
+        "403":
+          description: "SIGN_IN_REQUIRED: the laptop was enrolled with a laptop token; DESKTOP_REQUIRED: the session is closed or the managed computer differs"
+          $ref: "#/components/responses/Error"
+        "409":
+          description: "ENROLLMENT_ERASED; CONFLICT: the exam is not open or has no question paper"
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
   /api/v1/candidate/join:
     post:
       tags: [Sessions]
-      summary: Join the candidate page with a one-time code (sets the candidate cookie)
+      summary: Join the candidate page with a one-time handoff or code (sets the candidate cookie)
+      description: |
+        Body `{ "handoff": "<64 hex>" }` from a laptop the candidate signed in on
+        (POST /desktop/{id}/candidate-handoff; the app passes it to its page), or the older
+        `{ "code": "<32 hex>" }` candidate code issued by staff. Either works once and binds
+        the candidate cookie to the laptop whose desktop proof made the request.
       operationId: candidateJoin
       security:
         - desktopProof: []

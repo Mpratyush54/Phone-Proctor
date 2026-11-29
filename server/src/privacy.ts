@@ -17,6 +17,7 @@ import { parseBody } from "./validation.js";
 import { buildZip } from "./zip.js";
 import { dropBaselines, exportBaselines } from "./worker-baselines.js";
 import { cancelClips, clipExtension, clipsForSession, clipView, CLIP_MAX_BYTES } from "./clips.js";
+import { eraseCredential, signInStatus } from "./candidate-login.js";
 
 /**
  * Privacy routes (#104): retention settings and preview, consent records from devices, guardian
@@ -95,6 +96,8 @@ function erasureSummary(store: Store, enrollment: Enrollment) {
     worker_baselines: sessions.reduce((sum, s) => sum + Object.keys(store.workerBaselines.get(s.id) ?? {}).length, 0),
     answers: store.examAttempts.has(enrollment.id) ? 1 : 0,
     prechecks: sessions.reduce((sum, s) => sum + Object.keys(sessionChecks(s)).length, 0),
+    // The candidate's sign-in credential (User ID and password hash) for the organisation.
+    sign_in_credentials: signInStatus(store, enrollment).issued ? 1 : 0,
     // Staff notes and redo reasons are in the access log only as sha256 and length (#114).
     kept: ["anonymous roster tombstone (ids only)", "access log entries (ids and fingerprints, no personal data)"],
   };
@@ -131,6 +134,8 @@ export async function eraseCandidate(store: Store, ctx: StaffContext, enrollment
   for (const record of consentsFor(store, enrollment.id)) { store.consents.delete(record.id); consents += 1; }
   consentChanged(store);
   for (const [id, tok] of store.tokens) if (tok.enrollmentId === enrollment.id) store.tokens.delete(id);
+  // The sign-in credential is the organisation's for this User ID: it goes with the candidate (read before the tombstone below).
+  const credentials = eraseCredential(store, enrollment.orgId, enrollment.studentExternalId);
   for (const device of store.devices.values()) if (device.enrollmentId === enrollment.id) { device.revoked = true; delete device.managedFingerprint; }
   const tombstone = { displayName: "Erased candidate", externalId: "erased-" + enrollment.id };
   enrollment.displayName = tombstone.displayName;
@@ -144,10 +149,10 @@ export async function eraseCandidate(store: Store, ctx: StaffContext, enrollment
     enrollment_id: enrollment.id, exam_id: enrollment.examId, session_ids: [...ids], reason: token.reason,
     ...(token.requestRefSha256 ? { request_ref_sha256: token.requestRefSha256 } : {}),
     counts: { evidence_files: files.length, triage_items: triage, findings: dropped.findings, consent_records: consents, worker_baselines: baselines, clip_jobs: clipJobs,
-      raw_outbox: dropped.raw_outbox, ...durable },
+      raw_outbox: dropped.raw_outbox, sign_in_credentials: credentials, ...durable },
     asset_ids: files } });
   return { files, counts: { evidence_files: files.length, triage_items: triage, findings: dropped.findings, consent_records: consents, worker_baselines: baselines, clip_jobs: clipJobs,
-    raw_outbox: dropped.raw_outbox, ...durable } };
+    raw_outbox: dropped.raw_outbox, sign_in_credentials: credentials, ...durable } };
 }
 
 /** The candidate's data as a ZIP of JSON files, plus evidence images only when asked. */

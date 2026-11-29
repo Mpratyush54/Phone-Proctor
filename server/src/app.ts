@@ -16,6 +16,7 @@ import { installResults } from "./results.js";
 import { installDesktop, managedFingerprint, readDesktop, requireDesktop, safeEqual } from "./desktop.js";
 import { CANDIDATE_APP_PAGE } from "./candidate-page.js";
 import { AttemptLimiter } from "./rate-limit.js";
+import { credentialPrework, installCandidateLogin, SIGN_IN_PATH, signInGuard, signInStatus } from "./candidate-login.js";
 import { installLiveDesk, LiveDesk } from "./live-desk.js";
 import { installMedia } from "./media.js";
 import { installTriage } from "./triage.js";
@@ -49,6 +50,10 @@ const OPENAPI = {
     "/api/v1/exams/{id}/commands/bulk": { post: { summary: "Bulk commands" } },
     "/api/v1/enrollments/{id}/token": { post: { summary: "Issue enrollment token" } },
     "/api/v1/enroll": { post: { summary: "Redeem enrollment" } },
+    "/api/v1/candidate/sign-in": { post: { summary: "Candidate signs in on the laptop with User ID and password (enrolls the laptop)" } },
+    "/api/v1/desktop/{id}/candidate-handoff": { post: { summary: "Signed-in laptop gets a one-time handoff that authorises its exam page" } },
+    "/api/v1/exams/{id}/candidate-credentials": { post: { summary: "Generate sign-in credentials for candidates without one (passwords shown once)" } },
+    "/api/v1/exams/{id}/candidate-credentials/{enrollmentId}/reset": { post: { summary: "Reset one candidate's password (shown once) and clear a lockout" } },
     "/api/v1/sessions/{id}": { get: { summary: "Student drawer" } },
     "/api/v1/sessions/{id}/commands": { post: { summary: "Dispatch command" } },
     "/api/v1/sessions/{id}/claim": { post: { summary: "Claim lease" } },
@@ -144,8 +149,14 @@ export interface AppOptions {
 export function createAttemptGuard(store: Store): RequestHandler {
   const failures = new AttemptLimiter();
   const PER_ADDRESS_FAILURES = 100, PER_TARGET_FAILURES = 10, PER_ADDRESS_LOGIN_STARTS = 60;
+  // Candidate sign-in (candidate-login.ts) verifies the password here, before the write queue, and is
+  // limited per User ID only: a whole room signs in from one address, so no per-address limit applies.
+  const signIn = signInGuard(store);
+  const prework = credentialPrework(store);
   return (req, res, next) => {
     const path = routeKey(req.path);
+    if (path === SIGN_IN_PATH) return req.method === "POST" ? signIn(req, res, next) : next();
+    if (req.method === "POST" && path.includes("/candidate-credentials")) return prework(req, res, next);
     const staffAuth = path.startsWith("/api/v1/auth/") && path !== "/api/v1/auth/config";
     const phonePair = /^\/api\/v1\/sessions\/[^/]+\/phone-pair$/.test(path);
     const deviceAuth = path === "/api/v1/enroll" || path === "/api/v1/candidate/join" || phonePair;
@@ -408,6 +419,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   });
 
   installDesktop(app, store, cfg);
+  installCandidateLogin(app, store, cfg, staffFrom);
   const covered = (id: string) => !cfg.production || live.hasCoverage(id);
   // After an attempt starts, a coverage gap only stops the clock once its grace runs out (supervision.ts).
   installSupervision(store, covered);
@@ -532,6 +544,8 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
     res.json({ items: [...store.enrollments.values()].filter((e) => e.examId === exam.id).map((e) => ({
       id: e.id, examId: e.examId, studentExternalId: e.studentExternalId, displayName: e.displayName, minor: !!e.minor,
       guardian_consent_recorded: !!e.guardianConsentRef, erasedAt: e.erasedAt ?? null,
+      // Roster managers (who issue and reset them) see whether a sign-in credential exists and any lockout; never the password.
+      ...(scoped.has("roster.import") ? { sign_in: signInStatus(store, e) } : {}),
       ...(guardian && e.guardianConsentRef ? { guardianConsentRef: e.guardianConsentRef, guardianConsentAt: e.guardianConsentAt ?? null } : {}),
     })) });
   });

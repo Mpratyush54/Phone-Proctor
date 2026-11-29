@@ -14,7 +14,7 @@ import { assemble, IncrementalModel, isManifest, readRows, writePlan, type Manif
 
 export const CHECKPOINT_EXCLUDED: ReadonlySet<string> = new Set(["pepper", "healthSnap", "redisDown", "presence", "liveViewers", "liveSignals"]);
 // State added after checkpoints already existed: older checkpoints keep the defaults.
-const ADDITIVE_MAPS = new Set(["agentCapabilities", "assessments", "candidateAccess", "examAttempts",
+const ADDITIVE_MAPS = new Set(["agentCapabilities", "assessments", "candidateAccess", "candidateCredentials", "examAttempts",
   "eventsIngested", "cameraFlags", "auditFlushed", "triageItems", "triageSampledAt",
   "mediaGrants", "mediaRevocations", "mediaTombstones", "privacy", "resultMarks", "resultReleases", "workerBaselines", "workerCredentials", "clips"]);
 /** Audit rows kept in memory after they are committed to audit_action. */

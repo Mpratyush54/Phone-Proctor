@@ -3,6 +3,7 @@ import type { Request } from "express";
 import type { Store } from "./store.js";
 import { routeKey, type Admission } from "./db/checkpoint.js";
 import { readDesktop } from "./desktop.js";
+import { SIGN_IN_FAILED, SIGN_IN_PATH } from "./candidate-login.js";
 
 /**
  * Credential gate that runs before a request may enter the serialized checkpoint
@@ -27,7 +28,7 @@ function tokenByHash<T extends { hash: string }>(map: Map<string, T>, hash: stri
   }
   return index.byHash.get(hash) as T | undefined;
 }
-const DEVICE_BEARER = /^\/api\/v1\/(?:desktop\/([^/]+)\/(?:open|media\/token|beacon-schedule|checks\/[^/]+\/(?:start|complete))|sessions\/([^/]+)\/(?:phone-snapshots|phone-unpair|media\/uploads|media\/token|consent|checks\/[^/]+\/(?:start|complete)))$/;
+const DEVICE_BEARER = /^\/api\/v1\/(?:desktop\/([^/]+)\/(?:open|candidate-handoff|media\/token|beacon-schedule|checks\/[^/]+\/(?:start|complete))|sessions\/([^/]+)\/(?:phone-snapshots|phone-unpair|media\/uploads|media\/token|consent|checks\/[^/]+\/(?:start|complete)))$/;
 const MEDIA_WEBHOOK = "/api/v1/media/livekit-webhook"; // LiveKit server, signed with the API secret
 const CANDIDATE = /^\/api\/v1\/candidate\//;
 /** Server-side AI worker (service credential): its media token and finding reports. */
@@ -107,6 +108,10 @@ export function admitMutation(store: Store, opts: {
         if (tok.redeemed) return denied(409, "CONFLICT", "The enrollment code was already used.");
       }
       return { lane: "credential" };
+    }
+    if (path === SIGN_IN_PATH) {
+      // The password was verified before admission (candidate-login.ts signInGuard); only a verified sign-in queues.
+      return req.candidateSignIn ? { lane: "credential" } : denied(401, "AUTH_DENIED", SIGN_IN_FAILED);
     }
     if (DEV_LOGIN.test(path)) {
       // Mirrors the route's rule: a dev-login secret header, or a direct loopback request with no proxy headers.
