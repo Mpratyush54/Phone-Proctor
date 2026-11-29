@@ -203,6 +203,20 @@ type Job = {
 };
 
 const overloaded = () => Object.assign(new Error("control-plane write waited too long in the queue"), { code: "OVERLOADED", retryAfterS: 2 });
+/** A full write queue is overload too (#144 Q1): 503 `OVERLOADED` with Retry-After, like a shed write. */
+const queueFull = (which: string) => Object.assign(new Error(`control-plane ${which} queue is full`), { code: "OVERLOADED", retryAfterS: 2 });
+
+/**
+ * Seconds to wait before retrying a write the queue refused under load (shed after waiting too
+ * long, or a full queue), or undefined for any other failure. Shared by the queue middleware and
+ * shedError (app.ts), so both answer 503 `OVERLOADED` with the same Retry-After.
+ */
+export function shedRetryAfterS(error: unknown): number | undefined {
+  const row = error as { code?: unknown; message?: unknown; retryAfterS?: unknown } | null;
+  const shed = row?.code === "OVERLOADED" || (typeof row?.message === "string" && /queue is full/.test(row.message));
+  if (!shed) return undefined;
+  return typeof row?.retryAfterS === "number" && row.retryAfterS > 0 ? Math.ceil(row.retryAfterS) : 2;
+}
 const cancelledError = () => Object.assign(new Error("request was cancelled before it ran"), { code: "CANCELLED" });
 const lostError = () => Object.assign(new Error("Database ownership lost; restart required"), { code: "UNAVAILABLE" });
 
@@ -438,11 +452,11 @@ export class DurableStore {
     // (Callbacks scheduled from a finished transaction inherit its context; those may queue normally.)
     const current = mutationContext.getStore();
     if (current && this.active.has(current)) return Promise.reject(Object.assign(new Error("nested control-plane write refused: already inside a write transaction"), { code: "UNAVAILABLE" }));
-    if (this.queued >= QUEUE_LIMIT) return Promise.reject(new Error("control-plane mutation queue is full"));
+    if (this.queued >= QUEUE_LIMIT) return Promise.reject(queueFull("mutation"));
     if ((lane === "credential" ? this.credentialQueued : this.queued - this.credentialQueued) >= QUEUE_LIMIT - RESERVED_SLOTS) {
-      return Promise.reject(new Error("control-plane mutation queue is full"));
+      return Promise.reject(queueFull("mutation"));
     }
-    if (lane === "public" && this.publicQueued >= PUBLIC_QUEUE_LIMIT) return Promise.reject(new Error("control-plane public queue is full"));
+    if (lane === "public" && this.publicQueued >= PUBLIC_QUEUE_LIMIT) return Promise.reject(queueFull("public"));
     this.queued += 1;
     if (lane === "public") this.publicQueued += 1;
     if (lane === "credential") this.credentialQueued += 1;
@@ -944,15 +958,16 @@ export function checkpointMiddleware(gate: Pick<DurableStore, "run" | "read">, a
     }), admission.lane, options).then(() => {
       res.end = originalEnd;
       (originalEnd as (...endArgs: unknown[]) => unknown)(...args);
-    }).catch((error: { code?: string; retryAfterS?: number }) => {
+    }).catch((error: unknown) => {
       res.end = originalEnd;
       if (res.destroyed) return;
       if (res.headersSent) { res.destroy(); return; }
       res.removeHeader("set-cookie");
       res.removeHeader("content-length");
       res.removeHeader("location");
-      if (error?.code === "OVERLOADED") {
-        res.setHeader("Retry-After", String(error.retryAfterS ?? 2));
+      const retryAfterS = shedRetryAfterS(error);
+      if (retryAfterS !== undefined) {
+        res.setHeader("Retry-After", String(retryAfterS));
         res.status(503).json({ code: "OVERLOADED", error: "The service is busy and did not save this change. Retry in a moment." });
         return;
       }
