@@ -419,14 +419,58 @@ def _drops_after_frames(rtc, every, frame=True):
     return camera
 
 
-def test_backoff_resets_after_a_healthy_media_session(monkeypatch):
-    """#143: a session that published frames and then dropped starts the backoff over (as remote.py does)."""
+def test_backoff_grows_when_the_room_drops_soon_after_media_starts(monkeypatch):
+    """#149: a server that accepts a session and drops it after a few frames (well under HEALTHY_MEDIA_S) must not
+    reset the backoff on the first frame, or the laptop retries (and asks for a media token) every second forever."""
+    seen = []
+    monkeypatch.setattr(remote, "reconnect_delay", lambda failures, **kw: seen.append(failures) or 0.0)
+    rtc = fake_rtc()
+    publisher, _reports, _active = _publisher(rtc, camera_frame=_drops_after_frames(rtc, 5))
+    asyncio.run(_run_for(publisher, 5, until=lambda: len(seen) >= 5))
+    assert seen[:5] == [1, 2, 3, 4, 5], seen
+    assert sum(publisher.frames_sent.values()) > 0, "frames were sent in each short session"
+
+
+def test_backoff_grows_when_the_room_drops_soon_after_audio_starts(monkeypatch):
+    """#149: the same for the microphone: audio flowing briefly is not a healthy session."""
+    seen = []
+    monkeypatch.setattr(remote, "reconnect_delay", lambda failures, **kw: seen.append(failures) or 0.0)
+    rtc = fake_rtc()
+    count = {"n": 0}
+
+    def microphone():
+        count["n"] += 1
+        if count["n"] % 5 == 0:
+            rtc.rooms[-1].connected = False
+        return b"\x00\x00" * 480
+    publisher, _reports, _active = _publisher(rtc, camera_frame=lambda: None, microphone=microphone, allowed=("microphone",))
+    asyncio.run(_run_for(publisher, 5, until=lambda: len(seen) >= 5))
+    assert seen[:5] == [1, 2, 3, 4, 5], seen
+
+
+def test_backoff_resets_after_media_flowed_long_enough(monkeypatch):
+    """#143/#149: a session whose media kept flowing for HEALTHY_MEDIA_S and then dropped starts the backoff over."""
+    from agent import live_publisher
+    monkeypatch.setattr(live_publisher, "HEALTHY_MEDIA_S", 0.0)
     seen = []
     monkeypatch.setattr(remote, "reconnect_delay", lambda failures, **kw: seen.append(failures) or 0.0)
     rtc = fake_rtc()
     publisher, _reports, _active = _publisher(rtc, camera_frame=_drops_after_frames(rtc, 5))
     asyncio.run(_run_for(publisher, 5, until=lambda: len(seen) >= 5))
     assert len(seen) >= 5 and set(seen) == {1}, seen
+
+
+def test_backoff_reset_needs_media_flowing_for_the_whole_minimum(monkeypatch):
+    """The reset waits until media has flowed for HEALTHY_MEDIA_S (measured from the session's first frame)."""
+    from agent import live_publisher
+    monkeypatch.setattr(live_publisher, "HEALTHY_MEDIA_S", 0.15)
+    seen = []
+    monkeypatch.setattr(remote, "reconnect_delay", lambda failures, **kw: seen.append(failures) or 0.0)
+    rtc = fake_rtc()
+    # camera_fps=50 in _publisher: 30 frames take ~0.6 s, well past 0.15 s.
+    publisher, _reports, _active = _publisher(rtc, camera_frame=_drops_after_frames(rtc, 30))
+    asyncio.run(_run_for(publisher, 15, until=lambda: len(seen) >= 3))
+    assert len(seen) >= 3 and set(seen) == {1}, seen
 
 
 def test_backoff_still_grows_while_no_session_is_healthy(monkeypatch):
