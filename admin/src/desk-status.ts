@@ -2,6 +2,24 @@
 import { formatDuration, nameList, plural, statusLabel } from "./labels.ts";
 import { SLOT_LABELS } from "./livekit-view.ts";
 
+/** Phone lockdown mode: the tile's words for each sensor state the server reports (phone_sensors.flags). */
+const PHONE_SENSOR_LABELS: Record<string, string> = {
+  moved: "Phone moved from its place", to_ear: "Phone held to the ear", covered: "Phone covered or put away",
+  magnetic: "Phone senses a magnet or device nearby", unavailable: "Phone sensors not reporting",
+};
+
+/**
+ * The live tile's lines for the phone's sensor state (server: signals.ts phoneSensorState), most
+ * telling first. Unknown words from a newer server are left out rather than shown raw.
+ */
+export function phoneSensorObservations(state: unknown): { label: string; at?: number }[] {
+  const value = state as { flags?: unknown; at?: unknown } | undefined;
+  if (!value || !Array.isArray(value.flags)) return [];
+  const at = typeof value.at === "number" ? value.at : undefined;
+  return Object.keys(PHONE_SENSOR_LABELS).filter((flag) => (value.flags as unknown[]).includes(flag))
+    .map((flag) => ({ label: PHONE_SENSOR_LABELS[flag], ...(at !== undefined ? { at } : {}) }));
+}
+
 /** "0 of 3 joined" when the roster size is known, else the joined count alone. */
 export function joinedLabel(joined: number, roster?: number): string {
   if (roster == null) return plural(joined, "candidate");

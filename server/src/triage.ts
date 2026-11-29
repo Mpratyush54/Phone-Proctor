@@ -39,7 +39,9 @@ export const WORKER_FINDING_TYPES = ["FACE_ABSENT", "MULTIPLE_FACES", "SCREEN_CO
 export const SIGNAL_FINDING_TYPES = ["MULTI_MONITOR", "REMOTE_CONTROL", "VM", "VIRTUAL_CAMERA", "HIDDEN_OVERLAY", "EXAM_WINDOW_LEFT",
   "CLIPBOARD_ATTEMPT", "HINTS_UNAVAILABLE", "HINTS_INCONSISTENT", "PHONE_LOST", "PHONE_UNPAIRED", "LAPTOP_DISCONNECTED", "STREAM_LOST", "LAPTOP_DEGRADED", "CONSENT_WITHDRAWN",
   // Laptop network lock and phone hotspot (network.ts).
-  "NETWORK_LOCK_OFF", "NETWORK_LOCK_TAMPERED", "NETWORK_LOCK_UNAVAILABLE", "NOT_ON_HOTSPOT", "HOTSPOT_EXTRA_DEVICES", "NETWORK_DATA_SPIKE"] as const;
+  "NETWORK_LOCK_OFF", "NETWORK_LOCK_TAMPERED", "NETWORK_LOCK_UNAVAILABLE", "NOT_ON_HOTSPOT", "HOTSPOT_EXTRA_DEVICES", "NETWORK_DATA_SPIKE",
+  // Phone lockdown mode (SDD §12.6): the paired phone's sensor telemetry, judged by the server (signals.ts PHONE_SENSORS).
+  "PHONE_MOVED", "PHONE_TO_EAR", "PHONE_COVERED", "MAGNETIC_ANOMALY", "PHONE_SENSORS_UNAVAILABLE"] as const;
 export const FINDING_TYPES = [...WORKER_FINDING_TYPES, ...SIGNAL_FINDING_TYPES] as const;
 export type FindingType = typeof FINDING_TYPES[number];
 /**
@@ -93,6 +95,11 @@ export type TriageLevel = "high" | "medium" | "low";
  * | NOT_ON_HOTSPOT        | 2.5      | yes (medium)   | laptop not on the phone's hotspot > 30 s (hotspot exams only) |
  * | HOTSPOT_EXTRA_DEVICES | 2        | no             | other devices on the phone's hotspot > 60 s      |
  * | NETWORK_DATA_SPIKE    | 1.5      | no             | laptop traffic far above the exam's own for > 60 s |
+ * | PHONE_TO_EAR          | 3        | no             | phone sensors: proximity covered with the phone raised (held to the ear) |
+ * | PHONE_COVERED         | 2.5      | no             | phone sensors: dark and covered, and the server sees its camera dark |
+ * | PHONE_MOVED           | 2        | no             | phone sensors: turned from its exam-start position, or carried about |
+ * | MAGNETIC_ANOMALY      | 1.5      | no             | phone sensors: magnetic field changed (another device or a magnet close by) |
+ * | PHONE_SENSORS_UNAVAILABLE | 1    | no             | phone sensor telemetry missing, stopped or without sensors |
  *
  * Laptop and exam-page findings are reported by the candidate's own device, so they are review
  * signals: confidence is below 1, none queues at once on its own, and a missing or contradictory
@@ -118,6 +125,9 @@ export type TriageLevel = "high" | "medium" | "low";
  * | SPEECH_DETECTED + FACE_ABSENT              | 2, queues |
  * | EXAM_WINDOW_LEFT + MULTI_MONITOR           | 2     |
  * | EXAM_WINDOW_LEFT + REMOTE_CONTROL          | 2     |
+ * | PHONE_MOVED + PHONE_VIEW_CHANGED           | 2     |
+ * | PHONE_TO_EAR + SPEECH_DETECTED             | 3     |
+ * | PHONE_COVERED + STREAM_STALLED             | 1     |
  *
  * Queue thresholds: score ≥ 4 opens a medium item, ≥ 8 a high one. A combination marked
  * "queues" opens at least a medium item whenever the two overlap (#118: talking while looking
@@ -158,6 +168,12 @@ export const RISK = {
     NOT_ON_HOTSPOT: { weight: 2.5, immediate: false },
     HOTSPOT_EXTRA_DEVICES: { weight: 2, immediate: false },
     NETWORK_DATA_SPIKE: { weight: 1.5, immediate: false },
+    // The phone's own sensor features: review signals, never an item on their own.
+    PHONE_TO_EAR: { weight: 3, immediate: false },
+    PHONE_COVERED: { weight: 2.5, immediate: false },
+    PHONE_MOVED: { weight: 2, immediate: false },
+    MAGNETIC_ANOMALY: { weight: 1.5, immediate: false },
+    PHONE_SENSORS_UNAVAILABLE: { weight: 1, immediate: false },
   } satisfies Record<FindingType, { weight: number; immediate: boolean }>,
   /** An episode of this type open (or lasting) at least this long queues a medium item on its own. */
   queueAfterMs: { SPEECH_DETECTED: 2 * 60_000, LAPTOP_DEGRADED: 0, CONSENT_WITHDRAWN: 0, NETWORK_LOCK_OFF: 0, NOT_ON_HOTSPOT: 0 } as Partial<Record<FindingType, number>>,
@@ -176,6 +192,10 @@ export const RISK = {
     { a: "SPEECH_DETECTED", b: "FACE_ABSENT", boost: 2, queues: true },
     { a: "EXAM_WINDOW_LEFT", b: "MULTI_MONITOR", boost: 2 },
     { a: "EXAM_WINDOW_LEFT", b: "REMOTE_CONTROL", boost: 2 },
+    // The phone's sensors agree with what a camera or microphone saw.
+    { a: "PHONE_MOVED", b: "PHONE_VIEW_CHANGED", boost: 2 },
+    { a: "PHONE_TO_EAR", b: "SPEECH_DETECTED", boost: 3 },
+    { a: "PHONE_COVERED", b: "STREAM_STALLED", boost: 1 },
   ] as { a: FindingType; b: FindingType; boost: number; queues?: boolean }[],
   thresholds: { medium: 4, high: 8 },
 } as const;
@@ -215,6 +235,11 @@ export const FINDING_LABELS: Record<FindingType, string> = {
   NOT_ON_HOTSPOT: "Laptop not on the phone's hotspot",
   HOTSPOT_EXTRA_DEVICES: "Other devices on the phone's hotspot",
   NETWORK_DATA_SPIKE: "Unusually high network traffic on the laptop",
+  PHONE_MOVED: "Phone moved from its place",
+  PHONE_TO_EAR: "Phone held to the ear",
+  PHONE_COVERED: "Phone covered or put away",
+  MAGNETIC_ANOMALY: "Phone senses a magnet or device nearby",
+  PHONE_SENSORS_UNAVAILABLE: "Phone sensors not reporting",
 };
 
 export const CLAIM_TTL_MS = 3 * 60_000;
@@ -236,8 +261,8 @@ export const FINDING_LATE_MS = 15 * 60_000;
 export type Evidence = { track_sid: string; stream: string; from: number; to: number };
 /** Plain facts shown to staff with a finding (counts, names, reasons). Never biometric data. */
 export type FindingDetails = Record<string, string | number | boolean | string[]>;
-/** Who observed a finding: the AI worker, the candidate's laptop or exam page, or the server itself. */
-export type FindingSource = "worker" | "laptop" | "exam_page" | "server";
+/** Who observed a finding: the AI worker, the candidate's laptop, exam page or phone (its sensors), or the server itself. */
+export type FindingSource = "worker" | "laptop" | "exam_page" | "phone" | "server";
 export type Episode = {
   id: string; type: FindingType; confidence: number; startedAt: number; endedAt?: number;
   evidence: Evidence[]; detector: string; detectorVersion: string; receivedAt: number;

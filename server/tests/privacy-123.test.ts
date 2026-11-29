@@ -85,15 +85,15 @@ async function snapshotBody() {
 
 // ---------------------------------------------------------------- notices v3
 
-test("notice files: v3 is published, v1 and v2 stay byte-for-byte, and each capability has one current notice", () => {
-  assert.equal(NOTICE_FILES.length, 3);
+test("notice files: v4 is published (v3 plus the phone sensor notice), v1 and v2 stay byte-for-byte, and each capability has one current notice", () => {
+  assert.equal(NOTICE_FILES.length, 4);
   const [v1, v2] = noticeFiles();
   assert.deepEqual(Object.fromEntries(v1.notices.map((n) => [n.id, noticeHash(n.text.en)])), V1_HASHES);
   assert.deepEqual(Object.fromEntries(v2.notices.map((n) => [n.id, noticeHash(n.text.en)])), V2_HASHES);
-  assert.equal(notices().version, "v3");
+  assert.equal(notices().version, "v4");
   const published = publishedNotices();
   assert.deepEqual(published.notices.map((n) => n.id),
-    ["laptop.camera.v3", "laptop.screen.v1", "laptop.microphone.v2", "laptop.integrity.v1", "phone.snapshot.v1", "phone.live_video.v3"]);
+    ["laptop.camera.v3", "laptop.screen.v1", "laptop.microphone.v2", "laptop.integrity.v1", "phone.snapshot.v1", "phone.live_video.v3", "phone.sensors.v1"]);
   const keys = published.notices.flatMap((n) => n.capabilities.map((c) => `${n.device}:${c}`));
   assert.equal(new Set(keys).size, keys.length);
   assert.deepEqual(findNotice("laptop.integrity.v1")!.notice.capabilities, ["integrity"]);
@@ -172,7 +172,7 @@ test("J1: a phone that declined its notices cannot store snapshots; granting and
     assert.equal(f.store.media.size, 0);
     const status = await (await fetch(`${server.base}/sessions/${f.session.id}/phone-status`, { headers: headers(phone) })).json();
     assert.equal(status.may_capture, false);
-    assert.deepEqual(status.consent, { snapshot: false, live_video: false });
+    assert.deepEqual(status.consent, { snapshot: false, live_video: false, sensors: false });
     assert.equal((await post(true)).status, 201);
     up = await upload();
     assert.equal(up.status, 201, "granted: stored");

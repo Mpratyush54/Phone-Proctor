@@ -6,7 +6,7 @@ export type QueueEvidence = { track_sid: string; stream: string; from: number; t
 export type FindingDetailValue = string | number | boolean | string[];
 /** One finding behind a queue item, as plain facts (server: listQueue). */
 export type QueueFinding = {
-  type: string; source: "worker" | "laptop" | "exam_page" | "server"; started_at: number; ended_at: number | null; confidence?: number;
+  type: string; source: "worker" | "laptop" | "exam_page" | "phone" | "server"; started_at: number; ended_at: number | null; confidence?: number;
   details?: Record<string, FindingDetailValue>;
   /** The stream the flag's evidence points at ("laptop:camera"), so a worker flag names it (#134). Older servers omit it. */
   stream?: string;
@@ -60,12 +60,19 @@ export const FINDING_LABELS: Record<string, string> = {
   NETWORK_LOCK_TAMPERED: "Laptop's internet block was removed during the exam", NETWORK_LOCK_OFF: "Laptop's internet block is not on",
   NETWORK_LOCK_UNAVAILABLE: "Laptop cannot block other internet access", NOT_ON_HOTSPOT: "Laptop not on the phone's hotspot",
   HOTSPOT_EXTRA_DEVICES: "Other devices on the phone's hotspot", NETWORK_DATA_SPIKE: "Unusually high network traffic on the laptop",
+  // Phone lockdown mode: the paired phone's sensors, judged by the server.
+  PHONE_MOVED: "Phone moved from its place", PHONE_TO_EAR: "Phone held to the ear", PHONE_COVERED: "Phone covered or put away",
+  MAGNETIC_ANOMALY: "Phone senses a magnet or device nearby", PHONE_SENSORS_UNAVAILABLE: "Phone sensors not reporting",
 };
 
 const LOOK_DIRECTIONS: Record<string, string> = { left: "to their left", right: "to their right", down: "down" };
 const HINT_FIELDS: Record<string, string> = {
   monitor_count: "number of displays", remote_session: "remote session", remote_tools: "remote-access apps", hypervisor: "virtual machine",
   virtual_cameras: "virtual cameras", capture_excluded_windows: "hidden windows", hints: "the whole report",
+};
+const SENSOR_GAPS: Record<string, string> = {
+  not_received: "nothing received since the phone should have started sending", stopped: "stopped arriving while the phone was still connected",
+  no_sensors: "the phone reports no motion, light or proximity sensors", not_consented: "the phone app did not show the sensor notice (an outdated or altered app)",
 };
 const HINT_GAPS: Record<string, string> = {
   not_received: "nothing received since the exam started", stopped: "reports stopped arriving while the laptop was online",
@@ -250,6 +257,13 @@ export function describeFindingDetails(type: string, details: Record<string, Fin
     case "PHONE_VIEW_CHANGED": return typeof details.changed_share === "number"
       ? `away from it ${Math.round(Math.min(1, Math.max(0, details.changed_share)) * 100)}% of the last 2 minutes` : "";
     case "PHONE_LOST": return typeof details.silent_s === "number" ? `no contact for ${formatDuration(details.silent_s * 1000)}` : "";
+    case "PHONE_MOVED": return details.reason === "motion"
+      ? `carried or shaken${typeof details.motion === "number" ? ` (${details.motion} m/s²)` : ""}`
+      : typeof details.tilt_deg === "number" ? `turned ${details.tilt_deg}° from where it lay at the start` : "";
+    case "PHONE_TO_EAR": return typeof details.tilt_deg === "number" ? `something close to the screen with the phone raised ${details.tilt_deg}°` : "";
+    case "PHONE_COVERED": return details.camera_dark === true ? `dark and covered, and its camera shows nothing` : "";
+    case "MAGNETIC_ANOMALY": return typeof details.change_ut === "number" ? `magnetic field changed by ${details.change_ut} µT` : "";
+    case "PHONE_SENSORS_UNAVAILABLE": return SENSOR_GAPS[String(details.reason)] ?? "";
     case "LOOKING_AWAY_PATTERN": return details.direction
       ? `${Number(details.excursions || 0)} times ${LOOK_DIRECTIONS[String(details.direction)] || String(details.direction)} within 2 minutes` : "";
     default: return "";
@@ -350,7 +364,7 @@ export function clockFacts(item: Pick<QueueItem, "reason" | "review">) {
   };
 }
 
-const SOURCES: Record<string, string> ={ laptop: "reported by the candidate's laptop", exam_page: "reported by the exam page" };
+const SOURCES: Record<string, string> ={ laptop: "reported by the candidate's laptop", exam_page: "reported by the exam page", phone: "from the phone's sensors" };
 
 /** One line per flag for the queue: label, details, how long, and who reported it. */
 export function describeFinding(finding: QueueFinding & { repeats?: number; overExamTotal?: boolean }, now: number): string {

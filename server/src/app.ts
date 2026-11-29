@@ -8,6 +8,7 @@ import { isLoopbackHost, mediaEnabled, type AppConfig } from "./config.js";
 import { createLogger, requestId } from "./log.js";
 import { OidcLogin } from "./oidc.js";
 import { evidenceServices, installPhoneEvidence } from "./evidence.js";
+import { installPhoneSensors } from "./phone-sensors.js";
 import { installStills } from "./stills.js";
 import { installClips } from "./clips.js";
 import { finalizeForExamClose, installAssessments } from "./assessment.js";
@@ -79,6 +80,7 @@ const OPENAPI = {
     "/api/v1/staff": { get: { summary: "List organization staff with a role" } },
     "/api/v1/sessions/{id}/phone-unpair": { post: { summary: "Phone ends its own pairing" } },
     "/api/v1/sessions/{id}/phone-network": { post: { summary: "Phone reports its hotspot (tethering, SSID, BSSID; stored hashed) for exams that require it" } },
+    "/api/v1/sessions/{id}/phone-sensors": { post: { summary: "Phone sends sensor telemetry (lockdown mode: per-second features in sequenced batches)" } },
     "/api/v1/sessions/{id}/checks": { get: { summary: "Pre-exam checks (phone credential)" } },
     "/api/v1/sessions/{id}/checks/{step}/start": { post: { summary: "Phone starts a pre-exam check step" } },
     "/api/v1/sessions/{id}/checks/{step}/complete": { post: { summary: "Phone completes a pre-exam check step" } },
@@ -391,7 +393,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   // Handlers still authenticate, check CSRF and permissions; this resolves the owning exam only.
   // Matched case-insensitively as a second line of defence; the routes themselves are exact.
   const scopedResource = /^\/api\/v1\/(exams|sessions|enrollments|findings|appeals|commands|media)\/([^/]+)/i;
-  const deviceRoute = /^\/api\/v1\/sessions\/[^/]+\/(?:phone-(?:pair|unpair|status|snapshots)|media\/uploads)$/i;
+  const deviceRoute = /^\/api\/v1\/sessions\/[^/]+\/(?:phone-(?:pair|unpair|status|snapshots|sensors)|media\/uploads)$/i;
   function owningExam(kind: string, id: string): string | undefined {
     const sessionExam = (sessionId?: string) => sessionId ? store.sessions.get(sessionId)?.examId : undefined;
     const findingExam = (findingId?: string) => findingId ? sessionExam(store.findings.get(findingId)?.sessionId) : undefined;
@@ -440,7 +442,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   app.use("/api", (req, _res, next) => {
     try {
       const publicTokenRoute = (req.method === "POST" && (req.path === "/v1/enroll" || /^\/v1\/sessions\/[^/]+\/phone-(?:pair|unpair)$/.test(req.path)));
-      const deviceUpload = req.method === "POST" && /^\/v1\/sessions\/[^/]+\/(?:media\/uploads|phone-snapshots|phone-network)$/.test(req.path);
+      const deviceUpload = req.method === "POST" && /^\/v1\/sessions\/[^/]+\/(?:media\/uploads|phone-snapshots|phone-network|phone-sensors)$/.test(req.path);
       const phoneStatus = req.method === "GET" && /^\/v1\/sessions\/[^/]+\/phone-status$/.test(req.path);
       if (!publicTokenRoute && !deviceUpload && !phoneStatus) req.staff = staffFrom(req);
       // GET /v1/findings uses an opaque keyset cursor and checks it (and its limit) itself.
@@ -456,6 +458,7 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
   // The phone reports its hotspot (network.ts); a development server accepts a development laptop's lock bypass.
   store.networkDevelopment = !cfg.production;
   installNetwork(app, store);
+  installPhoneSensors(app, store);
 
   function examFrom(req: Request, id: string, permission = "exam.read") {
     const ctx = req.staff || staffFrom(req);

@@ -242,7 +242,7 @@ test("unified API and gateway commit events and retain staff, credentials, comma
         .map((n: { id: string; sha256: { en: string } }) => ({ notice_id: n.id, notice_sha256: n.sha256.en, granted: true, locale: "en" }));
       const consented = await fetch(`${base}/api/v1/sessions/${candidateId}/consent`, { method: "POST", headers: phoneHeaders, body: JSON.stringify({ consents: phoneConsents }) });
       assert.equal(consented.status, 201);
-      assert.deepEqual((await phoneStatus()).consent, { snapshot: true, live_video: true });
+      assert.deepEqual((await phoneStatus()).consent, { snapshot: true, live_video: true, sensors: true });
       const batch = (await api(`/api/v1/exams/${realExam.id}/commands/bulk`, { session_ids: [candidateId], type: "EXAM_START", idempotency_key: "ready-batch" })).data;
       assert.equal(batch.all_ok, true);
       const started = await until("server timer after laptop acknowledgment", () => runtime.store.examAttempts.get(candidate().enrollmentId));

@@ -9,7 +9,7 @@ import { LiveTile, useLiveKitDesk, type LiveKitDesk } from "./LiveKitView";
 import { coveredSessions, mediaHeader, newlyReceiving, receivingNow, type MediaReport } from "../live-desk-media";
 import { SLOT_LABELS, healthBadge, slotHealth, streamKey, tileKey, type Slot } from "../livekit-view";
 import type { TileBadge } from "../attention";
-import { phoneSnapshot, seatPlaceholder, type PhoneFeed as Phone } from "../desk-status";
+import { phoneSensorObservations, phoneSnapshot, seatPlaceholder, type PhoneFeed as Phone } from "../desk-status";
 
 export const LIVE_ROOM_LIMIT = 100;
 /** Live desk read cadence while push is down; the lease heartbeat while it is live; the minimum spacing of pushed wake-ups. */
@@ -187,6 +187,8 @@ export function ProctorDesk({ examId, sessions, canWatch, onCoverage, mediaTrans
     const streamText = streamSignal && streamLabel(streamSignal);
     if (streamSignal && streamText) observations.push({ label: streamText, at: streamSignal.at });
     if (staleAt != null) observations.push({ label: "Phone snapshot has stopped updating", at: staleAt });
+    // Phone lockdown mode: what the server concluded from the phone's sensors (moved, at the ear, covered, magnetic).
+    for (const sensor of phoneSensorObservations(row.phone_sensors)) observations.push({ label: sensor.label, at: sensor.at ?? 0 });
     const placeholder: WallFeed = { message: seatPlaceholder(row, { canWatch, watching, index, limit: LIVE_ROOM_LIMIT }) };
     return {
       id: row.session_id, name: String(row.display_name || "Candidate"), connection: String(row.connectivity || "unknown"),

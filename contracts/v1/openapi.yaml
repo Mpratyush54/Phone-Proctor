@@ -2678,6 +2678,7 @@ paths:
     get:
       tags: [Sessions]
       summary: Phone polls its session status (keeps the phone present)
+      description: Also says what the phone may do, from its policy and the candidate's answers (`consent.snapshot`, `consent.live_video`, `consent.sensors`), and `sensors_enabled`, true while the phone should send sensor telemetry (POST phone-sensors, lockdown mode).
       operationId: phoneStatus
       security:
         - deviceCredential: []
@@ -2715,6 +2716,22 @@ paths:
         names and compares them with the laptop's NETWORK_STATUS report (server/src/network.ts). Send
         `null` for what the phone cannot read. Repeat on change and at least every 5 minutes.
       operationId: phoneNetwork
+  /api/v1/sessions/{id}/phone-sensors:
+    post:
+      tags: [Sessions]
+      summary: Phone sends sensor telemetry (lockdown mode)
+      description: |
+        Phone lockdown mode (SDD §12.6). While phone-status says `sensors_enabled`, the paired phone
+        sends compact per-second sensor features (never raw readings, never location) about every
+        5 s, in batches with sequence numbers, and queues them while offline (bounded; batches it
+        had to drop are counted in `dropped`). Only this session's own phone credential is accepted,
+        with the candidate's yes to the `phone.sensors.v1` notice, during a phone-evidence exam the
+        candidate has started. The server dates the samples on its own clock and decides every
+        review signal (PHONE_MOVED, PHONE_TO_EAR, PHONE_COVERED, MAGNETIC_ANOMALY); missing
+        telemetry from a phone that should send it is PHONE_SENSORS_UNAVAILABLE. A batch already
+        taken is acknowledged again without being applied (`duplicates`). At most one request every
+        2 s (429).
+      operationId: phoneSensors
       security:
         - deviceCredential: []
           deviceCredentialId: []
@@ -2736,6 +2753,20 @@ paths:
           description: Recorded
         "409":
           $ref: "#/components/responses/Error"
+            schema: { $ref: "#/components/schemas/PhoneSensorBatch" }
+      responses:
+        "200":
+          description: Taken (or already taken)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accepted, duplicates, last_seq, interval_s]
+                properties:
+                  accepted: { type: integer, minimum: 0 }
+                  duplicates: { type: integer, minimum: 0 }
+                  last_seq: { type: integer, minimum: 0 }
+                  interval_s: { type: number, description: How often to send. }
         default:
           $ref: "#/components/responses/Error"
   /api/v1/sessions/{id}/phone-snapshots:
@@ -3227,6 +3258,52 @@ components:
         max: { type: number }
         unmarked: { type: integer }
         reopenedAt: { type: integer, description: Epoch milliseconds }
+    PhoneSensorBatch:
+      type: object
+      additionalProperties: false
+      required: [sent_at, sensors, batches]
+      properties:
+        sent_at: { type: integer, description: The phone's clock (ms) when the request was sent; the server dates samples from its own clock. }
+        sensors:
+          type: object
+          additionalProperties: false
+          required: [accelerometer, gyroscope, proximity, light, magnetometer]
+          description: Which sensors the phone has and reads (iOS has no light sensor API).
+          properties:
+            accelerometer: { type: boolean }
+            gyroscope: { type: boolean }
+            proximity: { type: boolean }
+            light: { type: boolean }
+            magnetometer: { type: boolean }
+        batches:
+          type: array
+          minItems: 1
+          maxItems: 12
+          description: In sequence order.
+          items:
+            type: object
+            additionalProperties: false
+            required: [seq, samples]
+            properties:
+              seq: { type: integer, minimum: 1 }
+              dropped: { type: integer, minimum: 0, description: Batches dropped from the phone's capped offline queue since the previous one. }
+              samples:
+                type: array
+                maxItems: 15
+                description: One per second, in time order. A sensor the phone does not have sends null.
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [t, motion, motion_var, rotation, tilt, proximity, light, magnetic]
+                  properties:
+                    t: { type: integer, description: The phone's clock (ms) at the end of the second. }
+                    motion: { type: [number, "null"], minimum: 0, maximum: 200, description: Linear acceleration RMS (m/s²). }
+                    motion_var: { type: [number, "null"], minimum: 0, description: Variance of the acceleration magnitude. }
+                    rotation: { type: [number, "null"], minimum: 0, description: Mean turn rate (degrees per second). }
+                    tilt: { type: [number, "null"], minimum: 0, maximum: 180, description: Degrees turned from the phone's position when the exam started. }
+                    proximity: { type: [string, "null"], enum: [near, far, null] }
+                    light: { type: [integer, "null"], minimum: 0, maximum: 4, description: "Light bucket: 0 under 5 lx, 1 under 50, 2 under 200, 3 under 1000, 4 brighter." }
+                    magnetic: { type: [number, "null"], minimum: 0, description: Change of the magnetic field's magnitude from its exam-start value (µT). }
     FindingType:
       type: string
       description: |
@@ -3240,12 +3317,16 @@ components:
         NETWORK_LOCK_TAMPERED, NETWORK_LOCK_UNAVAILABLE, NOT_ON_HOTSPOT, HOTSPOT_EXTRA_DEVICES,
         NETWORK_DATA_SPIKE; from the laptop's NETWORK_LOCK and NETWORK_STATUS journal events).
       enum: [FACE_ABSENT, MULTIPLE_FACES, SCREEN_CODE_MISSING, SCREEN_CODE_MISMATCH, PHONE_VIEW_CHANGED, SPEECH_DETECTED, SECOND_PERSON, PHONE_ON_DESK, BOOK_OR_PAPER, IDENTITY_MISMATCH, LOOKING_AWAY_PATTERN, STREAM_STALLED, MULTI_MONITOR, REMOTE_CONTROL, VM, VIRTUAL_CAMERA, HIDDEN_OVERLAY, EXAM_WINDOW_LEFT, CLIPBOARD_ATTEMPT, HINTS_UNAVAILABLE, HINTS_INCONSISTENT, PHONE_LOST, PHONE_UNPAIRED, LAPTOP_DISCONNECTED, STREAM_LOST, LAPTOP_DEGRADED, CONSENT_WITHDRAWN, NETWORK_LOCK_OFF, NETWORK_LOCK_TAMPERED, NETWORK_LOCK_UNAVAILABLE, NOT_ON_HOTSPOT, HOTSPOT_EXTRA_DEVICES, NETWORK_DATA_SPIKE]
+        (CONSENT_WITHDRAWN), and the phone's sensor telemetry in lockdown mode (PHONE_MOVED,
+        PHONE_TO_EAR, PHONE_COVERED, MAGNETIC_ANOMALY, PHONE_SENSORS_UNAVAILABLE; source `phone`,
+        except PHONE_SENSORS_UNAVAILABLE, which the server observes).
+      enum: [FACE_ABSENT, MULTIPLE_FACES, SCREEN_CODE_MISSING, SCREEN_CODE_MISMATCH, PHONE_VIEW_CHANGED, SPEECH_DETECTED, SECOND_PERSON, PHONE_ON_DESK, BOOK_OR_PAPER, IDENTITY_MISMATCH, LOOKING_AWAY_PATTERN, STREAM_STALLED, MULTI_MONITOR, REMOTE_CONTROL, VM, VIRTUAL_CAMERA, HIDDEN_OVERLAY, EXAM_WINDOW_LEFT, CLIPBOARD_ATTEMPT, HINTS_UNAVAILABLE, HINTS_INCONSISTENT, PHONE_LOST, PHONE_UNPAIRED, LAPTOP_DISCONNECTED, STREAM_LOST, LAPTOP_DEGRADED, CONSENT_WITHDRAWN, PHONE_MOVED, PHONE_TO_EAR, PHONE_COVERED, MAGNETIC_ANOMALY, PHONE_SENSORS_UNAVAILABLE]
     TriageFinding:
       type: object
       required: [type, source, started_at, ended_at]
       properties:
         type: { $ref: "#/components/schemas/FindingType" }
-        source: { type: string, enum: [worker, laptop, exam_page, server], description: Who observed it. laptop and exam_page are reported by the candidate's device. }
+        source: { type: string, enum: [worker, laptop, exam_page, phone, server], description: Who observed it. laptop, exam_page and phone are reported by the candidate's device. }
         started_at: { type: integer, description: Epoch milliseconds }
         ended_at: { type: [integer, "null"], description: Epoch milliseconds; null while ongoing }
         confidence: { type: number, minimum: 0, maximum: 1 }

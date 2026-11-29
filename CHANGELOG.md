@@ -24,6 +24,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   New API: `POST /sessions/{id}/phone-network` (the phone's hotspot, stored hashed); the session
   detail has a `network` summary. The Windows lock service ships with the new desktop app; see
   docs/managed-desktop.md and docs/detection-limits.md.
+- Phone lockdown mode (SDD §12.6), restored on the owner's decision: during phone-evidence exams the
+  paired phone sends per-second sensor features (motion, turn rate, degrees turned since the exam
+  started, proximity, a light bucket, magnetic field change; never raw readings or location) to the
+  new `POST /api/v1/sessions/{id}/phone-sensors` (sequenced batches, offline queue). The server
+  validates them, keeps the latest 30 s per session (deleted when the session ends) and derives review
+  signals with hysteresis: PHONE_MOVED, PHONE_TO_EAR, PHONE_COVERED (only with the phone camera also
+  dark to the AI worker), MAGNETIC_ANOMALY, and PHONE_SENSORS_UNAVAILABLE when telemetry is missing,
+  stopped or sensorless. They feed the risk score and the queue (never an item on their own, never a
+  fail), and show on the live tile and the timeline. New consent notice `phone.sensors.v1` in
+  `notices.v4.json` (v3 notices unchanged); `phone-status` reports `consent.sensors` and
+  `sensors_enabled`; the candidate export adds `phone_sensors.json`. Thresholds in
+  docs/detection-limits.md.
 - Candidate sign-in with User ID and password. Staff generate per-candidate sign-in details on the
   exam roster (User ID = roster ID; an 8-character password shown once, with CSV download and
   printable slips), reset a password (clearing a lockout), and see who has sign-in details. The

@@ -41,7 +41,7 @@ const CLOCK_REASONS: Record<string, string> = {
   paused_by_staff: "paused by staff", device_offline: "laptop offline", device_interrupted: "laptop interrupted", server_unavailable: "exam service unavailable",
   supervision_lost: "live supervision lost", phone_lost: "phone not connected", rescan_required: "room scan needed again",
 };
-const SOURCES: Record<string, string> = { laptop: " Reported by the candidate's laptop.", exam_page: " Reported by the exam page." };
+const SOURCES: Record<string, string> = { laptop: " Reported by the candidate's laptop.", exam_page: " Reported by the exam page.", phone: " From the phone's sensors." };
 const ms = (value: unknown) => formatDuration(Number(value || 0));
 
 /** A server event as one sentence. */

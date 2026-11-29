@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { LIFECYCLE_TYPES, type Store } from "./store.js";
 import { mediaPolicy } from "./media.js";
-import { consentWithdrawn, integrityAllowed, type ConsentCapability, type ConsentDevice } from "./consent-gate.js";
+import { consentGranted, consentWithdrawn, integrityAllowed, latestConsents, type ConsentCapability, type ConsentDevice } from "./consent-gate.js";
 import { supervisionLapsedAt } from "./supervision.js";
 import { persistItem, recordEpisode, type FindingDetails, type FindingSource, type FindingType, type TriageItem } from "./triage.js";
 import { networkWork, type NetworkState } from "./network.js";
@@ -143,6 +143,50 @@ export const MEDIA_OUTAGE = { minSessions: 5, fraction: 0.5, windowMs: 60_000, s
   maxHoldMs: 3 * 60_000 } as const;
 
 /**
+ * Phone lockdown mode (SDD §12.6, restored 2026-11-29): the paired phone's sensor telemetry. The phone
+ * sends compact per-second features (how much it moved, how far it turned from where it lay when the
+ * exam started, proximity near or far, a light bucket, the magnetic field's change from its start), in
+ * batches about every `intervalMs`. The server alone decides what they mean: a condition must hold, on
+ * the samples' own time, for its open time before it opens, and stay clear for its clear time before
+ * it ends (the same hysteresis as the other signals). All of them are review signals from the
+ * candidate's own device: confidence below 1, never an automatic item on their own, never a fail.
+ * Documented in docs/detection-limits.md ("Phone sensors").
+ */
+export const PHONE_SENSORS = {
+  /** The phone sends a batch this often (told in each answer, `interval_s`). */
+  intervalMs: 5_000,
+  /** One request from one phone at most this often (offline batches go up to 12 at a time). */
+  minRequestGapMs: 2_000,
+  /** The first batch is expected this long after the phone should be sending (exam start, resume, laptop back). */
+  firstMs: 60_000,
+  /** No batch for this long while the phone should be sending: "stopped". */
+  staleMs: 30_000,
+  /** A sample is dated at most this far back (offline batches); never before a sample already taken. */
+  maxBackdateMs: 10 * 60_000,
+  /** PHONE_MOVED: turned this many degrees from its exam-start position, or moving (linear acceleration RMS, m/s²) this much. */
+  movedTiltDeg: 20,
+  movedMotion: 1.5,
+  movedOpenMs: 3_000,
+  movedCloseMs: 30_000,
+  /** PHONE_TO_EAR: proximity near with the phone raised at least this far from its position. */
+  toEarTiltDeg: 35,
+  toEarOpenMs: 2_000,
+  toEarCloseMs: 10_000,
+  /** PHONE_COVERED: light bucket at most this (0: under 5 lx) and proximity near, while the server sees the phone camera dark. */
+  coveredLightMax: 0,
+  coveredOpenMs: 10_000,
+  coveredCloseMs: 15_000,
+  /** MAGNETIC_ANOMALY: the field's magnitude changed this many µT from its exam-start value. */
+  magneticDeltaUt: 40,
+  magneticOpenMs: 5_000,
+  magneticCloseMs: 30_000,
+  /** The phone's own report. */
+  confidence: 0.8,
+  /** Recent samples kept per session (the latest values for staff); deleted when the session ends. */
+  recentKept: 30,
+} as const;
+
+/**
  * The server could not list this exam's LiveKit room (#146 item 1): server-side evidence of a
  * media-server outage. Kept in memory (liveSignals), beside the reconcile pass that saw it.
  */
@@ -189,6 +233,12 @@ const SPECS: Record<string, Spec> = {
     closeAfterMs: NETWORK_TIMING.networkCloseAfterMs, confidence: 0.7 },
   NETWORK_DATA_SPIKE: { type: "NETWORK_DATA_SPIKE", source: "laptop", detector: "network-traffic", openAfterMs: NETWORK_TIMING.spikeSustainMs,
     closeAfterMs: NETWORK_TIMING.networkCloseAfterMs, confidence: 0.6 },
+  // Phone lockdown mode (PHONE_SENSORS): the open time is applied on the samples' own time (noteSensorSample), so 0 here.
+  PHONE_MOVED: { type: "PHONE_MOVED", source: "phone", detector: "phone-sensors", openAfterMs: 0, closeAfterMs: PHONE_SENSORS.movedCloseMs, confidence: PHONE_SENSORS.confidence },
+  PHONE_TO_EAR: { type: "PHONE_TO_EAR", source: "phone", detector: "phone-sensors", openAfterMs: 0, closeAfterMs: PHONE_SENSORS.toEarCloseMs, confidence: PHONE_SENSORS.confidence },
+  PHONE_COVERED: { type: "PHONE_COVERED", source: "phone", detector: "phone-sensors", openAfterMs: 0, closeAfterMs: PHONE_SENSORS.coveredCloseMs, confidence: PHONE_SENSORS.confidence },
+  MAGNETIC_ANOMALY: { type: "MAGNETIC_ANOMALY", source: "phone", detector: "phone-sensors", openAfterMs: 0, closeAfterMs: PHONE_SENSORS.magneticCloseMs, confidence: PHONE_SENSORS.confidence },
+  PHONE_SENSORS_UNAVAILABLE: { type: "PHONE_SENSORS_UNAVAILABLE", source: "server", detector: "phone-sensor-stream", openAfterMs: 0, closeAfterMs: 0, confidence: 1 },
 };
 const DETECTOR_VERSION = "1";
 const specOf = (key: string) => SPECS[key.split(":")[0]];
@@ -243,6 +293,8 @@ export type SignalState = {
   outageHold?: { alarm: string; usedMs: number; from?: number };
   /** Network lock and hotspot reports from the laptop, and the phone's hotspot (network.ts). Network names are kept hashed only. */
   network?: NetworkState;
+  /** Phone lockdown telemetry (PHONE_SENSORS): what was received, the latest samples and the open-time clocks. */
+  sensors?: SensorState;
 };
 
 const examOpen = (store: Store, s: SessionRow) => store.exams.get(s.examId)?.status === "OPEN";
@@ -1105,6 +1157,261 @@ export function noteServerSignal(store: Store, sessionId: string, eventType: str
   }
 }
 
+// ---------------------------------------------------------------- phone sensors (lockdown mode, SDD §12.6)
+
+/** Which sensors the phone has and reads (it reports them; a missing one sends null). */
+export type SensorAvailability = { accelerometer: boolean; gyroscope: boolean; proximity: boolean; light: boolean; magnetometer: boolean };
+/**
+ * One second of features, as the phone computes them (no raw readings, no location): `motion` linear
+ * acceleration RMS (m/s²) and `motion_var` its variance, `rotation` mean turn rate (°/s), `tilt` degrees
+ * turned from its exam-start position, `proximity` near or far, `light` a bucket (0: < 5 lx, 1: < 50,
+ * 2: < 200, 3: < 1000, 4: brighter), `magnetic` the field magnitude's change from its start (µT).
+ * `t` is the phone's clock (ms).
+ */
+export type SensorFeatures = { t: number; motion: number | null; motion_var: number | null; rotation: number | null; tilt: number | null;
+  proximity: "near" | "far" | null; light: number | null; magnetic: number | null };
+/** A request: the phone's clock when it was sent, its sensors, and up to 12 batches in sequence order. */
+export type SensorBatchBody = { sent_at: number; sensors: SensorAvailability; batches: { seq: number; samples: SensorFeatures[]; dropped?: number }[] };
+/** A sample as kept: the server's time (`at`) and the features, without the phone's clock. */
+export type SensorRow = Omit<SensorFeatures, "t"> & { at: number };
+export type SensorState = {
+  /** The phone credential sending (a new pairing starts its sequence again). */
+  deviceId: string;
+  lastSeq: number;
+  /** Server time of the latest sample, and when the latest batch arrived. */
+  lastAt: number;
+  receivedAt: number;
+  batches: number;
+  /** Batches the sequence skipped, and those the phone says it dropped while offline (its queue is capped). */
+  missing: number;
+  dropped: number;
+  sensors: SensorAvailability;
+  recent: SensorRow[];
+  /** Since when each raw condition has held, on the samples' time (the open-time clock). */
+  pending: Record<string, number>;
+  /** The largest values seen in each open condition (episode details). */
+  peak: Record<string, Record<string, number>>;
+  /** The state last pushed to the console tile. */
+  shown?: string;
+};
+
+const SENSOR_KEYS = ["PHONE_MOVED", "PHONE_TO_EAR", "PHONE_COVERED", "MAGNETIC_ANOMALY"] as const;
+type SensorKey = typeof SENSOR_KEYS[number];
+const OPEN_MS: Record<SensorKey, number> = { PHONE_MOVED: PHONE_SENSORS.movedOpenMs, PHONE_TO_EAR: PHONE_SENSORS.toEarOpenMs,
+  PHONE_COVERED: PHONE_SENSORS.coveredOpenMs, MAGNETIC_ANOMALY: PHONE_SENSORS.magneticOpenMs };
+/** The console tile's words for each open sensor condition. */
+const TILE_FLAGS: Record<string, string> = { PHONE_MOVED: "moved", PHONE_TO_EAR: "to_ear", PHONE_COVERED: "covered", MAGNETIC_ANOMALY: "magnetic",
+  PHONE_SENSORS_UNAVAILABLE: "unavailable" };
+/** The notice file that first published the sensor notice: a phone that answered that file (or a later one) without it skipped it. */
+const SENSOR_NOTICE_FILE = 4;
+
+/**
+ * The server sees this session's phone desk view dark (the worker's STREAM_STALLED, reason "dark", on
+ * `phone:camera`): the independent half of PHONE_COVERED. The phone's own camera check is not trusted.
+ */
+export function phoneCameraDark(s: SessionRow) {
+  return (s.ai?.episodes ?? []).some((e) => e.type === "STREAM_STALLED" && e.endedAt === undefined && e.details?.reason === "dark"
+    && (e.evidence.some((ev) => ev.stream === "phone:camera") || e.details?.stream === "phone:camera"));
+}
+
+/** Everything the phone's telemetry needs except the candidate's answer to the sensor notice. */
+function sensorsWanted(store: Store, s: SessionRow) {
+  const policy = mediaPolicy(store, s.examId);
+  const enrollment = store.enrollments.get(s.enrollmentId);
+  return inExam(store, s) && policy.open && policy.camera && policy.phoneEvidence && s.connectivity === "online"
+    && store.agentCapabilities.get(s.id)?.allowed.includes("camera") === true && !(enrollment?.minor && !enrollment.guardianConsentRef);
+}
+
+/**
+ * The phone should be sending telemetry now (phone-status `sensors_enabled`): the candidate is in the
+ * exam, the exam takes phone evidence with the camera, the laptop is online with its camera allowed (as
+ * for phone capture), and the latest answer to the sensor notice is a yes.
+ */
+export function phoneSensorsEnabled(store: Store, s: SessionRow) {
+  return sensorsWanted(store, s) && consentGranted(store, s.id, "phone", "sensors");
+}
+
+/**
+ * Whether this session's phone should be sending telemetry and is there to do it: undefined when not,
+ * "sending" when it should, "not_consented" when its app answered the current phone notices without
+ * the sensor notice (an outdated or altered app). A phone that is lost or unpaired has its own signal.
+ */
+function sensorsExpected(store: Store, s: SessionRow): "sending" | "not_consented" | undefined {
+  if (s.phoneSeenAt === undefined || s.phoneLost || s.signals?.conditions.PHONE_UNPAIRED || s.signals?.conditions.PHONE_LOST) return undefined;
+  if (!sensorsWanted(store, s)) return undefined;
+  const latest = latestConsents(store, s.id, "phone");
+  const answer = latest.get("sensors");
+  if (answer) return answer.granted ? "sending" : undefined; // a withdrawal is CONSENT_WITHDRAWN's
+  // An app from before the sensor notice answered an older file: nothing to expect from it.
+  const current = [...latest.values()].some((row) => row.granted && Number(String(row.noticeVersion).slice(1)) >= SENSOR_NOTICE_FILE);
+  return current ? "not_consented" : undefined;
+}
+
+/** Time a phone's telemetry became overdue, and why, if it has. */
+function sensorsOverdue(store: Store, s: SessionRow, now: number) {
+  const watch = store.liveSignals.sensorWatch;
+  const expected = sensorsExpected(store, s);
+  if (!expected) { watch.delete(s.id); return undefined; }
+  if (!watch.has(s.id)) watch.set(s.id, now);
+  const since = watch.get(s.id)!;
+  const sensors = s.signals?.sensors;
+  const received = expected === "sending" && sensors && sensors.receivedAt >= since ? sensors.receivedAt : undefined;
+  const due = received !== undefined ? received + PHONE_SENSORS.staleMs : since + PHONE_SENSORS.firstMs;
+  const held = s.signals?.conditions.PHONE_SENSORS_UNAVAILABLE;
+  if (now < due || (held && held.clearedAt === undefined)) return undefined;
+  return { at: due, reason: expected === "not_consented" ? "not_consented" : received !== undefined || sensors ? "stopped" : "not_received" };
+}
+
+const roundTo = (value: number, step: number) => Math.round(Math.round(value / step) * step * 10) / 10;
+
+/** The raw conditions one sample shows (before the open time), with the facts behind each. */
+function sensorConditions(s: SessionRow, row: SensorRow): Partial<Record<SensorKey, Record<string, number>>> {
+  const P = PHONE_SENSORS;
+  const out: Partial<Record<SensorKey, Record<string, number>>> = {};
+  const tilt = row.tilt ?? 0, motion = row.motion ?? 0;
+  if (tilt > P.movedTiltDeg || motion > P.movedMotion) out.PHONE_MOVED = { tilt_deg: tilt, motion };
+  if (row.proximity === "near" && row.tilt !== null && tilt >= P.toEarTiltDeg) out.PHONE_TO_EAR = { tilt_deg: tilt };
+  // Covered: each sensor the phone has must agree (iOS has no light sensor), and the server sees the camera dark.
+  const dark = row.light === null ? undefined : row.light <= P.coveredLightMax;
+  const near = row.proximity === null ? undefined : row.proximity === "near";
+  if ((dark ?? near ?? false) && (near ?? dark ?? false) && phoneCameraDark(s)) out.PHONE_COVERED = { light: row.light ?? -1 };
+  if (row.magnetic !== null && row.magnetic > P.magneticDeltaUt) out.MAGNETIC_ANOMALY = { change_ut: row.magnetic };
+  return out;
+}
+
+function sensorDetails(key: SensorKey, peak: Record<string, number>): FindingDetails {
+  switch (key) {
+    case "PHONE_MOVED": return { reason: peak.tilt_deg > PHONE_SENSORS.movedTiltDeg ? "turned" : "motion", tilt_deg: roundTo(peak.tilt_deg, 5), motion: roundTo(peak.motion, 0.5) };
+    case "PHONE_TO_EAR": return { tilt_deg: roundTo(peak.tilt_deg, 5) };
+    case "PHONE_COVERED": return peak.light >= 0 ? { camera_dark: true, light: "dark" } : { camera_dark: true };
+    case "MAGNETIC_ANOMALY": return { change_ut: roundTo(peak.change_ut, 5) };
+  }
+}
+
+/** One sample through the open-time clocks: a condition opens once it has held for its open time, on the samples' time. */
+function noteSensorSample(store: Store, s: SessionRow, sensors: SensorState, row: SensorRow) {
+  const raw = sensorConditions(s, row);
+  for (const key of SENSOR_KEYS) {
+    const facts = raw[key];
+    if (!facts) {
+      delete sensors.pending[key];
+      delete sensors.peak[key];
+      release(store, s, key, row.at);
+      continue;
+    }
+    sensors.pending[key] ??= row.at;
+    const peak = sensors.peak[key] ??= {};
+    for (const [name, value] of Object.entries(facts)) peak[name] = Math.max(peak[name] ?? -Infinity, value);
+    if (row.at - sensors.pending[key] >= OPEN_MS[key]) hold(store, s, key, sensors.pending[key], sensorDetails(key, peak), row.at);
+  }
+}
+
+/** End the open sensor conditions now (a pause, the end): the phone stops sending then. With `apply` false only says whether any is open. */
+function closeSensorConditions(store: Store, s: SessionRow, now: number, apply: boolean) {
+  const st = s.signals;
+  if (!st) return false;
+  const keys = SENSOR_KEYS.filter((key) => st.conditions[key]);
+  const pending = !!st.sensors && Object.keys(st.sensors.pending).length > 0;
+  if (!keys.length && !pending) return false;
+  if (!apply) return true;
+  for (const key of keys) {
+    const c = st.conditions[key];
+    delete st.conditions[key];
+    if (c.episodeId) { c.clearedAt ??= now; report(store, s, key, c, "end", now); }
+  }
+  if (st.sensors) { st.sensors.pending = {}; st.sensors.peak = {}; }
+  return true;
+}
+
+/** The phone's sensor state for the console tile: the open sensor conditions, in plain words. */
+export function phoneSensorState(s: SessionRow): { flags: string[]; at?: number } {
+  const conditions = s.signals?.conditions ?? {};
+  const flags = Object.keys(TILE_FLAGS).filter((key) => conditions[key]?.episodeId && conditions[key].clearedAt === undefined).map((key) => TILE_FLAGS[key]);
+  const at = s.signals?.sensors?.lastAt;
+  return at ? { flags, at } : { flags };
+}
+
+/** Push the tile's sensor state when it changed. With `apply` false only says whether it changed. */
+function syncSensorTile(store: Store, s: SessionRow, apply: boolean) {
+  const sensors = s.signals?.sensors;
+  const state = phoneSensorState(s);
+  const shown = state.flags.join(",");
+  if (!sensors || (sensors.shown ?? "") === shown) return false;
+  if (apply) {
+    sensors.shown = shown;
+    store.appendStream(s.examId, { op: "upsert", session_id: s.id, patch: { phone_sensors: state } });
+  }
+  return true;
+}
+
+/**
+ * A request of telemetry from the phone (POST /sessions/{id}/phone-sensors, validated by
+ * phone-sensors.ts). Batches are taken in sequence order: one already taken is acknowledged without
+ * being applied again. Samples are dated on the server's clock (the request's arrival less how long
+ * before sending the phone took them), never later than now, never before the last sample taken and
+ * never more than PHONE_SENSORS.maxBackdateMs back. While the candidate is not in the exam they are
+ * kept but raise nothing.
+ */
+export function notePhoneSensors(store: Store, sessionId: string, deviceId: string, body: SensorBatchBody, now = Date.now()) {
+  const s = store.sessions.get(sessionId);
+  if (!s || ended(s)) return { accepted: 0, duplicates: 0, lastSeq: 0 };
+  const st = state(s);
+  const previous = st.sensors;
+  if (!previous || previous.deviceId !== deviceId) {
+    st.sensors = { deviceId, lastSeq: 0, lastAt: previous?.lastAt ?? 0, receivedAt: now, batches: previous?.batches ?? 0, missing: previous?.missing ?? 0,
+      dropped: previous?.dropped ?? 0, sensors: body.sensors, recent: previous?.recent ?? [], pending: {}, peak: {}, shown: previous?.shown };
+  }
+  const sensors = st.sensors!;
+  sensors.sensors = { ...body.sensors };
+  sensors.receivedAt = now;
+  const offset = now - body.sent_at;
+  let accepted = 0, duplicates = 0;
+  for (const batch of body.batches) {
+    if (batch.seq <= sensors.lastSeq) { duplicates += 1; continue; }
+    if (sensors.lastSeq > 0) sensors.missing += batch.seq - sensors.lastSeq - 1;
+    sensors.lastSeq = batch.seq;
+    sensors.batches += 1;
+    sensors.dropped += batch.dropped ?? 0;
+    accepted += 1;
+    for (const sample of batch.samples) {
+      const at = Math.min(now, Math.max(sensors.lastAt, now - PHONE_SENSORS.maxBackdateMs, sample.t + offset));
+      const { t: _phoneClock, ...features } = sample;
+      const row: SensorRow = { at, ...features };
+      sensors.lastAt = at;
+      sensors.recent.push(row);
+      if (live(store, s)) noteSensorSample(store, s, sensors, row);
+    }
+    if (sensors.recent.length > PHONE_SENSORS.recentKept) sensors.recent.splice(0, sensors.recent.length - PHONE_SENSORS.recentKept);
+  }
+  // The stream is back, unless the phone says it has no sensor to read.
+  const none = Object.values(body.sensors).every((available) => !available);
+  if (none) hold(store, s, "PHONE_SENSORS_UNAVAILABLE", now, { reason: "no_sensors" }, now);
+  else release(store, s, "PHONE_SENSORS_UNAVAILABLE", now);
+  syncSensorTile(store, s, true);
+  return { accepted, duplicates, lastSeq: sensors.lastSeq };
+}
+
+/** Periodic sensor work for one session: overdue telemetry, the end of a pause, the tile. */
+function sensorWork(store: Store, s: SessionRow, now: number, apply: boolean) {
+  let due = false;
+  if (!live(store, s) || ended(s)) {
+    if (closeSensorConditions(store, s, now, apply)) due = true;
+    const sensors = s.signals?.sensors;
+    if (ended(s) && sensors?.recent.length) {
+      due = true;
+      // Data minimisation: the samples go when the session ends; the counts stay with its record.
+      if (apply) sensors.recent = [];
+    }
+  }
+  const overdue = ended(s) ? undefined : sensorsOverdue(store, s, now);
+  if (overdue) {
+    due = true;
+    if (apply) hold(store, s, "PHONE_SENSORS_UNAVAILABLE", overdue.at, { reason: overdue.reason }, now);
+  }
+  if (syncSensorTile(store, s, apply)) due = true;
+  return due;
+}
+
 // ---------------------------------------------------------------- consent withdrawn mid-exam (#128)
 
 /** Capabilities the exam needs while the candidate takes it. Integrity checks are part of every laptop exam that granted them. */
@@ -1117,6 +1424,8 @@ function requiredCapabilities(store: Store, examId: string): [ConsentDevice, Con
     ["laptop", "integrity"],
     ...(policy.phoneEvidence ? [["phone", "snapshot"] as [ConsentDevice, ConsentCapability]] : []),
     ...(policy.phoneEvidence && policy.camera ? [["phone", "live_video"] as [ConsentDevice, ConsentCapability]] : []),
+    // Phone lockdown mode (SDD §12.6): always on for phone-evidence exams.
+    ...(policy.phoneEvidence && policy.camera ? [["phone", "sensors"] as [ConsentDevice, ConsentCapability]] : []),
   ];
 }
 
@@ -1605,6 +1914,7 @@ function sessionWork(store: Store, s: SessionRow, now: number, apply: boolean) {
       else release(store, s, "LAPTOP_DEGRADED", now);
     }
   }
+  if (sensorWork(store, s, now, apply)) due = true;
   const overdue = hintsOverdue(store, s, now);
   if (overdue) {
     due = true;

@@ -74,7 +74,7 @@ MICROPHONE_CONSENT_TEXT = (
     "a legal reason.\n"
     "When it stops: as soon as your exam ends, is paused or you close this app.")
 # Consent notices (#104; v2 for #107; v3 for #123). The texts must match the current notice file
-# (server/consent/notices.v3.json) exactly: the server stores the SHA-256 of the text shown and
+# (server/consent/notices.v4.json; its laptop notices are unchanged since v3) exactly: the server stores the SHA-256 of the text shown and
 # refuses a notice it did not publish. The camera and integrity notices are shown as their agreement
 # sentence (the checkbox) with the details right below it; the hashed text is both, joined by one space.
 CAMERA_CONSENT_NOTICE = "laptop.camera.v3"
