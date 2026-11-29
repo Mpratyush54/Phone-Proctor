@@ -1,0 +1,39 @@
+# Production / staging control plane on one host, driven by deploy/scripts/remote-deploy.sh
+# (.github/workflows/deploy.yml copies both files to DEPLOY_PATH on the host). See docs/releasing.md.
+#
+# - The image tag comes from .env next to this file (PP_CONTROL_PLANE_IMAGE), written by the deploy
+#   script. Do not edit it by hand: use the Deploy workflow or `remote-deploy.sh rollback`.
+# - control-plane.env holds DATABASE_URL, secrets, OIDC, ORIGIN_ALLOWLIST, TRUST_PROXY, LiveKit, ...
+#   (written from the CONTROL_PLANE_ENV secret, mode 0600). It also overrides the image defaults
+#   (NODE_ENV=production, *_HOST=0.0.0.0, ports 8080/8081/8082).
+# - PostgreSQL is external (RDS, or PostgreSQL on this or another host): only DATABASE_URL points at it.
+# - TLS, the domain and the managed-desktop mTLS stay on the host's nginx
+#   (infra/managed-desktop.nginx.conf.example), which proxies to the loopback ports published here.
+# - For two instances behind HAProxy use deploy/compose/docker-compose.ha.yml instead (manual).
+
+name: phone-proctor
+
+services:
+  control-plane:
+    image: ${PP_CONTROL_PLANE_IMAGE:?set by remote-deploy.sh}
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 20s
+    env_file: ./control-plane.env
+    environment:
+      # Evidence lives on the named volume below (back it up with the database and the keys).
+      EVIDENCE_DIR: /var/lib/phone-proctor/evidence
+    ports:
+      # API + console (nginx "location /") and the agent/console WebSocket gateway. Loopback only.
+      - "127.0.0.1:${PP_API_PORT:-8080}:8080"
+      - "127.0.0.1:${PP_GATEWAY_PORT:-8081}:8081"
+    volumes:
+      - evidence:/var/lib/phone-proctor/evidence
+    ulimits:
+      nofile: { soft: 65536, hard: 65536 }
+    logging:
+      driver: json-file
+      options: { max-size: "50m", max-file: "5" }
+
+volumes:
+  evidence:

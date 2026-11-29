@@ -1,0 +1,307 @@
+# Release: build, test and publish one version of Phone-Proctor. See docs/releasing.md.
+#
+# - Push a tag vX.Y.Z (or vX.Y.Z-rc.1 for a pre-release) whose X.Y.Z equals the VERSION file:
+#   images go to GHCR (tags X.Y.Z and sha-<commit>, plus latest for final releases), desktop
+#   installers are built, and a GitHub Release is created with notes, SHA256SUMS and SBOMs.
+# - Run it by hand (workflow_dispatch) on a branch for a dry run: everything is built and tested,
+#   the would-be release is uploaded as a workflow artifact, and nothing is published. Run it by
+#   hand on a tag with dry_run unticked to redo a failed release of that tag.
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+", "v[0-9]+.[0-9]+.[0-9]+-*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and test only; publish nothing (always on for a branch)
+        type: boolean
+        default: true
+      desktop:
+        description: Build the Windows/macOS installers (needs the DESKTOP_* variables or the inputs below)
+        type: boolean
+        default: true
+      desktop_api:
+        description: Override DESKTOP_API (institution HTTPS origin)
+        type: string
+        default: ""
+      desktop_gateway:
+        description: Override DESKTOP_GATEWAY (WSS /agent endpoint)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    name: Version and plan
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+      publish: ${{ steps.v.outputs.publish }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+      sha: ${{ steps.v.outputs.sha }}
+      owner: ${{ steps.v.outputs.owner }}
+      desktop: ${{ steps.d.outputs.desktop }}
+      desktop_api: ${{ steps.d.outputs.api }}
+      desktop_gateway: ${{ steps.d.outputs.gateway }}
+      desktop_cert_windows: ${{ steps.d.outputs.cert_windows }}
+      desktop_cert_macos: ${{ steps.d.outputs.cert_macos }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        name: Resolve the version
+        env:
+          DRY_RUN_INPUT: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          base="$(tr -d '[:space:]' < VERSION)"
+          [[ "$base" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error file=VERSION::VERSION must contain X.Y.Z, found '$base'"; exit 1; }
+          sha="$(git rev-parse --short=12 HEAD)"
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            tag="$GITHUB_REF_NAME"
+            [[ "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::Tag '$tag' is not vX.Y.Z or vX.Y.Z-pre"; exit 1; }
+            if [[ "${BASH_REMATCH[1]}" != "$base" ]]; then
+              echo "::error file=VERSION::Tag $tag does not match VERSION ($base). Bump VERSION (and CHANGELOG.md) in a commit, then tag that commit v$base."
+              exit 1
+            fi
+            version="${tag#v}"
+            # A tag push publishes; a manual run on a tag publishes only with dry_run unticked.
+            if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$DRY_RUN_INPUT" == "true" ]]; then publish=false; else publish=true; fi
+          else
+            tag=""
+            version="${base}-dryrun.${sha}"
+            publish=false
+          fi
+          prerelease=false; [[ "$version" == *-* ]] && prerelease=true
+          {
+            echo "version=$version"; echo "tag=$tag"; echo "publish=$publish"; echo "prerelease=$prerelease"; echo "sha=$sha"
+            echo "owner=${GITHUB_REPOSITORY_OWNER,,}"
+          } >> "$GITHUB_OUTPUT"
+          echo "### Release plan" >> "$GITHUB_STEP_SUMMARY"
+          echo "version \`$version\`, tag \`${tag:-none}\`, publish **$publish**, pre-release $prerelease" >> "$GITHUB_STEP_SUMMARY"
+      - id: d
+        name: Resolve the desktop installer settings
+        env:
+          WANT: ${{ github.event_name != 'workflow_dispatch' || inputs.desktop }}
+          API: ${{ inputs.desktop_api || vars.DESKTOP_API }}
+          GATEWAY: ${{ inputs.desktop_gateway || vars.DESKTOP_GATEWAY }}
+          CERT_WINDOWS: ${{ vars.DESKTOP_CERT_DIR_WINDOWS }}
+          CERT_MACOS: ${{ vars.DESKTOP_CERT_DIR_MACOS }}
+        run: |
+          set -euo pipefail
+          desktop=false
+          if [[ "$WANT" == "true" ]]; then
+            missing=()
+            [[ -n "$API" ]] || missing+=(DESKTOP_API)
+            [[ -n "$GATEWAY" ]] || missing+=(DESKTOP_GATEWAY)
+            [[ -n "$CERT_WINDOWS" ]] || missing+=(DESKTOP_CERT_DIR_WINDOWS)
+            [[ -n "$CERT_MACOS" ]] || missing+=(DESKTOP_CERT_DIR_MACOS)
+            if (( ${#missing[@]} )); then
+              echo "::warning title=Desktop installers skipped::Repository variable(s) not set: ${missing[*]}. The release will have no installers. See docs/releasing.md#configuration."
+            else
+              desktop=true
+            fi
+          fi
+          { echo "desktop=$desktop"; echo "api=$API"; echo "gateway=$GATEWAY"
+            echo "cert_windows=$CERT_WINDOWS"; echo "cert_macos=$CERT_MACOS"; } >> "$GITHUB_OUTPUT"
+
+  images:
+    name: Image ${{ matrix.image }}
+    needs: meta
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        image: [control-plane, ai-worker]
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      LOCAL: phone-proctor-${{ matrix.image }}:ci
+      REMOTE: ghcr.io/${{ needs.meta.outputs.owner }}/phone-proctor-${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/${{ matrix.image }}.Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ${{ env.LOCAL }}
+          build-args: |
+            VERSION=${{ env.VERSION }}
+            REVISION=${{ github.sha }}
+            SOURCE=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+      - name: Image size
+        run: docker image ls "$LOCAL" --format '{{.Repository}}:{{.Tag}} {{.Size}}' | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Rehearse deploy, rollback and failed-deploy recovery (control plane)
+        if: matrix.image == 'control-plane'
+        run: bash deploy/scripts/rehearse-deploy.sh "$LOCAL" "$VERSION"
+      - name: Smoke test (AI worker)
+        if: matrix.image == 'ai-worker'
+        run: bash deploy/scripts/smoke-ai-worker.sh "$LOCAL" "$VERSION"
+      - name: SBOM (SPDX, syft)
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ env.LOCAL }}
+          format: spdx-json
+          output-file: phone-proctor-${{ matrix.image }}-${{ env.VERSION }}.sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - name: Push to GHCR
+        if: needs.meta.outputs.publish == 'true'
+        env:
+          PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+          SHA: ${{ needs.meta.outputs.sha }}
+        run: |
+          set -euo pipefail
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          tags=("$VERSION" "sha-$SHA")
+          [[ "$PRERELEASE" == "true" ]] || tags+=(latest)
+          for t in "${tags[@]}"; do
+            docker tag "$LOCAL" "$REMOTE:$t"
+            docker push --quiet "$REMOTE:$t"
+          done
+          digest="$(docker image inspect --format '{{ index .RepoDigests 0 }}' "$REMOTE:$VERSION")"
+          printf '%s\t%s\n' "$REMOTE:$VERSION" "$digest" > "image-${{ matrix.image }}.txt"
+          echo "pushed ${tags[*]} -> $digest" >> "$GITHUB_STEP_SUMMARY"
+      - name: Record the image (dry run)
+        if: needs.meta.outputs.publish != 'true'
+        run: printf '%s\t%s\n' "$REMOTE:$VERSION" "not pushed (dry run)" > "image-${{ matrix.image }}.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-image-${{ matrix.image }}
+          path: |
+            phone-proctor-${{ matrix.image }}-*.sbom.spdx.json
+            image-${{ matrix.image }}.txt
+          if-no-files-found: error
+
+  desktop:
+    name: Desktop installers
+    needs: meta
+    if: needs.meta.outputs.desktop == 'true'
+    uses: ./.github/workflows/desktop-packages.yml
+    with:
+      api: ${{ needs.meta.outputs.desktop_api }}
+      gateway: ${{ needs.meta.outputs.desktop_gateway }}
+      cert_dir_windows: ${{ needs.meta.outputs.desktop_cert_windows }}
+      cert_dir_macos: ${{ needs.meta.outputs.desktop_cert_macos }}
+      version: ${{ needs.meta.outputs.version }}
+
+  release:
+    name: ${{ needs.meta.outputs.publish == 'true' && 'GitHub Release' || 'Release bundle (dry run)' }}
+    needs: [meta, images, desktop]
+    # Runs when the images succeeded and the installers either succeeded or were skipped.
+    if: ${{ !cancelled() && needs.images.result == 'success' && (needs.desktop.result == 'success' || needs.desktop.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: read
+      pull-requests: read
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      TAG: ${{ needs.meta.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-image-*
+          path: dl/images
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        if: needs.desktop.result == 'success'
+        with:
+          pattern: phone-proctor-*-unsigned
+          path: dl/desktop
+      - name: Assemble assets
+        run: |
+          set -euo pipefail
+          mkdir -p assets
+          cp dl/images/*.sbom.spdx.json assets/
+          # Desktop installers, renamed with the version and architecture (all unsigned; docs/releasing.md).
+          if [[ -d dl/desktop ]]; then
+            for dir in dl/desktop/*/; do
+              os="$(basename "$dir")"; os="${os#phone-proctor-}"; os="${os%-unsigned}"
+              case "$os" in
+                windows-latest) arch=windows-x64 ;;
+                macos-latest) arch=macos-arm64 ;;
+                macos-15-intel) arch=macos-x64 ;;
+                *) arch="$os" ;;
+              esac
+              for f in "$dir"*; do
+                case "$f" in
+                  *-Setup.exe) cp "$f" "assets/Phone-Proctor-${VERSION}-${arch}-unsigned-Setup.exe" ;;
+                  *.dmg) cp "$f" "assets/Phone-Proctor-${VERSION}-${arch}-unsigned.dmg" ;;
+                esac
+              done
+            done
+          fi
+          (cd assets && sha256sum -- * > SHA256SUMS)
+          ls -l assets
+      - name: Release notes
+        run: |
+          set -euo pipefail
+          ref="${TAG:-HEAD}"
+          {
+            if [[ "$VERSION" == *-* ]]; then echo "> Pre-release. Not for production exams."; echo; fi
+            echo "## Container images"
+            echo
+            echo "| Image | Digest |"
+            echo "| --- | --- |"
+            for f in dl/images/image-*.txt; do IFS=$'\t' read -r ref_ digest < "$f"; echo "| \`$ref_\` | \`$digest\` |"; done
+            echo
+            echo "Deploy with the **Deploy** workflow (environment + version \`$VERSION\`); see docs/releasing.md."
+            echo
+            if ls assets/*.exe assets/*.dmg >/dev/null 2>&1; then
+              echo "## Desktop installers"
+              echo
+              echo "Windows and macOS installers are **unsigned** (signing is a manual step, docs/releasing.md). Verify downloads with \`sha256sum -c SHA256SUMS\`."
+              echo
+            else
+              echo "_No desktop installers in this release (DESKTOP_* repository variables not set)._"
+              echo
+            fi
+            bash tools/release-notes.sh "$ref" "$VERSION"
+          } > notes.md
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the release bundle (dry run)
+        if: needs.meta.outputs.publish != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-${{ env.VERSION }}
+          path: |
+            assets/
+            notes.md
+      - name: Create the GitHub Release
+        if: needs.meta.outputs.publish == 'true'
+        env:
+          PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          flags=(--verify-tag --title "Phone-Proctor $TAG" --notes-file notes.md)
+          if [[ "$PRERELEASE" == "true" ]]; then flags+=(--prerelease); else flags+=(--latest); fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # Re-run of a release: refresh notes and assets.
+            gh release edit "$TAG" --notes-file notes.md
+            gh release upload "$TAG" assets/* --clobber
+          else
+            gh release create "$TAG" "${flags[@]}" assets/*
+          fi
+          echo "Release: $(gh release view "$TAG" --json url --jq .url)" >> "$GITHUB_STEP_SUMMARY"

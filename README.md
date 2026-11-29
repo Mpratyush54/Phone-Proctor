@@ -31,6 +31,10 @@ The desktop app opens the camera after an authorized start and releases it on pa
 
 Production mode requires HTTPS, WSS, and an institution-issued device certificate. The [Android companion repository](https://github.com/Mpratyush54/exam-protector-mobile) contains its native build and setup instructions.
 
+## Releases and deployment
+
+Versions, container images, desktop installers and GitHub Releases are produced by the Release workflow; staging and production are deployed (and rolled back) by the Deploy workflow. See [releasing and deploying](docs/releasing.md) for how to cut a release, the secrets to configure and what is still manual.
+
 ## Verification
 
 ```powershell
