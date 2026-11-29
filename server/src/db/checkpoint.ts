@@ -12,7 +12,9 @@ import { accrueClock } from "../assessment.js";
 import { Dirty, StoreTracker, trackerOf, type Recorder } from "./tracking.js";
 import { assemble, IncrementalModel, isManifest, readRows, writePlan, type Manifest } from "./incremental.js";
 
-export const CHECKPOINT_EXCLUDED: ReadonlySet<string> = new Set(["pepper", "healthSnap", "redisDown", "presence", "liveViewers", "liveSignals"]);
+export const CHECKPOINT_EXCLUDED: ReadonlySet<string> = new Set(["pepper", "healthSnap", "redisDown", "presence", "liveViewers", "liveSignals",
+  // Configuration set from AppConfig at startup, not state (network.ts development bypass).
+  "networkDevelopment"]);
 // State added after checkpoints already existed: older checkpoints keep the defaults.
 const ADDITIVE_MAPS = new Set(["agentCapabilities", "assessments", "candidateAccess", "candidateCredentials", "examAttempts",
   "eventsIngested", "cameraFlags", "auditFlushed", "triageItems", "triageSampledAt",
@@ -81,8 +83,10 @@ export function restoreStore(store: Store, state: State, options: { owned?: bool
   for (const key of Object.keys(store)) {
     if (CHECKPOINT_EXCLUDED.has(key)) continue;
     if (!(key in state)) {
-      // Additive migration from checkpoints written before agent prechecks existed.
-      if (ADDITIVE_MAPS.has(key)) continue;
+      // Additive migration: a map or set added after this checkpoint was written keeps its empty
+      // default (an upgrade must never refuse to start on existing data). A missing scalar is still
+      // an error: it cannot be told apart from a corrupt checkpoint.
+      if (ADDITIVE_MAPS.has(key) || target[key] instanceof Map || target[key] instanceof Set) continue;
       throw new Error(`checkpoint missing state: ${key}`);
     }
     const current = target[key];
