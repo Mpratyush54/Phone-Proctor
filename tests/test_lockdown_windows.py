@@ -380,6 +380,29 @@ def test_an_exception_installing_the_hook_is_an_unavailable_lock():
     assert lockdown.state == lw.UNAVAILABLE and reports == [{"action": "unavailable", "reason": "hook_refused"}]
 
 
+def test_a_hook_thread_that_fails_mid_exam_is_reported_unavailable_and_retried_later():
+    api = FakeApi()
+    crash = threading.Event()
+    def failing(on_key, on_tick, tick_ms, ready):
+        api.on_key, api.on_tick, api.hooked = on_key, on_tick, True
+        ready(True, 7)
+        crash.wait(5)
+        api.hooked = False
+        raise OSError("message loop failed")
+    api.run_hook_loop = failing
+    lockdown, api, clock, reports = make(api)
+    lockdown.update(True, EXAM)
+    assert lockdown.engaged
+    crash.set()
+    lockdown._thread.join(5)
+    lockdown.update(True, EXAM)
+    assert {"action": "released", "reason": "hook_failed"} in reports
+    assert reports[-1] == {"action": "unavailable", "reason": "hook_failed"}
+    assert lockdown.state == lw.UNAVAILABLE
+    lockdown.update(True, EXAM)
+    assert actions(reports).count("engaged") == 1  # not before RETRY_S
+
+
 # ---------------------------------------------------------------- never trapped
 
 def test_a_hung_gui_thread_releases_the_lock_by_itself():

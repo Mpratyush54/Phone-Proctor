@@ -369,7 +369,7 @@ class RealWin32:
                 result = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
                 if result == 0 or result == -1:
                     break
-                if msg.message == self.WM_TIMER and msg.hwnd is None:
+                if msg.message == self.WM_TIMER and not msg.hWnd:
                     if on_tick() is False:
                         break
                     continue
@@ -514,8 +514,12 @@ class Lockdown:
         self._heartbeat = self.clock()
         with self._lock:
             if self.state == ENGAGED and (self._thread is None or not self._thread.is_alive()):
-                # The hook thread stopped by itself (GUI not answering, hook removed by Windows).
-                self._finish(self._exit_reason or "hook_stopped")
+                # The hook thread stopped by itself: the GUI stopped answering or Windows removed the
+                # hook (engaged again below), or it failed (unavailable, tried again after RETRY_S).
+                failed = self._exit_reason is None
+                self._finish(self._exit_reason or "hook_failed")
+                if failed:
+                    self._unavailable("hook_failed")
             if not (wanted and hwnd):
                 if self.state == ENGAGED:
                     self.release(reason)
@@ -674,7 +678,8 @@ class Lockdown:
             elif decision.action == REPORT:
                 self._pending.append((decision.reason,))
             elif decision.action == REPLAY:
-                self._replays.append(decision.chord)
+                if not self.log_only:  # log-only passed the original keys: replaying would press them twice
+                    self._replays.append(decision.chord)
                 self._pending.append(("replayed", decision.reason))
         if self.log_only:
             return False
