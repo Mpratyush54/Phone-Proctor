@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { randomUUID } from "node:crypto";
 import { WebSocket } from "ws";
 import { startGateway } from "../src/gateway.js";
 import { Store } from "../src/store.js";
@@ -9,6 +10,9 @@ import { FINDING_LABELS, FINDING_TYPES, RISK, WORKER_FINDING_TYPES, findingSchem
 import { LOCKDOWN_MERGE_MS, lockdownAssistive, noteLockdownEvent, prepareLockdownEvent } from "../src/signals.js";
 import { policySchema, SECURE_DEFAULT_POLICY } from "../src/validation.js";
 import { grantConsent } from "./helpers/consent.js";
+
+// In-memory stores only (like integrity.test.ts): these fixtures are never written to PostgreSQL.
+delete process.env.DATABASE_URL;
 
 /**
  * Windows exam lockdown (desktop app): the `lockdown` policy flag reaches the laptop in the gateway's
@@ -35,7 +39,7 @@ function fixture(policy: Record<string, unknown> = { ...SECURE_DEFAULT_POLICY },
 let seq = 0;
 function ingest(f: ReturnType<typeof fixture>, payload: Record<string, unknown>) {
   seq += 1;
-  return f.store.ingestEvent(f.session.id, (f.store.cursors.get(f.session.id) ?? 0) + 1, `lock-${seq}`, "b".repeat(64),
+  return f.store.ingestEvent(f.session.id, (f.store.cursors.get(f.session.id) ?? 0) + 1, `lock-${seq}-${randomUUID()}`, "b".repeat(64),
     { event_type: "LOCKDOWN", capability: "workspace", observed_at: Date.now() / 1000, ...payload });
 }
 const episodes = (f: ReturnType<typeof fixture>, type: string) => (f.store.sessions.get(f.session.id)!.ai?.episodes ?? []).filter((e) => e.type === type);
@@ -162,7 +166,7 @@ async function resumed(policy: Record<string, unknown>) {
       refresh_token: f.laptop.refresh_token, session_id: f.laptop.session_id, last_acked_seq: 0 } }));
     const message = await recv();
     assert.equal(message.type, "resumed");
-    ws.send(JSON.stringify({ v: 1, type: "event", seq_no: 1, batch_id: "lock-gw", payload_hash: "c".repeat(64),
+    ws.send(JSON.stringify({ v: 1, type: "event", seq_no: 1, batch_id: `lock-gw-${randomUUID()}`, payload_hash: "c".repeat(64),
       payload: { event_type: "LOCKDOWN", capability: "workspace", action: "blocked", attempts: 1, keys: ["windows_key"] } }));
     assert.equal((await recv()).type, "ack");
     return { payload: message.payload, f };
