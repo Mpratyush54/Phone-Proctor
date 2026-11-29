@@ -1651,7 +1651,7 @@ function oldestShardPoll(store: Store, examId: string, now: number): number | un
   return oldest;
 }
 
-function watchedExams(store: Store) {
+export function watchedExams(store: Store) {
   const exams = new Set<string>();
   for (const s of store.sessions.values()) if (inExam(store, s)) exams.add(s.examId);
   for (const examId of exams) if (mediaPolicy(store, examId).transport !== "livekit") exams.delete(examId);

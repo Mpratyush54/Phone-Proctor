@@ -31,13 +31,23 @@ export function Icon({ name, size = 18 }: { name: string; size?: number }) {
     box: <><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9Z"/><path d="m4 7.5 8 4.5 8-4.5M12 12v9"/></>,
     broadcast: <><circle cx="12" cy="12" r="2"/><path d="M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7M5.6 5.6a9 9 0 0 0 0 12.8M18.4 5.6a9 9 0 0 1 0 12.8"/></>,
     clock: <><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></>,
+    settings: <><circle cx="12" cy="12" r="3"/><path d="M12 2.5v3M12 18.5v3M4.6 4.6l2.1 2.1M17.3 17.3l2.1 2.1M2.5 12h3M18.5 12h3M4.6 19.4l2.1-2.1M17.3 6.7l2.1-2.1"/></>,
+    flag: <><path d="M5 21V4M5 4h11l-2 4 2 4H5"/></>,
+    panel: <><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></>,
     menu: <path d="M4 6h16M4 12h16M4 18h16"/>, close: <path d="m6 6 12 12M18 6 6 18"/>,
   };
   return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{paths[name] || paths.exams}</svg>;
 }
 
 /** Shell-provided slots: page actions render in the top bar and the page title becomes the last breadcrumb. */
-export const ShellContext = React.createContext<{ actions: HTMLElement | null; setTitle: (title: string | null) => void } | null>(null);
+export const ShellContext = React.createContext<{ actions: HTMLElement | null; setTitle: (title: string | null) => void;
+  /** The breadcrumb's slot for the exam workspace (name, code, status chip). */ crumb?: HTMLElement | null } | null>(null);
+
+/** Renders into the top bar's breadcrumb slot (the exam workspace header), or nowhere without a shell. */
+export function TopbarCrumb({ children }: { children: React.ReactNode }) {
+  const shell = React.useContext(ShellContext);
+  return shell?.crumb ? createPortal(children, shell.crumb) : null;
+}
 
 export function usePageTitle(title: string | undefined) {
   const shell = React.useContext(ShellContext);

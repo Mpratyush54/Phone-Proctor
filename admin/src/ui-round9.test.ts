@@ -4,7 +4,7 @@ import test from "node:test";
 import { wallSignals, ALERT_WINDOW_MS } from "./wall-alerts.ts";
 import { findingMatches, pagerState } from "./findings.ts";
 import { LatestOnly } from "./refresh-gate.ts";
-import { loadAttention } from "./home-attention.ts";
+import { loadExamRows, sortExams, totalWaiting, type ExamRow } from "./exam-list.ts";
 import { queueWindow } from "./queue-page.ts";
 import { phoneSnapshot, seatPlaceholder } from "./desk-status.ts";
 import { findingLabel, itemHeadline, describeFinding, type QueueList } from "./queue.ts";
@@ -118,23 +118,22 @@ const queue = (exam: string, n: number): QueueList => ({ exam_id: exam, server_t
   id: `${exam}-${i}`, session_id: "s", display_name: "C", kind: "alert", severity: "low", reason: "", types: [], evidence: [], risk: 0, status: "open",
   escalated: false, created_at: i, updated_at: i, claimed_by: null, claimed_by_me: false, claim_until: null })) });
 
-test("r9 Home's Needs attention covers every open exam, not the first 10", async () => {
-  const exams = Array.from({ length: 23 }, (_, i) => ({ id: `e${i}`, title: `Exam ${i}` }));
-  let inFlight = 0, peak = 0;
-  const result = await loadAttention(exams, async (id) => {
-    inFlight++; peak = Math.max(peak, inFlight);
-    await new Promise((r) => setTimeout(r, 1));
-    inFlight--;
-    if (id === "e7") throw new Error("down");
-    return queue(id, 1);
-  }, 5);
-  assert.equal(result.total, 22);
-  assert.equal(result.rows.length, 22);
-  assert.equal(result.failed, 1);
-  assert.ok(peak <= 5, `at most 5 at once, saw ${peak}`);
-  const source = readFileSync(new URL("./pages/Home.tsx", import.meta.url), "utf8");
+test("r9 the Exams list's flags waiting covers every exam, not the first 10 (one read per 50 exams, not one queue per exam)", async () => {
+  const row = (i: number): ExamRow => ({ id: `e${i}`, code: `E${i}`, title: `Exam ${i}`, status: i % 3 ? "OPEN" : "DRAFT", version: 1, closed_at: null, duration_minutes: 30,
+    candidates: { total: 1, joined: 0, in_exam: 0, finished: 0 }, flags_waiting: i === 7 ? null : 1, alarms: i === 4 ? ["checks"] : [] });
+  const all = Array.from({ length: 123 }, (_, i) => row(i));
+  const asked: number[] = [];
+  const rows = await loadExamRows(async (cursor) => { asked.push(cursor); const items = all.slice(cursor, cursor + 50); return { items, next_cursor: cursor + items.length }; });
+  assert.equal(rows.length, 123);
+  assert.deepEqual(asked, [0, 50, 100]);
+  assert.equal(totalWaiting(rows), 122, "an exam without live-view rights (null) counts nothing");
+  const sorted = sortExams(rows);
+  assert.equal(sorted[0].id, "e4", "an open exam with an alarm comes first");
+  assert.ok(sorted.findIndex((r) => r.status === "DRAFT") > sorted.map((r) => r.status).lastIndexOf("OPEN"), "open exams before drafts");
+  const source = readFileSync(new URL("./pages/Exams.tsx", import.meta.url), "utf8");
   assert.doesNotMatch(source, /slice\(0, 10\)/);
-  assert.match(source, /setInterval\(attention\.refresh/);
+  assert.match(source, /setInterval\(exams\.refresh/);
+  assert.match(source, /\/api\/v1\/console\/exams/);
 });
 
 test("r9 Interrupted and Blocked tiles say so, not 'Waiting for session'", () => {
@@ -187,21 +186,21 @@ test("r9 no interface text under 12px in the console stylesheet", () => {
   assert.deepEqual(small, []);
 });
 
-test("r9 DESIGN.md lists Privacy in the nav and the Home layout", () => {
+test("r9 DESIGN.md lists the redesigned nav: Exams, Review, Settings", () => {
   const doc = readFileSync(new URL("../DESIGN.md", import.meta.url), "utf8");
-  assert.match(doc, /plain nav rows 28px high \(Home, Exams, Live desk, Review, Appeals, Platform health, Privacy\)/);
+  assert.match(doc, /plain nav rows 28px high \(Exams; Review with Appeals as a tab; Settings with Privacy, Staff and Platform health\)/);
 });
 
 // ---- 6. Layout measured against the reference workspace screens
-test("r9 shell and Home layout follow the reference measurements", () => {
+test("r9 shell layout follows the reference measurements; pages use the full width", () => {
   const css = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
   assert.match(css, /--topbar-height: 48px;/);
   assert.match(css, /--text-greeting: 20px;/);
   assert.match(css, /\.nav-link \{[^}]*min-height: 28px;/);
-  assert.match(css, /main\.home \{ max-width: 700px;/);
+  assert.match(css, /^main \{ max-width: none;/m, "no max-width column wasting the screen");
   assert.match(css, /\.section-heading h2 \.count \{[^}]*background: none;/);
   const shell = readFileSync(new URL("./main.tsx", import.meta.url), "utf8");
   assert.doesNotMatch(shell, /<li><Link to="\/home">\{workspaceName\}<\/Link><\/li>/, "no workspace crumb");
   assert.match(shell, /className="crumb-section"/);
-  assert.match(readFileSync(new URL("./pages/Home.tsx", import.meta.url), "utf8"), /<main className="home">/);
+  assert.match(shell, /"\/home", "\/live", "\/appeals", "\/platform"\]\.map/, "old addresses redirect");
 });

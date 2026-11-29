@@ -31,6 +31,6 @@ export function FindReference() {
     {match.loading ? <Loading label="Looking up the reference…"/>
       : !match.error && <EmptyState large title={reference ? "No candidate found" : "That isn't a reference"}
         description={reference ? "No candidate in an open exam has this reference. Check the eight characters on the candidate's screen." : "A reference has eight letters and digits, as shown on the candidate's exam page."}
-        action={<Link className="button" to="/live">Back to Live desk</Link>}/>}
+        action={<Link className="button" to="/exams?status=open">Back to open exams</Link>}/>}
   </main>;
 }

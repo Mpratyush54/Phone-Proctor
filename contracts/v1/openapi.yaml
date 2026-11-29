@@ -1418,6 +1418,85 @@ paths:
           description: OK
         default:
           $ref: "#/components/responses/Error"
+  /api/v1/console/exams:
+    get:
+      tags: [Exams]
+      summary: Exams list for the console
+      description: |
+        Every exam in the caller's scope, 50 per page like `GET /api/v1/exams`, with its candidate
+        counts. `flags_waiting` (open queue items, exam-wide ones included) and `alarms` (exam-wide
+        alarms that are on: `checks`, `behind`, `media`) are given only where the caller has
+        `session.live_view` on the exam; otherwise `flags_waiting` is null. A read: nothing changes.
+      operationId: listConsoleExams
+      parameters:
+        - in: query
+          name: cursor
+          schema: { type: integer, minimum: 0 }
+      responses:
+        "200":
+          description: One page of exams
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConsoleExamList"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/workspace:
+    get:
+      tags: [Exams]
+      summary: Exam workspace header and tab counts
+      description: |
+        Needs `exam.read` on the exam. The exam (status, question paper, policy rules), the caller's
+        permissions on this exam (`my_permissions`, from the roles assigned on it), candidate counts
+        per status, checks waiting for review, flags waiting (null without `session.live_view`),
+        exam-wide alarms and what setup still needs. `sign_in_issued` is null without `roster.import`.
+      operationId: getExamWorkspace
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: Workspace header
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExamWorkspace"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/candidates:
+    get:
+      tags: [Enrollments]
+      summary: Candidates of an exam with their progress
+      description: |
+        Needs `session.read` on the exam. One row per enrolled candidate (erased candidates are left
+        out), sorted by name: their status (`not_joined`, `waiting`, `ready`, `in_exam`, `paused`,
+        `interrupted`, `offline`, `finished`), session, phone, checks before the exam, what a waiting
+        candidate still needs, and their open queue items (null without `session.live_view`).
+        `sign_in` is given only with `roster.import`. `counts` are per status before the filter.
+      operationId: listExamCandidates
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - in: query
+          name: status
+          schema: { type: string, enum: [all, not_joined, waiting, ready, in_exam, paused, interrupted, offline, finished], default: all }
+        - in: query
+          name: q
+          description: Matches the name or the candidate ID (User ID), case-insensitive.
+          schema: { type: string, maxLength: 200 }
+        - in: query
+          name: cursor
+          schema: { type: integer, minimum: 0 }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+      responses:
+        "200":
+          description: One page of candidates
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExamCandidateList"
+        default:
+          $ref: "#/components/responses/Error"
   /api/v1/exams/{id}/sessions:
     get:
       tags: [Sessions]
@@ -3488,6 +3567,144 @@ components:
             since: { type: integer }
             recovered_at: { type: [integer, "null"] }
             ended: { type: [string, "null"], enum: [recovered, capped, null] }
+    ConsoleExamList:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        next_cursor: { type: integer }
+        items:
+          type: array
+          items:
+            type: object
+            required: [id, code, title, status, version, candidates, flags_waiting, alarms]
+            properties:
+              id: { type: string }
+              code: { type: string }
+              title: { type: string }
+              status: { type: string, enum: [DRAFT, OPEN, CLOSED] }
+              version: { type: integer }
+              closed_at: { type: [integer, "null"] }
+              duration_minutes: { type: [integer, "null"] }
+              candidates:
+                type: object
+                required: [total, joined, in_exam, finished]
+                properties:
+                  total: { type: integer }
+                  joined: { type: integer }
+                  in_exam: { type: integer }
+                  finished: { type: integer }
+              flags_waiting: { type: [integer, "null"] }
+              alarms:
+                type: array
+                items: { type: string, enum: [checks, behind, media] }
+    ExamWorkspace:
+      type: object
+      required: [exam, my_permissions, counts, alarms, setup, server_time]
+      properties:
+        exam:
+          type: object
+          required: [id, code, title, status, version, has_question_paper, question_count, policy]
+          properties:
+            id: { type: string }
+            code: { type: string }
+            title: { type: string }
+            status: { type: string }
+            version: { type: integer }
+            closed_at: { type: [integer, "null"] }
+            has_question_paper: { type: boolean }
+            question_count: { type: integer }
+            duration_minutes: { type: [integer, "null"] }
+            policy:
+              type: object
+              required: [version, immutable, rules]
+              properties:
+                version: { type: integer }
+                immutable: { type: boolean }
+                rules:
+                  type: object
+                  description: camera, screen, phone_evidence, prechecks, network_lock_required, hotspot_required
+                  additionalProperties: { type: boolean }
+        my_permissions:
+          type: array
+          items: { type: string }
+        counts:
+          type: object
+          required: [roster, joined, not_joined, waiting, ready, in_exam, paused, interrupted, offline, finished, checks_review, flags_waiting]
+          properties:
+            roster: { type: integer }
+            joined: { type: integer }
+            not_joined: { type: integer }
+            waiting: { type: integer }
+            ready: { type: integer }
+            in_exam: { type: integer }
+            paused: { type: integer }
+            interrupted: { type: integer }
+            offline: { type: integer }
+            finished: { type: integer }
+            checks_review: { type: integer }
+            flags_waiting: { type: [integer, "null"] }
+        alarms:
+          type: array
+          items: { type: string, enum: [checks, behind, media] }
+        setup:
+          type: object
+          required: [question_paper, roster, sign_in_issued, staff_assigned, policy_locked]
+          properties:
+            question_paper: { type: boolean }
+            roster: { type: integer }
+            sign_in_issued: { type: [integer, "null"] }
+            staff_assigned: { type: integer }
+            policy_locked: { type: boolean }
+        server_time: { type: integer }
+    ExamCandidateList:
+      type: object
+      required: [items, total, next_cursor, counts, server_time]
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            required: [enrollment_id, user_id, display_name, status, session_id, phone, checks, waiting_for, flags_waiting]
+            properties:
+              enrollment_id: { type: string }
+              user_id: { type: string }
+              display_name: { type: string }
+              minor: { type: boolean }
+              status: { type: string, enum: [not_joined, waiting, ready, in_exam, paused, interrupted, offline, finished] }
+              session_id: { type: [string, "null"] }
+              lifecycle: { type: [string, "null"] }
+              desired: { type: [string, "null"] }
+              connectivity: { type: [string, "null"] }
+              phone:
+                type: [object, "null"]
+                properties:
+                  required: { type: boolean }
+                  state: { type: string }
+                  ready: { type: boolean }
+              checks:
+                type: [object, "null"]
+                properties:
+                  required: { type: integer }
+                  passed: { type: integer }
+                  review: { type: integer }
+                  ready: { type: boolean }
+              waiting_for:
+                type: array
+                items: { type: string }
+              flags_waiting: { type: [integer, "null"] }
+              risk: { type: number }
+              sign_in:
+                type: object
+                properties:
+                  issued: { type: boolean }
+                  issued_at: { type: [string, "null"] }
+                  locked_until: { type: [string, "null"] }
+        total: { type: integer }
+        next_cursor: { type: [integer, "null"] }
+        counts:
+          type: object
+          additionalProperties: { type: integer }
+        server_time: { type: integer }
     TriageQueue:
       type: object
       required: [exam_id, server_time, items, total, ai_worker]

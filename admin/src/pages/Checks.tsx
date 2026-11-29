@@ -11,14 +11,14 @@ import "../components/checks.css";
 
 /** One candidate's open steps, expandable in place for a quick decision. */
 function CandidateRow({ item, expanded, onToggle, refresh }: { item: SessionChecks; expanded: boolean; onToggle: () => void; refresh: () => void }) {
-  const auth = useAuth();
+  const auth = useAuth(); const { id: examId = "" } = useParams();
   const decisions = useCheckDecisions(item.session_id, refresh);
   const tally = counts(item);
   const open = item.steps.filter((s) => s.state === "needs_review" || s.state === "failed");
   const name = item.candidate || "Unnamed candidate";
   return <>
     <tr className={open.length ? "needs-person" : undefined}>
-      <td><Link to={`/sessions/${item.session_id}`}>{name}</Link></td>
+      <td><Link to={`/exams/${examId}/candidates/${item.session_id}`}>{name}</Link></td>
       <td>{item.ready ? <Status value="Ready"/> : <span className="muted">Not finished</span>}</td>
       <td className="checks-count">{tally.passed} of {tally.total} passed</td>
       <td><div className="check-steps">{open.length ? open.map((s) => <span key={s.step}>{stepName(s.step)}</span>) : <span className="muted">Nothing to review</span>}</div></td>
@@ -34,7 +34,7 @@ function CandidateRow({ item, expanded, onToggle, refresh }: { item: SessionChec
 }
 
 /** Exam-level "Checks" page: every candidate's checks before the exam, those needing review first. */
-export function Checks() {
+export function Checks({ embedded = false }: { embedded?: boolean }) {
   const { id = "" } = useParams();
   const exam = useResource<{ code?: string; title?: string }>(() => api(`/api/v1/exams/${id}`), [id]);
   const checks = useResource<ExamChecks>(async () => {
@@ -57,10 +57,9 @@ export function Checks() {
   const review = items.filter((item) => item.steps.some((s) => s.state === "needs_review" || s.state === "failed"));
   const ready = items.filter((item) => item.ready).length;
   const shown = onlyReview ? review : items;
-  return <main>
-    <Link className="back-link" to={`/exams/${id}`}><Icon name="back" size={15}/>Live desk</Link>
-    <PageHeader eyebrow={exam.data?.code} title="Checks before the exam" description="Candidates whose checks need a person come first. Approve a step or ask the candidate to redo it."
-      actions={<button disabled={checks.loading} onClick={checks.retry}><Icon name="refresh" size={16}/>Refresh</button>}/>
+  return <main className={embedded ? "is-embedded" : undefined}>
+    {!embedded && <PageHeader eyebrow={exam.data?.code} title="Checks before the exam" description="Candidates whose checks need a person come first. Approve a step or ask the candidate to redo it."
+      actions={<button disabled={checks.loading} onClick={checks.retry}><Icon name="refresh" size={16}/>Refresh</button>}/>}
     <div className="exam-state-rail"><div><span>Candidates</span><strong>{checks.data ? items.length : "—"}</strong></div><div><span>Ready</span><strong>{checks.data ? ready : "—"}</strong></div><div><span>Need review</span><strong>{checks.data ? review.length : "—"}</strong></div></div>
     <ErrorNotice error={checks.error} retry={checks.retry}/>
     {checks.loading && !checks.data ? <Loading label="Loading checks…"/>
