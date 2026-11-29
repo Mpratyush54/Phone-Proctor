@@ -1,0 +1,78 @@
+{
+ "python": {
+  "language": "python",
+  "entry": "main.py",
+  "files": [
+   {
+    "path": "solution.py",
+    "content": "class Solution:\n    def twoSum(self, nums, target):\n        print('debug')\n        seen = {}\n        for i, n in enumerate(nums):\n            if target - n in seen: return [seen[target - n], i]\n            seen[n] = i\n"
+   },
+   {
+    "path": "main.py",
+    "content": "import sys, json\nimport solution as _s\n_args = json.loads(sys.stdin.read())\n_fn = getattr(_s, \"twoSum\", None)\nif _fn is None:\n    _fn = getattr(_s.Solution(), \"twoSum\")\n_res = _fn(*_args)\nsys.stdout.flush()\nsys.stdout.write(\"\\n\" + \"\\u0001RESULT\\u0001\" + json.dumps(_res) + \"\\n\")\n"
+   }
+  ]
+ },
+ "javascript": {
+  "language": "javascript",
+  "entry": "main.js",
+  "files": [
+   {
+    "path": "main.js",
+    "content": "function twoSum(nums, target) { console.log('debug'); const s = new Map(); for (let i = 0; i < nums.length; i++) { if (s.has(target - nums[i])) return [s.get(target - nums[i]), i]; s.set(nums[i], i); } }\n;(() => {\n  const __args = JSON.parse(require(\"fs\").readFileSync(0, \"utf8\"));\n  const __fn = typeof twoSum === \"function\" ? twoSum : (() => { const s = new Solution(); return s.twoSum.bind(s); })();\n  const __res = __fn(...__args);\n  process.stdout.write(\"\\n\" + \"\\u0001RESULT\\u0001\" + JSON.stringify(__res === undefined ? null : __res) + \"\\n\");\n})();\n"
+   }
+  ]
+ },
+ "java": {
+  "language": "java",
+  "entry": "Main.java",
+  "files": [
+   {
+    "path": "Solution.java",
+    "content": "import java.util.*;\nclass Solution {\n  public int[] twoSum(int[] nums, int target) {\n    System.out.println(\"debug\");\n    Map<Integer,Integer> m = new HashMap<>();\n    for (int i = 0; i < nums.length; i++) { if (m.containsKey(target - nums[i])) return new int[]{m.get(target - nums[i]), i}; m.put(nums[i], i); }\n    return new int[0];\n  }\n}\n"
+   },
+   {
+    "path": "Main.java",
+    "content": "import java.util.*;\nimport java.io.*;\nclass J {\n  String s; int i;\n  J(String s) { this.s = s; }\n  void ws() { while (i < s.length() && Character.isWhitespace(s.charAt(i))) i++; }\n  Object v() {\n    ws(); char c = s.charAt(i);\n    if (c == '[') { i++; List<Object> l = new ArrayList<>(); ws(); if (s.charAt(i) == ']') { i++; return l; }\n      while (true) { l.add(v()); ws(); if (s.charAt(i++) == ']') return l; } }\n    if (c == '\"') { StringBuilder b = new StringBuilder(); i++;\n      while (s.charAt(i) != '\"') { char d = s.charAt(i++); if (d == '\\\\') { char e = s.charAt(i++);\n        if (e == 'n') b.append('\\n'); else if (e == 't') b.append('\\t'); else if (e == 'u') { b.append((char) Integer.parseInt(s.substring(i, i + 4), 16)); i += 4; } else b.append(e); }\n        else b.append(d); } i++; return b.toString(); }\n    if (s.startsWith(\"true\", i)) { i += 4; return Boolean.TRUE; }\n    if (s.startsWith(\"false\", i)) { i += 5; return Boolean.FALSE; }\n    if (s.startsWith(\"null\", i)) { i += 4; return null; }\n    int st = i; while (i < s.length() && \"+-0123456789.eE\".indexOf(s.charAt(i)) >= 0) i++;\n    String n = s.substring(st, i);\n    if (n.contains(\".\") || n.contains(\"e\") || n.contains(\"E\")) return Double.parseDouble(n);\n    return Long.parseLong(n);\n  }\n  @SuppressWarnings(\"unchecked\") static List<Object> l(Object o) { return (List<Object>) o; }\n  static int[] ints(Object o) { List<Object> x = l(o); int[] r = new int[x.size()]; for (int k = 0; k < r.length; k++) r[k] = ((Number) x.get(k)).intValue(); return r; }\n  static long[] longs(Object o) { List<Object> x = l(o); long[] r = new long[x.size()]; for (int k = 0; k < r.length; k++) r[k] = ((Number) x.get(k)).longValue(); return r; }\n  static double[] doubles(Object o) { List<Object> x = l(o); double[] r = new double[x.size()]; for (int k = 0; k < r.length; k++) r[k] = ((Number) x.get(k)).doubleValue(); return r; }\n  static boolean[] bools(Object o) { List<Object> x = l(o); boolean[] r = new boolean[x.size()]; for (int k = 0; k < r.length; k++) r[k] = (Boolean) x.get(k); return r; }\n  static String[] strings(Object o) { List<Object> x = l(o); String[] r = new String[x.size()]; for (int k = 0; k < r.length; k++) r[k] = (String) x.get(k); return r; }\n  static int[][] ints2(Object o) { List<Object> x = l(o); int[][] r = new int[x.size()][]; for (int k = 0; k < r.length; k++) r[k] = ints(x.get(k)); return r; }\n  static double[][] doubles2(Object o) { List<Object> x = l(o); double[][] r = new double[x.size()][]; for (int k = 0; k < r.length; k++) r[k] = doubles(x.get(k)); return r; }\n  static String[][] strings2(Object o) { List<Object> x = l(o); String[][] r = new String[x.size()][]; for (int k = 0; k < r.length; k++) r[k] = strings(x.get(k)); return r; }\n  static String q(String s) { StringBuilder b = new StringBuilder(\"\\\"\"); for (char c : s.toCharArray()) { if (c == '\"' || c == '\\\\') b.append('\\\\').append(c);\n    else if (c < 32) b.append(String.format(\"\\\\u%04x\", (int) c)); else b.append(c); } return b.append('\"').toString(); }\n  static String w(Object o) {\n    if (o == null) return \"null\";\n    if (o instanceof String) return q((String) o);\n    if (o instanceof int[]) { StringBuilder b = new StringBuilder(\"[\"); int[] a = (int[]) o; for (int k = 0; k < a.length; k++) b.append(k > 0 ? \",\" : \"\").append(a[k]); return b.append(\"]\").toString(); }\n    if (o instanceof long[]) { StringBuilder b = new StringBuilder(\"[\"); long[] a = (long[]) o; for (int k = 0; k < a.length; k++) b.append(k > 0 ? \",\" : \"\").append(a[k]); return b.append(\"]\").toString(); }\n    if (o instanceof double[]) { StringBuilder b = new StringBuilder(\"[\"); double[] a = (double[]) o; for (int k = 0; k < a.length; k++) b.append(k > 0 ? \",\" : \"\").append(a[k]); return b.append(\"]\").toString(); }\n    if (o instanceof boolean[]) { StringBuilder b = new StringBuilder(\"[\"); boolean[] a = (boolean[]) o; for (int k = 0; k < a.length; k++) b.append(k > 0 ? \",\" : \"\").append(a[k]); return b.append(\"]\").toString(); }\n    if (o instanceof Object[]) { StringBuilder b = new StringBuilder(\"[\"); Object[] a = (Object[]) o; for (int k = 0; k < a.length; k++) b.append(k > 0 ? \",\" : \"\").append(w(a[k])); return b.append(\"]\").toString(); }\n    if (o instanceof Collection) { StringBuilder b = new StringBuilder(\"[\"); int k = 0; for (Object x : (Collection<?>) o) b.append(k++ > 0 ? \",\" : \"\").append(w(x)); return b.append(\"]\").toString(); }\n    return String.valueOf(o);\n  }\n}\npublic class Main {\n  public static void main(String[] argv) throws Exception {\n    String in = new String(System.in.readAllBytes(), \"UTF-8\");\n    List<Object> a = J.l(new J(in).v());\n    Object r = new Solution().twoSum(J.ints(a.get(0)), ((Number) a.get(1)).intValue());\n    System.out.flush();\n    System.out.print(\"\\n\\u0001RESULT\\u0001\" + J.w(r) + \"\\n\");\n    System.out.flush();\n  }\n}\n"
+   }
+  ]
+ },
+ "cpp": {
+  "language": "cpp",
+  "entry": "main.cpp",
+  "files": [
+   {
+    "path": "solution.cpp",
+    "content": "class Solution {\npublic:\n  vector<int> twoSum(vector<int>& nums, int target) {\n    cout << \"debug\" << endl;\n    unordered_map<int,int> m;\n    for (int i = 0; i < (int) nums.size(); i++) { if (m.count(target - nums[i])) return {m[target - nums[i]], i}; m[nums[i]] = i; }\n    return {};\n  }\n};\n"
+   },
+   {
+    "path": "main.cpp",
+    "content": "#include <bits/stdc++.h>\nusing namespace std;\n#include \"solution.cpp\"\nstatic string S; static size_t P = 0;\nstatic void ws() { while (P < S.size() && isspace((unsigned char) S[P])) P++; }\nstatic void expect(char c) { ws(); if (S[P] == c) P++; }\nstatic double rd_num() { ws(); size_t st = P; while (P < S.size() && strchr(\"+-0123456789.eE\", S[P])) P++; return strtod(S.substr(st, P - st).c_str(), nullptr); }\nstatic int rd_int() { return (int) llround(rd_num()); }\nstatic long long rd_ll() { ws(); size_t st = P; while (P < S.size() && strchr(\"+-0123456789\", S[P])) P++; return stoll(S.substr(st, P - st)); }\nstatic double rd_dbl() { return rd_num(); }\nstatic bool rd_bool() { ws(); if (S.compare(P, 4, \"true\") == 0) { P += 4; return true; } P += 5; return false; }\nstatic string rd_str() { ws(); string r; P++; while (S[P] != '\"') { char c = S[P++]; if (c == '\\\\') { char e = S[P++]; if (e == 'n') r += '\\n'; else if (e == 't') r += '\\t';\n  else if (e == 'u') { r += (char) stoi(S.substr(P, 4), nullptr, 16); P += 4; } else r += e; } else r += c; } P++; return r; }\ntemplate <class T, class F> static vector<T> rd_vec(F f) { vector<T> v; expect('['); ws(); if (S[P] == ']') { P++; return v; }\n  while (true) { v.push_back(f()); ws(); if (S[P++] == ']') return v; } }\nstatic string wr(int x) { return to_string(x); }\nstatic string wr(long long x) { return to_string(x); }\nstatic string wr(double x) { ostringstream o; o << setprecision(17) << x; return o.str(); }\nstatic string wr(bool x) { return x ? \"true\" : \"false\"; }\nstatic string wr(const string& s) { string r = \"\\\"\"; for (char c : s) { if (c == '\"' || c == '\\\\') { r += '\\\\'; r += c; } else if ((unsigned char) c < 32) { char b[8]; snprintf(b, 8, \"\\\\u%04x\", c); r += b; } else r += c; } return r + \"\\\"\"; }\nstatic string wr(vector<bool>::reference x) { return wr((bool) x); }\ntemplate <class T> static string wr(const vector<T>& v) { string r = \"[\"; for (size_t i = 0; i < v.size(); i++) { if (i) r += \",\"; r += wr((T) v[i]); } return r + \"]\"; }\nint main() {\n  ios::sync_with_stdio(true);\n  stringstream ss; ss << cin.rdbuf(); S = ss.str();\n  expect('[');\n  vector<int> a0 = rd_vec<int>(rd_int);\n  expect(',');\n  int a1 = rd_int();\n  Solution sol;\n  auto r = sol.twoSum(a0, a1);\n  cout.flush(); fflush(stdout);\n  cout << \"\\n\" << \"\\x01RESULT\\x01\" << wr(r) << \"\\n\";\n  return 0;\n}\n"
+   }
+  ]
+ },
+ "c": {
+  "language": "c",
+  "entry": "main.c",
+  "files": [
+   {
+    "path": "solution.c",
+    "content": "int* twoSum(int* nums, int numsSize, int target, int* returnSize) {\n  printf(\"debug\\n\");\n  for (int i = 0; i < numsSize; i++) for (int j = i + 1; j < numsSize; j++) if (nums[i] + nums[j] == target) { int* r = malloc(2 * sizeof(int)); r[0] = i; r[1] = j; *returnSize = 2; return r; }\n  *returnSize = 0; return NULL;\n}\n"
+   },
+   {
+    "path": "main.c",
+    "content": "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <stdbool.h>\n#include <ctype.h>\n#include \"solution.c\"\nstatic char S[1 << 22]; static size_t P = 0;\nstatic void ws(void) { while (S[P] && isspace((unsigned char) S[P])) P++; }\nstatic void expect(char c) { ws(); if (S[P] == c) P++; }\nstatic double rd_num(void) { ws(); char* end; double v = strtod(S + P, &end); P = end - S; return v; }\nstatic long long rd_ll(void) { ws(); char* end; long long v = strtoll(S + P, &end, 10); P = end - S; return v; }\nstatic bool rd_bool(void) { ws(); if (strncmp(S + P, \"true\", 4) == 0) { P += 4; return true; } P += 5; return false; }\nstatic char* rd_str(void) { ws(); P++; char* r = malloc(strlen(S + P) + 1); size_t n = 0; while (S[P] != '\"') { char c = S[P++]; if (c == '\\\\') { char e = S[P++]; c = e == 'n' ? '\\n' : e == 't' ? '\\t' : e; } r[n++] = c; } r[n] = 0; P++; return r; }\nstatic void wr_str(const char* s) { putchar('\"'); for (; s && *s; s++) { if (*s == '\"' || *s == '\\\\') putchar('\\\\'); putchar(*s); } putchar('\"'); }\nint main(void) {\n  size_t n = fread(S, 1, sizeof(S) - 1, stdin); S[n] = 0;\n  expect('[');\n  int a0n = 0; int* a0 = malloc(sizeof(int) * 100000); expect('['); ws(); if (S[P] == ']') P++; else for (;;) { a0[a0n++] = (int) rd_num(); ws(); if (S[P++] == ']') break; }\n  expect(',');\n  int a1 = (int) rd_num();\n  int rn = 0; int* r = twoSum(a0, a0n, a1, &rn);\n  fflush(stdout); printf(\"\\n\\x01RESULT\\x01[\"); for (int i = 0; i < rn; i++) { if (i) printf(\",\"); printf(\"%lld\", (long long) r[i]); } printf(\"]\\n\");\n  return 0;\n}\n"
+   }
+  ]
+ },
+ "stdio-c": {
+  "language": "c",
+  "entry": "solution.c",
+  "files": [
+   {
+    "path": "solution.c",
+    "content": "#include <stdio.h>\nint main(){long long n;scanf(\"%lld\",&n);printf(\"%lld\\n\",n*(n+1)/2);return 0;}\n"
+   }
+  ]
+ }
+}

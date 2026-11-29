@@ -340,6 +340,7 @@ export function installCoding(app: Express, store: Store, cfg: AppConfig, staff:
     let session: TerminalSession | undefined;
     let release: (() => void) | undefined;
     let transcript = "", input = 0, output = 0, ended = false, outcome = "closed", codeSha = "", code = "", language: string | undefined;
+    let sqlConsole = false, sqlLine = "";
     const started = Date.now();
     const note = (text: string) => { if (transcript.length < terminalLimits.transcript) transcript += text; };
     const stillActive = () => {
@@ -379,6 +380,7 @@ export function installCoding(app: Express, store: Store, cfg: AppConfig, staff:
           if (q.type === "sql") {
             // Interactive SQL console on a throwaway database with the question's schema and visible data.
             start = { kind: "sql", engine: q.dialect, setup: `${q.schema}\n${q.seed}`, readOnly: q.task === "select", limits: sqlLimits(q) };
+            sqlConsole = true; codeSha = sha(""); language = q.dialect;
           } else {
             const a = parsedCode(leaf, attempt, { language: m.language, ...(m.files ? { files: m.files } : { code: m.code ?? "" }) });
             const program = buildProgram(q, a.language!, { code: a.code, files: a.files });
@@ -407,6 +409,19 @@ export function installCoding(app: Express, store: Store, cfg: AppConfig, staff:
         if (typeof m.data !== "string" || m.data.length > terminalLimits.stdinChunk) { send({ type: "error", message: "Input chunks are limited to 4,000 characters." }); return; }
         input += m.data.length;
         if (input > terminalLimits.inputBytes) { finish("input_limit"); return; }
+        if (sqlConsole) {
+          // SQL console: whole lines only, and never a client command (psql \…, sqlite3 .…) or a refused statement.
+          sqlLine += m.data;
+          const lines = sqlLine.split("\n");
+          sqlLine = lines.pop() ?? "";
+          for (const line of lines) {
+            const refused = /^\s*[\\.]/.test(line) ? "Client commands are not available in the exam." : sqlIssue(line);
+            if (refused) { send({ type: "stderr", data: refused + "\n" }); note(line + "\n[refused]\n"); continue; }
+            note(line + "\n");
+            session.send({ type: "stdin", data: line + "\n" });
+          }
+          return;
+        }
         note(m.data);
         session.send({ type: "stdin", data: m.data });
       } else if (m.type === "eof" || m.type === "resize") session.send(m);
