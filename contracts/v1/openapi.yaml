@@ -580,6 +580,9 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AcceptedCommand"
+        "409":
+          description: "PHONE_NOT_PAIRED: EXAM_START while the policy requires a phone that is not paired and connected; PRECHECK_INCOMPLETE; CONFLICT"
+          $ref: "#/components/responses/Error"
         default:
           $ref: "#/components/responses/Error"
   /api/v1/sessions/{id}/claim:
@@ -1830,6 +1833,81 @@ paths:
         "409":
           description: "ENROLLMENT_ERASED; CONFLICT: the exam is not open or has no question paper"
           $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/desktop/{id}/phone-pairing:
+    post:
+      tags: [Sessions]
+      summary: Laptop gets a phone pairing code and QR deep link for its own session (rate-limited per session)
+      description: |
+        The signed-in desktop app shows the returned `pairing_uri` as a QR code
+        (`phoneproctor://pair?v=1&o=<urlencoded origin>&s=<session uuid>&c=<code>`, the same
+        format as the staff console) and `session_id` + `code` for manual entry. The code is the
+        same one-time, 5-minute phone pairing code staff can issue; a new code replaces any unused
+        earlier one. `origin` is `PUBLIC_API_ORIGIN` when configured, else the address the laptop
+        used; `origin_reachable` is false for a loopback address a phone cannot reach.
+        Only this session's own, unrevoked laptop credential is accepted. At most 10 codes per
+        session in 10 minutes (`QUOTA`, 429), counted per session, never per address.
+      operationId: desktopPhonePairing
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "201":
+          description: Pairing code
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  session_id: { type: string, format: uuid }
+                  code: { type: string }
+                  expires_s: { type: integer }
+                  expires_at: { type: string, format: date-time }
+                  origin: { type: string }
+                  pairing_uri: { type: string }
+                  origin_reachable: { type: boolean }
+        "409":
+          description: "CONFLICT: the policy does not use a phone, or the exam or session is closed; GUARDIAN_CONSENT_REQUIRED; ENROLLMENT_ERASED"
+          $ref: "#/components/responses/Error"
+        "429":
+          description: "QUOTA: too many pairing codes for this session"
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/desktop/{id}/phone:
+    get:
+      tags: [Sessions]
+      summary: "Laptop reads its phone's state: paired, connected, lost"
+      description: |
+        `state`: `not_required` (the policy uses no phone), `not_paired`, `paired` (not heard
+        from yet; on LiveKit also until its camera is live), `connected` (polled within the
+        phone-lost window, and on LiveKit its camera is live) or `lost`. `ready` is what the
+        exam start requires. `phase`: `before_exam`, `in_exam` or `closed`.
+        `exam_paused_for_phone`: the exam's phone gate holds the paper.
+      operationId: desktopPhoneState
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: Phone state
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  required: { type: boolean }
+                  state: { type: string, enum: [not_required, not_paired, paired, connected, lost] }
+                  ready: { type: boolean }
+                  streaming: { type: boolean }
+                  last_seen_s: { type: integer, nullable: true }
+                  phase: { type: string, enum: [before_exam, in_exam, closed] }
+                  exam_paused_for_phone: { type: boolean }
         default:
           $ref: "#/components/responses/Error"
   /api/v1/candidate/join:

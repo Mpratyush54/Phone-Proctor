@@ -51,6 +51,11 @@ const schema = z.object({
   WORKER_BASELINE_KEY: z.string().optional(),
   WORKER_BASELINE_KEY_PREVIOUS: z.string().optional(),
   ORIGIN_ALLOWLIST: z.string().default("http://127.0.0.1:8080,http://localhost:5173"),
+  /**
+   * The API origin phones reach (the pairing QR code the candidate's laptop shows). Set it to the same
+   * address as the console's VITE_PUBLIC_API_ORIGIN. Unset: the address the laptop used to reach the API.
+   */
+  PUBLIC_API_ORIGIN: z.string().optional(),
   LIVEKIT_URL: z.string().optional(),
   LIVEKIT_API_KEY: z.string().optional(),
   LIVEKIT_API_SECRET: z.string().optional(),
@@ -258,6 +263,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     const secrets = [cfg.SESSION_SECRET, cfg.TOKEN_PEPPER, cfg.DESKTOP_GATEWAY_KEY!];
     if (new Set(secrets).size !== secrets.length) {
       throw new Error("refusing to start: production needs distinct SESSION_SECRET, TOKEN_PEPPER and DESKTOP_GATEWAY_KEY values");
+    }
+    if (cfg.PUBLIC_API_ORIGIN?.trim()) {
+      let protocol = "";
+      try { protocol = new URL(cfg.PUBLIC_API_ORIGIN.trim()).protocol; } catch { /* reported below */ }
+      if (protocol !== "https:") throw new Error("refusing to start: PUBLIC_API_ORIGIN must be an https:// address in production");
     }
     for (const value of [cfg.OIDC_ISSUER, cfg.OIDC_REDIRECT_URL, ...(cfg.OIDC_POST_LOGOUT_REDIRECT_URL ? [cfg.OIDC_POST_LOGOUT_REDIRECT_URL] : []), ...cfg.ORIGIN_ALLOWLIST.split(",")]) {
       if (new URL(value.trim()).protocol !== "https:") throw new Error("refusing to start: production browser and identity endpoints require HTTPS");

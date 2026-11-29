@@ -22,6 +22,7 @@ import { Keyring } from "./keyring.js";
 import type { AnswerRevision } from "./integrity.js";
 import { accrueClock } from "./assessment.js";
 import { assertPrechecksPassed, checksSummary, noteBeaconPlayed } from "./prechecks.js";
+import { assertPhoneReady, phoneReadiness } from "./phone-pairing.js";
 import type { Assessment, CandidateAccess, ExamAttempt } from "./assessment.js";
 import type { SessionAi, SessionRisk, TriageItem, WorkerCredentialRecord } from "./triage.js";
 import { aiWorkerStatus, noteIntegrityHint, notePhoneBack, noteServerSignal, prepareIntegrityHint, type SignalState } from "./signals.js";
@@ -1148,6 +1149,17 @@ export class Store {
     if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
     this.assertOrg(ctx, session.orgId);
     this.requireOnExam(ctx, "session.command", session.examId);
+    return this.issueSessionPairingToken(sessionId);
+  }
+
+  /**
+   * A phone pairing code for a session (5 minutes, single use; earlier unused codes stop working).
+   * Callers authorise first: staff with session.command (above), or the session's own laptop
+   * (phone-pairing.ts).
+   */
+  issueSessionPairingToken(sessionId: string) {
+    const session = this.sessions.get(sessionId);
+    if (!session) throw new ApiError("NOT_FOUND", "not found", 404);
     if (this.enrollments.get(session.enrollmentId)?.erasedAt !== undefined) throw enrollmentErasedError();
     if (session.desired === "ENDED" || session.observed === "ENDED") throw new ApiError("CONFLICT", "ended sessions cannot pair devices", 409);
     if (this.exams.get(session.examId)?.status === "CLOSED") throw new ApiError("CONFLICT", "This exam is closed.", 409);
@@ -1417,6 +1429,9 @@ export class Store {
     const recovery = session.desired === "IN_EXAM" && ["IN_EXAM", "DEGRADED"].includes(session.observed) && proof === session.controlGen;
     // Pre-exam checks (#101): every required step must have passed before the exam starts or
     // resumes. Recovering an interrupted, running session is not a new start and is not gated.
+    // The phone the policy requires must be paired and talking to the server before a start (phone-pairing.ts).
+    // In the exam, losing it is the phone gate's business (assessment.ts), not a start rule.
+    if (["EXAM_START", "START"].includes(type)) assertPhoneReady(this, session);
     if (["EXAM_START", "START"].includes(type) || (["EXAM_RESUME", "RESUME"].includes(type) && !recovery)) assertPrechecksPassed(this, sessionId);
     if (["EXAM_START", "START"].includes(type) && !["READY", "DEGRADED"].includes(session.desired) && !startRetry) throw new ApiError("CONFLICT", "session is not ready to start; pending commands cannot be duplicated", 409);
     if (["EXAM_PAUSE", "PAUSE"].includes(type) && session.desired !== "IN_EXAM" && !pauseRetry) throw new ApiError("CONFLICT", "only an active session can pause", 409);
@@ -1543,6 +1558,8 @@ export class Store {
         phone_signal: s.phoneSignal,
         stream_signal: s.streamSignal,
         desktop_ready: this.assessmentReady(s.id),
+        /** False while the policy requires a phone that is not paired and connected: the start is refused. */
+        phone_ready: phoneReadiness(this, s).ready,
         claim_owner: (s.claimUntil ?? 0) > Date.now() ? s.claimOwner ?? null : null,
         thumbnail_available: withThumbnail.has(s.id),
         /** Server-side risk score from AI findings (triage.ts); 0 when nothing was flagged. */
