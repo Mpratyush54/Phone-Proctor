@@ -71,7 +71,9 @@ export type ExamAttempt = {
     /** `device_interrupted`: staff denied the time up to here while it was in progress (#131); only later time counts. */
     deniedUntil?: number;
     /** `device_interrupted` confirmed by a server outage: only up to here, the end of the reconnect window (#144 C2). */
-    confirmedUntil?: number };
+    confirmedUntil?: number;
+    /** A device hold confirmed by a gateway-wide drop: confirmed while the drop lasts, then for the reconnect window (#148). */
+    drop?: boolean };
   /**
    * The laptop's loss of connectivity, tracked apart from the top hold (#121 J1): a phone gate or a
    * staff pause may pre-empt `device_offline`, but its time is still offline time, credited only when
@@ -89,7 +91,12 @@ export type ExamAttempt = {
      */
     confirmedFrom?: number;
     /** The outage stopped being confirmed here (end of the reconnect window): its review counts from then (#144 C2). */
-    reviewFrom?: number };
+    reviewFrom?: number;
+    /**
+     * Confirmed by a gateway-wide drop (#124): confirmed while the drop lasts. Once it is over, a laptop
+     * still offline is confirmed only for the reconnect window (`confirmedUntil`), then reviewed (#148).
+     */
+    drop?: boolean };
   lastAccruedAt?: number;
   adjustments?: { from: number; to: number; creditedMs: number; reason: ClockStopReason; capReached: boolean; pendingMs?: number; approvedBy?: string }[];
   /** Unconfirmed offline or interrupted time that is added back only when staff approve it (#118, #121). */
@@ -317,33 +324,59 @@ const deviceDown = (attempt: ExamAttempt) => attempt.offline !== undefined || is
 const deviceConfirmed = (attempt: ExamAttempt) =>
   (attempt.offline === undefined || attempt.offline.confirmed === true) && (!isDeviceHold(attempt.hold?.reason) || attempt.hold!.confirmed === true);
 
-/**
- * Device conditions (laptop offline under any hold, or interrupted: #121) are server-confirmed on a
- * gateway-wide drop (MASS_OUTAGE, #124): many of the started candidates of the whole server, or of
- * the session's organisation, offline or interrupted together.
- */
-function confirmGatewayOutage(store: Store, orgId: string, now: number) {
-  const server = { active: 0, down: [] as ExamAttempt[] };
-  const org = { active: 0, down: [] as ExamAttempt[] };
+/** Started candidates in a gateway-drop scope (the whole server, or one organisation) and those down now. */
+type DropScope = { active: number; down: ExamAttempt[]; start?: number | null };
+
+/** Every gateway-drop scope at once: the whole server and each organisation. Must not mutate. */
+function dropScopes(store: Store) {
+  const server: DropScope = { active: 0, down: [] };
+  const orgs = new Map<string, DropScope>();
   for (const attempt of store.examAttempts.values()) {
     const session = store.sessions.get(attempt.sessionId);
     if (attempt.receipt || !session || isEnded(session) || isBlocked(session)) continue;
     const down = deviceDown(attempt);
-    for (const scope of session.orgId === orgId ? [server, org] : [server]) {
+    let org = orgs.get(session.orgId);
+    if (!org) orgs.set(session.orgId, org = { active: 0, down: [] });
+    for (const scope of [server, org]) {
       scope.active += 1;
       if (down) scope.down.push(attempt);
     }
   }
-  const dropped = (scope: typeof server) => scope.down.length >= MASS_OUTAGE.minSessions && scope.down.length >= MASS_OUTAGE.fraction * scope.active;
-  const scope = dropped(server) ? server : dropped(org) ? org : undefined;
-  if (!scope) return;
-  // The drop starts when enough of the scope had gone down (#144 C1), widened to the outages that
-  // began up to a heartbeat timeout before that: the laptops a drop takes down are seen to go
-  // offline one by one, over up to one heartbeat timeout (HEARTBEAT_TIMEOUT_MS).
-  const sinces = scope.down.map(downSince).sort((a, b) => a - b);
+  return { server, orgs };
+}
+
+/**
+ * When the gateway-wide drop in this scope began, or undefined when there is none (#147 item 2): at
+ * least MASS_OUTAGE of the scope down now whose outages started together, within one heartbeat
+ * timeout (HEARTBEAT_TIMEOUT_MS: the laptops a drop takes down are seen to go offline one by one, over
+ * up to one timeout). Individual outages minutes apart are never a drop, however many add up. The
+ * drop starts at the first outage of the earliest such group. Must not mutate (cached on the scope).
+ */
+function dropBegan(scope: DropScope | undefined): number | undefined {
+  if (!scope) return undefined;
+  if (scope.start !== undefined) return scope.start ?? undefined;
+  scope.start = null;
   const needed = Math.max(MASS_OUTAGE.minSessions, Math.ceil(MASS_OUTAGE.fraction * scope.active));
-  const reached = sinces[Math.min(needed, sinces.length) - 1];
-  const dropStart = sinces.find((since) => since >= reached - HEARTBEAT_TIMEOUT_MS)!;
+  if (scope.down.length < needed) return undefined;
+  const sinces = scope.down.map(downSince).sort((a, b) => a - b);
+  for (let last = needed - 1; last < sinces.length; last++) {
+    if (sinces[last] - sinces[last - needed + 1] <= HEARTBEAT_TIMEOUT_MS) return scope.start = sinces[last - needed + 1];
+  }
+  return undefined;
+}
+
+/**
+ * Device conditions (laptop offline under any hold, or interrupted: #121) are server-confirmed on a
+ * gateway-wide drop (MASS_OUTAGE, #124): many of the started candidates of the whole server, or of
+ * the session's organisation, offline or interrupted together (that started together, #147). The
+ * confirmation lasts while the drop does (`drop`, #148): see endGatewayDrops.
+ */
+function confirmGatewayOutage(store: Store, orgId: string, now: number) {
+  const { server, orgs } = dropScopes(store);
+  const org = orgs.get(orgId);
+  const scope = dropBegan(server) !== undefined ? server : dropBegan(org) !== undefined ? org : undefined;
+  if (!scope) return;
+  const dropStart = dropBegan(scope)!;
   for (const attempt of scope.down) {
     if (deviceConfirmed(attempt)) continue;
     // A candidate's own earlier outage is not the gateway's: the stretch before the drop stays pending
@@ -352,10 +385,11 @@ function confirmGatewayOutage(store: Store, orgId: string, now: number) {
     if (hold && (isDeviceHold(hold.reason) || offlineHold(hold)) && hold.since < dropStart) splitHold(store, attempt, dropStart);
     if (attempt.offline) {
       attempt.offline.confirmed = true;
+      attempt.offline.drop = true;
       delete attempt.offline.confirmedUntil;
       attempt.offline.confirmedFrom = Math.max(attempt.offline.since, dropStart);
     }
-    if (isDeviceHold(attempt.hold?.reason)) { attempt.hold!.confirmed = true; delete attempt.hold!.confirmedUntil; }
+    if (isDeviceHold(attempt.hold?.reason)) { attempt.hold!.confirmed = true; attempt.hold!.drop = true; delete attempt.hold!.confirmedUntil; }
     const reason = attempt.offline ? "device_offline" : attempt.hold!.reason;
     // #146 item 4: the session timeline reaches staff and the candidate's export, so a server-wide drop
     // records no counts (they would cover other organisations' candidates); an org drop records its own.
@@ -364,6 +398,48 @@ function confirmGatewayOutage(store: Store, orgId: string, now: number) {
       scope: scope === server ? "server" : "org", since: Math.max(downSince(attempt), dropStart) }, now);
   }
 }
+
+/**
+ * A gateway-wide drop's confirmation lasts while the drop does (#148): re-checked on every worker
+ * tick. Once neither the server nor the attempt's organisation still has a drop (judged as in
+ * confirmGatewayOutage), a laptop still offline or interrupted gets the reconnect window, as after
+ * a server outage (#144 C2): it is confirmed up to `confirmedUntil`, after which endReconnectWindow
+ * ends the confirmation (EXAM_RECONNECT_WINDOW_ENDED) and the rest is the candidate's own, held for
+ * staff approval and reviewed as usual.
+ */
+function endGatewayDrops(store: Store, now: number) {
+  for (const attempt of dropsEnded(store)) {
+    const offline = attempt.offline?.drop ? attempt.offline : undefined;
+    const hold = attempt.hold?.drop ? attempt.hold : undefined;
+    const until = now + RECONNECT_WINDOW_MS;
+    if (offline) {
+      delete offline.drop;
+      if (offline.confirmed) offline.confirmedUntil = until;
+    }
+    if (hold) {
+      delete hold.drop;
+      // An offline hold follows the laptop's outage (endReconnectWindow); an interruption has its own window.
+      if (hold.reason === "device_interrupted" && hold.confirmed) hold.confirmedUntil = until;
+    }
+  }
+}
+
+/** Attempts confirmed by a gateway-wide drop that is now over (#148). Must not mutate. */
+function dropsEnded(store: Store): ExamAttempt[] {
+  let scopes: ReturnType<typeof dropScopes> | undefined;
+  const out: ExamAttempt[] = [];
+  for (const attempt of store.examAttempts.values()) {
+    if (attempt.receipt || (!attempt.offline?.drop && !attempt.hold?.drop)) continue;
+    scopes ??= dropScopes(store);
+    const orgId = store.sessions.get(attempt.sessionId)?.orgId;
+    if (dropBegan(scopes.server) !== undefined || (orgId !== undefined && dropBegan(scopes.orgs.get(orgId)) !== undefined)) continue;
+    out.push(attempt);
+  }
+  return out;
+}
+
+/** True when a gateway-wide drop that confirmed outages is over (worker tickDue, #148). Must not mutate. */
+export const gatewayDropEnded = (store: Store) => dropsEnded(store).length > 0;
 
 /** When the device condition a gateway-wide drop confirms began: the loss of connectivity, else the device hold. */
 const downSince = (attempt: ExamAttempt) => attempt.offline?.since ?? attempt.hold!.since;
@@ -477,14 +553,21 @@ export function accrueClock(store: Store, attempt: ExamAttempt, now = Date.now()
   /** The hold that was open when the server went down (its cap review carries over if it resumes). */
   let interrupted: { reason: ClockStopReason; capAt?: number } | undefined;
   const restarted = !seenAttempts.has(attempt);
-  if (restarted || stalledSince !== undefined) {
+  // A stall not yet credited (#147 item 1): whoever checks the clock first after it (a worker tick, due
+  // work or not, or an API or gateway mutation) credits it in that same write, so a failed write
+  // rolls the credit back with it and no check accrues past an uncredited gap.
+  const durable = store.lastDurableAt;
+  const stall = stalledSince ?? (durable !== undefined && now - durable >= OUTAGE_GAP_MS ? durable : undefined);
+  if (restarted || stall !== undefined) {
     seenAttempts.add(attempt);
     // First check after a restart: the gap since the last durable check was server downtime.
     // The outage starts when the server was last known alive (its durable heartbeat),
     // not at the last clock check, which may be much older on an idle healthy server.
-    // After a stall it starts at the last durable tick (or this attempt's last check, if later).
-    const lastAlive = Math.max(attempt.lastAccruedAt ?? 0, (restarted ? store.serverAliveAt : stalledSince) ?? 0);
-    if (attempt.lastAccruedAt !== undefined && (restarted ? now - lastAlive > OUTAGE_GAP_MS : now - lastAlive >= OUTAGE_GAP_MS)) {
+    // After a stall it starts at the last durable tick (or this attempt's last check, if later): the
+    // stall is judged by its own length, so the tail of one a check already credited (that check's
+    // write waited out the rest of the stall) is credited too, however short.
+    const lastAlive = Math.max(attempt.lastAccruedAt ?? 0, (restarted ? store.serverAliveAt : stall) ?? 0);
+    if (attempt.lastAccruedAt !== undefined && (restarted ? now - lastAlive > OUTAGE_GAP_MS : now - stall! >= OUTAGE_GAP_MS && now > lastAlive)) {
       // A hold open when the server went down (a pause, an outage, a gate) ends there (#131): from
       // then on the time is the server's own outage, credited automatically whatever the hold was.
       if (attempt.hold && attempt.hold.reason !== "server_unavailable") {
@@ -728,6 +811,7 @@ export function settleAssessments(store: Store, now = Date.now(), stalledSince?:
   // Phones first, so a phone found lost in this tick locks its candidate's paper in the same tick.
   store.sweepPhones(now);
   for (const attempt of store.examAttempts.values()) settle(store, attempt, now, stalledSince);
+  endGatewayDrops(store, now);
 }
 
 export type ClockAction = "approve_credit" | "deny_credit" | "release_phone" | "release_rescan";
@@ -764,9 +848,10 @@ export function decideClock(store: Store, attempt: ExamAttempt, action: ClockAct
       if (offline) {
         offline.confirmed = true;
         delete offline.confirmedUntil;
+        delete offline.drop;
         if (attempt.hold?.reason === "device_offline") attempt.hold.confirmed = true;
       }
-      if (interrupted) { interrupted.confirmed = true; delete interrupted.confirmedUntil; }
+      if (interrupted) { interrupted.confirmed = true; delete interrupted.confirmedUntil; delete interrupted.drop; }
       store.recordServerEvent(attempt.sessionId, "EXAM_CLOCK_ADJUSTED", { reason, approved_by: by, credited_ms: credit,
         total_credited_ms: attempt.creditedMs, cap_reached: credit < ms, deadline: attempt.deadline, ...(open ? { open_hold_since: open.since } : {}), ...noted }, now);
     } else {

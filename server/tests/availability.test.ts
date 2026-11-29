@@ -412,3 +412,70 @@ test("PostgreSQL: a stalled database with no restart credits the exam clock from
     await durable.close().catch(() => undefined);
   }
 });
+
+test("PostgreSQL: a stall whose first durable tick is due work is still credited, before any deadline in it is enforced (#147 item 1)", async (t) => {
+  if (!url) return t.skip("Set TEST_DATABASE_URL to a disposable database");
+  await runMigrations(url);
+  const store = new Store("test-pepper");
+  const durable = new DurableStore(store, url, SECRET, { groupCommitMs: 20 });
+  await durable.initialize();
+  const [a, b] = await durable.run(() => {
+    const { orgId, userId } = store.seedDev();
+    const ctx = store.lookupStaff(store.createStaffSession(orgId, userId).raw)!;
+    const exam = store.createExam(ctx, `STALLD-${Date.now()}`, "Stall", { camera: true, prechecks: false, rescan_after_offline_seconds: 0 });
+    store.importRoster(ctx, exam.id, [{ student_external_id: "stalld-1", display_name: "A" }, { student_external_id: "stalld-2", display_name: "B" }]);
+    store.openExam(ctx, exam.id);
+    const now = Date.now();
+    return [...store.enrollments.values()].filter((e) => e.examId === exam.id).map((enrollment, i) => {
+      const laptop = store.redeemEnrollment(store.issueToken(ctx, enrollment.id).token, "stalld-device-" + i);
+      const session = store.sessions.get(laptop.session_id)!;
+      Object.assign(session, { connectivity: "online", desired: "IN_EXAM", observed: "IN_EXAM" });
+      const row: ExamAttempt = { id: `00000000-0000-4000-8000-00000000147${i}`, enrollmentId: enrollment.id, sessionId: session.id, startedAt: now,
+        deadline: now + 3600_000, version: 0, answers: {}, order: [0], signals: { hidden: 0, fullscreen_left: 0, clipboard_blocked: 0 }, lastSignal: {},
+        lastAccruedAt: now };
+      store.examAttempts.set(enrollment.id, row);
+      return row;
+    });
+  });
+  const worker = startWorker(store, { listen: false, mutate: (work) => durable.run(work), inspect: (work) => durable.read(work),
+    available: () => durable.available, alive: (at) => durable.beat(at) });
+  const blocker = new pg.Client({ connectionString: url });
+  await blocker.connect();
+  try {
+    await delay(2_500);
+    const deadline0 = a.deadline;
+    // Candidate B's time runs out at the start of the stall: from then on every worker tick is due work,
+    // so the first durable success after the stall is a write tick, not the idle heartbeat.
+    await durable.run(() => { b.deadline = Date.now() + 500; });
+    const bDeadline0 = b.deadline;
+    await blocker.query("BEGIN");
+    await blocker.query("LOCK TABLE control_checkpoint IN ACCESS EXCLUSIVE MODE");
+    const stallStart = Date.now();
+    await delay(25_000);
+    await blocker.query("COMMIT");
+    const stallEnd = Date.now();
+    const stalled = stallEnd - stallStart;
+    await until(() => a.deadline > deadline0, 8_000, "the stall to be credited to A");
+    // The tick that ends the stall credits it up to when it ran; if its own write then waited out the
+    // rest of the stall, the next tick credits that tail.
+    await delay(2_000);
+    const outages = (a.adjustments ?? []).filter((row) => row.reason === "server_unavailable");
+    const credited = outages.reduce((sum, row) => sum + row.creditedMs, 0);
+    assert.ok(outages.length >= 1 && outages.length <= 2, `credited as the server's outage: ${JSON.stringify(a.adjustments)}`);
+    assert.ok(credited >= stalled - 2_000, `credited ${credited} ms for a ${stalled} ms stall: ${JSON.stringify(outages)}`);
+    assert.ok(outages[0].from <= stallStart, "credited from the last good tick before the stall");
+    assert.equal(a.deadline, deadline0 + credited);
+    // B's deadline fell inside the stall: the stall is credited to B before its time limit is enforced.
+    const bCredited = (b.adjustments ?? []).filter((row) => row.reason === "server_unavailable").reduce((sum, row) => sum + row.creditedMs, 0);
+    assert.ok(bCredited > 0, `B's share of the stall was not credited: receipt ${JSON.stringify(b.receipt)}, adjustments ${JSON.stringify(b.adjustments)}`);
+    assert.equal(b.deadline, bDeadline0 + bCredited);
+    assert.ok(!b.receipt || b.receipt.at >= stallEnd, `B was auto-submitted (${b.receipt?.reason}) mid-stall`);
+    // Credited once: no further credit once the stall is over.
+    await delay(3_000);
+    assert.equal((a.adjustments ?? []).filter((row) => row.reason === "server_unavailable").length, outages.length, "the stall is credited once");
+  } finally {
+    await blocker.end().catch(() => undefined);
+    worker.close();
+    await durable.close().catch(() => undefined);
+  }
+});
