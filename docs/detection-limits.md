@@ -201,6 +201,62 @@ room scan cannot prove:
 - people: more than one face in at least two frames fails the scan, but a person who stays out of
   the camera's way, or whose face is not visible, is not seen.
 
+### Internet access and the phone hotspot
+
+Status (Nov 2026): the server side (exam settings, start checks, review items) is in place; the
+Windows lock service and the laptop's network reports come with the new desktop app. Until then a
+laptop does not report the lock: with the lock required, such a laptop may start and staff see
+"Laptop's internet block is not on (the laptop app never reported it)".
+
+**The network lock** ("Block other internet access on the laptop during the exam (Windows)", on by
+default for new exams). On Windows laptops set up with the institution's installer, a small
+system service blocks every connection of every other app while the exam runs: only the exam
+server, the live-video server, the computer's own loopback and network set-up traffic (DHCP, and
+DNS for those servers) get through. The block is lifted on pause, end, removal, when the app exits
+or crashes, when it stops answering for 15 s, when the service stops, at shutdown and at the next
+start of Windows. It cannot stop:
+
+- **a second device**: a phone, tablet or second laptop on its own mobile data or another network.
+  The lock covers this laptop only. The phone's desk and room views, the room scan and a person
+  watching are what see a second device;
+- **the phone's own data**: the candidate's phone can still browse. Its camera views are what show
+  it in use;
+- **an administrator on the laptop**: someone with administrator rights can stop the service or
+  remove its filters. The exam app notices (the service stops answering, the filters are gone, or
+  the service stops hearing from the app) and reports it; staff get a high-priority
+  "Laptop's internet block was removed during the exam". A modified exam app could stop reporting
+  altogether; then "Laptop's internet block is not on" (never reported) is raised instead. A
+  non-administrator exam account on a managed laptop (see [managed desktop](managed-desktop.md))
+  closes this gap;
+- **content routed through the exam server itself**: nothing leaves through the allowed servers
+  except the exam's own traffic, but the lock checks addresses, not contents;
+- **a VPN or proxy configured below Windows** (on the router, or a hardware device): the laptop
+  sees only the allowed servers either way.
+
+When the lock is not required and a laptop cannot apply it (macOS, Windows without the installer,
+a development build), the exam runs as before and staff see a low-priority note
+"Laptop cannot block other internet access". When it is required, such a laptop cannot start.
+
+**The hotspot rule** ("Require the laptop to use the phone's hotspot", off by default). The laptop
+reports the Wi-Fi network it is on; the paired phone reports its own hotspot. The server compares
+them: the access points' hardware addresses (BSSID) if both are known, else the network names
+(SSID), else the phone's hotspot being on and the laptop's gateway in a default hotspot address
+range (192.168.43.x for Android, 172.20.10.x for iPhone). It cannot verify:
+
+- **a phone that does not report its hotspot name or address.** Android lets an ordinary app see
+  whether its hotspot is on only in part, and the hotspot's name and hardware address mostly not at
+  all (Android 8 and later hide them from apps without system permissions; Android 11 and later also
+  pick a random address range). Then only the address-range guess remains, and a laptop on a phone
+  hotspot outside the default range cannot be confirmed: the start is refused with "cannot
+  confirm". Turn the rule off for such phones, or rely on the phone views;
+- **another phone's hotspot with the same name**: matching names (without the hardware address) can
+  be faked by naming another hotspot the same;
+- **devices that never talk to the laptop**: the count of other devices comes from the laptop's own
+  address table (no scanning, no traffic capture). A device on the hotspot that the laptop has not
+  exchanged anything with recently may not appear, and one that left may linger for a minute;
+- **what traffic is for**: data spikes are judged from the laptop's byte counters, not contents. The
+  exam's own live video is about 4 Mbit/s, so only far more than that, for a minute, is flagged.
+
 ## Thresholds in use
 
 These are the defaults. A candidate who stays under every one of them is not flagged by that rule,
@@ -239,6 +295,18 @@ which is why short leaves also add up (see "Leaving the exam page").
 | Automatic checks behind | A worker shard that cannot keep up says so with its state poll (#154): for 15 s its light checks (face count, frozen and dark pictures, screen code, placement) took fewer than 70 % of their samples, or it had to shed the heavier checks (objects, head pose, identity) to keep them, or its stall watchdog ran 2 s late. Then an exam-wide warning, "Automatic checks behind" (medium), until every shard has kept up for 30 s. The light checks keep their rate first: the heavier ones run less often, or not at all, while a shard is overloaded, so flags of that kind may come late or be missed. A silent shard is "stopped", not "behind" |
 | Findings delivered late | A finding from the automatic checks counts if it was observed while the candidate was in the exam (by the server's record of when they entered, paused, resumed and ended), even when it arrives after a pause, after the end, or up to 15 minutes after the exam closed. One observed before the exam, in a pause or after the end is refused for good. A candidate already in the exam before this record was kept is judged by their state when the finding arrives |
 | Same event from two worker shards | While the worker is resharded, an old and a new shard can watch the same candidate for a few seconds and each report what they see under their own finding and episode ids, so one event can appear twice. The ids are not derived from the event: two shards date the same event from their own frames, so derived ids would differ anyway, and one worker could merge two real episodes that start in the same second. Reshard between exams where possible |
+
+### Network lock and hotspot
+
+| Rule | Threshold |
+| --- | --- |
+| Internet block removed during the exam | At once (high priority): the laptop reports the service stopped, the filters removed or the heartbeat lost. Ends when the laptop reports the block back on |
+| Internet block not on | 30 s after the laptop reports it failed, was lifted while the exam was still running, or (when required) is unavailable. A lift that a staff pause follows within 30 s is not flagged. Queued (medium) at once |
+| Internet block never reported | When required: 2 minutes after the exam is running with no report from the laptop (an exam app older than the lock) |
+| Start refused | When required and the laptop reported it cannot apply the block (`NETWORK_LOCK_UNAVAILABLE`); when the hotspot is required and the laptop is not confirmed on it (`NOT_ON_HOTSPOT`). Also on resume after a pause, not on recovering an interrupted session |
+| Not on the phone's hotspot | Hotspot exams: 30 s on another network, off Wi-Fi, or on a network the server cannot confirm. Queued (medium) at once. A laptop report older than 3 minutes is not used |
+| Other devices on the hotspot | Hotspot exams: any device other than the phone and the laptop for 60 s |
+| Data spike | Sending more than 8 Mbit/s or receiving more than 20 Mbit/s for 60 s (laptop byte counters averaged over its report window) |
 
 ## Recommended mitigations
 

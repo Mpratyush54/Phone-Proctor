@@ -12,6 +12,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 ## [Unreleased]
 
 ### Added
+- Laptop network lock and phone hotspot, server side. Two exam settings: **Block other internet
+  access on the laptop during the exam (Windows)** (`network_lock_required`, on for new exams) and
+  **Require the laptop to use the phone's hotspot** (`hotspot_required`, off by default). The
+  gateway tells the laptop both on resume. The laptop's `NETWORK_LOCK` events (engaged, released,
+  failed, tampered, unavailable) and, for hotspot exams, `NETWORK_STATUS` events (Wi-Fi, hashed
+  SSID/BSSID, device count, byte rates; no traffic contents) become review items:
+  NETWORK_LOCK_TAMPERED (high at once), NETWORK_LOCK_OFF (medium), NETWORK_LOCK_UNAVAILABLE,
+  NOT_ON_HOTSPOT (medium), HOTSPOT_EXTRA_DEVICES and NETWORK_DATA_SPIKE. Start and resume are
+  refused with `NOT_ON_HOTSPOT` or `NETWORK_LOCK_UNAVAILABLE` when a required condition is not met.
+  New API: `POST /sessions/{id}/phone-network` (the phone's hotspot, stored hashed); the session
+  detail has a `network` summary. The Windows lock service ships with the new desktop app; see
+  docs/managed-desktop.md and docs/detection-limits.md.
 - Candidate sign-in with User ID and password. Staff generate per-candidate sign-in details on the
   exam roster (User ID = roster ID; an 8-character password shown once, with CSV download and
   printable slips), reset a password (clearing a lockout), and see who has sign-in details. The
