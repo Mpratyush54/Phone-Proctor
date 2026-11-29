@@ -1,0 +1,201 @@
+import React from "react";
+import { Icon } from "../shared/ui";
+import { invoke, listen } from "../shared/ipc";
+import * as copy from "./copy";
+
+export type Notice = { id: string; text: string; sha256: string; agreement: string; details: string };
+export type PairingView = {
+  mode: "loading" | "pair_step" | "banner" | "done"; phone_state: string; qr_svg?: string | null; session_id?: string | null;
+  code?: string | null; expires_in_s?: number | null; message?: string | null; exam_paused_for_phone: boolean;
+};
+export type AppState = {
+  screen: "sign_in" | "choose_exam" | "consent" | "pairing" | "waiting" | "error" | "exam";
+  busy: boolean;
+  notice?: string | null;
+  can_reconnect: boolean;
+  choices?: { exam_id: string; title: string; code: string }[];
+  notices?: Notice[];
+  screen_policy?: boolean;
+  pairing?: PairingView | null;
+  waiting?: { title: string; detail: string; tone?: "info" | "warning" } | null;
+  error?: { title: string; detail: string; retry: boolean } | null;
+  exam_title?: string | null;
+};
+
+const INITIAL: AppState = { screen: "sign_in", busy: false, can_reconnect: false };
+
+/** Runs a command; the new state arrives through the `app-state` event (and the reply). */
+async function run(command: string, args?: Record<string, unknown>) {
+  try { return await invoke<AppState>(command, args); } catch { return undefined; }
+}
+
+export function App({ initial }: { initial?: AppState }) {
+  const [state, setState] = React.useState<AppState>(initial ?? INITIAL);
+  React.useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    void listen<AppState>("app-state", setState).then((stop) => { unlisten = stop; });
+    void run("get_state").then((next) => next && setState(next));
+    return () => unlisten?.();
+  }, []);
+  const apply = (next?: AppState) => { if (next) setState(next); };
+  return <div className="candidate-shell">
+    <header className="candidate-header"><span><span className="brand-mark"><Icon name="shield" size={16}/></span><b>Phone-Proctor</b></span>
+      {state.exam_title && <span className="field-help">{state.exam_title}</span>}</header>
+    <main className="candidate-main" id="main-content">
+      {state.screen === "sign_in" && <SignIn state={state} apply={apply}/>}
+      {state.screen === "choose_exam" && <ChooseExam state={state} apply={apply}/>}
+      {state.screen === "consent" && <Consent state={state} apply={apply}/>}
+      {state.screen === "pairing" && state.pairing && <Pairing view={state.pairing}/>}
+      {state.screen === "waiting" && <Waiting state={state}/>}
+      {state.screen === "exam" && <Waiting state={{ ...state, waiting: { title: "Your exam is open", detail: "Your exam is in its own full-screen window. Keep this app open until you have your receipt." } }}/>}
+      {state.screen === "error" && <ErrorScreen state={state} apply={apply}/>}
+    </main>
+  </div>;
+}
+
+function Field({ id, label, help, children }: { id: string; label: string; help: string; children: React.ReactNode }) {
+  return <div className="field"><label htmlFor={id}>{label}</label>{children}<span className="field-help" id={`${id}-help`}>{help}</span></div>;
+}
+
+export function SignIn({ state, apply }: { state: AppState; apply: (s?: AppState) => void }) {
+  const [userId, setUserId] = React.useState("");
+  const [password, setPassword] = React.useState("");
+  const [shown, setShown] = React.useState(false);
+  const [other, setOther] = React.useState(false);
+  const [token, setToken] = React.useState("");
+  const [tokenShown, setTokenShown] = React.useState(false);
+  const [local, setLocal] = React.useState("");
+  const password_ = React.useRef<HTMLInputElement>(null);
+  async function signIn(event: React.FormEvent) {
+    event.preventDefault();
+    if (!userId.trim() || !password.trim()) { setLocal(copy.MISSING_SIGN_IN_TEXT); return; }
+    setLocal("");
+    apply(await run("sign_in", { userId: userId.trim(), password }));
+  }
+  async function connectToken() {
+    const clean = token.split(/\s+/).join("");
+    if (!clean) { setLocal(copy.MISSING_TOKEN_TEXT); return; }
+    setLocal("");
+    apply(await run("connect_token", { token: clean }));
+  }
+  const message = local || state.notice;
+  return <>
+    <section className="candidate-intro"><h1>{copy.SIGN_IN_TITLE}</h1><p>{copy.SIGN_IN_EXPLANATION}</p></section>
+    <form className="candidate-card app-form" onSubmit={signIn} aria-busy={state.busy}>
+      <Field id="user-id" label={copy.USER_ID_LABEL} help={copy.USER_ID_HELP}>
+        <input id="user-id" value={userId} maxLength={200} autoComplete="username" autoFocus aria-describedby="user-id-help" disabled={state.busy}
+          onChange={(e) => setUserId(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); password_.current?.focus(); } }}/>
+      </Field>
+      <Field id="password" label={copy.PASSWORD_LABEL} help={copy.PASSWORD_HELP}>
+        <div className="app-row"><input id="password" ref={password_} type={shown ? "text" : "password"} value={password} maxLength={64} autoComplete="current-password"
+          aria-describedby="password-help" disabled={state.busy} onChange={(e) => setPassword(e.target.value)}/>
+          <button type="button" aria-label={shown ? "Hide password" : "Show password"} onClick={() => setShown(!shown)}>{shown ? "Hide" : "Show"}</button></div>
+      </Field>
+      {message && <div className="notice notice-warning" role="alert"><span>{message}</span></div>}
+      <div className="app-actions">
+        <button className="button-primary" type="submit" disabled={state.busy}>{state.busy ? "Signing in…" : copy.SIGN_IN_LABEL}</button>
+        {state.can_reconnect && <button type="button" disabled={state.busy} onClick={async () => apply(await run("reconnect"))}>{copy.RECONNECT_LABEL}</button>}
+      </div>
+      <button type="button" className="app-link" aria-expanded={other} onClick={() => setOther(!other)}>{copy.OTHER_WAYS_LABEL}</button>
+      {other && <div className="app-form">
+        <p className="field-help">{copy.CONNECT_EXPLANATION}</p>
+        <Field id="token" label={copy.TOKEN_LABEL} help={copy.TOKEN_HELP}>
+          <div className="app-row"><input id="token" type={tokenShown ? "text" : "password"} value={token} autoComplete="off" maxLength={128} disabled={state.busy}
+            onChange={(e) => setToken(e.target.value)}/>
+            <button type="button" aria-label={tokenShown ? "Hide laptop token" : "Show laptop token"} onClick={() => setTokenShown(!tokenShown)}>{tokenShown ? "Hide" : "Show"}</button></div>
+        </Field>
+        <button type="button" disabled={state.busy} onClick={() => void connectToken()}>Connect with laptop token</button>
+      </div>}
+    </form>
+  </>;
+}
+
+function ChooseExam({ state, apply }: { state: AppState; apply: (s?: AppState) => void }) {
+  return <>
+    <section className="candidate-intro"><h1>{copy.CHOOSE_EXAM_TITLE}</h1><p>{copy.CHOOSE_EXAM_PROMPT}</p></section>
+    <section className="candidate-card">
+      <ul className="exam-list">{(state.choices ?? []).map((choice) => <li key={choice.exam_id}>
+        <button disabled={state.busy} onClick={async () => apply(await run("choose_exam", { examId: choice.exam_id }))}>{choice.title} ({choice.code})</button></li>)}</ul>
+      <button className="app-link" disabled={state.busy} onClick={async () => apply(await run("back_to_sign_in"))}>Back to sign-in</button>
+    </section>
+  </>;
+}
+
+export function Consent({ state, apply }: { state: AppState; apply: (s?: AppState) => void }) {
+  const notices = state.notices ?? [];
+  const find = (prefix: string) => notices.find((n) => n.id.startsWith(prefix));
+  const camera = find("laptop.camera."), integrity = find("laptop.integrity."), screen = find("laptop.screen.");
+  const [answers, setAnswers] = React.useState({ camera: false, integrity: false, screen: false });
+  const [local, setLocal] = React.useState("");
+  async function submit() {
+    if (!answers.camera || !answers.integrity) { setLocal(copy.CONSENT_REQUIRED); return; }
+    setLocal("");
+    apply(await run("submit_consent", answers));
+  }
+  const item = (key: keyof typeof answers, notice?: Notice) => notice && <div className="consent-item" key={notice.id}>
+    <label><input type="checkbox" checked={answers[key]} disabled={state.busy} onChange={(e) => setAnswers({ ...answers, [key]: e.target.checked })}
+      aria-describedby={notice.details ? `${notice.id}-details` : undefined}/><span>{notice.agreement}</span></label>
+    {notice.details && <p className="consent-details" id={`${notice.id}-details`}>{notice.details}</p>}
+  </div>;
+  const message = local || state.notice;
+  return <>
+    <section className="candidate-intro"><h1>{copy.CONSENT_TITLE}</h1><p>{copy.CONSENT_EXPLANATION}</p></section>
+    <section className="candidate-card app-form">
+      {item("camera", camera)}
+      {item("integrity", integrity)}
+      {state.screen_policy !== false && item("screen", screen)}
+      <p className="field-help">{copy.SCREEN_NOTICE_HELP}</p>
+      <p className="field-help">{copy.LOCK_NOTICE}</p>
+      {message && <div className="notice notice-warning" role="alert"><span>{message}</span></div>}
+      <div className="app-actions"><button className="button-primary" disabled={state.busy} onClick={() => void submit()}>{state.busy ? "Saving…" : "Continue"}</button></div>
+    </section>
+  </>;
+}
+
+export function Pairing({ view }: { view: PairingView }) {
+  const tone = view.phone_state === "connected" ? "good" : view.phone_state === "lost" ? "warn" : undefined;
+  const state = { connected: "Phone connected", lost: "Phone connection lost", paired: "Phone paired, waiting for it to connect", not_paired: "Phone not paired yet" }[view.phone_state] ?? "Checking your phone…";
+  return <>
+    <section className="candidate-intro"><h1>{copy.PAIR_TITLE}</h1><p>{copy.PAIR_EXPLANATION}</p></section>
+    <section className="candidate-card">
+      <p className="status-dot" data-tone={tone} role="status" aria-live="polite">{state}</p>
+      <div className="pairing">
+        <div className="pairing-qr" role="img" aria-label="Pairing code for the Phone-Proctor phone app">{view.qr_svg ? <span dangerouslySetInnerHTML={{ __html: view.qr_svg }}/> : <span className="field-help">Loading code…</span>}</div>
+        <div>
+          <ol className="pairing-steps">{copy.PAIR_STEPS.map((s) => <li key={s}>{s}</li>)}</ol>
+          {view.code && <><p className="field-help">{copy.PAIR_MANUAL}</p>
+            <dl className="pairing-manual"><dt>Session</dt><dd data-selectable>{view.session_id}</dd><dt>Code</dt><dd data-selectable>{view.code}</dd></dl>
+            {typeof view.expires_in_s === "number" && <p className="field-help">This code works once and expires in {Math.ceil(view.expires_in_s / 60)} min. A new one appears by itself.</p>}</>}
+        </div>
+      </div>
+      {view.exam_paused_for_phone && <div className="notice notice-warning" role="status"><span>{copy.PAUSED_FOR_PHONE}</span></div>}
+      {view.message && <div className="notice notice-warning" role="alert"><span>{view.message}</span></div>}
+    </section>
+  </>;
+}
+
+function Waiting({ state }: { state: AppState }) {
+  const waiting = state.waiting ?? { title: "Connecting to your institution…", detail: "" };
+  return <>
+    <section className="candidate-intro"><h1>{waiting.title}</h1></section>
+    <section className="candidate-card">
+      <p role="status" aria-live="polite">{waiting.detail}</p>
+      {state.notice && <div className={`notice ${waiting.tone === "warning" ? "notice-warning" : ""}`} role="alert"><span>{state.notice}</span></div>}
+      {state.pairing?.mode === "banner" && <Pairing view={state.pairing}/>}
+    </section>
+  </>;
+}
+
+function ErrorScreen({ state, apply }: { state: AppState; apply: (s?: AppState) => void }) {
+  const error = state.error ?? { title: "Something went wrong", detail: "", retry: true };
+  return <>
+    <section className="candidate-intro"><h1>{error.title}</h1></section>
+    <section className="candidate-card">
+      <p>{error.detail}</p>
+      <div className="app-actions">
+        {error.retry && <button className="button-primary" onClick={async () => apply(await run("retry"))}>Try again</button>}
+        <button onClick={async () => apply(await run("back_to_sign_in"))}>Back to sign-in</button>
+      </div>
+    </section>
+  </>;
+}
