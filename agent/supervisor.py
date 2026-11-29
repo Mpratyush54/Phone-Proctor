@@ -130,6 +130,26 @@ class AgentSupervisor:
         if self.observed_lifecycle_state is LifecycleState.ENDED:
             self.desired_lifecycle_state = LifecycleState.ENDED
 
+    def adopt_server_exam(self, desired: Any, control_generation: Any) -> bool:
+        """A fresh agent (a new install, a re-enrolled laptop, lost local state) joining an exam the
+        server already started: take the server's state instead of claiming READY, which the
+        gateway refuses mid-exam (the agent then reconnected forever and could never be resumed).
+        A running exam comes back DEGRADED, awaiting an invigilator's EXAM_RESUME; a paused one
+        PAUSED. Observation is not started here: that still needs a command. Returns whether adopted."""
+        with self._lock:
+            if self.desired_lifecycle_state not in {LifecycleState.NEW, LifecycleState.ENROLLING,
+                                                    LifecycleState.PRECHECK, LifecycleState.READY,
+                                                    LifecycleState.DEGRADED}:  # pre-exam states only
+                return False
+            if desired not in {"IN_EXAM", "PAUSED"} or type(control_generation) is not int or control_generation < self.control_generation:
+                return False
+            self.desired_lifecycle_state = LifecycleState(desired)
+            self.control_generation = control_generation
+            self.scoring_enabled = False
+            self._set_observed(LifecycleState.DEGRADED if desired == "IN_EXAM" else LifecycleState.PAUSED)
+            self._save_snapshot()
+            return True
+
     def apply_consent(self, policy_enabled: list[Capability] | None = None) -> ConsentDecision:
         decision = self.gate.evaluate(self.consent, policy_enabled)
         self.consent_decision = decision

@@ -714,6 +714,9 @@ class RemoteAgent:
         self.connected = True
         self._connected_at = time.monotonic()
         self.manager.connection_generation = server_state.get("connection_generation", 0)
+        # A fresh agent joining an exam already under way takes the server's state (it would
+        # otherwise claim READY, which the gateway refuses mid-exam).
+        self.runtime.supervisor.adopt_server_exam(server_state.get("desired_lifecycle_state"), server_state.get("control_generation"))
         policy = [cap for cap in (Capability.CAMERA, Capability.SCREEN) if server_state.get(cap.value + "_enabled") is True]
         self.runtime.supervisor.apply_consent(policy)
         self.microphone_enabled = server_state.get("microphone_enabled") is True

@@ -283,6 +283,7 @@ export function startGateway(store: Store = globalStore, opts: GatewayOptions = 
       const nackFor = (msg: { type?: unknown; seq_no?: unknown; batch_id?: unknown } | undefined, error: unknown) => {
         const code = (error as { code?: string }).code || "UNAVAILABLE";
         const retryAfterS = (error as { retryAfterS?: number }).retryAfterS;
+        log.warn({ code, type: msg?.type, error: (error as Error)?.message?.slice(0, 200) }, "gateway nack");
         const batch = BATCH_TERMINAL_NACKS.has(code) && msg?.type === "event" && Number.isSafeInteger(msg.seq_no)
           ? { scope: "batch", seq_no: msg.seq_no, ...(typeof msg.batch_id === "string" ? { batch_id: msg.batch_id.slice(0, 200) } : {}) } : {};
         send(ws, { v: 1, type: "nack", payload: { code, terminal: TERMINAL_NACKS.has(code), ...batch,
