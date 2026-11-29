@@ -202,6 +202,10 @@ const capabilityLabels: Record<string, { title: string; description: string; una
   network_monitor: { title: "Network signals", description: "Not available yet.", unavailable: true },
   phone_evidence: { title: "Phone evidence", description: "Allow evidence from a paired companion phone." },
   prechecks: { title: "Checks before the exam", description: "Candidates show their ID, room, desk and phone placement before the exam can start." },
+  network_lock_required: { title: "Block other internet access on the laptop during the exam (Windows)",
+    description: "Only the exam app can reach the internet while the exam runs. Laptops that cannot apply the block (macOS, or Windows without the institution's installer) cannot start the exam; staff are alerted if the block is removed." },
+  hotspot_required: { title: "Require the laptop to use the phone's hotspot",
+    description: "The laptop must be on the candidate's phone hotspot over Wi-Fi to start. Staff are alerted if it leaves the hotspot or other devices join it. Off by default." },
 };
 /** Policy settings stored at the top level of the policy body rather than under `capabilities`. */
 const topLevel = new Set(["prechecks"]);
