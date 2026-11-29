@@ -332,8 +332,8 @@
       <div>
         <span class="sq sq-lg orange" aria-hidden="true"><svg><use href="#i-server"/></svg></span>
         <h2 class="h2" id="hosting-title">Hosted in India. Sized for whole cohorts.</h2>
-        <!-- CAPACITY: add the measured concurrent-candidate figure here once the current build's load test is published. -->
-        <p class="lead">Built for large cohorts; capacity is planned and rehearsed with each institution. We size the deployment for your class, your connections and your invigilator numbers, then run a rehearsal before a live exam.</p>
+        <!-- CAPACITY: measured in AWS campaign 2 (docs/capacity-and-cost.md). Update if a later load test changes it. -->
+        <p class="lead">In our load test in AWS Mumbai, one small server ran the exam service for 1,000 simulated candidates at once, with no answers lost. We size the deployment for your class, your connections and your invigilator numbers, then run a rehearsal before a live exam.</p>
       </div>
       <div class="facts">
         <div class="fact"><span class="sq blue" aria-hidden="true"><svg><use href="#i-pin"/></svg></span><h3>India cloud region</h3><p>The database, the encrypted evidence store, backups and the live video server all run in India.</p></div>
@@ -382,8 +382,8 @@
         </details>
         <details>
           <summary>How many candidates can one exam have?</summary>
-          <!-- CAPACITY: state the measured figure here too once it is published. -->
-          <div class="answer"><p>Phone-Proctor is built for large cohorts. Capacity depends on connection quality and how many invigilators you staff, so we plan it with you and rehearse at your class size before a live exam.</p></div>
+          <!-- CAPACITY: measured in AWS campaign 2 (docs/capacity-and-cost.md). -->
+          <div class="answer"><p>In our load test, one small server ran the exam service for 1,000 simulated candidates at once with no answers lost; the automatic video checks scale by adding worker machines. Real capacity depends on connection quality and how many invigilators you staff, so we plan it with you and rehearse at your class size before a live exam.</p></div>
         </details>
       </div>
     </div>
