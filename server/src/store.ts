@@ -433,6 +433,12 @@ export class Store {
   /** Last time the previous process was known to be alive (restored at startup). */
   declare serverAliveAt: number | undefined;
   /**
+   * In-process (#154 item 2): when this process restored the checkpoint and forced every laptop
+   * offline. An attempt last checked before it was running across the restart: the restart dropped
+   * its laptop, so that outage is the server's (see accrueClock), however short the restart was.
+   */
+  declare restartedAt: number | undefined;
+  /**
    * In-process, set by the worker (#147): when durable work last completed, or the start of a stall
    * (a gap of at least OUTAGE_GAP_MS with none) that no committed write has credited yet. Every exam
    * clock check (worker tick, API or gateway mutation) credits that gap before accruing past it.
@@ -448,6 +454,7 @@ export class Store {
     Object.defineProperty(this, "auditInbox", { value: [], enumerable: false, writable: true });
     Object.defineProperty(this, "deferReadAudit", { value: false, enumerable: false, writable: true });
     Object.defineProperty(this, "serverAliveAt", { value: undefined, enumerable: false, writable: true });
+    Object.defineProperty(this, "restartedAt", { value: undefined, enumerable: false, writable: true });
     Object.defineProperty(this, "lastDurableAt", { value: undefined, enumerable: false, writable: true });
   }
 

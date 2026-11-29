@@ -186,6 +186,14 @@ export interface DurableOptions {
 
 /** Shed queued HTTP writes that waited longer than this before they start (overload, not a hang). */
 export const QUEUE_MAX_WAIT_MS = 7_000;
+/**
+ * A candidate's submit waits longer before it is shed (#154 item 3). It is the one write a candidate
+ * must get through, once per exam, and idempotent; in an end-of-exam burst almost every queued job is
+ * a submit, so jumping the queue would not help, but shedding one after 7 s sends it to the back
+ * of the queue again on the page's retry. Kept under the page's 30 s submit timeout (Candidate.tsx).
+ */
+export const SUBMIT_QUEUE_MAX_WAIT_MS = 20_000;
+const SUBMIT_ROUTE = "/api/v1/candidate/submit";
 const GROUP_COMMIT_MS = Number(process.env.CHECKPOINT_GROUP_COMMIT_MS ?? 100);
 const MAX_BATCH = 32;
 const RECONNECT_MS = Number(process.env.DATABASE_RECONNECT_MS ?? 30_000);
@@ -361,6 +369,9 @@ export class DurableStore {
       await this.run(() => {
         for (const session of this.store.sessions.values()) session.connectivity = "offline";
         const now = Date.now();
+        // The restart itself dropped every laptop (#154 item 2): each one still offline is the
+        // server's outage for the reconnect window, even when the restart was shorter than OUTAGE_GAP_MS.
+        this.store.restartedAt = now;
         for (const attempt of this.store.examAttempts.values()) if (!attempt.receipt) accrueClock(this.store, attempt, now);
       });
       this.startWatchdog();
@@ -904,9 +915,10 @@ export function isCheckpointedRequest(method: string, rawPath: string): boolean 
  * serialized checkpoint transaction.
  */
 export function checkpointMiddleware(gate: Pick<DurableStore, "run" | "read">, admit?: Admit,
-  settings: { timeoutMs?: number; queueWaitMs?: number; graceMs?: number } = {}): RequestHandler {
+  settings: { timeoutMs?: number; queueWaitMs?: number; submitQueueWaitMs?: number; graceMs?: number } = {}): RequestHandler {
   const timeoutMs = settings.timeoutMs ?? REQUEST_TIMEOUT_MS;
   const queueWaitMs = settings.queueWaitMs ?? QUEUE_MAX_WAIT_MS;
+  const submitQueueWaitMs = settings.submitQueueWaitMs ?? SUBMIT_QUEUE_MAX_WAIT_MS;
   const graceMs = settings.graceMs ?? REQUEST_GRACE_MS;
   return (req, res, next) => {
     const key = routeKey(req.path);
@@ -928,7 +940,8 @@ export function checkpointMiddleware(gate: Pick<DurableStore, "run" | "read">, a
     // A caller that disconnects while queued is skipped instead of running a full transaction.
     let gone = false;
     res.once("close", () => { if (!res.writableFinished) gone = true; });
-    const options: RunOptions = { maxWaitMs: queueWaitMs, cancelled: () => gone || req.aborted || !!req.socket?.destroyed };
+    const maxWaitMs = req.method === "POST" && key === SUBMIT_ROUTE ? submitQueueWaitMs : queueWaitMs;
+    const options: RunOptions = { maxWaitMs, cancelled: () => gone || req.aborted || !!req.socket?.destroyed };
     void gate.run(() => new Promise<void>((resolve, reject) => {
       let cancelled = req.aborted;
       let hard: NodeJS.Timeout | undefined;
