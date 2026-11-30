@@ -32,7 +32,8 @@ function Wait-For($run, [scriptblock]$cond, $seconds) {
 }
 function Actions($events) { @($events | Where-Object { $_.event } | ForEach-Object { $_.event.action }) }
 function Attack($expect, $prefix, $type = "") {
-  & powershell -NoProfile -ExecutionPolicy Bypass -File $attack -Target lockdown_probe -Expect $expect -Shots $shots -Out (Join-Path $Dir "$prefix.json") -Prefix $prefix -TypeText $type | Out-File -Encoding UTF8 (Join-Path $Dir "$prefix.log")
+  $typeArgs = if ($type) { @("-TypeText", $type) } else { @() }
+  & powershell -NoProfile -ExecutionPolicy Bypass -File $attack -Target lockdown_probe -Expect $expect -Shots $shots -Out (Join-Path $Dir "$prefix.json") -Prefix $prefix @typeArgs | Out-File -Encoding UTF8 (Join-Path $Dir "$prefix.log")
   $r = Get-Content (Join-Path $Dir "$prefix.json") -Raw | ConvertFrom-Json
   return $r
 }

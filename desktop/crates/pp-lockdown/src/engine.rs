@@ -54,7 +54,18 @@ pub trait HookOs: Send + Sync + 'static {
     fn unprotect(&self, _window: u64) {}
     /// Hook thread, about once a second while the exam has the input: cover the other monitors.
     fn cover_other_monitors(&self, _window: u64) {}
+    /// Hook thread: `window` kept the foreground although the exam window was forced back. If it
+    /// is the shell's own UI (a flyout, the Start menu: above every topmost window and not
+    /// yielding to SetForegroundWindow), dismiss it (Escape, marked as the app's own input).
+    fn dismiss_shell_ui(&self, _window: u64) -> bool {
+        false
+    }
 }
+
+/// A window that keeps the foreground this long despite being forced back is dismissed if it is
+/// shell UI, at most once per this interval.
+const STUBBORN_AFTER_S: f64 = 0.5;
+const DISMISS_EVERY_S: f64 = 1.0;
 
 fn load(cell: &AtomicU64) -> f64 {
     f64::from_bits(cell.load(Ordering::SeqCst))
@@ -219,7 +230,16 @@ impl Backend for Engine {
             !log_only && matches!(decision.action, Action::Block | Action::Replay)
         });
 
-        let on_tick = tick_fn(shared.clone(), os.clone(), self.clock.clone(), window, own_pid, log_only, self.hung_after_s);
+        let on_tick = tick_fn(TickCtx {
+            shared: shared.clone(),
+            os: os.clone(),
+            clock: self.clock.clone(),
+            window,
+            own_pid,
+            log_only,
+            hung_after_s: self.hung_after_s,
+            engaged_at: now,
+        });
 
         let (ready_tx, ready_rx) = mpsc::channel::<(bool, u32)>();
         let (done_tx, done_rx) = mpsc::channel::<()>();
@@ -292,13 +312,28 @@ impl Drop for Engine {
     }
 }
 
+struct TickCtx {
+    shared: Arc<Shared>,
+    os: Arc<dyn HookOs>,
+    clock: Clock,
+    window: u64,
+    own_pid: u32,
+    log_only: bool,
+    hung_after_s: f64,
+    /// The instant `probe_seen` starts from: "no probe pending" must be exactly that, not a
+    /// second clock read a few microseconds later (that once read as a probe lost after 5 s).
+    engaged_at: f64,
+}
+
 /// The 100 ms tick on the hook thread. Returns false to end the hook loop (which unhooks).
-fn tick_fn(shared: Arc<Shared>, os: Arc<dyn HookOs>, clock: Clock, window: u64, own_pid: u32, log_only: bool, hung_after_s: f64) -> TickFn {
+fn tick_fn(ctx: TickCtx) -> TickFn {
+    let TickCtx { shared, os, clock, window, own_pid, log_only, hung_after_s, engaged_at } = ctx;
     let mut lost_since: Option<f64> = None;
     let mut secure = false;
-    let mut probe_sent = clock();
+    let mut probe_sent = engaged_at;
     let mut next_topmost = 0.0;
     let mut next_cover = 0.0;
+    let mut next_dismiss = 0.0;
     Box::new(move || {
         if shared.stop.load(Ordering::SeqCst) {
             return false;
@@ -347,6 +382,12 @@ fn tick_fn(shared: Arc<Shared>, os: Arc<dyn HookOs>, clock: Clock, window: u64, 
                     }
                     if !log_only {
                         os.force_foreground(window);
+                        // Shell UI (a flyout above every topmost window) that will not yield.
+                        let stubborn = lost_since.is_some_and(|since| now - since >= STUBBORN_AFTER_S);
+                        if fg != 0 && stubborn && now >= next_dismiss {
+                            next_dismiss = now + DISMISS_EVERY_S;
+                            os.dismiss_shell_ui(fg);
+                        }
                     }
                 }
             }
@@ -407,6 +448,8 @@ mod tests {
         unprotected: Vec<u64>,
         covers: u32,
         fail_loop: bool,
+        stubborn: bool,
+        dismissed: Vec<u64>,
     }
 
     /// Stands in for user32: records every call; the hook loop blocks until stopped like the real one.
@@ -499,7 +542,14 @@ mod tests {
         fn force_foreground(&self, window: u64) -> bool {
             let mut st = self.st();
             st.forced.push(window);
+            if st.stubborn {
+                return false; // shell UI above every topmost window keeps the foreground
+            }
             st.foreground = window;
+            true
+        }
+        fn dismiss_shell_ui(&self, window: u64) -> bool {
+            self.st().dismissed.push(window);
             true
         }
         fn set_topmost(&self, window: u64, topmost: bool) -> bool {
@@ -553,6 +603,56 @@ mod tests {
         let clock_now = now.clone();
         let engine = Engine::new(os.clone(), Arc::new(move || *clock_now.lock().unwrap()), OWN_PID, log_only);
         (engine, os, TestClock(now))
+    }
+
+    /// Like a real monotonic clock, every read is a little later than the one before.
+    fn make_ticking() -> (Engine, Arc<FakeOs>, TestClock) {
+        let os = FakeOs::new();
+        let now = Arc::new(Mutex::new(1000.0));
+        let clock_now = now.clone();
+        let clock: Clock = Arc::new(move || {
+            let mut now = clock_now.lock().unwrap();
+            *now += 1e-6;
+            *now
+        });
+        (Engine::new(os.clone(), clock, OWN_PID, false), os, TestClock(now))
+    }
+
+    #[test]
+    fn a_quiet_lock_with_a_real_clock_is_not_judged_removed() {
+        // Found on Windows Server 2022: with no key pressed after engaging, the hook was reported
+        // removed after 5 s because "no probe pending" was two clock reads apart.
+        let (mut engine, os, clock) = make_ticking();
+        engine.engage(EXAM, &policy(&[])).unwrap();
+        for _ in 0..80 {
+            clock.advance(0.1);
+            engine.drain(false);
+            assert!(os.tick(), "the hook is still there");
+        }
+        assert!(os.st().sent.iter().filter(|c| **c == vec![VK_PROBE]).count() >= 3, "probes were sent and seen");
+    }
+
+    #[test]
+    fn shell_ui_that_will_not_yield_is_dismissed_at_most_once_a_second() {
+        let (mut engine, os, clock) = make(false);
+        engine.engage(EXAM, &policy(&[])).unwrap();
+        let mut events = engine.drain(true);
+        {
+            let mut st = os.st();
+            st.foreground = OTHER;
+            st.stubborn = true;
+        }
+        os.tick();
+        assert!(os.st().dismissed.is_empty(), "first forced back");
+        for (advance, dismissed) in [(0.6, 1), (0.2, 1), (1.0, 2)] {
+            clock.advance(advance);
+            events.extend(engine.drain(false));
+            os.tick();
+            assert_eq!(os.st().dismissed, vec![OTHER; dismissed], "at most once a second");
+        }
+        clock.advance(2.0);
+        events.extend(engine.drain(true));
+        assert_eq!(events, vec![serde_json::json!({"action": "returned", "count": 1})], "one loss");
     }
 
     fn policy(assistive: &[&str]) -> Policy {

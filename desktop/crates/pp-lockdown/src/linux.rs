@@ -91,6 +91,40 @@ fn grabbed(window: &gtk::Window, seat: &gdk::Seat) -> bool {
     seat.keyboard().map(|k| display.device_is_grabbed(&k)).unwrap_or(false)
 }
 
+extern "C" {
+    /// libgdk-3 (gdkx11.h): a current X server timestamp, so the window manager's focus-stealing
+    /// prevention accepts the activation request.
+    fn gdk_x11_get_server_time(window: *mut gdk::ffi::GdkWindow) -> u32;
+}
+
+/// Whether the window manager's active window (`_NET_ACTIVE_WINDOW`) is the exam window. GTK's own
+/// `is_active` ignores focus changes made while our grab is held (NotifyWhileGrabbed), so a
+/// launched app taking the focus would go unnoticed.
+fn wm_active(window: &gtk::Window) -> bool {
+    use glib::translate::ToGlibPtr;
+    let Some(ours) = window.window() else { return false };
+    let ours_ptr: *mut gdk::ffi::GdkWindow = ours.to_glib_none().0;
+    unsafe {
+        let screen: *mut gdk::ffi::GdkScreen = ours.screen().to_glib_none().0;
+        let active = gdk::ffi::gdk_screen_get_active_window(screen);
+        if active.is_null() {
+            return window.is_active(); // the window manager does not say: trust GTK
+        }
+        let same = active == ours_ptr;
+        glib::gobject_ffi::g_object_unref(active as *mut glib::gobject_ffi::GObject);
+        same
+    }
+}
+
+/// Ask the window manager to activate the exam window again, with a current server timestamp.
+fn activate(window: &gtk::Window) {
+    use glib::translate::ToGlibPtr;
+    let Some(ours) = window.window() else { return };
+    let time = unsafe { gdk_x11_get_server_time(ours.to_glib_none().0) };
+    window.present_with_time(time);
+    ours.focus(time);
+}
+
 /// GTK thread: the tick source ended by itself (returned Break); never remove it again.
 fn tick_ended() {
     LOCK.with(|cell| {
@@ -184,12 +218,13 @@ fn engage_on_main(ptr: u64, shared: Arc<Shared>) -> Result<(), Unavailable> {
             return ControlFlow::Break;
         }
         // Foreground: another window became active (a notification, a launcher).
-        if !tick_window.is_active() {
+        if !wm_active(&tick_window) {
             if lost_since.is_none() {
                 lost_since = Some(now);
                 shared.note(Note::Returned);
             }
-            tick_window.present_with_time(gdk::ffi::GDK_CURRENT_TIME as u32);
+            tick_window.set_keep_above(true);
+            activate(&tick_window);
         } else {
             lost_since = None;
         }

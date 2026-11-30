@@ -116,6 +116,27 @@ unsafe extern "system" fn cover_proc(window: HWND, msg: u32, wparam: WPARAM, lpa
 
 const COVER_CLASS: PCWSTR = w!("PhoneProctorLockdownCover");
 
+/// The executable file name of a process ("" when it cannot be read).
+fn process_name(pid: u32) -> String {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+    if pid == 0 {
+        return String::new();
+    }
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return String::new() };
+        let mut buffer = [0u16; 512];
+        let mut size = buffer.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, windows::core::PWSTR(buffer.as_mut_ptr()), &mut size).is_ok();
+        let _ = CloseHandle(process);
+        if !ok {
+            return String::new();
+        }
+        let path = String::from_utf16_lossy(&buffer[..size as usize]);
+        path.rsplit('\\').next().unwrap_or_default().to_owned()
+    }
+}
+
 pub struct Win32 {
     started: Instant,
 }
@@ -274,6 +295,16 @@ impl HookOs for Win32 {
         };
         let inputs: Vec<INPUT> = chord.iter().map(|&vk| key(vk, false)).chain(chord.iter().rev().map(|&vk| key(vk, true))).collect();
         unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) as usize == inputs.len() }
+    }
+
+    fn dismiss_shell_ui(&self, window: u64) -> bool {
+        // Only the shell's own light-dismiss UI (flyouts, Start, search): never another app.
+        const SHELL: [&str; 6] = ["explorer.exe", "shellexperiencehost.exe", "startmenuexperiencehost.exe", "searchhost.exe", "searchapp.exe", "shellhost.exe"];
+        let name = process_name(self.window_pid(window)).to_ascii_lowercase();
+        if SHELL.contains(&name.as_str()) {
+            return self.send_keys(&[crate::keys::VK_ESCAPE], crate::keys::OWN_INPUT);
+        }
+        false
     }
 
     fn async_down(&self, vk: u32) -> bool {

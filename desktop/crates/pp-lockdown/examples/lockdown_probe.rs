@@ -102,10 +102,19 @@ fn main() {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::*;
 
+    static EDIT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
     unsafe extern "system" fn proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if msg == WM_DESTROY {
             PostQuitMessage(0);
             return LRESULT(0);
+        }
+        if msg == WM_SETFOCUS {
+            // Like a real app: the text field gets the keyboard whenever the window is activated.
+            let edit = EDIT.load(Ordering::SeqCst);
+            if edit != 0 {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(HWND(edit as *mut _)));
+                return LRESULT(0);
+            }
         }
         DefWindowProcW(window, msg, wparam, lparam)
     }
@@ -139,6 +148,7 @@ fn main() {
             None,
         )
         .expect("edit");
+        EDIT.store(edit.0 as isize, Ordering::SeqCst);
         let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(edit));
         let _ = SetForegroundWindow(window);
         let done = Arc::new(AtomicBool::new(false));
