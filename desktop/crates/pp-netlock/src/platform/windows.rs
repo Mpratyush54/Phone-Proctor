@@ -725,18 +725,48 @@ fn if_octets(index: u32) -> (u64, u64) {
     }
 }
 
+/// The WLAN API, loaded at run time: `wlanapi.dll` exists only where the Wireless LAN service is
+/// installed (not on Windows Server by default), and a static import would stop the service and
+/// the app from starting at all there.
+struct Wlan {
+    open: unsafe extern "system" fn(u32, *const c_void, *mut u32, *mut HANDLE) -> u32,
+    close: unsafe extern "system" fn(HANDLE, *const c_void) -> u32,
+    enumerate: unsafe extern "system" fn(HANDLE, *const c_void, *mut *mut WLAN_INTERFACE_INFO_LIST) -> u32,
+    query: unsafe extern "system" fn(HANDLE, *const GUID, WLAN_INTF_OPCODE, *const c_void, *mut u32, *mut *mut c_void, *mut WLAN_OPCODE_VALUE_TYPE) -> u32,
+    free: unsafe extern "system" fn(*const c_void),
+}
+
+fn load_wlan() -> Option<Wlan> {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    unsafe {
+        let module = LoadLibraryExW(wide("wlanapi.dll").as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if module.is_null() {
+            return None;
+        }
+        let f = |name: &[u8]| GetProcAddress(module, name.as_ptr());
+        Some(Wlan {
+            open: std::mem::transmute(f(b"WlanOpenHandle ")?),
+            close: std::mem::transmute(f(b"WlanCloseHandle ")?),
+            enumerate: std::mem::transmute(f(b"WlanEnumInterfaces ")?),
+            query: std::mem::transmute(f(b"WlanQueryInterface ")?),
+            free: std::mem::transmute(f(b"WlanFreeMemory ")?),
+        })
+    }
+}
+
 /// SSID and BSSID of the connected Wi-Fi interface (WLAN API; never `netsh`, whose output follows
 /// the system language).
 fn wlan() -> Option<(String, String)> {
+    let api = load_wlan()?;
     unsafe {
         let mut version = 0u32;
         let mut client: HANDLE = null_mut();
-        if WlanOpenHandle(2, null(), &mut version, &mut client) != 0 {
+        if (api.open)(2, null(), &mut version, &mut client) != 0 {
             return None;
         }
         let mut result = None;
         let mut list: *mut WLAN_INTERFACE_INFO_LIST = null_mut();
-        if WlanEnumInterfaces(client, null(), &mut list) == 0 && !list.is_null() {
+        if (api.enumerate)(client, null(), &mut list) == 0 && !list.is_null() {
             let infos = std::slice::from_raw_parts((*list).InterfaceInfo.as_ptr(), (*list).dwNumberOfItems as usize);
             for info in infos {
                 if info.isState != wlan_interface_state_connected {
@@ -744,7 +774,7 @@ fn wlan() -> Option<(String, String)> {
                 }
                 let mut size = 0u32;
                 let mut data: *mut c_void = null_mut();
-                let rc = WlanQueryInterface(client, &info.InterfaceGuid, wlan_intf_opcode_current_connection, null(), &mut size, &mut data, null_mut());
+                let rc = (api.query)(client, &info.InterfaceGuid, wlan_intf_opcode_current_connection, null(), &mut size, &mut data, null_mut());
                 if rc == 0 && !data.is_null() {
                     let attrs = &*(data as *const WLAN_CONNECTION_ATTRIBUTES);
                     let assoc = &attrs.wlanAssociationAttributes;
@@ -753,13 +783,13 @@ fn wlan() -> Option<(String, String)> {
                     let b = assoc.dot11Bssid;
                     let bssid = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", b[0], b[1], b[2], b[3], b[4], b[5]);
                     result = Some((ssid, bssid));
-                    WlanFreeMemory(data);
+                    (api.free)(data);
                     break;
                 }
             }
-            WlanFreeMemory(list as *const c_void);
+            (api.free)(list as *const c_void);
         }
-        WlanCloseHandle(client, null());
+        (api.close)(client, null());
         result
     }
 }
@@ -871,3 +901,4 @@ pub fn uninstall() -> Result<(), String> {
     }
     cleanup()
 }
+
