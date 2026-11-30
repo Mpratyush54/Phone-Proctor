@@ -24,5 +24,6 @@ pub mod pairing;
 pub mod platform;
 pub mod protocol;
 pub mod signin;
+pub mod terminal;
 pub mod tls;
 pub mod workspace;

@@ -52,8 +52,9 @@ export async function shimFetch(input: RequestInfo | URL, init: RequestInit = {}
   if (call === undefined) throw new TypeError("Failed to fetch");
   try {
     if (call === "terminal") {
-      // TODO(question-types): Rust relays the terminal WebSocket over IPC (Phase 2); the page never opens sockets.
-      return json(503, { code: "UNAVAILABLE", error: "The terminal isn't available in this version of the exam app. Use Run against sample tests." });
+      // The exam window's terminal never takes a ticket or a socket URL: its renderers ask Rust to open
+      // the relay directly (terminal_open, src/questions/terminal-relay.ts). The web page's route stays refused.
+      return json(503, { code: "UNAVAILABLE", error: "Open the terminal from the question's Terminal section." });
     }
     if (call === "join") {
       const joined = await invoke<{ signed_in: boolean; view?: unknown }>("candidate_join");

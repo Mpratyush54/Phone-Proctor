@@ -1,0 +1,7 @@
+# libwebrtc (LiveKit SDK, pp-media) is built against the static C runtime (/MT): the whole app links
+# the same way on Windows, or link.exe refuses the mix (LNK2038 RuntimeLibrary mismatch).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

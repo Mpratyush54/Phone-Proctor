@@ -1,6 +1,8 @@
 /* Candidate exam page: calm, high-contrast and very readable. */
 
-.candidate-shell { min-height: 100dvh; background: var(--surface-subtle); color: var(--text); font-size: 16px; }
+.candidate-shell { min-height: 100dvh; background: var(--surface-subtle); color: var(--text); font-size: 16px;
+  /* Space kept free for the screen-code badge (ScreenCode.tsx, screen-code-layout.ts): it never covers a control. */
+  padding-right: var(--screen-code-right, 0px); padding-bottom: var(--screen-code-bottom, 0px); }
 .candidate-header {
   position: sticky;
   top: 0;
@@ -13,6 +15,8 @@
   padding: var(--space-2) clamp(16px, 5vw, 48px);
   border-bottom: 1px solid var(--border);
   background: var(--surface);
+  /* The header still spans the whole window; only the exam column moves clear of the badge. */
+  margin-right: calc(-1 * var(--screen-code-right, 0px));
 }
 .candidate-header > span:first-child { display: flex; align-items: center; gap: 10px; font-size: var(--text-md); }
 .candidate-clock { font-size: var(--text-md); font-weight: var(--weight-semibold); font-variant-numeric: tabular-nums; }

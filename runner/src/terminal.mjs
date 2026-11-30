@@ -15,9 +15,33 @@ import { startPostgres, sqlRefusal, validateSql } from "./sql.mjs";
  */
 export const SESSION = { maxMs: 10 * 60_000, inputBytes: 64_000, outputBytes: 1_000_000 };
 
-export function handleTerminal(ws, startText) {
+export function handleTerminal(ws, startText, early = []) {
   const send = (m) => { if (ws.readyState === 1) ws.send(JSON.stringify(m)); };
   let child, dir, pg, done = false, output = 0, input = 0;
+  // Input that arrives before the process exists (a Postgres console takes seconds to start) is
+  // kept and delivered in order once it runs: the candidate may type while "Starting…" shows.
+  const pending = [];
+  // SQL consoles take whole lines and never a client command (psql \…, sqlite3 .…): refused here
+  // too, behind the control plane's own filter.
+  const sqlConsole = (() => { try { return JSON.parse(startText).kind === "sql"; } catch { return false; } })();
+  const clientCommand = (line) => /^\s*[\\.]/.test(line);
+  let partial = "";
+  const writeLine = (line, newline = "\n") => {
+    if (clientCommand(line)) send({ type: "stderr", data: "Client commands are not available in the exam.\n" });
+    else child.stdin.write(line + newline);
+  };
+  const deliver = (m) => {
+    if (m.type === "stdin" && !sqlConsole) child.stdin.write(m.data);
+    else if (m.type === "stdin") {
+      const lines = (partial + m.data).split("\n");
+      partial = lines.pop() ?? "";
+      for (const line of lines) writeLine(line);
+    } else if (m.type === "eof") {
+      if (sqlConsole && partial) writeLine(partial, "");
+      partial = "";
+      child.stdin.end();
+    }
+  };
   const started = Date.now();
   const finish = async (reason) => {
     if (done) return;
@@ -31,17 +55,18 @@ export function handleTerminal(ws, startText) {
   };
   const timer = setTimeout(() => finish("session_limit"), SESSION.maxMs);
   ws.on("close", () => finish());
-  ws.on("message", (data) => {
+  const onMessage = (data) => {
     let m;
     try { m = JSON.parse(String(data)); } catch { return; }
-    if (!child) return;
+    if (m.type === "kill") { finish("candidate"); return; }
     if (m.type === "stdin" && typeof m.data === "string") {
       input += m.data.length;
       if (input > SESSION.inputBytes) { finish("input_limit"); return; }
-      child.stdin.write(m.data);
-    } else if (m.type === "eof") child.stdin.end();
-    else if (m.type === "kill") finish("candidate");
-  });
+    } else if (m.type !== "eof") return;
+    if (child) deliver(m); else pending.push(m);
+  };
+  ws.on("message", onMessage);
+  for (const data of early) onMessage(data);
   (async () => {
     const start = JSON.parse(startText);
     dir = await workDir();
@@ -50,7 +75,8 @@ export function handleTerminal(ws, startText) {
       validateSql({ ...start, query: "", limits: start.limits });
       if (sqlRefusal(start.setup) === "client commands are not allowed") throw new RequestError("setup");
       if (start.engine === "postgres") {
-        pg = await startPostgres(dir);
+        // The console's database lives as long as the session (a run's database only for a minute).
+        pg = await startPostgres(dir, { timeMs: SESSION.maxMs });
         const { psqlInJail } = await import("./sql.mjs");
         const setup = await psqlInJail(dir, "owner", start.setup + "\nGRANT SELECT ON ALL TABLES IN SCHEMA public TO candidate;" +
           (start.readOnly ? "" : " GRANT INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO candidate;"), { timeMs: 10_000, csv: false });
@@ -94,6 +120,8 @@ export function handleTerminal(ws, startText) {
     child.stdout.on("data", pipe("stdout"));
     child.stderr.on("data", pipe("stderr"));
     child.stdin.on("error", () => undefined);
+    if (done) { child.kill("SIGKILL"); return; }
+    for (const m of pending.splice(0)) deliver(m);
     child.on("close", (code, signal) => {
       send(signal === "SIGKILL" && !done ? { type: "killed", reason: "memory_limit" } : { type: "exit", code, timeMs: Date.now() - started, memoryKb: 0 });
       finish();

@@ -361,6 +361,17 @@ impl CandidateSession {
         Ok(self.request(Method::POST, "join", Some(&json!({"handoff": handoff})), Duration::from_secs(8)).await?.body)
     }
 
+    /// A one-time terminal ticket for question `number`, as the socket address on the API origin
+    /// (terminal.rs). Rust uses it at once; the page never sees it.
+    pub async fn terminal_socket(&self, number: u32) -> ApiResult<String> {
+        if number >= MAX_QUESTION_NUMBER {
+            return Err(ApiError { status: 400, code: "VALIDATION".into(), message: "question number out of range".into(), retry_after_s: None });
+        }
+        let body = self.request(Method::POST, "terminal", Some(&json!({"number": number})), Duration::from_secs(8)).await?.body;
+        let path = body["url"].as_str().unwrap_or_default();
+        crate::terminal::socket_url(&self.origin, path).map_err(|message| ApiError { status: 502, code: "MALFORMED".into(), message, retry_after_s: None })
+    }
+
     /// One validated call from the renderer. Returns the server's JSON with the CSRF token removed.
     pub async fn renderer_call(&self, call: &CandidateCall) -> ApiResult<Value> {
         let (method, route, body) = call.to_request().map_err(|message| ApiError { status: 400, code: "VALIDATION".into(), message, retry_after_s: None })?;

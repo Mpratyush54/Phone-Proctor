@@ -9,8 +9,10 @@
 mod commands;
 mod controller;
 mod exam_window;
+mod media;
 mod netlock;
 mod platform;
+mod terminal;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -123,6 +125,7 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_dialog::init())
+        .manage(terminal::Terminals::default())
         .setup(move |app| {
             let handle = app.handle().clone();
             let loaded = load_deployment(app.path().resource_dir().ok());
@@ -213,6 +216,9 @@ pub fn run() {
             commands::exam_policy,
             commands::copy_receipt,
             commands::exam_context,
+            terminal::terminal_open,
+            terminal::terminal_send,
+            terminal::terminal_close,
         ])
         .build(tauri::generate_context!())
         .expect("the app could not start");
