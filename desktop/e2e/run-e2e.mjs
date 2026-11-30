@@ -214,7 +214,8 @@ async function main() {
       return r.status < 300 ? r : (console.log(`  start: ${r.status} ${JSON.stringify(r.json)}`), undefined);
     }, 90_000, 3000);
     check("exam started", start.status < 300);
-    await find("//h2[normalize-space()='What is 2 + 2?']", 60_000);
+    // The server may present the questions in either order.
+    await find("//h2[normalize-space()='What is 2 + 2?' or contains(.,'sky is blue')]", 60_000);
     await shot("06-question-1");
     if (NETLOCK) {
       let [at, engaged] = await waitLock(sessionId, "engaged", "start");
@@ -254,12 +255,13 @@ async function main() {
       writeFileSync(join(SHOTS, "netlock-server.json"), JSON.stringify({ network: detail.network, conditions: detail.session.signals?.conditions, episodes: episode instanceof Error ? String(episode) : episode, lock_events: await lockEvents(sessionId) }, null, 1));
       check("server raised NETWORK_LOCK_TAMPERED", !(episode instanceof Error), episode instanceof Error ? JSON.stringify(detail.session.signals?.conditions) : episode.map((e) => `${e.id} ${JSON.stringify(e.details ?? {})}`).join("; "));
     }
-    await click("//label[.//span[normalize-space()='4']]/input");
-    await find("//*[contains(@class,'candidate-save-state')][contains(.,'Saved')]", 20_000);
+    const answerChoice = async () => { await click("//label[.//span[normalize-space()='4']]/input"); await find("//*[contains(@class,'candidate-save-state')][contains(.,'Saved')]", 20_000); };
+    const answerWritten = async () => { await type("//textarea", "Rayleigh scattering scatters short blue wavelengths more than red ones."); await find("//*[contains(@class,'candidate-save-state')][contains(.,'Saved')]", 20_000); };
+    const choiceFirst = (await textOf("//h2[normalize-space()='What is 2 + 2?' or contains(.,'sky is blue')]")).includes("2 + 2");
+    await (choiceFirst ? answerChoice() : answerWritten());
     await click("//button[normalize-space()='Next question']");
-    await find("//h2[contains(.,'sky is blue')]");
-    await type("//textarea", "Rayleigh scattering scatters short blue wavelengths more than red ones.");
-    await find("//*[contains(@class,'candidate-save-state')][contains(.,'Saved')]", 20_000);
+    await find(choiceFirst ? "//h2[contains(.,'sky is blue')]" : "//h2[normalize-space()='What is 2 + 2?']");
+    await (choiceFirst ? answerWritten() : answerChoice());
     await shot("07-question-2-saved");
 
     // 8. An invigilator warning is shown natively over the exam and acknowledged with displayed_at.
