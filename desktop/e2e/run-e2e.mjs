@@ -23,6 +23,7 @@ import { spawn, execFileSync } from "node:child_process";
 import { createHmac } from "node:crypto";
 import { mkdirSync, writeFileSync, existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { lockedPhase, releasedPhase } from "./lockdown-phase.mjs";
 
 // An option followed by another option is empty (Windows PowerShell drops "" arguments).
 const args = Object.fromEntries(process.argv.slice(2).reduce((acc, v, i, all) => (v.startsWith("--") ? [...acc, [v.slice(2), all[i + 1]?.startsWith("--") ? "" : all[i + 1]]] : acc), []));
@@ -159,7 +160,8 @@ async function main() {
   const exam = await staff("POST", "/api/v1/exams", { code, title: "Tauri desktop e2e", policy: { camera: true, screen: true,
     // Over LiveKit a paired phone counts as connected only once its camera is live, which a simulated
     // phone cannot do: the LiveKit run checks the laptop's media and leaves the phone out.
-    phone_evidence: !livekit, prechecks: false, network_lock_required: false, audio_beacon: false, ...(livekit ? { media_transport: "livekit" } : {}) } });
+    phone_evidence: !livekit, prechecks: false, network_lock_required: false, audio_beacon: false, ...(livekit ? { media_transport: "livekit" } : {}),
+    lockdown: !!args["lockdown-attack"] } });
   const examId = exam.id ?? exam.exam?.id;
   // Every question type in one section (the phone-photo answer of `handwritten` and the second,
   // pick-one written section are left out: they need a phone or a section choice).
@@ -177,15 +179,38 @@ async function main() {
 
   // 2. Deployment file beside the app, then the app through tauri-driver.
   writeFileSync(join(dirname(args.app), "desktop-deployment.json"), JSON.stringify({ api: API, gateway: GATEWAY, development: true }, null, 2));
-  const driver = spawn(args.driver, ["--port", String(DRIVER_PORT), "--native-driver", args["native-driver"]], {
-    env: { ...process.env, PHONE_PROCTOR_SYNTHETIC_CAMERA: "1", PHONE_PROCTOR_WEBDRIVER: "1" }, stdio: "inherit",
-  });
+  // --attach-port N: this script starts the app itself (as a candidate would, in the logged-on
+  // session) with WebView2 remote debugging on that port (e2e builds only), and msedgedriver only
+  // attaches to drive the pages. Otherwise tauri-driver/msedgedriver launch the app.
+  const attachPort = args["attach-port"];
+  const appEnv = { ...process.env, PHONE_PROCTOR_SYNTHETIC_CAMERA: "1", PHONE_PROCTOR_WEBDRIVER: "1" };
+  let appProcess;
+  if (attachPort) {
+    appProcess = spawn(args.app, [], { env: { ...appEnv, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${attachPort}` }, stdio: "ignore" });
+    await until("app debugging port", async () => (await fetch(`http://127.0.0.1:${attachPort}/json/version`)).ok, 60_000, 1000);
+  }
+  const driver = attachPort
+    ? spawn(args["native-driver"], [`--port=${DRIVER_PORT}`], { env: appEnv, stdio: "inherit" })
+    : spawn(args.driver, ["--port", String(DRIVER_PORT), "--native-driver", args["native-driver"]], { env: appEnv, stdio: "inherit" });
   try {
-    await until("tauri-driver", async () => (await fetch(`http://127.0.0.1:${DRIVER_PORT}/status`)).ok, 30_000);
-    const caps = { "tauri:options": { application: args.app }, browserName: "wry" };
+    await until("WebDriver", async () => (await fetch(`http://127.0.0.1:${DRIVER_PORT}/status`)).ok, 30_000);
+    const caps = attachPort
+      ? { browserName: "webview2", "ms:edgeOptions": { debuggerAddress: `127.0.0.1:${attachPort}` } }
+      : { "tauri:options": { application: args.app }, browserName: "wry" };
     const created = await wd("POST", "/session", { capabilities: { alwaysMatch: caps }, desiredCapabilities: caps });
     session = created.sessionId;
-    check("app launched under WebDriver", !!session);
+    check(attachPort ? "app started by the harness, WebDriver attached" : "app launched under WebDriver", !!session);
+    if (attachPort) {
+      // Attached sessions start on whichever page target came first: use the main (non-exam) page.
+      await until("main window", async () => {
+        for (const handle of await wd("GET", "/window/handles")) {
+          await wd("POST", "/window", { handle });
+          const path = await wd("POST", "/execute/sync", { script: "return location.pathname", args: [] });
+          if (!String(path).includes("exam")) return handle;
+        }
+        return undefined;
+      }, 30_000, 1000);
+    }
 
     // 3. Sign in.
     await find("//h1[normalize-space()='Sign in to your exam']");
@@ -275,7 +300,10 @@ async function main() {
         : prompt.includes("department") ? "sql1" : prompt.includes("URL shortener") ? "hld1" : prompt.includes("Differentiate") ? "math1" : kind;
       seenTypes.push(`${id}:${kind}`);
       console.log(`  ${head}: ${id} (${kind})`);
-      if (id === "code2") {
+      // Coding and SQL run on the code runner (Linux only, windows-run.ps1 -RunnerUrl): without one they are skipped, said so.
+      const runner = !!process.env.RUNNER_URL;
+      if (!runner && (id === "code2" || id === "sql1")) console.log(`  ${id}: skipped (no code runner configured)`);
+      if (id === "code2" && runner) {
         // CodeMirror: finish the starter, run the samples on the server, then use the terminal.
         await typeCode("Your code", "print(n * (n + 1) // 2)");
         await find("//*[contains(@class,'candidate-save-state')][contains(.,'Saved')]", 20_000);
@@ -289,7 +317,7 @@ async function main() {
         const output = await until("terminal output", async () => { const t = await js("return document.querySelector('.q-xterm .xterm-rows')?.textContent || ''"); return /55/.test(t) && /exited with code 0/.test(t) ? t : undefined; }, 60_000, 1000);
         check("coding: the sandbox terminal ran the program interactively (xterm.js via the Rust relay)", true, output.replace(/\s+/g, " ").slice(0, 200));
         await shot(`q-${String(n + 1).padStart(2, "0")}-coding-terminal`);
-      } else if (id === "sql1") {
+      } else if (id === "sql1" && runner) {
         await typeCode("Your SQL", "SELECT d.name, count(e.id) AS n FROM dept d LEFT JOIN emp e ON e.dept_id = d.id GROUP BY d.name ORDER BY n DESC, d.name");
         await click("//button[normalize-space()='Run on sample data']");
         const verdict = await textOf("//*[contains(@class,'q-sql')]//*[@role='status']", 90_000);
@@ -338,6 +366,10 @@ async function main() {
     writeFileSync(join(SHOTS, "question-types.json"), JSON.stringify(seenTypes, null, 2));
     await shot("07-last-question");
 
+    // 7b. Lockdown (--lockdown-attack e2e/lockdown/attack-windows.ps1): try every way out for real.
+    const lockdown = args["lockdown-attack"] ? { script: args["lockdown-attack"], shots: SHOTS, sessionId, examId, staff, check, until, wd, find, sleep } : undefined;
+    if (lockdown) await lockedPhase(lockdown);
+
     // 8. An invigilator warning is shown natively over the exam and acknowledged with displayed_at.
     const warn = await staff("POST", `/api/v1/sessions/${sessionId}/commands`, { type: "WARN", idempotency_key: "warn-" + Date.now(), body: { message: "Keep your eyes on your own screen." } });
     await sleep(4000);
@@ -363,6 +395,7 @@ async function main() {
       return expectedEvents.every((t) => types.has(t)) ? types : undefined;
     }, 30_000, 2000).catch((e) => e);
     check("journal events reached the server", events instanceof Set, events instanceof Set ? [...events].join(",") : String(events));
+    if (lockdown) await releasedPhase(lockdown);
     phoneAlive = false;
     writeFileSync(join(SHOTS, "result.json"), JSON.stringify({ ok: true, seconds: Math.round((Date.now() - started) / 1000), results, examId, sessionId }, null, 2));
   } catch (error) {
@@ -382,6 +415,7 @@ async function main() {
   } finally {
     try { if (session) await wd("DELETE", `/session/${session}`); } catch { /* app may have exited */ }
     driver.kill();
+    appProcess?.kill();
   }
 }
 
