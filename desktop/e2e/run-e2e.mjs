@@ -14,6 +14,7 @@
 import { spawn, execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { lockedPhase, releasedPhase } from "./lockdown-phase.mjs";
 
 const args = Object.fromEntries(process.argv.slice(2).reduce((acc, v, i, all) => (v.startsWith("--") ? [...acc, [v.slice(2), all[i + 1]]] : acc), []));
 const API = args.api ?? "http://127.0.0.1:18180";
@@ -107,7 +108,7 @@ async function main() {
   cookie = (login.headers.get("set-cookie") || "").split(";")[0];
   csrf = login.json.csrf;
   const code = "TAURI-" + Date.now().toString(36).toUpperCase();
-  const exam = await staff("POST", "/api/v1/exams", { code, title: "Tauri desktop e2e", policy: { camera: true, screen: true, phone_evidence: true, prechecks: false, network_lock_required: false, audio_beacon: false } });
+  const exam = await staff("POST", "/api/v1/exams", { code, title: "Tauri desktop e2e", policy: { camera: true, screen: true, phone_evidence: true, prechecks: false, network_lock_required: false, audio_beacon: false, lockdown: !!args["lockdown-attack"] } });
   const examId = exam.id ?? exam.exam?.id;
   await staff("PUT", `/api/v1/exams/${examId}/assessment`, {
     durationMinutes: 30, instructions: "Answer both questions, then submit.", restrictClipboard: true,
@@ -191,6 +192,10 @@ async function main() {
     await find("//*[contains(@class,'candidate-save-state')][contains(.,'Saved')]", 20_000);
     await shot("07-question-2-saved");
 
+    // 7b. Lockdown (--lockdown-attack e2e/lockdown/attack-windows.ps1): try every way out for real.
+    const lockdown = args["lockdown-attack"] ? { script: args["lockdown-attack"], shots: SHOTS, sessionId, examId, staff, check, until, wd, find, sleep } : undefined;
+    if (lockdown) await lockedPhase(lockdown);
+
     // 8. An invigilator warning is shown natively over the exam and acknowledged with displayed_at.
     const warn = await staff("POST", `/api/v1/sessions/${sessionId}/commands`, { type: "WARN", idempotency_key: "warn-" + Date.now(), body: { message: "Keep your eyes on your own screen." } });
     await sleep(4000);
@@ -215,6 +220,7 @@ async function main() {
       return ["APP_INTEGRITY", "NETWORK_LOCK", "COMMAND_RECEIPT", "LIFECYCLE", "WARNING_DISPLAYED"].every((t) => types.has(t)) ? types : undefined;
     }, 30_000, 2000).catch((e) => e);
     check("journal events reached the server", events instanceof Set, events instanceof Set ? [...events].join(",") : String(events));
+    if (lockdown) await releasedPhase(lockdown);
     phoneAlive = false;
     writeFileSync(join(SHOTS, "result.json"), JSON.stringify({ ok: true, seconds: Math.round((Date.now() - started) / 1000), results, examId, sessionId }, null, 2));
   } catch (error) {
