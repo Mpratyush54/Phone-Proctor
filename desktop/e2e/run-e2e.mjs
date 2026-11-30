@@ -466,7 +466,21 @@ async function main() {
 
     // 7b. Lockdown (--lockdown-attack e2e/lockdown/attack-windows.ps1): try every way out for real.
     const lockdown = args["lockdown-attack"] ? { script: args["lockdown-attack"], shots: SHOTS, sessionId, examId, staff, check, until, wd, find, sleep } : undefined;
-    if (lockdown) await lockedPhase(lockdown);
+    const locked = lockdown ? await lockedPhase(lockdown) : undefined;
+    if (locked?.recovery?.resumed && livekit) {
+      // After a resume the publisher joins LiveKit again: a fresh media token from the server and a
+      // new signalling and ICE connection, all of it through the network lock when it is on.
+      const back = await until("media published again after the resume", async () => {
+        const events = (await allEvents(sessionId)).filter((e) => (e.seq_no ?? e.seq) > locked.recovery.head).map((e) => e.payload ?? e);
+        const stopped = events.findIndex((p) => p.event_type === "MEDIA_PUBLISHING" && !(p.sources ?? []).length);
+        return stopped >= 0 && events.slice(stopped + 1).find((p) => p.event_type === "MEDIA_PUBLISHING" && (p.sources ?? []).length > 0);
+      }, 60_000, 2000);
+      const before = await livekitIncoming();
+      await sleep(10_000);
+      const after = await livekitIncoming();
+      check(`media flows again after the resume${NETLOCK ? " (under the network lock)" : ""}`, before === undefined || after > before,
+        JSON.stringify({ sources: back.sources, livekit_incoming_bytes: { before, after, per_s: before === undefined ? null : Math.round((after - before) / 10) } }));
+    }
 
     // 8. An invigilator warning is shown natively over the exam and acknowledged with displayed_at.
     const warn = await staff("POST", `/api/v1/sessions/${sessionId}/commands`, { type: "WARN", idempotency_key: "warn-" + Date.now(), body: { message: "Keep your eyes on your own screen." } });
