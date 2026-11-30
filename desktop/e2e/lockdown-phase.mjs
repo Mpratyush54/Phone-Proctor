@@ -60,7 +60,6 @@ export async function lockedPhase({ script, shots, sessionId, examId, staff, che
   await wd("POST", `/element/${box}/click`, {});
   const result = attack(script, "locked", shots, "lockdown-locked", " LOCKTYPED");
   const failures = result.results.filter((r) => !r.ok).map((r) => `${r.name} => ${r.detail}`);
-  check(`every way out blocked (${result.results.length} checks)`, result.failed === 0, failures.join("; "));
   const typed = await wd("POST", "/execute/sync", { script: "return [...document.querySelectorAll('textarea')].map((t) => t.value).join(' ')", args: [] });
   check("typing reaches the exam page while locked", String(typed).includes("LOCKTYPED"), String(typed).slice(-60));
   await find("//*[contains(@class,'candidate-save-state')][contains(.,'Saved')]", 20_000);
@@ -71,8 +70,12 @@ export async function lockedPhase({ script, shots, sessionId, examId, staff, che
     const attempts = blocked.reduce((n, e) => n + (e.attempts ?? 0), 0);
     const keys = [...new Set(blocked.flatMap((e) => e.keys ?? []))].sort();
     const returned = events.filter((e) => e.action === "returned").reduce((n, e) => n + (e.count ?? 0), 0);
-    return attempts >= 20 && returned >= 2 && keys.length >= 10 ? { attempts, keys, returned } : undefined;
+    // Swallowed, not merely pulled back: the server must hold the blocked shortcuts themselves.
+    const must = ["windows_key", "alt_tab", "task_manager", "task_view", "search", "show_desktop", "print_screen"];
+    return attempts >= 20 && returned >= 2 && must.every((k) => keys.includes(k)) ? { attempts, keys, returned } : undefined;
   }, 30_000, 2000).catch((e) => ({ error: e.message }));
+  console.log(`  server lockdown events: ${JSON.stringify(await lockdownEvents(staff, sessionId).catch(() => []))}`.slice(0, 2000));
+  check(`every way out blocked (${result.results.length} checks)`, result.failed === 0, failures.join("; "));
   check("attempts reported to the server", !report.error, JSON.stringify(report));
   const findings = await until("LOCKDOWN_ATTEMPT finding", async () => {
     const f = await staff("GET", `/api/v1/findings?exam_id=${examId}`);

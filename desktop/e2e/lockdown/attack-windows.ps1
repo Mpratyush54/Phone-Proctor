@@ -61,6 +61,14 @@ public static class Kb {
     SetForegroundWindow(hwnd);
     return GetForegroundWindow() == hwnd;
   }
+  [DllImport("user32.dll")] static extern IntPtr GetThreadDesktop(uint thread);
+  [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern bool GetUserObjectInformation(IntPtr h, int index, System.Text.StringBuilder info, int length, out int needed);
+  public static string DesktopName() {
+    var sb = new System.Text.StringBuilder(128); int n;
+    GetUserObjectInformation(GetThreadDesktop(GetCurrentThreadId()), 2, sb, 256, out n);
+    return sb.ToString();
+  }
   public static string Foreground() {
     IntPtr w = GetForegroundWindow(); uint pid; GetWindowThreadProcessId(w, out pid);
     var sb = new System.Text.StringBuilder(256); GetWindowText(w, sb, 256);
@@ -100,7 +108,18 @@ function ForceFront($p) {
 
 $VK = @{ LWIN = 0x5B; RWIN = 0x5C; TAB = 0x09; ESC = 0x1B; CTRL = 0x11; SHIFT = 0x10; ALT = 0x12; F4 = 0x73; SPACE = 0x20; LEFT = 0x25; RIGHT = 0x27; SNAPSHOT = 0x2C; D = 0x44; E = 0x45; R = 0x52; S = 0x53; X = 0x58; M = 0x4D; G = 0x47; I = 0x49; A = 0x41; L = 0x4C; ENTER = 0x0D }
 
+function Context($procId) {
+  try {
+    $p = Get-CimInstance Win32_Process -Filter "ProcessId=$procId"
+    $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$($p.ParentProcessId)" -ErrorAction SilentlyContinue
+    "{0} pid {1} session {2} parent {3}" -f $p.Name, $procId, $p.SessionId, $(if ($parent) { $parent.Name } else { "?" })
+  } catch { "pid $procId ?" }
+}
 if ($Expect -eq "locked") {
+  $targets = @(Get-Process $Target -ErrorAction SilentlyContinue | ForEach-Object { Context $_.Id }) -join "; "
+  $webviews = @(Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Select-Object -First 2 | ForEach-Object { Context $_.Id }) -join "; "
+  $drivers = @(Get-Process tauri-driver, msedgedriver -ErrorAction SilentlyContinue | ForEach-Object { Context $_.Id }) -join "; "
+  Record "context (attacker / target / WebView2 / drivers)" $true ("attacker: {0} desktop {1} | target: {2} | webview2: {3} | drivers: {4}" -f (Context $PID), [Kb]::DesktopName(), $targets, $webviews, $drivers)
   $before = Fg
   Record "target in front before the attacks" ((FgProcess) -eq $Target) $before
   $chords = [ordered]@{

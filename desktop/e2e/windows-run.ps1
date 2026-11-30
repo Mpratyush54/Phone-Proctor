@@ -14,7 +14,9 @@ param(
   [string]$RunnerUrl = "",
   [string]$RunnerSecret = "",
   # Also run the lockdown phase (e2e/lockdown-phase.mjs): every shortcut tried with SendInput.
-  [switch]$Lockdown
+  [switch]$Lockdown,
+  # Start the app from this script (the logged-on session) and only attach WebDriver to it.
+  [switch]$Attach
 )
 # Continue: native tools (npm, initdb, psql) write notices to stderr, which Windows PowerShell 5.1 turns into errors.
 $ErrorActionPreference = "Continue"
@@ -82,6 +84,7 @@ if (-not (Test-Path (Join-Path $driverDir "msedgedriver.exe"))) {
 Log "running e2e"
 $shots = Join-Path $Root "shots"
 $lockdownArgs = if ($Lockdown) { @("--lockdown-attack", (Join-Path $Root "desktop\e2e\lockdown\attack-windows.ps1")) } else { @() }
+if ($Attach) { $lockdownArgs += @("--attach-port", "9222") }
 & (Join-Path $node "node.exe") (Join-Path $Root "desktop\e2e\run-e2e.mjs") --app (Join-Path $Root "app\phone-proctor-exam.exe") `
   --driver (Join-Path $Root "tools\tauri-driver.exe") --native-driver (Join-Path $driverDir "msedgedriver.exe") `
   --api "http://127.0.0.1:$ApiPort" --gateway "ws://127.0.0.1:$GatewayPort/agent" --dev-secret $secret --shots $shots `

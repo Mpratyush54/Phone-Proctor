@@ -46,6 +46,7 @@ thread_local! {
 
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
+        HOOK_CALLS.set(HOOK_CALLS.get() + 1);
         let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         let alt = info.flags.0 & LLKHF_ALTDOWN.0 != 0;
@@ -178,6 +179,65 @@ fn dismiss_now(window: u64) {
     }
 }
 
+/// The name of a window station or desktop object.
+fn object_name(handle: windows::Win32::Foundation::HANDLE) -> String {
+    let mut name = [0u16; 128];
+    let mut needed = 0u32;
+    unsafe {
+        if GetUserObjectInformationW(handle, UOI_NAME, Some(name.as_mut_ptr().cast()), (name.len() * 2) as u32, Some(&mut needed)).is_err() {
+            return "?".into();
+        }
+    }
+    let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    String::from_utf16_lossy(&name[..len])
+}
+
+/// Support trace: where the hook thread lives (session, window station, desktop, job and its UI
+/// limits, parent process, module). A low-level hook only sees input of its own desktop.
+fn trace_context(module: Option<HINSTANCE>) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{IsProcessInJob, QueryInformationJobObject, JobObjectBasicUIRestrictions, JOBOBJECT_BASIC_UI_RESTRICTIONS};
+    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows::Win32::System::StationsAndDesktops::{GetProcessWindowStation, GetThreadDesktop};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        let pid = std::process::id();
+        let mut session = u32::MAX;
+        let _ = ProcessIdToSessionId(pid, &mut session);
+        let station = GetProcessWindowStation().map(|h| object_name(HANDLE(h.0))).unwrap_or_else(|_| "?".into());
+        let desktop = GetThreadDesktop(GetCurrentThreadId()).map(|h| object_name(HANDLE(h.0))).unwrap_or_else(|_| "?".into());
+        let mut in_job = BOOL(0);
+        let _ = IsProcessInJob(GetCurrentProcess(), None, &mut in_job);
+        let mut ui = JOBOBJECT_BASIC_UI_RESTRICTIONS::default();
+        let ui_limits = if in_job.as_bool() {
+            match QueryInformationJobObject(None, JobObjectBasicUIRestrictions, &mut ui as *mut _ as *mut _, std::mem::size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32, None) {
+                Ok(()) => format!("{:#x}", ui.UIRestrictionsClass.0),
+                Err(e) => format!("query failed {e:?}"),
+            }
+        } else {
+            "-".into()
+        };
+        let input_desktop = match OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) {
+            Ok(d) => {
+                let name = object_name(HANDLE(d.0));
+                let _ = CloseDesktop(d);
+                name
+            }
+            Err(_) => "(cannot open)".into(),
+        };
+        crate::engine::trace(&format!(
+            "hook thread: pid {pid} session {session} station {station} thread-desktop {desktop} input-desktop {input_desktop} in-job {} ui-limits {ui_limits} module {:?} exe {:?}",
+            in_job.as_bool(),
+            module.map(|m| m.0),
+            std::env::current_exe().ok()
+        ));
+    }
+}
+
+thread_local! {
+    static HOOK_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 const COVER_CLASS: PCWSTR = w!("PhoneProctorLockdownCover");
 
 /// The executable file name of a process ("" when it cannot be read).
@@ -295,13 +355,19 @@ impl HookOs for Win32 {
             // No idle sleep or screen-off while locked (the lid still sleeps: the server sees the
             // disconnect). Per thread: ends with this loop.
             SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+            trace_context(module);
             ready(true, thread_id);
+            let mut ticks = 0u64;
             loop {
                 let result = GetMessageW(&mut msg, None, 0, 0);
                 if result.0 == 0 || result.0 == -1 {
                     break;
                 }
                 if msg.message == WM_TIMER && msg.hwnd.0.is_null() {
+                    ticks += 1;
+                    if ticks.is_multiple_of(50) {
+                        crate::engine::trace(&format!("hook thread alive: {ticks} ticks, hook called {} times", HOOK_CALLS.get()));
+                    }
                     if !on_tick() {
                         break;
                     }

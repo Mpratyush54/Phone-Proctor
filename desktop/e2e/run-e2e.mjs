@@ -179,15 +179,28 @@ async function main() {
 
   // 2. Deployment file beside the app, then the app through tauri-driver.
   writeFileSync(join(dirname(args.app), "desktop-deployment.json"), JSON.stringify({ api: API, gateway: GATEWAY, development: true }, null, 2));
-  const driver = spawn(args.driver, ["--port", String(DRIVER_PORT), "--native-driver", args["native-driver"]], {
-    env: { ...process.env, PHONE_PROCTOR_SYNTHETIC_CAMERA: "1", PHONE_PROCTOR_WEBDRIVER: "1" }, stdio: "inherit",
-  });
+  // --attach-port N: this script starts the app itself (as a candidate would, in the logged-on
+  // session) with WebView2 remote debugging on that port (e2e builds only), and msedgedriver only
+  // attaches to drive the pages. Otherwise tauri-driver/msedgedriver launch the app.
+  const attachPort = args["attach-port"];
+  const appEnv = { ...process.env, PHONE_PROCTOR_SYNTHETIC_CAMERA: "1", PHONE_PROCTOR_WEBDRIVER: "1" };
+  let appProcess;
+  if (attachPort) {
+    appProcess = spawn(args.app, [], { env: { ...appEnv, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${attachPort}` }, stdio: "ignore" });
+    await until("app debugging port", async () => (await fetch(`http://127.0.0.1:${attachPort}/json/version`)).ok, 60_000, 1000);
+  }
+  const driver = attachPort
+    ? spawn(args["native-driver"], [`--port=${DRIVER_PORT}`], { env: appEnv, stdio: "inherit" })
+    : spawn(args.driver, ["--port", String(DRIVER_PORT), "--native-driver", args["native-driver"]], { env: appEnv, stdio: "inherit" });
   try {
-    await until("tauri-driver", async () => (await fetch(`http://127.0.0.1:${DRIVER_PORT}/status`)).ok, 30_000);
-    const caps = { "tauri:options": { application: args.app }, browserName: "wry" };
+    await until("WebDriver", async () => (await fetch(`http://127.0.0.1:${DRIVER_PORT}/status`)).ok, 30_000);
+    const caps = attachPort
+      ? { browserName: "webview2", "ms:edgeOptions": { debuggerAddress: `127.0.0.1:${attachPort}` } }
+      : { "tauri:options": { application: args.app }, browserName: "wry" };
     const created = await wd("POST", "/session", { capabilities: { alwaysMatch: caps }, desiredCapabilities: caps });
     session = created.sessionId;
-    check("app launched under WebDriver", !!session);
+    check(attachPort ? "app started by the harness, WebDriver attached" : "app launched under WebDriver", !!session);
+    if (attachPort) await until("main window", () => switchTo("index.html"), 30_000, 1000);
 
     // 3. Sign in.
     await find("//h1[normalize-space()='Sign in to your exam']");
@@ -389,6 +402,7 @@ async function main() {
   } finally {
     try { if (session) await wd("DELETE", `/session/${session}`); } catch { /* app may have exited */ }
     driver.kill();
+    appProcess?.kill();
   }
 }
 
