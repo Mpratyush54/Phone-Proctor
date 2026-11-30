@@ -196,6 +196,39 @@ async fn a_service_stopped_mid_exam_stays_tampered_and_re_engages_promptly() {
 }
 
 #[tokio::test]
+async fn media_endpoints_learned_before_the_start_are_part_of_the_engage() {
+    // The publisher gets its grant (and connects) around the same moment the exam starts: what it
+    // reports first must not be lost because the lock was not engaged yet.
+    let h = harness();
+    wait_for(&h.reports, "ready", "connected").await;
+    h.handle.update(AllowSpec { media_ips: vec!["52.66.10.20".into()], ..Default::default() });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.handle.engage("s1", allow());
+    wait_for(&h.reports, "engaged", "start").await;
+    let rules = h.fw.applied.lock().unwrap().clone().unwrap();
+    assert!(rules.permits.iter().any(|p| p.ip.to_string() == "52.66.10.20" && p.port.is_none()), "{:?}", rules.permits);
+    // And ones learned while engaged are added to the running lock.
+    h.handle.update(AllowSpec { media_ips: vec!["52.66.10.21".into()], ..Default::default() });
+    for _ in 0..200 {
+        if h.fw.applied.lock().unwrap().as_ref().is_some_and(|r| r.permits.iter().any(|p| p.ip.to_string() == "52.66.10.21")) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the running lock never got the new media address");
+}
+
+#[tokio::test]
+async fn an_endpoint_update_while_engaged_is_reported_with_the_new_counts() {
+    let h = harness();
+    h.handle.engage("s1", allow());
+    let first = wait_for(&h.reports, "engaged", "start").await;
+    h.handle.update(AllowSpec { media: Some("wss://lk.example".into()), ..Default::default() });
+    let updated = wait_for(&h.reports, "engaged", "endpoints_updated").await;
+    assert!(updated["endpoints"].as_u64() > first["endpoints"].as_u64(), "{first} -> {updated}");
+}
+
+#[tokio::test]
 async fn stop_releases_before_exiting() {
     let h = harness();
     h.handle.engage("s1", allow());

@@ -19,7 +19,7 @@ use livekit::webrtc::video_source::{RtcVideoSource, VideoResolution};
 
 use crate::frame::{AudioChunk, VideoFrame, AUDIO_CHUNK, AUDIO_RATE};
 use crate::grant::Source;
-use crate::publisher::{Connector, MediaError, Room};
+use crate::publisher::{Connector, MediaError, MediaPeers, Room};
 
 /// Top simulcast layer per video source (#94): bitrate, frame rate, nominal size.
 fn encoding(source: Source) -> (u64, f64, u32, u32) {
@@ -69,6 +69,36 @@ fn now_us() -> i64 {
 impl Room for LiveKitRoom {
     fn connected(&self) -> bool {
         self.up.load(Ordering::SeqCst) && self.room.connection_state() != livekit::ConnectionState::Disconnected
+    }
+
+    /// From WebRTC stats: every remote ICE candidate address, and the TURN server of each local
+    /// relay candidate (what the network lock must allow for the media to keep flowing).
+    fn peers(&self) -> BoxFuture<'_, MediaPeers> {
+        Box::pin(async move {
+            use livekit::webrtc::stats::{IceCandidateType, RtcStats};
+            let mut peers = MediaPeers::default();
+            let Ok(stats) = self.room.get_stats().await else { return peers };
+            for stat in stats.publisher_stats.iter().chain(stats.subscriber_stats.iter()) {
+                match stat {
+                    RtcStats::RemoteCandidate(c) => {
+                        let address = &c.remote_candidate.address;
+                        if !address.is_empty() && !peers.addresses.contains(address) {
+                            peers.addresses.push(address.clone());
+                        }
+                    }
+                    RtcStats::LocalCandidate(c) if c.local_candidate.candidate_type == Some(IceCandidateType::Relay) => {
+                        let url = &c.local_candidate.url;
+                        if !url.is_empty() && !peers.turn.contains(url) {
+                            peers.turn.push(url.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            peers.addresses.sort();
+            peers.turn.sort();
+            peers
+        })
     }
 
     fn publish(&mut self, source: Source) -> BoxFuture<'_, Result<(), MediaError>> {

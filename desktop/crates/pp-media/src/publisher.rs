@@ -44,8 +44,25 @@ pub enum MediaError {
 }
 
 /// One connected media room (LiveKit in the app; a fake in tests).
+/// The network peers a live connection uses: remote ICE candidate addresses (IP literals as
+/// WebRTC reports them) and the TURN/STUN server URLs of its relay candidates.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MediaPeers {
+    pub addresses: Vec<String>,
+    pub turn: Vec<String>,
+}
+
+/// How often the peers are read: often while ICE settles, then rarely.
+const PEERS_EARLY: Duration = Duration::from_secs(5);
+const PEERS_EARLY_FOR: Duration = Duration::from_secs(60);
+const PEERS_LATER: Duration = Duration::from_secs(30);
+
 pub trait Room: Send {
     fn connected(&self) -> bool;
+    /// The peers the connection uses now (none when unknown).
+    fn peers(&self) -> BoxFuture<'_, MediaPeers> {
+        Box::pin(async { MediaPeers::default() })
+    }
     fn publish(&mut self, source: Source) -> BoxFuture<'_, Result<(), MediaError>>;
     fn unpublish(&mut self, source: Source) -> BoxFuture<'_, Result<(), MediaError>>;
     fn push_video(&mut self, source: Source, frame: &VideoFrame) -> Result<(), MediaError>;
@@ -71,6 +88,9 @@ pub trait Host: Send + Sync + 'static {
     fn microphone_stop(&self) {}
     /// Journal an event (OBSERVATION_UNAVAILABLE, MEDIA_PUBLISHING).
     fn report(&self, event_type: &str, payload: Value);
+    /// Where the media goes (the grant's URL, then the peers the connection uses), so a network
+    /// lock can allow exactly those. Called before connecting and whenever the peers change.
+    fn media_endpoints(&self, _url: &str, _peers: &MediaPeers) {}
 }
 
 #[derive(Debug, Clone)]
@@ -193,9 +213,10 @@ impl Publisher {
         self.set_state("connecting");
         let body = self.host.token().await.map_err(MediaError::Token)?;
         let grant = parse_grant(&body, self.cfg.development).map_err(|_| MediaError::Grant)?;
+        self.host.media_endpoints(&grant.url, &MediaPeers::default());
         let mut room = self.connector.connect(grant.url.clone(), grant.token.clone()).await?;
         self.health.lock().unwrap().sessions += 1;
-        let result = self.publish_loop(room.as_mut(), &grant.sources, stop).await;
+        let result = self.publish_loop(room.as_mut(), &grant.sources, &grant.url, stop).await;
         if self.health.lock().unwrap().published.contains(&Source::Microphone) {
             self.host.microphone_stop();
         }
@@ -204,8 +225,10 @@ impl Publisher {
         result
     }
 
-    async fn publish_loop(&mut self, room: &mut dyn Room, granted: &[Source], stop: &Stop) -> Result<(), MediaError> {
+    async fn publish_loop(&mut self, room: &mut dyn Room, granted: &[Source], url: &str, stop: &Stop) -> Result<(), MediaError> {
         let connected_at = Instant::now();
+        let mut peers = MediaPeers::default();
+        let mut peers_due = Instant::now() + PEERS_EARLY;
         let mut first_media: Option<Instant> = None;
         let mut live: BTreeMap<Source, Live> = BTreeMap::new();
         let camera_every = Duration::from_secs_f64(1.0 / self.cfg.camera_fps.max(0.2));
@@ -217,6 +240,16 @@ impl Publisher {
             }
             if !room.connected() {
                 return Err(MediaError::Disconnected);
+            }
+            if Instant::now() >= peers_due {
+                peers_due = Instant::now() + if connected_at.elapsed() < PEERS_EARLY_FOR { PEERS_EARLY } else { PEERS_LATER };
+                let now = room.peers().await;
+                if !now.addresses.is_empty() || !now.turn.is_empty() {
+                    if now != peers {
+                        self.host.media_endpoints(url, &now);
+                        peers = now;
+                    }
+                }
             }
             let wanted: BTreeSet<Source> = self.host.allowed().into_iter().filter(|s| granted.contains(s)).collect();
             // A consent withdrawal or a policy change unpublishes that source at once.

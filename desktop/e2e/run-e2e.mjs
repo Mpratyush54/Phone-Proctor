@@ -156,6 +156,13 @@ async function typeTerminal(text) {
 }
 const js = (script, ...a) => wd("POST", "/execute/sync", { script, args: a });
 /** The LiveKit server API (Twirp) with a server token signed by the API secret. */
+/** Bytes the LiveKit server has received (its Prometheus metrics), when --livekit-metrics is given. */
+async function livekitIncoming() {
+  if (!args["livekit-metrics"]) return undefined;
+  const text = await (await fetch(args["livekit-metrics"], { signal: AbortSignal.timeout(8000) })).text();
+  return text.split(/\r?\n/).filter((l) => l.startsWith("livekit_bytes_total") && l.includes('direction="incoming"')).reduce((sum, l) => sum + Number(l.trim().split(/\s+/).pop()), 0);
+}
+
 async function livekitParticipants(room) {
   const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
   const now = Math.floor(Date.now() / 1000);
@@ -299,6 +306,22 @@ async function main() {
       check("network lock engaged when the exam started", engaged.filters > 0, JSON.stringify(engaged));
       const summary = (await staff("GET", `/api/v1/sessions/${sessionId}`)).network;
       check("server sees the lock engaged", summary?.lock?.state === "engaged", JSON.stringify(summary));
+      // Everything else is blocked for every program on the laptop, this test runner included.
+      const outside = await fetch("https://www.google.com", { signal: AbortSignal.timeout(8000) }).then(() => "open", () => "blocked");
+      check("other traffic is blocked while the lock is on (https://www.google.com from this laptop)", outside === "blocked", outside);
+      if (livekit) {
+        // The publisher told the lock where its media goes (LiveKit URL, ICE/TURN peers): it keeps flowing.
+        const media = (await lockEvents(sessionId)).filter((p) => p.state === "engaged").map((p) => `${p.reason}:${p.endpoints}`);
+        console.log(`  lock engagements: ${media.join(", ")}`);
+        const before = await livekitIncoming();
+        await sleep(15_000);
+        const after = await livekitIncoming();
+        const listed = await livekitParticipants(`exam-${examId}`).catch((e) => ({ error: e.message }));
+        const laptop = (listed.participants ?? []).find((p) => String(p.identity).startsWith(`${sessionId}:`));
+        const live = Object.values((await staff("GET", `/api/v1/sessions/${sessionId}`)).session.media?.tracks ?? {}).filter((t) => t.live).map((t) => `${t.kind}:${t.source}`);
+        check("live media keeps flowing to the remote LiveKit server under the lock", (laptop?.tracks ?? []).length >= 2 && live.includes("laptop:camera") && (before === undefined || after > before),
+          JSON.stringify({ livekit_incoming_bytes: { before, after, per_s: before === undefined ? null : Math.round((after - before) / 15) }, tracks: (laptop?.tracks ?? []).map((t) => t.source), server_live: live }));
+      }
       // Tamper 1: an administrator removes the filters with the documented recovery command.
       console.log("  tamper: " + (sh(NETLOCK, ["--release"]) || "netlock-service --release"));
       let tampered;

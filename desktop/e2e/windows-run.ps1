@@ -12,7 +12,13 @@ param(
   [string]$Database = "pp_tauri_a",
   [int]$LiveKitPort = 7880,
   [string]$RunnerUrl = "",
-  [string]$RunnerSecret = ""
+  [string]$RunnerSecret = "",
+  # A LiveKit server on another host (ws://host:7880), with its key and secret: live media then has to
+  # cross the network (and the network lock) instead of staying on loopback.
+  [string]$RemoteLiveKit = "",
+  [string]$RemoteLiveKitKey = "",
+  [string]$RemoteLiveKitSecret = "",
+  [string]$RemoteLiveKitMetrics = ""
 )
 # Continue: native tools (npm, initdb, psql) write notices to stderr, which Windows PowerShell 5.1 turns into errors.
 $ErrorActionPreference = "Continue"
@@ -51,7 +57,14 @@ if ($RunnerUrl) { $env:RUNNER_URL = $RunnerUrl; $env:RUNNER_SECRET = $RunnerSecr
 $lkKey = "e2ekey"; $lkSecret = "e2e-livekit-secret-" + [guid]::NewGuid().ToString("N")
 $lkExe = Join-Path $Root "tools\livekit-server.exe"
 $lkProc = $null
-if (Test-Path $lkExe) {
+if ($RemoteLiveKit) {
+  $lkKey = $RemoteLiveKitKey; $lkSecret = $RemoteLiveKitSecret
+  $env:LIVEKIT_URL = $RemoteLiveKit; $env:LIVEKIT_API_KEY = $lkKey; $env:LIVEKIT_API_SECRET = $lkSecret
+  # Its signed webhooks arrive over the network: listen beyond loopback (an isolated lab network only).
+  $env:API_HOST = "0.0.0.0"; $env:ALLOW_INSECURE_DEV = "1"
+  & netsh advfirewall firewall add rule name="pp-e2e-livekit-webhooks" dir=in action=allow protocol=TCP localport=$ApiPort | Out-Null
+  Log "remote LiveKit $RemoteLiveKit"
+} elseif (Test-Path $lkExe) {
   $env:LIVEKIT_URL = "ws://127.0.0.1:$LiveKitPort"; $env:LIVEKIT_API_KEY = $lkKey; $env:LIVEKIT_API_SECRET = $lkSecret
   $lkConfig = "port: $LiveKitPort`nbind_addresses: [`"127.0.0.1`"]`nrtc:`n  tcp_port: $($LiveKitPort + 1)`n  udp_port: $($LiveKitPort + 2)`n  use_external_ip: false`n  node_ip: 127.0.0.1`nkeys:`n  ${lkKey}: $lkSecret`nwebhook:`n  api_key: $lkKey`n  urls: [`"http://127.0.0.1:$ApiPort/api/v1/media/livekit-webhook`"]`n"
   Set-Content (Join-Path $Root "livekit.yaml") $lkConfig
@@ -80,6 +93,7 @@ if (-not (Test-Path (Join-Path $driverDir "msedgedriver.exe"))) {
 Log "running e2e"
 $shots = Join-Path $Root "shots"
 # With the network-lock service installed beside the app, the exam requires the lock and tampering is exercised.
+$metricsArgs = @(); if ($RemoteLiveKitMetrics) { $metricsArgs = @("--livekit-metrics", $RemoteLiveKitMetrics) }
 $netlockArgs = @()
 $netlock = Join-Path $Root "app\netlock-service.exe"
 if ((Test-Path $netlock) -and (Get-Service PhoneProctorNetLock -ErrorAction SilentlyContinue)) { $netlockArgs = @("--netlock-service", $netlock); Log "network lock phase on" }
@@ -87,7 +101,8 @@ if ((Test-Path $netlock) -and (Get-Service PhoneProctorNetLock -ErrorAction Sile
   --driver (Join-Path $Root "tools\tauri-driver.exe") --native-driver (Join-Path $driverDir "msedgedriver.exe") `
   --api "http://127.0.0.1:$ApiPort" --gateway "ws://127.0.0.1:$GatewayPort/agent" --dev-secret $secret --shots $shots `
   --paper (Join-Path $Root "bundle\contracts\v1\examples\paper__all-types.json") `
-  --livekit-url $(if ($lkProc) { "ws://127.0.0.1:$LiveKitPort" } else { "" }) --livekit-key $lkKey --livekit-secret $lkSecret @netlockArgs 2>&1 | Tee-Object -FilePath (Join-Path $Root "e2e-run.log")
+  --livekit-url $(if ($RemoteLiveKit) { $RemoteLiveKit } elseif ($lkProc) { "ws://127.0.0.1:$LiveKitPort" } else { "" }) --livekit-key $lkKey --livekit-secret $lkSecret `
+  @metricsArgs @netlockArgs 2>&1 | Tee-Object -FilePath (Join-Path $Root "e2e-run.log")
 $code = $LASTEXITCODE
 Log "e2e exit $code"
 Stop-Process -Id $serverProc.Id -Force -ErrorAction SilentlyContinue

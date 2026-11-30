@@ -395,7 +395,7 @@ impl Controller {
             refresh_status: Mutex::new(None),
         });
         // NETWORK_LOCK: ready or unavailable now, engaged while the exam runs (netlock.rs).
-        *session.netlock.lock().unwrap() = Some(crate::netlock::start(&session, &self.deployment, self.api.clone()));
+        *session.netlock.lock().unwrap() = Some(crate::netlock::start(&session, &self.deployment));
         *self.session.lock().unwrap() = Some(session);
         self.update(|s| {
             s.busy = false;
@@ -485,6 +485,7 @@ impl Controller {
         let host = crate::media::MediaHost::new(self.api.clone(), session.credential.clone(), agent.view.clone(), session.supervisor.clone(),
             session.workspace.clone(), session.platform.clone(), session.journal.clone(), self.workspace_ready.clone());
         agent.microphone.store(host.microphone_device, Ordering::Relaxed);
+        *host.lock.lock().unwrap() = session.netlock.lock().unwrap().as_ref().map(|n| n.handle());
         *session.refresh_status.lock().unwrap() = Some(agent.refresh_status.clone());
         *session.media.lock().unwrap() = Some(crate::media::start(host, self.deployment.development));
         let controller = self.clone();

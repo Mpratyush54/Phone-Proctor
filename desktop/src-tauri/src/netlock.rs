@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use pp_core::api::Api;
 use pp_core::clock;
 use pp_core::config::Deployment;
 use pp_core::lifecycle::State;
@@ -42,16 +41,15 @@ impl NetLock {
         self.handle.stop();
     }
 
-    /// LiveKit endpoints learned after engaging (the media URL, ICE servers, media addresses).
-    #[allow(dead_code)]
-    pub fn add_media(&self, allow: AllowSpec) {
-        self.handle.update(allow);
+    /// For the media publisher: it reports the LiveKit URL and the ICE/TURN peers it uses.
+    pub fn handle(&self) -> Handle {
+        self.handle.clone()
     }
 }
 
 /// Connect to the service and drive the lock from the exam's lifecycle until the session closes.
 /// Called on the async runtime.
-pub fn start(session: &Arc<ExamSession>, deployment: &Deployment, api: Api) -> NetLock {
+pub fn start(session: &Arc<ExamSession>, deployment: &Deployment) -> NetLock {
     let available = Arc::new(AtomicU8::new(UNKNOWN));
     let journal = session.journal.clone();
     let development = deployment.development;
@@ -68,7 +66,7 @@ pub fn start(session: &Arc<ExamSession>, deployment: &Deployment, api: Api) -> N
     });
     let sink = Sink { report, now: Arc::new(clock::now_s) };
     let handle = client::spawn(pp_netlock::platform::connector(), sink);
-    let driver = Driver { session: session.clone(), handle: handle.clone(), origin: deployment.origin(), gateway: deployment.gateway.clone(), api };
+    let driver = Driver { session: session.clone(), handle: handle.clone(), origin: deployment.origin(), gateway: deployment.gateway.clone() };
     tauri::async_runtime::spawn(driver.run());
     NetLock { handle, available }
 }
@@ -78,7 +76,6 @@ struct Driver {
     handle: Handle,
     origin: String,
     gateway: String,
-    api: Api,
 }
 
 fn release_reason(desired: State) -> &'static str {
@@ -89,15 +86,10 @@ fn release_reason(desired: State) -> &'static str {
 }
 
 impl Driver {
-    async fn allow(&self) -> AllowSpec {
-        let mut allow = AllowSpec { origins: vec![self.origin.clone()], gateway: Some(self.gateway.clone()), ..Default::default() };
-        let livekit = self.session.agent_view().and_then(|v| v.server).map(|s| s["media_transport"] == "livekit").unwrap_or(false);
-        if livekit {
-            if let Ok(token) = self.api.media_token(&self.session.credential).await {
-                allow.media = token["url"].as_str().map(String::from);
-            }
-        }
-        allow
+    /// The exam server. LiveKit's URL and ICE/TURN peers come from the media publisher
+    /// (media.rs → `Handle::update`), which the client folds into every engage.
+    fn allow(&self) -> AllowSpec {
+        AllowSpec { origins: vec![self.origin.clone()], gateway: Some(self.gateway.clone()), ..Default::default() }
     }
 
     async fn run(self) {
@@ -108,7 +100,7 @@ impl Driver {
         while !closed() {
             let desired = self.session.supervisor.lock().unwrap().desired;
             if desired == State::InExam && !engaged {
-                let allow = self.allow().await;
+                let allow = self.allow();
                 self.handle.engage(&self.session.credential.session_id, allow);
                 engaged = true;
             } else if desired != State::InExam && engaged {

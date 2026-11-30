@@ -43,6 +43,8 @@ pub struct MediaHost {
     #[cfg(feature = "livekit")]
     pub microphone: Mutex<Option<pp_media::microphone::Microphone>>,
     screen_ready: Mutex<(Option<Instant>, bool)>,
+    /// The network lock: told where the media goes so exactly that stays reachable (no wildcards).
+    pub lock: Mutex<Option<pp_netlock::client::Handle>>,
 }
 
 impl MediaHost {
@@ -55,6 +57,7 @@ impl MediaHost {
             #[cfg(feature = "livekit")]
             microphone: Mutex::new(None),
             screen_ready: Mutex::new((None, false)),
+            lock: Mutex::new(None),
         }
     }
 
@@ -150,6 +153,16 @@ impl Host for MediaHost {
         #[cfg(feature = "livekit")]
         if let Some(mic) = self.microphone.lock().unwrap().take() {
             mic.stop();
+        }
+    }
+
+    fn media_endpoints(&self, url: &str, peers: &pp_media::MediaPeers) {
+        let spec = pp_netlock::endpoints::media_spec(Some(url), &peers.addresses, &peers.turn);
+        if spec == pp_netlock::endpoints::AllowSpec::default() {
+            return;
+        }
+        if let Some(lock) = self.lock.lock().unwrap().as_ref() {
+            lock.update(spec);
         }
     }
 

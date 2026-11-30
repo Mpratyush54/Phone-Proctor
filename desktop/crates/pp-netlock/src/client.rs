@@ -131,6 +131,8 @@ struct Run {
     engaged: bool,
     /// The last engage failed; when to retry.
     retry_at: Option<tokio::time::Instant>,
+    /// Media endpoints the app reported (LiveKit URL, ICE/TURN): part of every engage from then on.
+    media: AllowSpec,
 }
 
 impl Run {
@@ -156,7 +158,8 @@ impl Run {
     /// Apply a command; returns false on Stop.
     fn command(&mut self, cmd: Command, pending: &mut Vec<Command>) -> bool {
         match cmd {
-            Command::Engage { session_id, allow } => {
+            Command::Engage { session_id, mut allow } => {
+                merge(&mut allow, &self.media);
                 self.wanted = Some((session_id, allow));
                 self.retry_at = None;
             }
@@ -165,6 +168,13 @@ impl Run {
                 self.release_reason = reason;
             }
             Command::Stop => return false,
+            Command::Update { allow } => {
+                merge(&mut self.media, &allow);
+                if let Some((_, wanted)) = &mut self.wanted {
+                    merge(wanted, &allow);
+                }
+                pending.push(Command::Update { allow });
+            }
             other => pending.push(other),
         }
         true
@@ -231,7 +241,7 @@ pub fn failure_reason(error: &str) -> String {
 }
 
 async fn run(connect: Connector, sink: Sink, mut rx: mpsc::UnboundedReceiver<Command>) {
-    let mut state = Run { sink, reporter: Reporter::new(), wanted: None, release_reason: "exit".into(), engaged: false, retry_at: None };
+    let mut state = Run { sink, reporter: Reporter::new(), wanted: None, release_reason: "exit".into(), engaged: false, retry_at: None, media: AllowSpec::default() };
     let mut pending: Vec<Command> = Vec::new();
     loop {
         // ---- connect
@@ -294,11 +304,11 @@ async fn run(connect: Connector, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
                 for cmd in std::mem::take(&mut pending) {
                     match cmd {
                         Command::Update { allow } => {
-                            if let Some((_, wanted)) = &mut state.wanted {
-                                merge(wanted, &allow);
-                            }
                             if state.engaged {
-                                conn.call(&Request::UpdateEndpoints { allow }).await.map_err(|_| Exit::Lost)?;
+                                let reply = conn.call(&Request::UpdateEndpoints { allow }).await.map_err(|_| Exit::Lost)?;
+                                if reply.ok && reply.state == "engaged" {
+                                    state.emit(LockView::new("engaged", "endpoints_updated").counts(reply.filters, reply.endpoints));
+                                }
                             }
                         }
                         Command::NetworkStatus(tx) => {

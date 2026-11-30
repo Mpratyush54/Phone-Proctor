@@ -22,4 +22,4 @@ pub mod microphone;
 
 pub use frame::{AudioChunk, VideoFrame};
 pub use grant::{parse_grant, Grant, Source};
-pub use publisher::{Config, Connector, Health, Host, MediaError, Publisher, Room, Stop};
+pub use publisher::{Config, Connector, Health, Host, MediaError, MediaPeers, Publisher, Room, Stop};

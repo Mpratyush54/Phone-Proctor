@@ -164,6 +164,29 @@ pub fn endpoints(spec: &AllowSpec) -> Result<Vec<Endpoint>, EndpointError> {
     Ok(out)
 }
 
+/// What the app learned from its live-media session, as an allow spec the service accepts: the
+/// LiveKit URL from the grant, the remote ICE candidate addresses the connection actually uses
+/// (public unicast IP literals only; mDNS names and LAN addresses are dropped: a self-hosted node's
+/// address is the URL host, which is already allowed) and the TURN/STUN servers of its relay
+/// candidates. Never a wildcard; capped like any spec.
+pub fn media_spec(url: Option<&str>, remote_addresses: &[String], turn_urls: &[String]) -> AllowSpec {
+    let mut spec = AllowSpec::default();
+    spec.media = url.filter(|u| any_port_url(u, &["wss", "ws", "https", "http"], "media URL").is_ok()).map(String::from);
+    for raw in remote_addresses {
+        let Ok(ip) = raw.trim().trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() else { continue };
+        let text = ip.to_string();
+        if global_unicast(&ip) && !spec.media_ips.contains(&text) && spec.media_ips.len() < MAX_MEDIA_IPS {
+            spec.media_ips.push(text);
+        }
+    }
+    for raw in turn_urls {
+        if ice_server(raw).is_ok() && !spec.ice.contains(raw) && spec.ice.len() < MAX_ICE {
+            spec.ice.push(raw.clone());
+        }
+    }
+    spec
+}
+
 /// Media addresses come from the app: only public unicast, never a LAN, loopback or link-local
 /// address (that would open the local network, e.g. a helper's laptop on the same Wi-Fi).
 pub fn global_unicast(ip: &IpAddr) -> bool {
@@ -250,6 +273,28 @@ mod tests {
         assert!(endpoints(&spec(&many, None, None, &[])).is_err());
         let ok: Vec<&str> = vec!["https://a.example"; MAX_ORIGINS];
         assert_eq!(endpoints(&spec(&ok, None, None, &[])).unwrap().len(), 1, "duplicates collapse");
+    }
+
+    #[test]
+    fn media_spec_keeps_only_what_the_lock_may_allow() {
+        let remote = ["13.234.10.20", "13.234.10.20", "10.77.1.209", "[2600:1f18::7]", "f81d4fae.local", "not an address", "0.0.0.0"].map(String::from);
+        let turn = ["turn:turn.example:3478?transport=udp", "turns:turn.example:443?transport=tcp", "turn:turn.example:3478?transport=udp", "http://evil.example"].map(String::from);
+        let s = media_spec(Some("wss://lk.example"), &remote, &turn);
+        assert_eq!(s.media.as_deref(), Some("wss://lk.example"));
+        assert_eq!(s.media_ips, vec!["13.234.10.20".to_string(), "2600:1f18::7".to_string()], "public unicast only, once each; no names, no LAN");
+        assert_eq!(s.ice, vec!["turn:turn.example:3478?transport=udp".to_string(), "turns:turn.example:443?transport=tcp".to_string()]);
+        assert!(s.origins.is_empty() && s.gateway.is_none());
+        assert!(endpoints(&s).is_ok(), "always a spec the service accepts");
+    }
+
+    #[test]
+    fn media_spec_caps_and_drops_a_bad_url() {
+        let remote: Vec<String> = (1..=60).map(|i| format!("13.234.0.{i}")).collect();
+        let s = media_spec(Some("ftp://lk.example"), &remote, &[]);
+        assert!(s.media.is_none());
+        assert_eq!(s.media_ips.len(), MAX_MEDIA_IPS);
+        assert!(endpoints(&s).is_ok());
+        assert_eq!(media_spec(None, &[], &[]), AllowSpec::default());
     }
 
     #[test]
