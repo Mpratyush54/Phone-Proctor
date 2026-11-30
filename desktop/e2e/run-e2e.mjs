@@ -200,7 +200,17 @@ async function main() {
     const created = await wd("POST", "/session", { capabilities: { alwaysMatch: caps }, desiredCapabilities: caps });
     session = created.sessionId;
     check(attachPort ? "app started by the harness, WebDriver attached" : "app launched under WebDriver", !!session);
-    if (attachPort) await until("main window", () => switchTo("index.html"), 30_000, 1000);
+    if (attachPort) {
+      // Attached sessions start on whichever page target came first: use the main (non-exam) page.
+      await until("main window", async () => {
+        for (const handle of await wd("GET", "/window/handles")) {
+          await wd("POST", "/window", { handle });
+          const path = await wd("POST", "/execute/sync", { script: "return location.pathname", args: [] });
+          if (!String(path).includes("exam")) return handle;
+        }
+        return undefined;
+      }, 30_000, 1000);
+    }
 
     // 3. Sign in.
     await find("//h1[normalize-space()='Sign in to your exam']");
