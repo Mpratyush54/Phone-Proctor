@@ -478,11 +478,13 @@ impl PlatformFirewall {
 impl Firewall for PlatformFirewall {
     fn apply(&mut self, rules: &RuleSet) -> Result<usize, String> {
         if self.engine.is_none() {
-            let engine = Engine::open(true)?;
-            engine.ensure_provider_and_sublayer()?;
-            self.engine = Some(engine);
+            self.engine = Some(Engine::open(true)?);
         }
         let engine = self.engine.as_ref().unwrap();
+        // Every time, not only when the engine opens: an administrator running `--release` (or any
+        // WFP tool) mid-exam deletes the sublayer and provider too, and the filters cannot be put
+        // back without them (found on Windows Server 2022: restored:false until a restart).
+        engine.ensure_provider_and_sublayer()?;
         // New filters first, then the old ones go, in one transaction: never a gap.
         let old = self.ids.clone();
         let new = engine.txn(|| {
