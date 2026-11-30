@@ -175,13 +175,19 @@ if ($Expect -eq "locked") {
   }
 
   # Apps that force themselves to the front (as a cheat tool would) are pushed back.
-  foreach ($app in @("notepad", "mspaint", "taskmgr")) {
+  # LOCKDOWN_APP_REPEAT=N: N extra rounds of Notepad alone (the app once seen to stay in front).
+  $launches = @("notepad", "mspaint", "taskmgr")
+  $repeat = [int]("0" + $env:LOCKDOWN_APP_REPEAT)
+  for ($k = 1; $k -le $repeat; $k++) { $launches += "notepad" }
+  $round = 0
+  foreach ($app in $launches) {
+    $round++
     $p = Start-Process $app -PassThru -ErrorAction SilentlyContinue
     $front = ForceFront $p
     Start-Sleep -Milliseconds 2000
     $fg = Fg
-    Shot ("launch-{0}" -f $app)
-    Record "pushed back: $app forced to the front" ((FgProcess) -eq $Target) "$fg (it had the front: $front)"
+    Shot ("launch-{0:D2}-{1}" -f $round, $app)
+    Record "pushed back: $app forced to the front (launch $round)" ((FgProcess) -eq $Target) "$fg (it had the front: $front)"
     if ($p) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
     Get-Process $app -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 500

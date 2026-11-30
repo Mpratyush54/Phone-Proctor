@@ -458,6 +458,8 @@ mod tests {
         covers: u32,
         fail_loop: bool,
         stubborn: bool,
+        /// The next this many forces fail (the app keeps the foreground for now).
+        fail_forces: u32,
         dismissed: Vec<u64>,
     }
 
@@ -554,6 +556,10 @@ mod tests {
             if st.stubborn {
                 return false; // shell UI above every topmost window keeps the foreground
             }
+            if st.fail_forces > 0 {
+                st.fail_forces -= 1;
+                return false; // e.g. a just-launched app that Windows lets keep the foreground
+            }
             st.foreground = window;
             true
         }
@@ -628,6 +634,31 @@ mod tests {
             engine.drain(false);
             assert!(os.tick(), "the hook is still there");
         }
+    }
+
+    #[test]
+    fn a_force_that_fails_is_retried_until_the_exam_is_really_in_front() {
+        let (mut engine, os, clock) = make(false);
+        engine.engage(EXAM, &policy(&[])).unwrap();
+        let mut events = engine.drain(true);
+        {
+            let mut st = os.st();
+            st.forced.clear();
+            st.foreground = OTHER;
+            st.fail_forces = 3;
+        }
+        for _ in 0..3 {
+            os.tick();
+            assert_eq!(os.st().foreground, OTHER, "still in front after a failed force");
+        }
+        os.tick();
+        assert_eq!(os.st().foreground, EXAM, "the fourth attempt brought the exam back");
+        assert_eq!(os.st().forced.len(), 4, "one attempt per tick until it worked");
+        os.tick();
+        assert_eq!(os.st().forced.len(), 4, "no more forcing once the exam is in front");
+        clock.advance(2.0);
+        events.extend(engine.drain(true));
+        assert_eq!(events, vec![serde_json::json!({"action": "returned", "count": 1})], "one loss, however many attempts");
     }
 
     #[test]

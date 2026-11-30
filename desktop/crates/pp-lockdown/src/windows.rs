@@ -14,7 +14,7 @@
 use std::cell::RefCell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -26,6 +26,7 @@ use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::enforcer::{Enforcer, Submitted};
 use crate::engine::{Engine, HookOs, KeyFn, ReadyFn, TickFn};
 use crate::keys::{VK_LWIN, VK_RWIN};
 use crate::Policy;
@@ -132,8 +133,16 @@ fn set_topmost_now(window: u64, topmost: bool) {
     }
 }
 
-/// Enforcer thread: bring the exam window back (the AttachThreadInput technique).
+/// Enforcer thread: bring the exam window back, and say how it went (support trace).
+///
+/// 1. AttachThreadInput to the foreground thread, restore, async topmost, SetForegroundWindow.
+/// 2. Still not in front (a just-launched app Windows lets keep the foreground): press and release
+///    Alt as the app's own input (that grants this process the foreground right), then
+///    SetForegroundWindow again.
+///
+/// Never BringWindowToTop: it is synchronous with the window's own (busy WebView2) thread.
 fn force_now(window: u64) {
+    let started = Instant::now();
     unsafe {
         let target = hwnd(window);
         let current = GetCurrentThreadId();
@@ -144,11 +153,22 @@ fn force_now(window: u64) {
             let _ = ShowWindowAsync(target, SW_RESTORE);
         }
         set_topmost_now(window, true);
-        let _ = BringWindowToTop(target);
-        let _ = SetForegroundWindow(target);
+        let first = SetForegroundWindow(target).as_bool();
         if attached {
             let _ = AttachThreadInput(current, other, false);
         }
+        let mut escalated = false;
+        if GetForegroundWindow() != target {
+            escalated = true;
+            send_now(&[crate::keys::VK_MENU], crate::keys::OWN_INPUT);
+            let _ = SetForegroundWindow(target);
+        }
+        let ok = GetForegroundWindow() == target;
+        crate::engine::trace(&format!(
+            "force_now: {} ms, from {:#x}, attached {attached}, first {first}, escalated {escalated}, in front {ok}",
+            started.elapsed().as_millis(),
+            foreground.0 as isize
+        ));
     }
 }
 
@@ -346,48 +366,33 @@ enum Job {
     Dismiss(u64),
 }
 
+/// A force that has not returned after this long is stuck: its worker is abandoned and the next
+/// tick's request runs on a fresh one (crate::enforcer).
+const FORCE_STUCK_AFTER: Duration = Duration::from_millis(1500);
+
+fn run_job(job: Job) {
+    unsafe {
+        // AttachThreadInput needs a message queue on the calling thread.
+        let mut msg = MSG::default();
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+    }
+    match job {
+        Job::Force(window) => force_now(window),
+        Job::Keys(chord, extra) => {
+            send_now(&chord, extra);
+        }
+        Job::Dismiss(window) => dismiss_now(window),
+    }
+}
+
 pub struct Win32 {
     started: Instant,
-    jobs: std::sync::Mutex<Option<std::sync::mpsc::Sender<Job>>>,
-    force_pending: Arc<std::sync::atomic::AtomicBool>,
+    enforcer: Enforcer<Job>,
 }
 
 impl Win32 {
     pub fn new() -> Self {
-        Win32 { started: Instant::now(), jobs: std::sync::Mutex::new(None), force_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)) }
-    }
-
-    /// Hand a job to the enforcer thread (started on first use); never blocks.
-    fn enqueue(&self, job: Job) -> bool {
-        let Ok(mut jobs) = self.jobs.lock() else { return false };
-        if jobs.is_none() {
-            let (tx, rx) = std::sync::mpsc::channel::<Job>();
-            let pending = self.force_pending.clone();
-            let spawned = std::thread::Builder::new().name("exam-lockdown-enforcer".into()).spawn(move || {
-                unsafe {
-                    // AttachThreadInput needs a message queue on this thread.
-                    let mut msg = MSG::default();
-                    let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-                }
-                while let Ok(job) = rx.recv() {
-                    let _ = catch_unwind(AssertUnwindSafe(|| match job {
-                        Job::Force(window) => {
-                            force_now(window);
-                            pending.store(false, std::sync::atomic::Ordering::SeqCst);
-                        }
-                        Job::Keys(chord, extra) => {
-                            send_now(&chord, extra);
-                        }
-                        Job::Dismiss(window) => dismiss_now(window),
-                    }));
-                }
-            });
-            if spawned.is_err() {
-                return false;
-            }
-            *jobs = Some(tx);
-        }
-        jobs.as_ref().is_some_and(|tx| tx.send(job).is_ok())
+        Win32 { started: Instant::now(), enforcer: Enforcer::new("exam-lockdown-enforcer", FORCE_STUCK_AFTER, run_job) }
     }
 
     fn clock(&self) -> f64 {
@@ -488,11 +493,16 @@ impl HookOs for Win32 {
     }
 
     fn force_foreground(&self, window: u64) -> bool {
-        // One pending at a time: a slow foreground switch never piles up.
-        if self.force_pending.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            return true;
+        // Asked every tick while another app is in front: one attempt at a time, retried on the
+        // next tick after it ends, and a stuck attempt abandoned after FORCE_STUCK_AFTER.
+        match self.enforcer.submit_coalesced(Job::Force(window)) {
+            Submitted::ReplacedStuck => {
+                crate::engine::trace("force_foreground: the previous attempt was stuck; retrying on a fresh worker");
+                true
+            }
+            Submitted::Failed => false,
+            Submitted::Queued | Submitted::InProgress => true,
         }
-        self.enqueue(Job::Force(window))
     }
 
     fn set_topmost(&self, window: u64, topmost: bool) -> bool {
@@ -525,11 +535,11 @@ impl HookOs for Win32 {
     }
 
     fn send_keys(&self, chord: &[u32], extra: usize) -> bool {
-        self.enqueue(Job::Keys(chord.to_vec(), extra))
+        self.enforcer.submit(Job::Keys(chord.to_vec(), extra))
     }
 
     fn dismiss_shell_ui(&self, window: u64) -> bool {
-        self.enqueue(Job::Dismiss(window))
+        self.enforcer.submit(Job::Dismiss(window))
     }
 
     fn async_down(&self, vk: u32) -> bool {
