@@ -294,7 +294,11 @@ impl HookOs for Win32 {
             INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk as u16), wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: extra } } }
         };
         let inputs: Vec<INPUT> = chord.iter().map(|&vk| key(vk, false)).chain(chord.iter().rev().map(|&vk| key(vk, true))).collect();
-        unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) as usize == inputs.len() }
+        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) as usize };
+        if sent != inputs.len() {
+            crate::engine::trace(&format!("SendInput sent {sent}/{} error {:?}", inputs.len(), windows::core::Error::from_thread()));
+        }
+        sent == inputs.len()
     }
 
     fn dismiss_shell_ui(&self, window: u64) -> bool {

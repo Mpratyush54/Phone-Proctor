@@ -69,7 +69,7 @@ const DISMISS_EVERY_S: f64 = 1.0;
 
 /// Support diagnostics: `PHONE_PROCTOR_LOCKDOWN_TRACE=<file>` appends the probe's life to that
 /// file (no keys, only the app's own probe). Off unless set.
-fn trace(line: &str) {
+pub(crate) fn trace(line: &str) {
     use std::io::Write;
     static PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     if let Some(path) = PATH.get_or_init(|| std::env::var("PHONE_PROCTOR_LOCKDOWN_TRACE").ok()) {
@@ -216,6 +216,9 @@ impl Backend for Engine {
         let key_shared = shared.clone();
         let key_clock = self.clock.clone();
         let on_key: KeyFn = Box::new(move |vk, down, alt, extra| {
+            if vk == VK_PROBE && extra != OWN_INPUT {
+                trace(&format!("probe key with foreign extra {extra:#x} down={down}"));
+            }
             if extra == OWN_INPUT && vk == VK_PROBE {
                 store(&key_shared.probe_seen, key_clock());
                 trace(&format!("probe seen {:.3} down={down}", key_clock()));
