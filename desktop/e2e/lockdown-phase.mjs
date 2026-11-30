@@ -94,6 +94,8 @@ export async function lockedPhase({ script, shots, sessionId, examId, staff, che
         Object.values(value).forEach(walk);
       }
     };
+    // Episodes are kept on the session (session.ai.episodes) and listed in the triage queue.
+    walk((await staff("GET", `/api/v1/sessions/${sessionId}`)).session?.ai?.episodes);
     for (const status of ["open", "resolved"]) walk(await staff("GET", `/api/v1/exams/${examId}/queue?status=${status}`));
     return found.length ? found : undefined;
   }, 30_000, 2000).catch((e) => ({ error: e.message }));
