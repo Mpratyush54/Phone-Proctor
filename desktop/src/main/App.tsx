@@ -21,7 +21,7 @@ export type AppState = {
   error?: { title: string; detail: string; retry: boolean } | null;
   exam_title?: string | null;
   /** Live media from Rust (LiveKit): what is shared with the invigilator right now. */
-  media?: { state: string; published: string[]; failures: number } | null;
+  media?: { state: string; published: string[]; failures: number; frames?: Record<string, number> } | null;
 };
 
 const INITIAL: AppState = { screen: "sign_in", busy: false, can_reconnect: false };
