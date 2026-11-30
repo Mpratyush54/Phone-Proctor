@@ -17,6 +17,7 @@ pub mod hotspot;
 pub mod ipc;
 pub mod lease;
 pub mod observe;
+pub mod platform;
 pub mod report;
 pub mod resolve;
 pub mod rules;

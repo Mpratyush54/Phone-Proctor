@@ -188,14 +188,21 @@ pub fn render_pf(rs: &RuleSet) -> String {
     let mut s = String::new();
     s.push_str(&format!("table <pp_allow> {{ {} }}\n", list(&any)));
     s.push_str(&format!("table <pp_dns> {{ {} }}\n", list(&dns)));
+    // Stateless: the backend flushes pf's state table after loading, so a connection opened before
+    // the lock (to a host now blocked) cannot live on through its state entry.
     s.push_str("pass quick on lo0 all no state\n");
-    s.push_str("pass out quick inet proto udp from any port 68 to any port 67\n");
-    s.push_str("pass out quick inet6 proto udp from any port 546 to any port 547\n");
-    s.push_str("pass quick inet6 proto icmp6 all icmp6-type { routersol, routeradv, neighbrsol, neighbradv }\n");
-    s.push_str("pass out quick proto { tcp, udp } to <pp_dns> port 53\n");
-    s.push_str("pass out quick to <pp_allow>\n");
+    s.push_str("pass out quick inet proto udp from any port 68 to any port 67 no state\n");
+    s.push_str("pass in quick inet proto udp from any port 67 to any port 68 no state\n");
+    s.push_str("pass out quick inet6 proto udp from any port 546 to any port 547 no state\n");
+    s.push_str("pass in quick inet6 proto udp from any port 547 to any port 546 no state\n");
+    s.push_str("pass quick inet6 proto icmp6 all icmp6-type { routersol, routeradv, neighbrsol, neighbradv } no state\n");
+    s.push_str("pass out quick proto { tcp, udp } to <pp_dns> port 53 no state\n");
+    s.push_str("pass in quick proto { tcp, udp } from <pp_dns> port 53 no state\n");
+    s.push_str("pass out quick to <pp_allow> no state\n");
+    s.push_str("pass in quick from <pp_allow> no state\n");
     for (ip, port) in port4.iter().chain(port6.iter()) {
-        s.push_str(&format!("pass out quick proto {{ tcp, udp }} to {ip} port {port}\n"));
+        s.push_str(&format!("pass out quick proto {{ tcp, udp }} to {ip} port {port} no state\n"));
+        s.push_str(&format!("pass in quick proto {{ tcp, udp }} from {ip} port {port} no state\n"));
     }
     s.push_str("block return out quick all\n");
     s.push_str("block drop in quick all\n");
@@ -365,8 +372,10 @@ mod tests {
         let s = render_pf(&rs());
         assert!(s.contains("table <pp_allow> { 13.0.0.2, 2600::2 }"));
         assert!(s.contains("table <pp_dns> { 172.31.0.2, fd00::53 }"));
-        assert!(s.contains("pass out quick proto { tcp, udp } to 13.0.0.1 port 443"));
-        assert!(s.contains("pass out quick proto { tcp, udp } to 2600::1 port 8443"));
+        assert!(s.contains("pass out quick proto { tcp, udp } to 13.0.0.1 port 443 no state"));
+        assert!(s.contains("pass in quick proto { tcp, udp } from 13.0.0.1 port 443 no state"));
+        assert!(s.contains("pass out quick proto { tcp, udp } to 2600::1 port 8443 no state"));
+        assert!(s.lines().filter(|l| l.starts_with("pass")).all(|l| l.ends_with("no state")), "stateless passes");
         let last: Vec<&str> = s.lines().rev().take(2).collect();
         assert_eq!(last, vec!["block drop in quick all", "block return out quick all"]);
     }
