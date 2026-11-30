@@ -45,7 +45,7 @@ async fn main() {
                     RemoteTrack::Video(video) => {
                         s.lock().unwrap().insert(source, publication.simulcasted());
                         tokio::spawn(async move {
-                            let mut stream = NativeVideoStream::new(video.rtc_track(), None);
+                            let mut stream = NativeVideoStream::new(video.rtc_track());
                             while stream.next().await.is_some() {
                                 *counts.lock().unwrap().entry(source).or_default() += 1;
                             }
@@ -53,7 +53,7 @@ async fn main() {
                     }
                     RemoteTrack::Audio(audio) => {
                         tokio::spawn(async move {
-                            let mut stream = NativeAudioStream::new(audio.rtc_track(), 48_000, 1, None);
+                            let mut stream = NativeAudioStream::new(audio.rtc_track(), 48_000, 1);
                             while stream.next().await.is_some() {
                                 *counts.lock().unwrap().entry(source).or_default() += 1;
                             }

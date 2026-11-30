@@ -54,7 +54,8 @@ impl Host for Synthetic {
         for y in 0..h {
             for x in 0..w {
                 let bar = (x + t * 4) % w < 24;
-                px.extend_from_slice(if bar { &[240, 240, 240] } else { &[(x / 3) as u8, (y / 2) as u8, 120] });
+                let colour = if bar { [240, 240, 240] } else { [(x / 3) as u8, (y / 2) as u8, 120] };
+                px.extend_from_slice(&colour);
             }
         }
         VideoFrame::from_packed(w, h, 3, &px)
