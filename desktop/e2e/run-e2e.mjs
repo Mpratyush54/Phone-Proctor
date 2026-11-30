@@ -161,7 +161,7 @@ const js = (script, ...a) => wd("POST", "/execute/sync", { script, args: a });
 async function livekitIncoming() {
   if (!args["livekit-metrics"]) return undefined;
   const text = await (await fetch(args["livekit-metrics"], { signal: AbortSignal.timeout(8000) })).text();
-  return text.split(/\r?\n/).filter((l) => l.startsWith("livekit_bytes_total") && l.includes('direction="incoming"')).reduce((sum, l) => sum + Number(l.trim().split(/\s+/).pop()), 0);
+  return text.split(/\r?\n/).filter((l) => l.startsWith("livekit_packet_bytes{") && l.includes('direction="incoming"')).reduce((sum, l) => sum + Number(l.trim().split(/\s+/).pop()), 0);
 }
 
 async function livekitParticipants(room) {
