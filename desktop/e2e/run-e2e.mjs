@@ -20,6 +20,8 @@ const API = args.api ?? "http://127.0.0.1:18180";
 const GATEWAY = args.gateway ?? "ws://127.0.0.1:18181/agent";
 const SHOTS = args.shots ?? "e2e-shots";
 const DRIVER_PORT = 4444;
+/** --netlock-service <path>: the exam requires the network lock; the app must engage it and tampering must reach the server. */
+const NETLOCK = args["netlock-service"];
 mkdirSync(SHOTS, { recursive: true });
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -54,6 +56,33 @@ async function staff(method, path, body, headers) {
   const r = await api(method, path, body, headers);
   if (r.status >= 400) throw new Error(`${method} ${path} -> ${r.status} ${JSON.stringify(r.json)}`);
   return r.json;
+}
+
+// --- network lock (NETLOCK runs only) ----------------------------------------------------------
+async function allEvents(sessionId) {
+  const out = [];
+  for (let cursor = 0; ; ) {
+    const page = await staff("GET", `/api/v1/sessions/${sessionId}/events?cursor=${cursor}`);
+    const items = page.items ?? [];
+    out.push(...items);
+    if (items.length < 100) return out;
+    cursor = page.next_cursor;
+  }
+}
+async function lockEvents(sessionId) {
+  return (await allEvents(sessionId)).map((x) => (typeof x.payload === "string" ? JSON.parse(x.payload) : x.payload ?? x))
+    .filter((p) => p.event_type === "NETWORK_LOCK");
+}
+/** The first NETWORK_LOCK event after index `after` with this state (and reason). Returns [index, payload]. */
+async function waitLock(sessionId, state, reason, after = -1, ms = 90_000) {
+  return until(`NETWORK_LOCK ${state}/${reason ?? "*"}`, async () => {
+    const events = await lockEvents(sessionId);
+    const i = events.findIndex((p, n) => n > after && p.state === state && (!reason || p.reason === reason));
+    return i >= 0 ? [i, events[i]] : undefined;
+  }, ms, 2000);
+}
+function sh(cmd, argv) {
+  try { return execFileSync(cmd, argv, { encoding: "utf8", windowsHide: true }).trim(); } catch (e) { return `exit ${e.status}: ${(e.stdout || "").trim()} ${(e.stderr || "").trim()}`; }
 }
 
 // --- WebDriver ---------------------------------------------------------------------------------
@@ -107,7 +136,7 @@ async function main() {
   cookie = (login.headers.get("set-cookie") || "").split(";")[0];
   csrf = login.json.csrf;
   const code = "TAURI-" + Date.now().toString(36).toUpperCase();
-  const exam = await staff("POST", "/api/v1/exams", { code, title: "Tauri desktop e2e", policy: { camera: true, screen: true, phone_evidence: true, prechecks: false, network_lock_required: false, audio_beacon: false } });
+  const exam = await staff("POST", "/api/v1/exams", { code, title: "Tauri desktop e2e", policy: { camera: true, screen: true, phone_evidence: true, prechecks: false, network_lock_required: !!NETLOCK, audio_beacon: false } });
   const examId = exam.id ?? exam.exam?.id;
   await staff("PUT", `/api/v1/exams/${examId}/assessment`, {
     durationMinutes: 30, instructions: "Answer both questions, then submit.", restrictClipboard: true,
@@ -174,6 +203,10 @@ async function main() {
     check("exam window opened after pairing", !!examHandle);
     await find("//h2[normalize-space()='Waiting for your invigilator']", 60_000);
     await shot("05-exam-waiting");
+    if (NETLOCK) {
+      const [, ready] = await waitLock(sessionId, "ready");
+      check("network lock service reachable before the start", ready.available === true, JSON.stringify(ready));
+    }
 
     // 7. Staff starts the exam (the app must report desktop-v1 readiness with camera + screen).
     const start = await until("EXAM_START accepted", async () => {
@@ -183,6 +216,39 @@ async function main() {
     check("exam started", start.status < 300);
     await find("//h2[normalize-space()='What is 2 + 2?']", 60_000);
     await shot("06-question-1");
+    if (NETLOCK) {
+      let [at, engaged] = await waitLock(sessionId, "engaged", "start");
+      check("network lock engaged when the exam started", engaged.filters > 0, JSON.stringify(engaged));
+      const summary = (await staff("GET", `/api/v1/sessions/${sessionId}`)).network;
+      check("server sees the lock engaged", summary?.lock?.state === "engaged", JSON.stringify(summary));
+      // Tamper 1: an administrator removes the filters with the documented recovery command.
+      console.log("  tamper: " + (sh(NETLOCK, ["--release"]) || "netlock-service --release"));
+      let tampered;
+      [at, tampered] = await waitLock(sessionId, "tampered", "filters_removed", at);
+      check("removed filters reported as tampered", tampered.observations?.restored === true, JSON.stringify(tampered));
+      [at] = await waitLock(sessionId, "engaged", "restored", at);
+      // Tamper 2: a VPN-style split-default route.
+      const gw = sh("powershell", ["-NoProfile", "-Command", "(Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1).NextHop"]);
+      console.log("  tamper: route add 128.0.0.0/1 via " + gw + " -> " + sh("route", ["add", "128.0.0.0", "mask", "128.0.0.0", gw, "metric", "1"]));
+      [at, tampered] = await waitLock(sessionId, "tampered", "routes_changed", at);
+      check("a new default-like route reported as tampered", tampered.observations?.routes_added?.length > 0, JSON.stringify(tampered));
+      console.log("  undo: " + sh("route", ["delete", "128.0.0.0", "mask", "128.0.0.0", gw]));
+      [at] = await waitLock(sessionId, "engaged", "restored", at);
+      // Tamper 3: the service is stopped mid-exam, then started again.
+      console.log("  tamper: sc stop -> " + sh("sc.exe", ["stop", "PhoneProctorNetLock"]).split(/\r?\n/).find((l) => l.includes("STATE")));
+      [at, tampered] = await waitLock(sessionId, "tampered", "service_stopped", at);
+      check("stopped service reported as tampered", !!tampered, JSON.stringify(tampered));
+      console.log("  undo: sc start -> " + sh("sc.exe", ["start", "PhoneProctorNetLock"]).split(/\r?\n/).find((l) => l.includes("STATE")));
+      [at, engaged] = await waitLock(sessionId, "engaged", "start", at);
+      check("the lock re-engaged after the service came back", engaged.filters > 0, JSON.stringify(engaged));
+      const finding = await until("NETWORK_LOCK_TAMPERED finding", async () => {
+        const f = await staff("GET", `/api/v1/findings?exam_id=${examId}`);
+        return (f.items ?? []).find((x) => x.type === "NETWORK_LOCK_TAMPERED" && x.session_id === sessionId) ?? (f.items ?? []).find((x) => x.type === "NETWORK_LOCK_TAMPERED");
+      }, 60_000, 3000).catch((e) => e);
+      const detail = await staff("GET", `/api/v1/sessions/${sessionId}`);
+      writeFileSync(join(SHOTS, "netlock-server.json"), JSON.stringify({ network: detail.network, conditions: detail.session.signals?.conditions, finding: finding instanceof Error ? String(finding) : finding, lock_events: await lockEvents(sessionId) }, null, 1));
+      check("server raised NETWORK_LOCK_TAMPERED", !(finding instanceof Error) || !!detail.session.signals?.conditions?.NETWORK_LOCK_TAMPERED, finding instanceof Error ? JSON.stringify(detail.session.signals?.conditions) : finding.id);
+    }
     await click("//label[.//span[normalize-space()='4']]/input");
     await find("//*[contains(@class,'candidate-save-state')][contains(.,'Saved')]", 20_000);
     await click("//button[normalize-space()='Next question']");
@@ -209,6 +275,10 @@ async function main() {
     check("submission recorded", !!sub, JSON.stringify(sub ?? subs).slice(0, 200));
     const detail = await until("session ENDED", async () => { const s = await staff("GET", `/api/v1/sessions/${sessionId}`); return s.session.desired === "ENDED" ? s : undefined; }, 30_000, 1000);
     check("session ended after submit", detail.session.desired === "ENDED");
+    if (NETLOCK) {
+      const [, released] = await waitLock(sessionId, "released", "end");
+      check("network lock released when the exam ended", released.available === true, JSON.stringify(released));
+    }
     const events = await until("laptop events", async () => {
       const e = await staff("GET", `/api/v1/sessions/${sessionId}/events`);
       const types = new Set((e.items ?? e.events ?? []).map((x) => x.event_type ?? x.payload?.event_type ?? x.type));

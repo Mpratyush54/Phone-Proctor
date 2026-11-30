@@ -61,9 +61,13 @@ if (-not (Test-Path (Join-Path $driverDir "msedgedriver.exe"))) {
 
 Log "running e2e"
 $shots = Join-Path $Root "shots"
+# With the network-lock service installed beside the app, the exam requires the lock and tampering is exercised.
+$netlockArgs = @()
+$netlock = Join-Path $Root "app\netlock-service.exe"
+if ((Test-Path $netlock) -and (Get-Service PhoneProctorNetLock -ErrorAction SilentlyContinue)) { $netlockArgs = @("--netlock-service", $netlock); Log "network lock phase on" }
 & (Join-Path $node "node.exe") (Join-Path $Root "desktop\e2e\run-e2e.mjs") --app (Join-Path $Root "app\phone-proctor-exam.exe") `
   --driver (Join-Path $Root "tools\tauri-driver.exe") --native-driver (Join-Path $driverDir "msedgedriver.exe") `
-  --api "http://127.0.0.1:$ApiPort" --gateway "ws://127.0.0.1:$GatewayPort/agent" --dev-secret $secret --shots $shots 2>&1 | Tee-Object -FilePath (Join-Path $Root "e2e-run.log")
+  --api "http://127.0.0.1:$ApiPort" --gateway "ws://127.0.0.1:$GatewayPort/agent" --dev-secret $secret --shots $shots @netlockArgs 2>&1 | Tee-Object -FilePath (Join-Path $Root "e2e-run.log")
 $code = $LASTEXITCODE
 Log "e2e exit $code"
 Stop-Process -Id $serverProc.Id -Force -ErrorAction SilentlyContinue
