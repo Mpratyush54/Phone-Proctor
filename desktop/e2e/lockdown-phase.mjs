@@ -7,7 +7,12 @@
  * server records the attempts as LOCKDOWN events and a LOCKDOWN_ATTEMPT finding.
  * After submit: the server has `released` (ended) and the desktop is free again.
  */
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+
+// Asynchronous on purpose: the simulated phone's heartbeat runs in this process and must keep
+// going while an attack runs (a blocked event loop paused the exam: phone not connected).
+const execFileAsync = promisify(execFile);
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -29,13 +34,13 @@ async function lockdownEvents(staff, sessionId) {
 }
 
 /** attack-windows.ps1 (SendInput) or attack-linux.sh (xdotool); both write the same JSON. */
-function attack(script, expect, shots, prefix, typeText = "") {
+async function attack(script, expect, shots, prefix, typeText = "") {
   const out = join(shots, `${prefix}.json`);
   const [command, argv] = script.endsWith(".sh")
     ? ["bash", [script, "--target", APP_PROCESS, "--expect", expect, "--shots", shots, "--out", out, "--prefix", prefix, ...(typeText ? ["--type", typeText] : [])]]
     : ["powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "-Target", APP_PROCESS, "-Expect", expect, "-Shots", shots, "-Out", out, "-Prefix", prefix, ...(typeText ? ["-TypeText", typeText] : [])]];
   let log = "";
-  try { log = execFileSync(command, argv, { encoding: "utf8" }); } catch (e) { log = String(e.stdout ?? e.message); }
+  try { log = (await execFileAsync(command, argv, { encoding: "utf8", maxBuffer: 16 << 20 })).stdout; } catch (e) { log = String(e.stdout ?? e.message); }
   console.log(log.split(/\r?\n/).filter(Boolean).map((l) => "  " + l).join("\n"));
   return JSON.parse(readFileSync(out, "utf8").replace(/^﻿/, ""));
 }
@@ -58,7 +63,7 @@ export async function lockedPhase({ script, shots, sessionId, examId, staff, che
   }
   const box = await find(plainBox);
   await wd("POST", `/element/${box}/click`, {});
-  const result = attack(script, "locked", shots, "lockdown-locked", " LOCKTYPED");
+  const result = await attack(script, "locked", shots, "lockdown-locked", " LOCKTYPED");
   const failures = result.results.filter((r) => !r.ok).map((r) => `${r.name} => ${r.detail}`);
   const typed = await wd("POST", "/execute/sync", { script: "return [...document.querySelectorAll('textarea')].map((t) => t.value).join(' ')", args: [] });
   check("typing reaches the exam page while locked", String(typed).includes("LOCKTYPED"), String(typed).slice(-60));
@@ -93,6 +98,6 @@ export async function releasedPhase({ script, shots, sessionId, staff, check, un
     return events.find((e) => e.action === "released");
   }, 30_000, 2000).catch((e) => ({ error: e.message }));
   check("lock released when the exam ended", released.reason === "ended", JSON.stringify(released));
-  const result = attack(script, "free", shots, "lockdown-free");
+  const result = await attack(script, "free", shots, "lockdown-free");
   check("desktop free after the exam", result.failed === 0, result.results.map((r) => `${r.name}=${r.ok}`).join("; "));
 }
