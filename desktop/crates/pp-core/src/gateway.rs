@@ -216,6 +216,7 @@ impl Agent {
     }
 
     async fn connect(&self) -> Result<Socket, GatewayError> {
+        crate::tls::install_default_provider();
         let mut request = self.cfg.gateway_url.as_str().into_client_request().map_err(|e| GatewayError::Fatal(format!("gateway address: {e}")))?;
         for (name, value) in protocol::upgrade_headers(&self.credential) {
             request.headers_mut().insert(name, value.parse().map_err(|_| GatewayError::Fatal("credential header".into()))?);

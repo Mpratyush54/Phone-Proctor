@@ -53,6 +53,7 @@ pub struct Api {
 }
 
 pub fn build_client(deployment: &Deployment, tls: Option<rustls::ClientConfig>, cookies: bool) -> Result<reqwest::Client, String> {
+    crate::tls::install_default_provider();
     let mut builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -386,6 +387,23 @@ mod tests {
 
     fn parse(value: Value) -> Result<CandidateCall, serde_json::Error> {
         serde_json::from_value(value)
+    }
+
+    /// The e2e run on Windows found this: a loopback (http) deployment built reqwest without a
+    /// rustls crypto provider and the app panicked at start ("No provider set").
+    #[test]
+    fn plaintext_development_client_builds() {
+        let deployment = Deployment {
+            api: "http://127.0.0.1:18180".into(),
+            gateway: "ws://127.0.0.1:18181/agent".into(),
+            development: true,
+            cert_dir: None,
+            spki_sha256: vec![],
+            trust_os_roots: false,
+            require_client_certificate: false,
+        };
+        assert!(Api::new(&deployment, None).is_ok());
+        assert!(build_client(&deployment, None, true).is_ok());
     }
 
     #[test]

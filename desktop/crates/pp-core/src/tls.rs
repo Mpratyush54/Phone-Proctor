@@ -83,6 +83,12 @@ pub fn load_identity(dir: &Path) -> Result<ClientIdentity, String> {
     Ok(ClientIdentity { chain, key, pem })
 }
 
+/// The process-wide rustls provider (ring). Every client is built after this, including plaintext
+/// development clients, which otherwise panic ("No provider set"). Idempotent.
+pub fn install_default_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 pub fn client_config(deployment: &Deployment, identity: Option<&ClientIdentity>) -> Result<ClientConfig, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut roots = RootCertStore::empty();
