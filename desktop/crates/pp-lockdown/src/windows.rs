@@ -180,6 +180,62 @@ unsafe extern "system" fn cover_proc(window: HWND, msg: u32, wparam: WPARAM, lpa
     DefWindowProcW(window, msg, wparam, lparam)
 }
 
+fn set_topmost_now(window: u64, topmost: bool) {
+    let after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    unsafe {
+        let _ = SetWindowPos(hwnd(window), Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    }
+}
+
+/// Enforcer thread: bring the exam window back (the AttachThreadInput technique).
+fn force_now(window: u64) {
+    unsafe {
+        let target = hwnd(window);
+        let current = GetCurrentThreadId();
+        let foreground = GetForegroundWindow();
+        let other = if foreground.0.is_null() { 0 } else { GetWindowThreadProcessId(foreground, None) };
+        let attached = other != 0 && other != current && AttachThreadInput(current, other, true).as_bool();
+        if IsIconic(target).as_bool() {
+            let _ = ShowWindowAsync(target, SW_RESTORE);
+        }
+        set_topmost_now(window, true);
+        let _ = BringWindowToTop(target);
+        let _ = SetForegroundWindow(target);
+        if attached {
+            let _ = AttachThreadInput(current, other, false);
+        }
+    }
+}
+
+/// Enforcer thread: press `chord` and release it in reverse, marked as the app's own input.
+fn send_now(chord: &[u32], extra: usize) -> bool {
+    let key = |vk: u32, up: bool| {
+        let mut flags = if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) };
+        if vk == VK_LWIN || vk == VK_RWIN {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk as u16), wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: extra } } }
+    };
+    let inputs: Vec<INPUT> = chord.iter().map(|&vk| key(vk, false)).chain(chord.iter().rev().map(|&vk| key(vk, true))).collect();
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) as usize };
+    if sent != inputs.len() {
+        crate::engine::trace(&format!("SendInput sent {sent}/{} error {:?}", inputs.len(), windows::core::Error::from_thread()));
+    }
+    sent == inputs.len()
+}
+
+/// Enforcer thread: Escape to the shell's own light-dismiss UI only, never to another app.
+fn dismiss_now(window: u64) {
+    const SHELL: [&str; 6] = ["explorer.exe", "shellexperiencehost.exe", "startmenuexperiencehost.exe", "searchhost.exe", "searchapp.exe", "shellhost.exe"];
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd(window), Some(&mut pid));
+    }
+    if SHELL.contains(&process_name(pid).to_ascii_lowercase().as_str()) {
+        send_now(&[crate::keys::VK_ESCAPE], crate::keys::OWN_INPUT);
+    }
+}
+
 const COVER_CLASS: PCWSTR = w!("PhoneProctorLockdownCover");
 
 /// The executable file name of a process ("" when it cannot be read).
@@ -203,13 +259,58 @@ fn process_name(pid: u32) -> String {
     }
 }
 
+/// Work the hook thread must never do itself: calls that wait on another thread (the exam
+/// window's busy GUI thread, another app's thread) or on the low-level hook chain (SendInput
+/// waits for every LL hook, ours included). A hook thread that blocks makes Windows time the
+/// hook out and silently remove it: found on Windows Server 2022 with the real app.
+enum Job {
+    Force(u64),
+    Keys(Vec<u32>, usize),
+    Dismiss(u64),
+}
+
 pub struct Win32 {
     started: Instant,
+    jobs: std::sync::Mutex<Option<std::sync::mpsc::Sender<Job>>>,
+    force_pending: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Win32 {
     pub fn new() -> Self {
-        Win32 { started: Instant::now() }
+        Win32 { started: Instant::now(), jobs: std::sync::Mutex::new(None), force_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)) }
+    }
+
+    /// Hand a job to the enforcer thread (started on first use); never blocks.
+    fn enqueue(&self, job: Job) -> bool {
+        let Ok(mut jobs) = self.jobs.lock() else { return false };
+        if jobs.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel::<Job>();
+            let pending = self.force_pending.clone();
+            let spawned = std::thread::Builder::new().name("exam-lockdown-enforcer".into()).spawn(move || {
+                unsafe {
+                    // AttachThreadInput needs a message queue on this thread.
+                    let mut msg = MSG::default();
+                    let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                }
+                while let Ok(job) = rx.recv() {
+                    let _ = catch_unwind(AssertUnwindSafe(|| match job {
+                        Job::Force(window) => {
+                            force_now(window);
+                            pending.store(false, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        Job::Keys(chord, extra) => {
+                            send_now(&chord, extra);
+                        }
+                        Job::Dismiss(window) => dismiss_now(window),
+                    }));
+                }
+            });
+            if spawned.is_err() {
+                return false;
+            }
+            *jobs = Some(tx);
+        }
+        jobs.as_ref().is_some_and(|tx| tx.send(job).is_ok())
     }
 
     fn clock(&self) -> f64 {
@@ -302,31 +403,17 @@ impl HookOs for Win32 {
     }
 
     fn force_foreground(&self, window: u64) -> bool {
-        unsafe {
-            let target = hwnd(window);
-            let current = GetCurrentThreadId();
-            let foreground = GetForegroundWindow();
-            let other = if foreground.0.is_null() { 0 } else { GetWindowThreadProcessId(foreground, None) };
-            // Share the foreground thread's input state for a moment so Windows lets this process
-            // take the foreground back (the AttachThreadInput technique).
-            let attached = other != 0 && other != current && AttachThreadInput(current, other, true).as_bool();
-            if IsIconic(target).as_bool() {
-                let _ = ShowWindowAsync(target, SW_RESTORE);
-            }
-            self.set_topmost(window, true);
-            let _ = BringWindowToTop(target);
-            let ok = SetForegroundWindow(target).as_bool();
-            if attached {
-                let _ = AttachThreadInput(current, other, false);
-            }
-            ok
+        // One pending at a time: a slow foreground switch never piles up.
+        if self.force_pending.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return true;
         }
+        self.enqueue(Job::Force(window))
     }
 
     fn set_topmost(&self, window: u64, topmost: bool) -> bool {
         // Asynchronous: a busy or hung GUI thread never blocks the hook thread.
-        let after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
-        unsafe { SetWindowPos(hwnd(window), Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS).is_ok() }
+        set_topmost_now(window, topmost);
+        true
     }
 
     fn input_desktop_is_default(&self) -> bool {
@@ -353,29 +440,11 @@ impl HookOs for Win32 {
     }
 
     fn send_keys(&self, chord: &[u32], extra: usize) -> bool {
-        let key = |vk: u32, up: bool| {
-            let mut flags = if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) };
-            if vk == VK_LWIN || vk == VK_RWIN {
-                flags |= KEYEVENTF_EXTENDEDKEY;
-            }
-            INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk as u16), wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: extra } } }
-        };
-        let inputs: Vec<INPUT> = chord.iter().map(|&vk| key(vk, false)).chain(chord.iter().rev().map(|&vk| key(vk, true))).collect();
-        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) as usize };
-        if sent != inputs.len() {
-            crate::engine::trace(&format!("SendInput sent {sent}/{} error {:?}", inputs.len(), windows::core::Error::from_thread()));
-        }
-        sent == inputs.len()
+        self.enqueue(Job::Keys(chord.to_vec(), extra))
     }
 
     fn dismiss_shell_ui(&self, window: u64) -> bool {
-        // Only the shell's own light-dismiss UI (flyouts, Start, search): never another app.
-        const SHELL: [&str; 6] = ["explorer.exe", "shellexperiencehost.exe", "startmenuexperiencehost.exe", "searchhost.exe", "searchapp.exe", "shellhost.exe"];
-        let name = process_name(self.window_pid(window)).to_ascii_lowercase();
-        if SHELL.contains(&name.as_str()) {
-            return self.send_keys(&[crate::keys::VK_ESCAPE], crate::keys::OWN_INPUT);
-        }
-        false
+        self.enqueue(Job::Dismiss(window))
     }
 
     fn keys_missed_by_hook(&self) -> u32 {
