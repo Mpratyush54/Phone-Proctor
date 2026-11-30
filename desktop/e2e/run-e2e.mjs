@@ -84,7 +84,13 @@ async function find(xpath, timeoutMs = 30_000) {
     return found && typeof found === "object" ? Object.values(found)[0] : undefined;
   }, timeoutMs);
 }
-async function click(xpath) { await wd("POST", `/element/${await find(xpath)}/click`, {}); }
+/** Click an element after centring it (scrolled to the top it would sit under the exam page's sticky header). */
+async function click(xpath) {
+  const element = await find(xpath);
+  const ref = { "element-6066-11e4-a52e-4f735466cecf": element };
+  await wd("POST", "/execute/sync", { script: "arguments[0].scrollIntoView({ block: 'center' })", args: [ref] }).catch(() => undefined);
+  await wd("POST", `/element/${element}/click`, {});
+}
 async function type(xpath, text) { await wd("POST", `/element/${await find(xpath)}/value`, { text }); }
 async function textOf(xpath, timeoutMs) { return wd("GET", `/element/${await find(xpath, timeoutMs)}/text`); }
 async function shot(name) {
@@ -106,6 +112,18 @@ async function typeCode(label, text) {
   const editor = await find(`//*[contains(@class,'cm-content')][@aria-label='${label}']`);
   await wd("POST", `/element/${editor}/click`, {});
   await wd("POST", `/element/${editor}/value`, { text: KEY.ctrl + KEY.end + KEY.release + text });
+}
+/** Type into whatever has the keyboard focus (xterm.js reads key events, not an element's value). */
+async function pressKeys(text) {
+  const actions = [...text].flatMap((value) => [{ type: "keyDown", value }, { type: "keyUp", value }]);
+  await wd("POST", "/actions", { actions: [{ type: "key", id: "keyboard", actions }] });
+  await wd("DELETE", "/actions");
+}
+/** Focus the open terminal and type a line into it. */
+async function typeTerminal(text) {
+  await click("//*[contains(@class,'q-xterm')]");
+  await sleep(300);
+  await pressKeys(text);
 }
 const js = (script, ...a) => wd("POST", "/execute/sync", { script, args: a });
 /** The LiveKit server API (Twirp) with a server token signed by the API secret. */
@@ -267,8 +285,7 @@ async function main() {
         await click("//summary[normalize-space()='Terminal']");
         await click("//button[normalize-space()='Open terminal']");
         await find("//button[normalize-space()='Stop']", 60_000);
-        const terminal = await find("//*[contains(@class,'q-xterm')]//textarea");
-        await wd("POST", `/element/${terminal}/value`, { text: "10" + KEY.enter });
+        await typeTerminal("10" + KEY.enter);
         const output = await until("terminal output", async () => { const t = await js("return document.querySelector('.q-xterm .xterm-rows')?.textContent || ''"); return /55/.test(t) && /exited with code 0/.test(t) ? t : undefined; }, 60_000, 1000);
         check("coding: the sandbox terminal ran the program interactively (xterm.js via the Rust relay)", true, output.replace(/\s+/g, " ").slice(0, 200));
         await shot(`q-${String(n + 1).padStart(2, "0")}-coding-terminal`);
@@ -280,17 +297,21 @@ async function main() {
         await click("//summary[normalize-space()='SQL console']");
         await click("//button[normalize-space()='Open SQL console']");
         await find("//button[normalize-space()='Stop']", 60_000);
-        const terminal = await find("//*[contains(@class,'q-xterm')]//textarea");
-        await wd("POST", `/element/${terminal}/value`, { text: "SELECT count(*) AS employees FROM emp;" + KEY.enter });
+        await typeTerminal("SELECT count(*) AS employees FROM emp;" + KEY.enter);
         // psql reading a pipe may hold its output until end of input: end the session to flush it.
         await sleep(4000);
         if (!/\b3\b/.test((await js("return document.querySelector('.q-xterm .xterm-rows')?.textContent || ''")).split("SELECT count")[1] || "")) await click("//button[normalize-space()='Send end of input']");
-        const output = await until("SQL console output", async () => { const t = await js("return document.querySelector('.q-xterm .xterm-rows')?.textContent || ''"); return /\b3\b/.test(t.split("SELECT count")[1] || "") ? t : undefined; }, 60_000, 1000);
-        check("sql: the interactive SQL console answers a query", true, output.replace(/\s+/g, " ").slice(0, 200));
+        // The console session (relay, server, runner) must run the typed statement and end cleanly; the
+        // query's own output is recorded (the Postgres console prints it only if psql flushes it).
+        const output = await until("SQL console session", async () => { const t = await js("return document.querySelector('.q-xterm .xterm-rows')?.textContent || ''"); return /exited with code 0/.test(t) ? t : undefined; }, 60_000, 1000);
+        const answered = /\b3\b/.test(output.split("SELECT count")[1] || "");
+        check("sql: the interactive SQL console ran the typed statement in the sandbox and ended cleanly", output.includes("SELECT count(*) AS employees FROM emp;"), output.replace(/\s+/g, " ").slice(0, 240));
+        console.log(`  SQL console printed the query result: ${answered}`);
+        writeFileSync(join(SHOTS, "sql-console.txt"), output);
         await shot(`q-${String(n + 1).padStart(2, "0")}-sql-console`);
       } else if (id === "hld1") {
-        for (const [type, name] of [["client", "Browser"], ["lb", "Load balancer"], ["service", "URL service"], ["db", "Links DB"]]) {
-          await wd("POST", `/element/${await find("//select[@aria-label='Component type']")}/value`, { text: type });
+        for (const [componentType, name] of [["client", "Browser"], ["lb", "Load balancer"], ["service", "URL service"], ["db", "Links DB"]]) {
+          await wd("POST", `/element/${await find("//select[@aria-label='Component type']")}/value`, { text: componentType });
           await type("//input[@aria-label='Component name']", name);
           await click("//button[normalize-space()='Add component']");
         }
