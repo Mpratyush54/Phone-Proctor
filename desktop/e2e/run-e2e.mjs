@@ -182,14 +182,24 @@ async function main() {
       return r.status < 300 ? r : (console.log(`  start: ${r.status} ${JSON.stringify(r.json)}`), undefined);
     }, 90_000, 3000);
     check("exam started", start.status < 300);
-    await find("//h2[normalize-space()='What is 2 + 2?']", 60_000);
+    // The server may present the questions in either order: answer whichever is shown, twice.
+    await find("//h2[normalize-space()='What is 2 + 2?' or contains(.,'sky is blue')]", 60_000);
     await shot("06-question-1");
-    await click("//label[.//span[normalize-space()='4']]/input");
-    await find("//*[contains(@class,'candidate-save-state')][contains(.,'Saved')]", 20_000);
-    await click("//button[normalize-space()='Next question']");
-    await find("//h2[contains(.,'sky is blue')]");
-    await type("//textarea", "Rayleigh scattering scatters short blue wavelengths more than red ones.");
-    await find("//*[contains(@class,'candidate-save-state')][contains(.,'Saved')]", 20_000);
+    for (let i = 0; i < 2; i++) {
+      const choice = await wd("POST", "/elements", { using: "xpath", value: "//h2[normalize-space()='What is 2 + 2?']" });
+      if (choice.length) await click("//label[.//span[normalize-space()='4']]/input");
+      else await type("//textarea", "Rayleigh scattering scatters short blue wavelengths more than red ones.");
+      await find("//*[contains(@class,'candidate-save-state')][contains(.,'Saved')]", 20_000);
+      if (i === 0) {
+        await click("//button[normalize-space()='Next question']");
+        await find(choice.length ? "//h2[contains(.,'sky is blue')]" : "//h2[normalize-space()='What is 2 + 2?']");
+      }
+    }
+    // The written answer's box is the one the lockdown phase types into.
+    if (!(await wd("POST", "/elements", { using: "xpath", value: "//textarea" })).length) {
+      await click("//button[normalize-space()='Previous']");
+      await find("//textarea");
+    }
     await shot("07-question-2-saved");
 
     // 7b. Lockdown (--lockdown-attack e2e/lockdown/attack-windows.ps1): try every way out for real.

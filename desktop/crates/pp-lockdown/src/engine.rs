@@ -67,6 +67,18 @@ pub trait HookOs: Send + Sync + 'static {
 const STUBBORN_AFTER_S: f64 = 0.5;
 const DISMISS_EVERY_S: f64 = 1.0;
 
+/// Support diagnostics: `PHONE_PROCTOR_LOCKDOWN_TRACE=<file>` appends the probe's life to that
+/// file (no keys, only the app's own probe). Off unless set.
+fn trace(line: &str) {
+    use std::io::Write;
+    static PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    if let Some(path) = PATH.get_or_init(|| std::env::var("PHONE_PROCTOR_LOCKDOWN_TRACE").ok()) {
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+}
+
 fn load(cell: &AtomicU64) -> f64 {
     f64::from_bits(cell.load(Ordering::SeqCst))
 }
@@ -206,6 +218,7 @@ impl Backend for Engine {
         let on_key: KeyFn = Box::new(move |vk, down, alt, extra| {
             if extra == OWN_INPUT && vk == VK_PROBE {
                 store(&key_shared.probe_seen, key_clock());
+                trace(&format!("probe seen {:.3} down={down}", key_clock()));
                 return true; // the app's own probe never reaches a window
             }
             if key_shared.stop.load(Ordering::SeqCst) {
@@ -397,13 +410,15 @@ fn tick_fn(ctx: TickCtx) -> TickFn {
                 if !focused {
                     store(&shared.probe_seen, probe_sent); // the probe cannot reach the hook now: not judged
                 } else if now - probe_sent > PROBE_LOST_S {
+                    trace(&format!("probe lost sent={probe_sent:.3} seen={seen:.3} now={now:.3}"));
                     *shared.exit.lock().unwrap_or_else(|e| e.into_inner()) = Some(Exit::HookRemoved);
                     drop_topmost(&os);
                     return false;
                 }
             } else if focused && now - probe_sent >= PROBE_EVERY_S {
                 probe_sent = now;
-                os.send_keys(&[VK_PROBE], OWN_INPUT);
+                let sent = os.send_keys(&[VK_PROBE], OWN_INPUT);
+                trace(&format!("probe sent {now:.3} ok={sent} fg={:#x}", os.foreground_window()));
             }
             // Assistive replays: never from inside the hook procedure.
             let replays: Vec<[u32; 2]> = shared.replays.lock().map(|mut r| r.drain(..).collect()).unwrap_or_default();
