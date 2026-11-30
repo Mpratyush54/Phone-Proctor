@@ -67,12 +67,20 @@ pub trait HookOs: Send + Sync + 'static {
 const STUBBORN_AFTER_S: f64 = 0.5;
 const DISMISS_EVERY_S: f64 = 1.0;
 
-/// Support diagnostics: `PHONE_PROCTOR_LOCKDOWN_TRACE=<file>` appends the probe's life to that
+/// Support diagnostics: `PHONE_PROCTOR_LOCKDOWN_TRACE=<file>` (or an existing
+/// `%TEMP%/phone-proctor-lockdown-trace.log`) appends the probe's life to that
 /// file (no keys, only the app's own probe). Off unless set.
 pub(crate) fn trace(line: &str) {
     use std::io::Write;
     static PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    if let Some(path) = PATH.get_or_init(|| std::env::var("PHONE_PROCTOR_LOCKDOWN_TRACE").ok()) {
+    let path = PATH.get_or_init(|| {
+        std::env::var("PHONE_PROCTOR_LOCKDOWN_TRACE").ok().or_else(|| {
+            // Or a trace file someone created in the temp folder (the app may be started with a clean environment).
+            let file = std::env::temp_dir().join("phone-proctor-lockdown-trace.log");
+            file.exists().then(|| file.to_string_lossy().into_owned())
+        })
+    });
+    if let Some(path) = path {
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(file, "{line}");
         }
@@ -395,6 +403,7 @@ fn tick_fn(ctx: TickCtx) -> TickFn {
                         // Another app took the foreground (none at all is a switch in progress).
                         lost_since = Some(now);
                         shared.note(Note::Returned);
+                        trace(&format!("foreground lost {now:.3} to {fg:#x} pid {}", os.window_pid(fg)));
                     }
                     if !log_only {
                         os.force_foreground(window);
