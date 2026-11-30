@@ -152,6 +152,71 @@ test("terminal: signed start, interactive stdin/stdout, exit; an unsigned start 
   } finally { server.close(); }
 });
 
+/**
+ * The SQL console is interactive: each statement's result comes back as the candidate types it,
+ * without ending the input (the Phase 2 desktop run showed the Postgres console printing only `SET`).
+ * Lines are sent one at a time, as the control plane forwards them.
+ */
+for (const engine of ["postgres", "sqlite"]) {
+  test(`terminal: the ${engine} console answers each statement as it is typed, without end of input`, { skip, timeout: 180_000 }, async () => {
+    const { createRunner } = await import("../src/server.mjs");
+    const { sign } = await import("../src/auth.mjs");
+    const { WebSocket } = await import("ws");
+    const secret = "t".repeat(40);
+    const server = createRunner({ secret });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    await new Promise((r) => setTimeout(r, 200));
+    const { port } = server.address();
+    const start = JSON.stringify({ kind: "sql", engine, setup: "CREATE TABLE emp (id int PRIMARY KEY, dept text);\nINSERT INTO emp VALUES (1, 'Ops'), (2, 'Dev'), (3, 'Dev');", readOnly: true,
+      limits: { timeMs: 2000, rows: 1000, outputBytes: 100_000 } });
+    const at = Date.now();
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/v1/terminal`, { headers: { "x-runner-time": String(at), "x-runner-signature": sign(secret, "GET", "/v1/terminal", start, at) } });
+    let out = "";
+    const got = [];
+    ws.on("message", (m) => { const msg = JSON.parse(String(m)); got.push(msg); if (msg.type === "stdout" || msg.type === "stderr") out += msg.data; });
+    const until = async (what, test, ms = 15_000) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) { if (test()) return; await new Promise((r) => setTimeout(r, 100)); }
+      assert.fail(`${engine}: no ${what} within ${ms} ms; console so far: ${JSON.stringify(out)} messages: ${JSON.stringify(got.map((g) => g.type))}`);
+    };
+    const line = (text) => ws.send(JSON.stringify({ type: "stdin", data: text + "\n" }));
+    try {
+      await new Promise((r) => ws.on("open", r));
+      ws.send(start);
+      // Typed while the console is still starting (the database takes seconds): it must not be lost.
+      line("SELECT count(*) AS employees FROM emp;");
+      await until("ready", () => got.some((m) => m.type === "ready"), 30_000);
+      // After the last "employees" (Postgres prints it as the column header, SQLite echoes the statement).
+      await until("first result", () => out.includes("employees") && /\b3\b/.test(out.split("employees").at(-1)));
+      const before = out.length;
+      line("SELECT 40 + 2 AS answer;");
+      await until("second result", () => /answer[\s\S]*\b42\b/.test(out.slice(before)));
+      if (engine === "postgres") {
+        // A SELECT task's console is the restricted candidate role with SELECT only.
+        const mark = out.length;
+        line("DELETE FROM emp;");
+        await until("refusal of a write", () => /permission denied|read-only/i.test(out.slice(mark)));
+      }
+      if (engine === "postgres" && process.env.RUNNER_E2E_LONG === "1") {
+        // The console's database lives as long as the session, not a single run's minute.
+        await new Promise((r) => setTimeout(r, 65_000));
+        const later = out.length;
+        line("SELECT 7 * 6 AS later;");
+        await until("a result after a minute", () => /later[\s\S]*\b42\b/.test(out.slice(later)));
+      }
+      // Client commands stay disabled in the console itself (psql \! or sqlite3 .shell would run a command).
+      const meta = out.length;
+      line(engine === "postgres" ? "\\! id" : ".shell id");
+      await until("client command refusal", () => /Client commands are not available/.test(out.slice(meta)));
+      assert.ok(!/uid=/.test(out), "no shell command ran");
+      assert.ok(!got.some((m) => m.type === "exit" || m.type === "killed"), "still running: no end of input was sent");
+      ws.send(JSON.stringify({ type: "eof" }));
+      await until("exit", () => got.some((m) => m.type === "exit"));
+      console.log(`--- ${engine} console transcript ---\n${out}`);
+    } finally { ws.close(); server.close(); }
+  });
+}
+
 test("postgres: the candidate role itself cannot escape the database (defence behind the statement filter)", { skip, timeout: 60_000 }, async () => {
   const dir = await workDir();
   const pg = await startPostgres(dir);

@@ -42,12 +42,12 @@ const PG = process.env.PG_BIN ?? "/usr/lib/postgresql/15/bin";
 const TEMPLATE = process.env.PG_TEMPLATE ?? "/opt/pg-template";
 
 /** Start a throwaway PostgreSQL in the sandbox; returns its socket directory and a stop function. */
-async function startPostgres(dir) {
+async function startPostgres(dir, { timeMs = 60_000 } = {}) {
   const data = path.join(dir, "pg");
   await cp(TEMPLATE, data, { recursive: true });
   await chownTree(data);
   const server = spawn(config.nsjail, (await import("./sandbox.mjs")).nsjailArgs({
-    workDir: dir, timeMs: 60_000, memoryMb: 512, pids: 32, fileMb: 256, unlimitedAddressSpace: true, readOnly: (await import("./execute.mjs")).mounts(),
+    workDir: dir, timeMs, memoryMb: 512, pids: 32, fileMb: 256, unlimitedAddressSpace: true, readOnly: (await import("./execute.mjs")).mounts(),
     cmd: [`${PG}/postgres`, "-D", "/work/pg", "-k", "/work", "-c", "listen_addresses=", "-c", "fsync=off", "-c", "full_page_writes=off",
       "-c", "synchronous_commit=off", "-c", "shared_buffers=16MB", "-c", "max_connections=6", "-c", "log_min_messages=fatal", "-c", "temp_file_limit=64MB",
       "-c", "dynamic_shared_memory_type=mmap", "-c", "huge_pages=off"],

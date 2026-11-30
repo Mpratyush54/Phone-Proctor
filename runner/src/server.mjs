@@ -59,11 +59,18 @@ export function createRunner({ secret = process.env.RUNNER_SECRET, concurrency =
           const timer = setTimeout(() => ws.close(), 5000);
           ws.once("message", async (data) => {
             clearTimeout(timer);
+            // Messages that follow the start (input typed at once) arrive while the request is checked
+            // and a slot is taken: keep them for the session instead of dropping them.
+            const early = [];
+            const keep = (m) => early.push(m);
+            ws.on("message", keep);
             const text = String(data);
             if (!verifier.verify("GET", "/v1/terminal", text, req.headers)) { ws.close(4401, "unauthorized"); return; }
             try { await slot(); } catch { ws.send(JSON.stringify({ type: "error", message: "busy" })); ws.close(); return; }
             ws.once("close", free);
-            (terminal ?? (await import("./terminal.mjs")).handleTerminal)(ws, text);
+            const handle = terminal ?? (await import("./terminal.mjs")).handleTerminal;
+            ws.off("message", keep);
+            handle(ws, text, early);
           });
         });
       });
