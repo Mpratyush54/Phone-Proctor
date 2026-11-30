@@ -26,3 +26,13 @@ microphone = ["dep:cpal"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+
+# The media test (desktop/e2e/livekit-media.mjs): a synthetic publisher and a staff viewer.
+[[example]]
+name = "lk_publish"
+required-features = ["livekit"]
+
+[[example]]
+name = "lk_subscribe"
+required-features = ["livekit"]
