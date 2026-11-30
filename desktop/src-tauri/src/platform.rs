@@ -5,10 +5,8 @@
 //! camera, microphone or screen permission at all, so a tampered page cannot fake or redirect
 //! media, and no OS prompt appears beyond the OS's own camera/screen-recording permission.
 //! Frames reach invigilators as live previews over the authenticated gateway socket
-//! (`live-demand` / `live-frame`, the protocol the Qt app also speaks). Publishing to LiveKit
-//! from Rust (the `livekit` crate) is Phase 2: it needs the media token route plus libwebrtc
-//! builds on all three OSes, and the webview route cannot capture the screen on WKWebView or
-//! WebKitGTK at all.
+//! (`live-demand` / `live-frame`, the protocol the Qt app also speaks), and, when the exam policy
+//! selects LiveKit, as live tracks published from Rust (media.rs, pp-media) from the same frames.
 
 use image::{codecs::jpeg::JpegEncoder, imageops::FilterType, DynamicImage, RgbImage};
 use serde_json::Value;
@@ -183,6 +181,15 @@ pub struct DesktopPlatform {
 impl DesktopPlatform {
     pub fn new(app: AppHandle, synthetic_camera: bool, gui: Arc<dyn Gui>, workspace_ready: Arc<AtomicBool>) -> Self {
         DesktopPlatform { app, camera: CameraWorker::spawn(synthetic_camera), synthetic_camera, gui, monitors: AtomicU64::new(1), workspace_ready }
+    }
+
+    /// The latest webcam picture for the live camera track (at most 640 px wide), if it is fresh.
+    /// The camera is opened once, by START; live media reads the same frames.
+    pub fn camera_rgb(&self) -> Option<RgbImage> {
+        match &*self.camera.frame.lock().unwrap() {
+            Some((at, image)) if at.elapsed() < Duration::from_secs(2) => Some(image.clone()),
+            _ => None,
+        }
     }
 
     /// Refreshed by the GUI heartbeat (Tauri's monitor list must be read on the app side).

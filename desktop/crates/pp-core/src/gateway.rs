@@ -110,6 +110,9 @@ pub struct Agent {
     pub view: Arc<Mutex<AgentView>>,
     /// This laptop has a microphone the media publisher can open (set by the app).
     pub microphone: Arc<std::sync::atomic::AtomicBool>,
+    /// Set by the app when something the status reports changed outside the agent (a consent
+    /// answer): the next pass sends agent-status again.
+    pub refresh_status: Arc<std::sync::atomic::AtomicBool>,
     stop: Arc<tokio::sync::Notify>,
     stopped: Arc<std::sync::atomic::AtomicBool>,
     connected_at: Option<Instant>,
@@ -157,6 +160,7 @@ impl Agent {
             workspace,
             view: Arc::new(Mutex::new(AgentView::default())),
             microphone: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            refresh_status: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stop: Arc::new(tokio::sync::Notify::new()),
             stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             connected_at: None,
@@ -475,6 +479,12 @@ impl Agent {
                     self.suspend().await;
                     self.append("OBSERVATION_UNAVAILABLE", json!({"capability": "screen", "observed_at": clock::now_s()}), "high");
                 }
+                let status = self.status(None);
+                if matches!(status["payload"]["observed_lifecycle_state"].as_str(), Some("READY" | "PAUSED" | "DEGRADED" | "BLOCKED")) {
+                    send_status!(status, None);
+                }
+            }
+            if self.refresh_status.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 let status = self.status(None);
                 if matches!(status["payload"]["observed_lifecycle_state"].as_str(), Some("READY" | "PAUSED" | "DEGRADED" | "BLOCKED")) {
                     send_status!(status, None);
@@ -933,5 +943,30 @@ mod tests {
         });
         let _ = tokio::time::timeout(Duration::from_secs(5), rig.agent.run(Some(1))).await;
         assert_eq!(server.await.unwrap(), json!(["camera", "screen", "microphone"]));
+    }
+
+    /// The microphone answer arrives after the connection's first status: the agent sends a new
+    /// one so the server sees the microphone before the exam starts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_later_consent_answer_sends_a_new_status() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut rig = rig(port);
+        rig.agent.microphone.store(true, std::sync::atomic::Ordering::Relaxed);
+        let supervisor = rig.agent.supervisor.clone();
+        let refresh = rig.agent.refresh_status.clone();
+        let server = tokio::spawn(async move {
+            let mut ws = accept(&listener, resumed(json!({"microphone_enabled": true, "media_transport": "livekit"}))).await;
+            let first = until(&mut ws, "agent-status", &mut Vec::new()).await;
+            ws.send(Message::Text(json!({"v": 1, "type": "agent-status-ok"}).to_string())).await.unwrap();
+            supervisor.lock().unwrap().consent.microphone = true;
+            refresh.store(true, std::sync::atomic::Ordering::SeqCst);
+            let second = until(&mut ws, "agent-status", &mut Vec::new()).await;
+            (first["payload"]["allowed_capabilities"].clone(), second["payload"]["allowed_capabilities"].clone())
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(5), rig.agent.run(Some(1))).await;
+        let (first, second) = server.await.unwrap();
+        assert_eq!(first, json!(["camera", "screen"]));
+        assert_eq!(second, json!(["camera", "screen", "microphone"]));
     }
 }

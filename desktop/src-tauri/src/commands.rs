@@ -28,7 +28,7 @@ fn refused() -> IpcError {
     IpcError { status: 403, code: "FORBIDDEN".into(), message: "Not allowed from this window.".into(), retry_after_s: None }
 }
 
-fn require(webview: &Webview, label: &str) -> Result<(), IpcError> {
+pub fn require(webview: &Webview, label: &str) -> Result<(), IpcError> {
     if webview.label() == label { Ok(()) } else { Err(refused()) }
 }
 
