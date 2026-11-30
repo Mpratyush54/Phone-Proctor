@@ -241,13 +241,18 @@ async function main() {
       console.log("  undo: sc start -> " + sh("sc.exe", ["start", "PhoneProctorNetLock"]).split(/\r?\n/).find((l) => l.includes("STATE")));
       [at, engaged] = await waitLock(sessionId, "engaged", "start", at);
       check("the lock re-engaged after the service came back", engaged.filters > 0, JSON.stringify(engaged));
-      const finding = await until("NETWORK_LOCK_TAMPERED finding", async () => {
-        const f = await staff("GET", `/api/v1/findings?exam_id=${examId}`);
-        return (f.items ?? []).find((x) => x.type === "NETWORK_LOCK_TAMPERED" && x.session_id === sessionId) ?? (f.items ?? []).find((x) => x.type === "NETWORK_LOCK_TAMPERED");
+      // Held conditions become review episodes on the session (signals.ts); staff findings are the fallback.
+      const episode = await until("NETWORK_LOCK_TAMPERED episode", async () => {
+        const d = await staff("GET", `/api/v1/sessions/${sessionId}`);
+        const e = (d.session.ai?.episodes ?? []).filter((x) => x.type === "NETWORK_LOCK_TAMPERED");
+        if (e.length) return e;
+        const f = await staff("GET", `/api/v1/findings?exam_id=${examId}`).catch(() => ({ items: [] }));
+        const found = (f.items ?? []).filter((x) => x.type === "NETWORK_LOCK_TAMPERED");
+        return found.length ? found : undefined;
       }, 60_000, 3000).catch((e) => e);
       const detail = await staff("GET", `/api/v1/sessions/${sessionId}`);
-      writeFileSync(join(SHOTS, "netlock-server.json"), JSON.stringify({ network: detail.network, conditions: detail.session.signals?.conditions, finding: finding instanceof Error ? String(finding) : finding, lock_events: await lockEvents(sessionId) }, null, 1));
-      check("server raised NETWORK_LOCK_TAMPERED", !(finding instanceof Error) || !!detail.session.signals?.conditions?.NETWORK_LOCK_TAMPERED, finding instanceof Error ? JSON.stringify(detail.session.signals?.conditions) : finding.id);
+      writeFileSync(join(SHOTS, "netlock-server.json"), JSON.stringify({ network: detail.network, conditions: detail.session.signals?.conditions, episodes: episode instanceof Error ? String(episode) : episode, lock_events: await lockEvents(sessionId) }, null, 1));
+      check("server raised NETWORK_LOCK_TAMPERED", !(episode instanceof Error), episode instanceof Error ? JSON.stringify(detail.session.signals?.conditions) : episode.map((e) => `${e.id} ${JSON.stringify(e.details ?? {})}`).join("; "));
     }
     await click("//label[.//span[normalize-space()='4']]/input");
     await find("//*[contains(@class,'candidate-save-state')][contains(.,'Saved')]", 20_000);
