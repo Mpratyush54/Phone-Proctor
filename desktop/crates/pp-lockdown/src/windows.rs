@@ -1,12 +1,17 @@
 //! Win32 calls for the hook lock ([`crate::engine`]): the WH_KEYBOARD_LL hook and its message
-//! loop, foreground forcing, topmost, secure-desktop detection, the hook's liveness check (raw
-//! keyboard input that never reached the hook), SendInput (assistive replays, Escape to stuck shell
-//! UI), covering the other monitors, capture exclusion and keep-awake.
+//! loop, foreground forcing, topmost, secure-desktop detection, SendInput (assistive replays,
+//! Escape to stuck shell UI) on an enforcer thread, covering the other monitors, capture exclusion
+//! and keep-awake.
+//!
+//! No hook liveness check on Windows: an injected probe is never seen by the hook inside the real
+//! app, and registering raw keyboard input on the hook thread stops the low-level hook from being
+//! called at all (both found on Windows Server 2022). A silently removed hook is therefore not
+//! detected here; foreground forcing and the workspace leave detection still apply.
 //!
 //! The hook procedure only converts the event, asks the filter and returns: no I/O, no SendInput.
 //! It changes no system setting, registry value or other process.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 use std::time::Instant;
@@ -35,78 +40,12 @@ thread_local! {
     static ON_KEY: RefCell<Option<KeyFn>> = const { RefCell::new(None) };
     /// Hook thread only.
     static COVERS: RefCell<Covers> = const { RefCell::new((Vec::new(), Vec::new())) };
-    /// When the hook procedure last ran (liveness check).
-    static LAST_HOOK_CALL: Cell<Option<Instant>> = const { Cell::new(None) };
-    /// Keyboard raw-input events in a row with no hook call shortly before them.
-    static MISSED: Cell<u32> = const { Cell::new(0) };
-    /// The message-only window receiving raw keyboard input (0: none).
-    static RAW_WINDOW: Cell<isize> = const { Cell::new(0) };
 }
 
-/// A raw keyboard event counts as seen by the hook when the hook ran this recently: the hook runs
-/// synchronously before the system produces the raw-input message for the same key.
-const HOOK_RECENT_MS: u128 = 1000;
 
-/// Raw input arrives for every keyboard event the system processes (also with another app in
-/// front: RIDEV_INPUTSINK). The low-level hook runs first; raw keyboard input with no hook call in
-/// the second before it means Windows removed the hook.
-unsafe extern "system" fn raw_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if msg == WM_INPUT {
-        use windows::Win32::UI::Input::{GetRawInputData, HRAWINPUT, RAWINPUTHEADER, RID_HEADER, RIM_TYPEKEYBOARD};
-        let mut header = RAWINPUTHEADER::default();
-        let mut size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
-        let read = GetRawInputData(HRAWINPUT(lparam.0 as *mut _), RID_HEADER, Some(&mut header as *mut _ as *mut _), &mut size, std::mem::size_of::<RAWINPUTHEADER>() as u32);
-        if read != u32::MAX && header.dwType == RIM_TYPEKEYBOARD.0 {
-            let recent = LAST_HOOK_CALL.get().is_some_and(|at| at.elapsed().as_millis() <= HOOK_RECENT_MS);
-            MISSED.set(if recent { 0 } else { MISSED.get() + 1 });
-        }
-    }
-    DefWindowProcW(window, msg, wparam, lparam)
-}
-
-/// Hook thread: a message-only window registered for raw keyboard input.
-fn start_raw_input() {
-    use windows::Win32::UI::Input::{RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK};
-    if std::env::var_os("PHONE_PROCTOR_LOCKDOWN_NO_RAW").is_some() {
-        crate::engine::trace("raw input disabled (diagnostic switch)");
-        return;
-    }
-    unsafe {
-        let module = GetModuleHandleW(PCWSTR::null()).ok().map(|m| HINSTANCE(m.0));
-        let class = WNDCLASSW { lpfnWndProc: Some(raw_proc), hInstance: module.unwrap_or_default(), lpszClassName: RAW_CLASS, ..Default::default() };
-        RegisterClassW(&class);
-        let Ok(window) = CreateWindowExW(WINDOW_EX_STYLE(0), RAW_CLASS, w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, module, None) else {
-            crate::engine::trace("raw input window failed: liveness not checked");
-            return;
-        };
-        let device = RAWINPUTDEVICE { usUsagePage: 0x01, usUsage: 0x06, dwFlags: RIDEV_INPUTSINK, hwndTarget: window };
-        if RegisterRawInputDevices(&[device], std::mem::size_of::<RAWINPUTDEVICE>() as u32).is_err() {
-            crate::engine::trace("raw input registration failed: liveness not checked");
-        }
-        RAW_WINDOW.set(window.0 as isize);
-        MISSED.set(0);
-        LAST_HOOK_CALL.set(Some(Instant::now()));
-    }
-}
-
-fn stop_raw_input() {
-    use windows::Win32::UI::Input::{RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_REMOVE};
-    let window = RAW_WINDOW.replace(0);
-    if window != 0 {
-        unsafe {
-            let device = RAWINPUTDEVICE { usUsagePage: 0x01, usUsage: 0x06, dwFlags: RIDEV_REMOVE, hwndTarget: HWND::default() };
-            let _ = RegisterRawInputDevices(&[device], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
-            let _ = DestroyWindow(HWND(window as *mut core::ffi::c_void));
-        }
-    }
-    MISSED.set(0);
-}
-
-const RAW_CLASS: PCWSTR = w!("PhoneProctorLockdownRawInput");
 
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
-        LAST_HOOK_CALL.set(Some(Instant::now()));
         let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         let alt = info.flags.0 & LLKHF_ALTDOWN.0 != 0;
@@ -151,7 +90,6 @@ impl Drop for LoopGuard {
             }
         });
         remove_covers();
-        stop_raw_input();
     }
 }
 
@@ -354,7 +292,6 @@ impl HookOs for Win32 {
             };
             let timer = SetTimer(None, 0, tick_ms.max(10), None);
             let _guard = LoopGuard { hook, timer };
-            start_raw_input();
             // No idle sleep or screen-off while locked (the lid still sleeps: the server sees the
             // disconnect). Per thread: ends with this loop.
             SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
@@ -449,10 +386,6 @@ impl HookOs for Win32 {
 
     fn dismiss_shell_ui(&self, window: u64) -> bool {
         self.enqueue(Job::Dismiss(window))
-    }
-
-    fn keys_missed_by_hook(&self) -> u32 {
-        MISSED.get()
     }
 
     fn async_down(&self, vk: u32) -> bool {
