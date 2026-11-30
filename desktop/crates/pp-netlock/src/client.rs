@@ -141,6 +141,11 @@ impl Run {
         }
     }
 
+    /// The lock was on (or being tampered with) for the exam the app still wants it for.
+    fn lock_was_on(&self) -> bool {
+        self.reporter.current().is_some_and(|v| matches!(v.state, "engaged" | "tampered"))
+    }
+
     fn keepalive(&mut self) {
         let now = (self.sink.now)();
         if let Some(payload) = self.reporter.keepalive(self.wanted.is_some(), now) {
@@ -193,6 +198,9 @@ impl Run {
                     self.engaged = true;
                     self.retry_at = None;
                     self.emit(LockView::new("engaged", "start").counts(reply.filters, reply.endpoints).detail(reply.detail));
+                } else if reply.error.as_deref().is_some_and(|e| e.starts_with("service_stopping")) {
+                    // The service is on its way out: that is the service stopping, not a failure.
+                    return Err(());
                 } else {
                     self.retry_at = Some(tokio::time::Instant::now() + ENGAGE_RETRY);
                     let error = reply.error.unwrap_or_else(|| "unknown".into());
@@ -230,7 +238,7 @@ async fn run(connect: Connector, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
         let mut conn = match Conn::open(&connect).await {
             Ok(conn) => conn,
             Err(reason) => {
-                let view = if state.wanted.is_some() && state.reporter.current().is_some_and(|v| matches!(v.state, "engaged" | "tampered")) {
+                let view = if state.wanted.is_some() && state.lock_was_on() {
                     LockView::new("tampered", "service_stopped")
                 } else {
                     LockView::new("unavailable", &reason)
@@ -261,6 +269,8 @@ async fn run(connect: Connector, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
         match conn.call(&Request::Hello { v: PROTOCOL_VERSION, app_pid: pid }).await {
             Ok(reply) if reply.ok => {
                 state.engaged = reply.state == "engaged";
+                // A new service instance: try at once rather than waiting out an old failure.
+                state.retry_at = None;
                 if state.wanted.is_none() || state.reporter.current().is_none() {
                     state.emit(LockView::new("ready", "connected"));
                 }
@@ -336,7 +346,7 @@ async fn run(connect: Connector, sink: Sink, mut rx: mpsc::UnboundedReceiver<Com
             return;
         }
         // The service went away (stopped, crashed, killed) or stopped answering.
-        if state.wanted.is_some() && state.engaged {
+        if state.wanted.is_some() && (state.engaged || state.lock_was_on()) {
             state.emit(LockView::new("tampered", "service_stopped"));
         }
         state.engaged = false;

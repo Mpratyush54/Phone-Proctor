@@ -34,6 +34,8 @@ fn app() -> PathBuf {
 struct Harness {
     fw: FakeFw,
     shared: Arc<Shared<FakeFw>>,
+    /// The service the connector reaches (replace it to simulate a restart).
+    current: Arc<Mutex<Arc<Shared<FakeFw>>>>,
     reports: Arc<Mutex<Vec<Value>>>,
     handle: Handle,
     /// Server-side connection tasks (abort them to simulate the service dying).
@@ -47,9 +49,10 @@ fn harness() -> Harness {
     let shared = Shared::new(core, Arc::new(P), Arc::new(R));
     let tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
     let up = Arc::new(AtomicBool::new(true));
-    let (s, t, u) = (shared.clone(), tasks.clone(), up.clone());
+    let current = Arc::new(Mutex::new(shared.clone()));
+    let (c, t, u) = (current.clone(), tasks.clone(), up.clone());
     let connect: Connector = Arc::new(move || {
-        let (s, t, u) = (s.clone(), t.clone(), u.clone());
+        let (s, t, u) = (c.lock().unwrap().clone(), t.clone(), u.clone());
         Box::pin(async move {
             if !u.load(Ordering::SeqCst) {
                 return Err("service_missing".to_string());
@@ -64,7 +67,7 @@ fn harness() -> Harness {
     let r = reports.clone();
     let sink = Sink { report: Arc::new(move |v| r.lock().unwrap().push(v)), now: Arc::new(|| 1.0) };
     let handle = spawn(connect, sink);
-    Harness { fw, shared, reports, handle, tasks, up }
+    Harness { fw, shared, current, reports, handle, tasks, up }
 }
 
 async fn wait_for(reports: &Arc<Mutex<Vec<Value>>>, state: &str, reason: &str) -> Value {
@@ -160,6 +163,36 @@ async fn a_heartbeat_loss_lift_during_the_exam_is_tampering() {
     let events = h.shared.core.lock().unwrap().tick(100_000, None, None);
     h.shared.dispatch(events);
     wait_for(&h.reports, "tampered", "heartbeat_lost").await;
+}
+
+#[tokio::test]
+async fn a_service_stopped_mid_exam_stays_tampered_and_re_engages_promptly() {
+    // Found on Linux (systemctl stop): the client reported failed, then unavailable, and waited
+    // 30 s before re-engaging after the restart.
+    let h = harness();
+    h.handle.engage("s1", allow());
+    wait_for(&h.reports, "engaged", "start").await;
+    let events = h.shared.shutdown("service_stopping");
+    let _ = events;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    kill_service(&h);
+    wait_for(&h.reports, "tampered", "service_stopped").await;
+    let after_stop = h.reports.lock().unwrap().len();
+    // A fresh service comes up (systemd / the SCM restart it).
+    let fresh = Shared::new(Core::new(FakeFw::default(), AuthPolicy { allowed: vec![app()], require_signed: false }), Arc::new(P), Arc::new(R));
+    *h.current.lock().unwrap() = fresh;
+    h.up.store(true, Ordering::SeqCst);
+    let start = std::time::Instant::now();
+    loop {
+        if h.reports.lock().unwrap().last().is_some_and(|v| v["state"] == "engaged") {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(12), "re-engaged within a reconnect, not after the 30 s retry: {:?}", h.reports.lock().unwrap());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let reports = h.reports.lock().unwrap().clone();
+    assert!(!reports.iter().any(|v| v["state"] == "failed" || v["state"] == "unavailable"), "stopping is tampering, not a failure: {reports:?}");
+    assert!(reports[after_stop..].iter().all(|v| v["state"] != "ready"), "no 'ready' while the exam wants the lock");
 }
 
 #[tokio::test]
