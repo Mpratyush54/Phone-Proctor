@@ -22,7 +22,13 @@ windows = { version = "0.62", features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2 = { version = "0.6", features = ["exception"] }
+objc2 = { version = "0.6" }
+
+[features]
+default = ["objc-exceptions"]
+# Catch an Objective-C exception from setPresentationOptions (macOS). It compiles an Objective-C
+# helper, so a cross-check from another OS uses --no-default-features.
+objc-exceptions = ["objc2/exception"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The versions Tauri 2 (wry/tao) use, so the GtkWindow pointer the app passes is the same type.

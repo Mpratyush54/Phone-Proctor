@@ -221,6 +221,22 @@ fn app() -> *mut AnyObject {
     unsafe { msg_send![class!(NSApplication), sharedApplication] }
 }
 
+/// An invalid combination raises an Objective-C exception: never let it reach Rust.
+fn set_presentation_options(app: *mut AnyObject, options: usize) -> bool {
+    #[cfg(feature = "objc-exceptions")]
+    unsafe {
+        objc2::exception::catch(AssertUnwindSafe(|| {
+            let _: () = msg_send![app, setPresentationOptions: options];
+        }))
+        .is_ok()
+    }
+    #[cfg(not(feature = "objc-exceptions"))]
+    unsafe {
+        let _: () = msg_send![app, setPresentationOptions: options];
+        true
+    }
+}
+
 /// Main thread: kiosk options, screen-saver level, activate.
 fn engage_on_main(shared: &Shared) -> bool {
     let app = app();
@@ -233,11 +249,7 @@ fn engage_on_main(shared: &Shared) -> bool {
         shared.previous_options.store(previous as u64, Ordering::SeqCst);
         let level: isize = msg_send![window, level];
         shared.previous_level.store(level as u64, Ordering::SeqCst);
-        // An invalid combination raises an Objective-C exception: never let it reach Rust.
-        let set = objc2::exception::catch(AssertUnwindSafe(|| {
-            let _: () = msg_send![app, setPresentationOptions: KIOSK];
-        }));
-        if set.is_err() {
+        if !set_presentation_options(app, KIOSK) {
             return false;
         }
         let _: () = msg_send![window, setLevel: SCREEN_SAVER_LEVEL];
@@ -253,10 +265,7 @@ fn release_on_main(shared: &Shared) {
     let window = shared.window as *mut AnyObject;
     unsafe {
         if !app.is_null() {
-            let previous = shared.previous_options.load(Ordering::SeqCst) as usize;
-            let _ = objc2::exception::catch(AssertUnwindSafe(|| {
-                let _: () = msg_send![app, setPresentationOptions: previous];
-            }));
+            set_presentation_options(app, shared.previous_options.load(Ordering::SeqCst) as usize);
         }
         if !window.is_null() {
             let level = shared.previous_level.load(Ordering::SeqCst) as isize;
