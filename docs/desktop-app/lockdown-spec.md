@@ -239,7 +239,14 @@ The wire protocol is unchanged: every `action`, `reason` and `keys` value is one
   - The probe binary with a raw keyboard registration blocked 0/41 shortcuts; without one it blocked 41/41.
 
   The hook thread now saves and removes the process's keyboard and keypad raw registrations before installing the hook, re-checks every 5 s, and restores them when the hook loop ends. That happens in a drop guard, and also when the hook fails to install. Probe scenario E guards this.
-- **Hook thread never blocks.** `BringWindowToTop`/`SetForegroundWindow` (synchronous with the busy WebView2 GUI thread), `AttachThreadInput` and `SendInput` (which waits on the hook chain) run on an `exam-lockdown-enforcer` thread. The hook thread only reads state.
+- **Hook thread never blocks.** `SetForegroundWindow`, `AttachThreadInput` and `SendInput` (which waits on the hook chain) run on an `exam-lockdown-enforcer` thread (`enforcer.rs`). The hook thread only reads state.
+- **Forcing the exam back retries until it is really in front.** The tick asks every 100 ms while another app is in front, with one attempt at a time. Each attempt does the following:
+  1. Calls `AttachThreadInput` on the foreground thread, restores the window, makes it topmost asynchronously, and calls `SetForegroundWindow`.
+  2. If the exam window is still not in front, presses Alt as the app's own input and calls `SetForegroundWindow` again. Pressing Alt grants this process the foreground right.
+
+  `BringWindowToTop` is no longer used: it is synchronous with the exam window's busy thread. An attempt still running after 1.5 s is stuck: its worker is abandoned and the next request runs on a fresh one, and the abandoned worker cannot clear the newer attempt's pending state. An attempt that panics still clears its pending state.
+
+  This fixes a bug the network-lock agent found: Notepad stayed in front in 2 of 4 runs, because requests were dropped while one slow attempt was pending and nothing retried. Each attempt is traced with its duration, whether it attached, the first result, whether it escalated, and whether the exam ended up in front.
 - **`hook_removed` loop.** A second `hook_removed` within 60 s waits 30 s before the next engage. A tampered `LowLevelHooksTimeout` would otherwise cause a re-engage every few seconds.
 - **Shell UI that will not yield (Windows).** Shell flyouts such as the Networks prompt or Start sit above every topmost window and ignore `SetForegroundWindow`. When a window of `explorer.exe`, `ShellExperienceHost`, `StartMenuExperienceHost`, `SearchHost` or `SearchApp` keeps the foreground for 0.5 s after being forced back, it is dismissed with Escape, marked as the app's own input, at most once a second. Other apps are only forced back and counted (`returned`).
 - **WebView2 popups.** A `<select>` list or the IME window is owned by the exam window but lives in `msedgewebview2.exe`. A window whose root owner belongs to the app counts as the app's own.
