@@ -82,6 +82,17 @@ Start-Sleep 1
 $r = Attack "free" "C-after-crash"
 Check "C: keyboard free after the crash" ($r.failed -eq 0) (($r.results | ForEach-Object { $_.name + "=" + $_.ok }) -join "; ")
 
+# ---- E. another raw keyboard registration in the process (Tauri's windowing layer, tao, makes one)
+$e = Start-Probe "E-raw" "--seconds 70 --register-raw-keyboard"
+Check "E: engaged with a raw keyboard registration in the process" (Wait-For $e { param($x) (Actions $x) -contains "engaged" } 15) ((Events $e | Where-Object { $_.probe -eq "raw_keyboard_registered" } | ForEach-Object { "registered=" + $_.ok }) -join "")
+Start-Sleep 1
+$r = Attack "locked" "E-raw"
+Check "E: attacks while locked ($(@($r.results).Count) checks)" ($r.failed -eq 0) (($r.results | Where-Object { -not $_.ok } | ForEach-Object { $_.name + " => " + $_.detail }) -join "; ")
+[void]$e.proc.WaitForExit(90000)
+$ev = Events $e
+$attempts = (@($ev | Where-Object { $_.event.action -eq "blocked" }) | ForEach-Object { $_.event.attempts } | Measure-Object -Sum).Sum
+Check "E: blocked attempts reported" ($attempts -ge 20) "attempts=$attempts"
+
 $failed = @($summary | Where-Object { -not $_.ok }).Count
 [ordered]@{ failed = $failed; checks = $summary } | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 (Join-Path $Dir "probe-summary.json")
 Write-Output "probe: $($summary.Count - $failed)/$($summary.Count) passed"

@@ -24,6 +24,8 @@ struct Args {
     hang_for: f64,
     crash_at: Option<f64>,
     assistive: Vec<String>,
+    /// Register raw keyboard input in this process, as Tauri's windowing layer (tao) does in the app.
+    raw_keyboard: bool,
 }
 
 fn args() -> Args {
@@ -35,6 +37,7 @@ fn args() -> Args {
         hang_for: get("--hang-for").and_then(|v| v.parse().ok()).unwrap_or(6.0),
         crash_at: get("--crash-at").and_then(|v| v.parse().ok()),
         assistive: get("--assistive").map(|v| v.split(',').map(str::to_owned).collect()).unwrap_or_default(),
+        raw_keyboard: all.iter().any(|a| a == "--register-raw-keyboard"),
     }
 }
 
@@ -149,6 +152,12 @@ fn main() {
         )
         .expect("edit");
         EDIT.store(edit.0 as isize, Ordering::SeqCst);
+        if args.raw_keyboard {
+            use windows::Win32::UI::Input::{RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK};
+            let device = RAWINPUTDEVICE { usUsagePage: 0x01, usUsage: 0x06, dwFlags: RIDEV_INPUTSINK, hwndTarget: window };
+            let ok = RegisterRawInputDevices(&[device], std::mem::size_of::<RAWINPUTDEVICE>() as u32).is_ok();
+            say(json!({"probe": "raw_keyboard_registered", "ok": ok}));
+        }
         let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(edit));
         let _ = SetForegroundWindow(window);
         let done = Arc::new(AtomicBool::new(false));
