@@ -67,6 +67,10 @@ unsafe extern "system" fn raw_proc(window: HWND, msg: u32, wparam: WPARAM, lpara
 /// Hook thread: a message-only window registered for raw keyboard input.
 fn start_raw_input() {
     use windows::Win32::UI::Input::{RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK};
+    if std::env::var_os("PHONE_PROCTOR_LOCKDOWN_NO_RAW").is_some() {
+        crate::engine::trace("raw input disabled (diagnostic switch)");
+        return;
+    }
     unsafe {
         let module = GetModuleHandleW(PCWSTR::null()).ok().map(|m| HINSTANCE(m.0));
         let class = WNDCLASSW { lpfnWndProc: Some(raw_proc), hInstance: module.unwrap_or_default(), lpszClassName: RAW_CLASS, ..Default::default() };
