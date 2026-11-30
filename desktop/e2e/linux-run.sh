@@ -32,6 +32,8 @@ for _ in $(seq 1 90); do sleep 2; curl -sf "http://127.0.0.1:$API_PORT/health/re
 log "server ready: $ready"
 
 log "running e2e"
+# No Secret Service daemon on a bare test desktop: the development deployment's memory keystore.
+export PHONE_PROCTOR_MEMORY_KEYSTORE=1
 # shellcheck disable=SC2086
 node "$ROOT/desktop/e2e/run-e2e.mjs" --app "$ROOT/app/phone-proctor-exam" --driver "$ROOT/tools/tauri-driver" --native-driver "$(command -v WebKitWebDriver)" \
   --api "http://127.0.0.1:$API_PORT" --gateway "ws://127.0.0.1:$GATEWAY_PORT/agent" --dev-secret "$secret" --shots "$ROOT/shots" $lockdown 2>&1 | tee "$ROOT/e2e-run.log"
