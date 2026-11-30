@@ -1,0 +1,28 @@
+[package]
+name = "pp-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Phone-Proctor desktop live media: publishes the laptop's webcam, screen and microphone to the exam's LiveKit room (publish-only)."
+
+[dependencies]
+serde_json.workspace = true
+tokio.workspace = true
+log.workspace = true
+thiserror.workspace = true
+rand = "0.8"
+url = "2"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# The LiveKit Rust SDK (libwebrtc): only in builds that publish. Unit tests drive the publisher
+# through the `Room` trait without it.
+livekit = { version = "0.12.1", optional = true, features = ["rustls-tls-webpki-roots"] }
+# Microphone capture (WASAPI / CoreAudio / ALSA).
+cpal = { version = "0.15", optional = true }
+
+[features]
+default = []
+livekit = ["dep:livekit"]
+microphone = ["dep:cpal"]
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }
