@@ -19,6 +19,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 pp-core = { path = "../crates/pp-core" }
 pp-lockdown = { path = "../crates/pp-lockdown" }
+pp-netlock = { path = "../crates/pp-netlock" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

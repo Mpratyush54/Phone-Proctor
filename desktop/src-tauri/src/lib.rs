@@ -9,6 +9,7 @@
 mod commands;
 mod controller;
 mod exam_window;
+mod netlock;
 mod platform;
 
 use std::path::PathBuf;
