@@ -58,6 +58,7 @@ async function staff(method, path, body, headers) {
 
 // --- WebDriver ---------------------------------------------------------------------------------
 let session;
+let failSession;
 async function wd(method, path, body) {
   const res = await fetch(`http://127.0.0.1:${DRIVER_PORT}${path.startsWith("/session") || path === "/status" ? path : `/session/${session}${path}`}`, {
     method, headers: { "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body),
@@ -66,9 +67,12 @@ async function wd(method, path, body) {
   if (res.status >= 400) throw new Error(`webdriver ${method} ${path}: ${res.status} ${JSON.stringify(json.value ?? json).slice(0, 300)}`);
   return json.value;
 }
-const ELEMENT = "element-6066-11e4-a52f-4a8f-a3ed-c7a5c2b3";
+// The W3C element reference is the only value of the returned object (its key is a fixed UUID-like string).
 async function find(xpath, timeoutMs = 30_000) {
-  return until(`element ${xpath}`, async () => (await wd("POST", "/element", { using: "xpath", value: xpath }))[ELEMENT], timeoutMs);
+  return until(`element ${xpath}`, async () => {
+    const found = await wd("POST", "/element", { using: "xpath", value: xpath });
+    return found && typeof found === "object" ? Object.values(found)[0] : undefined;
+  }, timeoutMs);
 }
 async function click(xpath) { await wd("POST", `/element/${await find(xpath)}/click`, {}); }
 async function type(xpath, text) { await wd("POST", `/element/${await find(xpath)}/value`, { text }); }
@@ -155,6 +159,7 @@ async function main() {
     // 5. Pair your phone: read the manual fallback, pair a simulated phone.
     await find("//h1[normalize-space()='Pair your phone']", 60_000);
     const sessionId = await textOf("(//dl[@class='pairing-manual']/dd)[1]");
+    failSession = sessionId;
     const pairCode = await textOf("(//dl[@class='pairing-manual']/dd)[2]");
     check("pairing code shown", /^[0-9a-f-]{36}$/.test(sessionId) && pairCode.length > 3, `${sessionId} ${pairCode}`);
     await shot("04-pair-your-phone");
@@ -212,6 +217,20 @@ async function main() {
     check("journal events reached the server", events instanceof Set, events instanceof Set ? [...events].join(",") : String(events));
     phoneAlive = false;
     writeFileSync(join(SHOTS, "result.json"), JSON.stringify({ ok: true, seconds: Math.round((Date.now() - started) / 1000), results, examId, sessionId }, null, 2));
+  } catch (error) {
+    // Evidence for the failure: what the webview shows and its markup, plus the whole desktop.
+    try { await shot("fail"); } catch { /* no session */ }
+    try { writeFileSync(join(SHOTS, "fail.html"), String(await wd("GET", "/source"))); } catch { /* no session */ }
+    try { writeFileSync(join(SHOTS, "fail-url.txt"), String(await wd("GET", "/url"))); } catch { /* no session */ }
+    desktopShot("fail-desktop");
+    if (failSession) {
+      try {
+        const detail = await staff("GET", `/api/v1/sessions/${failSession}`);
+        const events = await staff("GET", `/api/v1/sessions/${failSession}/events`);
+        writeFileSync(join(SHOTS, "fail-session.json"), JSON.stringify({ session: detail.session, commands: detail.commands, events }, null, 1));
+      } catch (e) { console.log(`  session dump failed: ${e.message}`); }
+    }
+    throw error;
   } finally {
     try { if (session) await wd("DELETE", `/session/${session}`); } catch { /* app may have exited */ }
     driver.kill();

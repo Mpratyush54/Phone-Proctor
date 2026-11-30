@@ -84,17 +84,35 @@ fn camera_thread(rx: mpsc::Receiver<CameraCommand>, frame: Arc<Mutex<Option<(Ins
                     let _ = reply.send(Ok(()));
                     continue;
                 }
+                // START succeeds only with a first frame in hand: the agent samples the camera
+                // right after START, and an open device that sends no picture is not a camera.
                 if synthetic {
                     synthetic_on = true;
+                    tick += 1;
+                    *frame.lock().unwrap() = Some((Instant::now(), synthetic_frame(tick)));
                     let _ = reply.send(Ok(()));
                     continue;
                 }
                 let format = RequestedFormat::new::<RgbFormat>(RequestedFormatType::AbsoluteHighestFrameRate);
                 let opened = nokhwa::Camera::new(CameraIndex::Index(0), format).and_then(|mut c| c.open_stream().map(|_| c));
                 match opened {
-                    Ok(c) => {
-                        camera = Some(c);
-                        let _ = reply.send(Ok(()));
+                    Ok(mut c) => {
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        let mut first = None;
+                        while first.is_none() && Instant::now() < deadline {
+                            first = c.frame().ok().and_then(|b| b.decode_image::<RgbFormat>().ok());
+                        }
+                        match first {
+                            Some(image) => {
+                                *frame.lock().unwrap() = Some((Instant::now(), downscale(image)));
+                                camera = Some(c);
+                                let _ = reply.send(Ok(()));
+                            }
+                            None => {
+                                let _ = c.stop_stream();
+                                let _ = reply.send(Err("the camera opened but sends no picture".into()));
+                            }
+                        }
                     }
                     Err(error) => {
                         let _ = reply.send(Err(error.to_string()));
@@ -121,6 +139,23 @@ fn camera_thread(rx: mpsc::Receiver<CameraCommand>, frame: Arc<Mutex<Option<(Ins
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Windows e2e run found this: START replied before the first frame existed, the
+    /// immediate health sample saw no frame and the exam fell to DEGRADED.
+    #[test]
+    fn a_started_camera_has_a_frame_at_once() {
+        let worker = CameraWorker::spawn(true);
+        let (tx, rx) = mpsc::channel();
+        worker.commands.send(CameraCommand::Start(tx)).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(()));
+        assert!(worker.frame.lock().unwrap().is_some(), "a frame is ready when START succeeds");
+        worker.commands.send(CameraCommand::Stop).unwrap();
     }
 }
 
