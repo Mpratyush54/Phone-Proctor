@@ -290,7 +290,10 @@ async function main() {
         : prompt.includes("department") ? "sql1" : prompt.includes("URL shortener") ? "hld1" : prompt.includes("Differentiate") ? "math1" : kind;
       seenTypes.push(`${id}:${kind}`);
       console.log(`  ${head}: ${id} (${kind})`);
-      if (id === "code2") {
+      // Coding and SQL run on the code runner (Linux only, windows-run.ps1 -RunnerUrl): without one they are skipped, said so.
+      const runner = !!process.env.RUNNER_URL;
+      if (!runner && (id === "code2" || id === "sql1")) console.log(`  ${id}: skipped (no code runner configured)`);
+      if (id === "code2" && runner) {
         // CodeMirror: finish the starter, run the samples on the server, then use the terminal.
         await typeCode("Your code", "print(n * (n + 1) // 2)");
         await find("//*[contains(@class,'candidate-save-state')][contains(.,'Saved')]", 20_000);
@@ -304,7 +307,7 @@ async function main() {
         const output = await until("terminal output", async () => { const t = await js("return document.querySelector('.q-xterm .xterm-rows')?.textContent || ''"); return /55/.test(t) && /exited with code 0/.test(t) ? t : undefined; }, 60_000, 1000);
         check("coding: the sandbox terminal ran the program interactively (xterm.js via the Rust relay)", true, output.replace(/\s+/g, " ").slice(0, 200));
         await shot(`q-${String(n + 1).padStart(2, "0")}-coding-terminal`);
-      } else if (id === "sql1") {
+      } else if (id === "sql1" && runner) {
         await typeCode("Your SQL", "SELECT d.name, count(e.id) AS n FROM dept d LEFT JOIN emp e ON e.dept_id = d.id GROUP BY d.name ORDER BY n DESC, d.name");
         await click("//button[normalize-space()='Run on sample data']");
         const verdict = await textOf("//*[contains(@class,'q-sql')]//*[@role='status']", 90_000);
