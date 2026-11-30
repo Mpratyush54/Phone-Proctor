@@ -18,6 +18,7 @@ struct FakeRoom {
     log: Arc<Mutex<RoomLog>>,
     up: Arc<AtomicBool>,
     refuse: Vec<Source>,
+    peers: Arc<Mutex<MediaPeers>>,
 }
 
 impl Room for FakeRoom {
@@ -55,6 +56,10 @@ impl Room for FakeRoom {
             self.log.lock().unwrap().disconnects += 1;
         })
     }
+    fn peers(&self) -> BoxFuture<'_, MediaPeers> {
+        let peers = self.peers.lock().unwrap().clone();
+        Box::pin(async move { peers })
+    }
 }
 
 #[derive(Default)]
@@ -65,19 +70,26 @@ struct FakeConnector {
     fail_next: AtomicU32,
     refuse: Vec<Source>,
     connects: AtomicU32,
+    /// What the rooms report as their ICE peers.
+    peers: Arc<Mutex<MediaPeers>>,
+    /// How many endpoint reports the host had received when each connect happened.
+    endpoints_at_connect: Mutex<Vec<usize>>,
+    host_endpoints: Mutex<Option<Arc<Mutex<Vec<(String, MediaPeers)>>>>>,
 }
 
 impl Connector for FakeConnector {
     fn connect(&self, url: String, token: String) -> BoxFuture<'static, Result<Box<dyn Room>, MediaError>> {
         assert_eq!((url.as_str(), token.as_str()), ("ws://127.0.0.1:7880", "tok"));
         self.connects.fetch_add(1, Ordering::SeqCst);
+        let seen = self.host_endpoints.lock().unwrap().as_ref().map(|e| e.lock().unwrap().len()).unwrap_or(0);
+        self.endpoints_at_connect.lock().unwrap().push(seen);
         if self.fail_next.load(Ordering::SeqCst) > 0 {
             self.fail_next.fetch_sub(1, Ordering::SeqCst);
             return Box::pin(async { Err(MediaError::Room("unreachable".into())) });
         }
         let up = Arc::new(AtomicBool::new(true));
         self.rooms.lock().unwrap().push(up.clone());
-        let room = FakeRoom { log: self.log.clone(), up, refuse: self.refuse.clone() };
+        let room = FakeRoom { log: self.log.clone(), up, refuse: self.refuse.clone(), peers: self.peers.clone() };
         Box::pin(async move { Ok(Box::new(room) as Box<dyn Room>) })
     }
 }
@@ -92,6 +104,7 @@ struct FakeHost {
     microphone: AtomicBool,
     mic_stops: AtomicU32,
     reports: Mutex<Vec<(String, Value)>>,
+    endpoints: Arc<Mutex<Vec<(String, MediaPeers)>>>,
 }
 
 impl Default for FakeHost {
@@ -106,6 +119,7 @@ impl Default for FakeHost {
             microphone: AtomicBool::new(true),
             mic_stops: AtomicU32::new(0),
             reports: Mutex::new(vec![]),
+            endpoints: Arc::default(),
         }
     }
 }
@@ -138,6 +152,9 @@ impl Host for FakeHost {
     fn report(&self, event_type: &str, payload: Value) {
         self.reports.lock().unwrap().push((event_type.into(), payload));
     }
+    fn media_endpoints(&self, url: &str, peers: &MediaPeers) {
+        self.endpoints.lock().unwrap().push((url.into(), peers.clone()));
+    }
 }
 
 impl FakeHost {
@@ -158,6 +175,7 @@ struct Rig {
 }
 
 fn rig(host: FakeHost, connector: FakeConnector) -> Rig {
+    *connector.host_endpoints.lock().unwrap() = Some(host.endpoints.clone());
     let host = Arc::new(host);
     let connector = Arc::new(connector);
     let cfg = Config { camera_fps: 8.0, screen_fps: 1.0, development: true, offload: false, backoff_cap_s: 4.0, ..Config::default() };
@@ -391,4 +409,23 @@ fn backoff_is_bounded_full_jitter() {
         let d = reconnect_delay(failures, 1.0, 30.0, &mut rng);
         assert!((0.0..=30.0f64.min(2f64.powi(failures as i32 - 1))).contains(&d));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_media_endpoints_reach_the_network_lock_before_connecting_and_as_they_change() {
+    // The network lock must allow the LiveKit server before the room connects, then the ICE and
+    // TURN addresses the connection actually uses (LiveKit Cloud media servers are not the URL host).
+    let connector = FakeConnector::default();
+    let peers = connector.peers.clone();
+    let rig = rig(FakeHost::default(), connector);
+    advance(1.0).await;
+    assert_eq!(*rig.connector.endpoints_at_connect.lock().unwrap(), vec![1], "the URL was reported before the connect");
+    assert_eq!(rig.host.endpoints.lock().unwrap()[0], ("ws://127.0.0.1:7880".to_string(), MediaPeers::default()));
+    *peers.lock().unwrap() = MediaPeers { addresses: vec!["13.234.1.2".into()], turn: vec!["turn:t.example:3478".into()] };
+    advance(12.0).await;
+    let calls = rig.host.endpoints.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2, "reported once more, when the peers changed: {calls:?}");
+    assert_eq!(calls[1].1.addresses, vec!["13.234.1.2".to_string()]);
+    assert_eq!(calls[1].1.turn, vec!["turn:t.example:3478".to_string()]);
+    rig.finish().await;
 }

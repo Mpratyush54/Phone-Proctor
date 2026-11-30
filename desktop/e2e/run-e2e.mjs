@@ -31,6 +31,8 @@ const API = args.api ?? "http://127.0.0.1:18180";
 const GATEWAY = args.gateway ?? "ws://127.0.0.1:18181/agent";
 const SHOTS = args.shots ?? "e2e-shots";
 const DRIVER_PORT = 4444;
+/** --netlock-service <path>: the exam requires the network lock; the app must engage it and tampering must reach the server. */
+const NETLOCK = args["netlock-service"];
 mkdirSync(SHOTS, { recursive: true });
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -65,6 +67,33 @@ async function staff(method, path, body, headers) {
   const r = await api(method, path, body, headers);
   if (r.status >= 400) throw new Error(`${method} ${path} -> ${r.status} ${JSON.stringify(r.json)}`);
   return r.json;
+}
+
+// --- network lock (NETLOCK runs only) ----------------------------------------------------------
+async function allEvents(sessionId) {
+  const out = [];
+  for (let cursor = 0; ; ) {
+    const page = await staff("GET", `/api/v1/sessions/${sessionId}/events?cursor=${cursor}`);
+    const items = page.items ?? [];
+    out.push(...items);
+    if (items.length < 100) return out;
+    cursor = page.next_cursor;
+  }
+}
+async function lockEvents(sessionId) {
+  return (await allEvents(sessionId)).map((x) => (typeof x.payload === "string" ? JSON.parse(x.payload) : x.payload ?? x))
+    .filter((p) => p.event_type === "NETWORK_LOCK");
+}
+/** The first NETWORK_LOCK event after index `after` with this state (and reason). Returns [index, payload]. */
+async function waitLock(sessionId, state, reason, after = -1, ms = 90_000) {
+  return until(`NETWORK_LOCK ${state}/${reason ?? "*"}`, async () => {
+    const events = await lockEvents(sessionId);
+    const i = events.findIndex((p, n) => n > after && p.state === state && (!reason || p.reason === reason));
+    return i >= 0 ? [i, events[i]] : undefined;
+  }, ms, 2000);
+}
+function sh(cmd, argv) {
+  try { return execFileSync(cmd, argv, { encoding: "utf8", windowsHide: true }).trim(); } catch (e) { return `exit ${e.status}: ${(e.stdout || "").trim()} ${(e.stderr || "").trim()}`; }
 }
 
 // --- WebDriver ---------------------------------------------------------------------------------
@@ -128,6 +157,13 @@ async function typeTerminal(text) {
 }
 const js = (script, ...a) => wd("POST", "/execute/sync", { script, args: a });
 /** The LiveKit server API (Twirp) with a server token signed by the API secret. */
+/** Bytes the LiveKit server has received (its Prometheus metrics), when --livekit-metrics is given. */
+async function livekitIncoming() {
+  if (!args["livekit-metrics"]) return undefined;
+  const text = await (await fetch(args["livekit-metrics"], { signal: AbortSignal.timeout(8000) })).text();
+  return text.split(/\r?\n/).filter((l) => l.startsWith("livekit_packet_bytes{") && l.includes('direction="incoming"')).reduce((sum, l) => sum + Number(l.trim().split(/\s+/).pop()), 0);
+}
+
 async function livekitParticipants(room) {
   const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
   const now = Math.floor(Date.now() / 1000);
@@ -160,7 +196,7 @@ async function main() {
   const exam = await staff("POST", "/api/v1/exams", { code, title: "Tauri desktop e2e", policy: { camera: true, screen: true,
     // Over LiveKit a paired phone counts as connected only once its camera is live, which a simulated
     // phone cannot do: the LiveKit run checks the laptop's media and leaves the phone out.
-    phone_evidence: !livekit, prechecks: false, network_lock_required: false, audio_beacon: false, ...(livekit ? { media_transport: "livekit" } : {}),
+    phone_evidence: !livekit, prechecks: false, network_lock_required: !!NETLOCK, audio_beacon: false, ...(livekit ? { media_transport: "livekit" } : {}),
     lockdown: !!args["lockdown-attack"] } });
   const examId = exam.id ?? exam.exam?.id;
   // Every question type in one section (the phone-photo answer of `handwritten` and the second,
@@ -262,6 +298,10 @@ async function main() {
     check("exam window opened after pairing", !!examHandle);
     await find("//h2[normalize-space()='Waiting for your invigilator']", 60_000);
     await shot("05-exam-waiting");
+    if (NETLOCK) {
+      const [, ready] = await waitLock(sessionId, "ready");
+      check("network lock service reachable before the start", ready.available === true, JSON.stringify(ready));
+    }
 
     // 7. Staff starts the exam (the app must report desktop-v1 readiness with camera + screen).
     const start = await until("EXAM_START accepted", async () => {
@@ -284,6 +324,63 @@ async function main() {
       const sources = (laptop?.tracks ?? []).map((t) => `${t.source}:${t.type}`);
       check("the media server lists the laptop's published tracks", sources.length >= 2, JSON.stringify({ identity: laptop?.identity, sources, error: listed.error, rooms: listed.participants?.length }));
       writeFileSync(join(SHOTS, "livekit-participants.json"), JSON.stringify(listed, null, 2));
+    }
+
+    if (NETLOCK) {
+      let [at, engaged] = await waitLock(sessionId, "engaged", "start");
+      check("network lock engaged when the exam started", engaged.filters > 0, JSON.stringify(engaged));
+      const summary = (await staff("GET", `/api/v1/sessions/${sessionId}`)).network;
+      check("server sees the lock engaged", summary?.lock?.state === "engaged", JSON.stringify(summary));
+      // Everything else is blocked for every program on the laptop, this test runner included.
+      for (const url of ["https://www.google.com", "https://1.1.1.1"]) {
+        const outside = await fetch(url, { signal: AbortSignal.timeout(8000) }).then(() => "open", () => "blocked");
+        check(`other traffic is blocked while the lock is on (${url} from this laptop)`, outside === "blocked", outside);
+      }
+      if (livekit) {
+        // The publisher told the lock where its media goes (LiveKit URL, ICE/TURN peers): it keeps flowing.
+        const media = (await lockEvents(sessionId)).filter((p) => p.state === "engaged").map((p) => `${p.reason}:${p.endpoints}`);
+        console.log(`  lock engagements: ${media.join(", ")}`);
+        const before = await livekitIncoming();
+        await sleep(20_000);
+        const after = await livekitIncoming();
+        const listed = await livekitParticipants(`exam-${examId}`).catch((e) => ({ error: e.message }));
+        const laptop = (listed.participants ?? []).find((p) => String(p.identity).startsWith(`${sessionId}:`));
+        const live = Object.values((await staff("GET", `/api/v1/sessions/${sessionId}`)).session.media?.tracks ?? {}).filter((t) => t.live).map((t) => `${t.kind}:${t.source}`);
+        check("live media keeps flowing to the remote LiveKit server under the lock", (laptop?.tracks ?? []).length >= 2 && live.includes("laptop:camera") && (before === undefined || after > before),
+          JSON.stringify({ livekit_incoming_bytes: { before, after, per_s: before === undefined ? null : Math.round((after - before) / 20) }, tracks: (laptop?.tracks ?? []).map((t) => t.source), server_live: live }));
+      }
+      // Tamper 1: an administrator removes the filters with the documented recovery command.
+      console.log("  tamper: " + (sh(NETLOCK, ["--release"]) || "netlock-service --release"));
+      let tampered;
+      [at, tampered] = await waitLock(sessionId, "tampered", "filters_removed", at);
+      check("removed filters reported as tampered", tampered.observations?.restored === true, JSON.stringify(tampered));
+      [at] = await waitLock(sessionId, "engaged", "restored", at);
+      // Tamper 2: a VPN-style split-default route.
+      const gw = sh("powershell", ["-NoProfile", "-Command", "(Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1).NextHop"]);
+      console.log("  tamper: route add 128.0.0.0/1 via " + gw + " -> " + sh("route", ["add", "128.0.0.0", "mask", "128.0.0.0", gw, "metric", "1"]));
+      [at, tampered] = await waitLock(sessionId, "tampered", "routes_changed", at);
+      check("a new default-like route reported as tampered", tampered.observations?.routes_added?.length > 0, JSON.stringify(tampered));
+      console.log("  undo: " + sh("route", ["delete", "128.0.0.0", "mask", "128.0.0.0", gw]));
+      [at] = await waitLock(sessionId, "engaged", "restored", at);
+      // Tamper 3: the service is stopped mid-exam, then started again.
+      console.log("  tamper: sc stop -> " + sh("sc.exe", ["stop", "PhoneProctorNetLock"]).split(/\r?\n/).find((l) => l.includes("STATE")));
+      [at, tampered] = await waitLock(sessionId, "tampered", "service_stopped", at);
+      check("stopped service reported as tampered", !!tampered, JSON.stringify(tampered));
+      console.log("  undo: sc start -> " + sh("sc.exe", ["start", "PhoneProctorNetLock"]).split(/\r?\n/).find((l) => l.includes("STATE")));
+      [at, engaged] = await waitLock(sessionId, "engaged", "start", at);
+      check("the lock re-engaged after the service came back", engaged.filters > 0, JSON.stringify(engaged));
+      // Held conditions become review episodes on the session (signals.ts); staff findings are the fallback.
+      const episode = await until("NETWORK_LOCK_TAMPERED episode", async () => {
+        const d = await staff("GET", `/api/v1/sessions/${sessionId}`);
+        const e = (d.session.ai?.episodes ?? []).filter((x) => x.type === "NETWORK_LOCK_TAMPERED");
+        if (e.length) return e;
+        const f = await staff("GET", `/api/v1/findings?exam_id=${examId}`).catch(() => ({ items: [] }));
+        const found = (f.items ?? []).filter((x) => x.type === "NETWORK_LOCK_TAMPERED");
+        return found.length ? found : undefined;
+      }, 60_000, 3000).catch((e) => e);
+      const detail = await staff("GET", `/api/v1/sessions/${sessionId}`);
+      writeFileSync(join(SHOTS, "netlock-server.json"), JSON.stringify({ network: detail.network, conditions: detail.session.signals?.conditions, episodes: episode instanceof Error ? String(episode) : episode, lock_events: await lockEvents(sessionId) }, null, 1));
+      check("server raised NETWORK_LOCK_TAMPERED", !(episode instanceof Error), episode instanceof Error ? JSON.stringify(detail.session.signals?.conditions) : episode.map((e) => `${e.id} ${JSON.stringify(e.details ?? {})}`).join("; "));
     }
 
     // 7c. Every question type: photograph it, answer the interesting ones.
@@ -328,7 +425,8 @@ async function main() {
         await typeTerminal("SELECT count(*) AS employees FROM emp;" + KEY.enter);
         // psql reading a pipe may hold its output until end of input: end the session to flush it.
         await sleep(4000);
-        if (!/\b3\b/.test((await js("return document.querySelector('.q-xterm .xterm-rows')?.textContent || ''")).split("SELECT count")[1] || "")) await click("//button[normalize-space()='Send end of input']");
+        // The console now lives for the session (runner 015daff): end the input so it exits cleanly.
+        await click("//button[normalize-space()='Send end of input']");
         // The console session (relay, server, runner) must run the typed statement and end cleanly; the
         // query's own output is recorded (the Postgres console prints it only if psql flushes it).
         const output = await until("SQL console session", async () => { const t = await js("return document.querySelector('.q-xterm .xterm-rows')?.textContent || ''"); return /exited with code 0/.test(t) ? t : undefined; }, 60_000, 1000);
@@ -368,7 +466,21 @@ async function main() {
 
     // 7b. Lockdown (--lockdown-attack e2e/lockdown/attack-windows.ps1): try every way out for real.
     const lockdown = args["lockdown-attack"] ? { script: args["lockdown-attack"], shots: SHOTS, sessionId, examId, staff, check, until, wd, find, sleep } : undefined;
-    if (lockdown) await lockedPhase(lockdown);
+    const locked = lockdown ? await lockedPhase(lockdown) : undefined;
+    if (locked?.recovery?.resumed && livekit) {
+      // After a resume the publisher joins LiveKit again: a fresh media token from the server and a
+      // new signalling and ICE connection, all of it through the network lock when it is on.
+      const back = await until("media published again after the resume", async () => {
+        const events = (await allEvents(sessionId)).filter((e) => (e.seq_no ?? e.seq) > locked.recovery.head).map((e) => e.payload ?? e);
+        const stopped = events.findIndex((p) => p.event_type === "MEDIA_PUBLISHING" && !(p.sources ?? []).length);
+        return stopped >= 0 && events.slice(stopped + 1).find((p) => p.event_type === "MEDIA_PUBLISHING" && (p.sources ?? []).length > 0);
+      }, 60_000, 2000);
+      const before = await livekitIncoming();
+      await sleep(10_000);
+      const after = await livekitIncoming();
+      check(`media flows again after the resume${NETLOCK ? " (under the network lock)" : ""}`, before === undefined || after > before,
+        JSON.stringify({ sources: back.sources, livekit_incoming_bytes: { before, after, per_s: before === undefined ? null : Math.round((after - before) / 10) } }));
+    }
 
     // 8. An invigilator warning is shown natively over the exam and acknowledged with displayed_at.
     const warn = await staff("POST", `/api/v1/sessions/${sessionId}/commands`, { type: "WARN", idempotency_key: "warn-" + Date.now(), body: { message: "Keep your eyes on your own screen." } });
@@ -388,6 +500,10 @@ async function main() {
     check("submission recorded", !!sub, JSON.stringify(sub ?? subs).slice(0, 200));
     const detail = await until("session ENDED", async () => { const s = await staff("GET", `/api/v1/sessions/${sessionId}`); return s.session.desired === "ENDED" ? s : undefined; }, 30_000, 1000);
     check("session ended after submit", detail.session.desired === "ENDED");
+    if (NETLOCK) {
+      const [, released] = await waitLock(sessionId, "released", "end");
+      check("network lock released when the exam ended", released.available === true, JSON.stringify(released));
+    }
     const expectedEvents = ["APP_INTEGRITY", "NETWORK_LOCK", "COMMAND_RECEIPT", "LIFECYCLE", "WARNING_DISPLAYED", ...(livekit ? ["MEDIA_PUBLISHING"] : [])];
     const events = await until("laptop events", async () => {
       const e = await staff("GET", `/api/v1/sessions/${sessionId}/events`);
@@ -395,6 +511,9 @@ async function main() {
       return expectedEvents.every((t) => types.has(t)) ? types : undefined;
     }, 30_000, 2000).catch((e) => e);
     check("journal events reached the server", events instanceof Set, events instanceof Set ? [...events].join(",") : String(events));
+    // The whole journal and the server's own events, passed or not, to compare runs (lifecycle, leaves, lock).
+    const final = await staff("GET", `/api/v1/sessions/${sessionId}`);
+    writeFileSync(join(SHOTS, "session-events.json"), JSON.stringify({ session: final.session, commands: final.commands, server_events: final.server_events, events: await allEvents(sessionId) }, null, 1));
     if (lockdown) await releasedPhase(lockdown);
     phoneAlive = false;
     writeFileSync(join(SHOTS, "result.json"), JSON.stringify({ ok: true, seconds: Math.round((Date.now() - started) / 1000), results, examId, sessionId }, null, 2));
@@ -407,8 +526,8 @@ async function main() {
     if (failSession) {
       try {
         const detail = await staff("GET", `/api/v1/sessions/${failSession}`);
-        const events = await staff("GET", `/api/v1/sessions/${failSession}/events`);
-        writeFileSync(join(SHOTS, "fail-session.json"), JSON.stringify({ session: detail.session, commands: detail.commands, events }, null, 1));
+        const events = await allEvents(failSession);
+        writeFileSync(join(SHOTS, "fail-session.json"), JSON.stringify({ session: detail.session, commands: detail.commands, server_events: detail.server_events, events }, null, 1));
       } catch (e) { console.log(`  session dump failed: ${e.message}`); }
     }
     throw error;

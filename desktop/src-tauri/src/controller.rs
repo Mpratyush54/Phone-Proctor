@@ -29,7 +29,7 @@ use crate::platform::{DesktopPlatform, Gui};
 
 pub const CONSENT_NOT_SAVED_TEXT: &str = "Your answers to the notices could not be saved with the exam service, so your exam cannot start yet. Check your internet connection, then try again. If this keeps happening, tell your invigilator.";
 pub const DESKTOP_DENIED_TEXT: &str = "Secure desktop access was denied. Ask your invigilator to check device enrollment.";
-pub const NETWORK_LOCK_TEXT: &str = "This exam blocks other internet access on the laptop, and this version of the app can't do that yet. Tell your invigilator: they can use a laptop with the institution's Windows installer, or turn off \"Block other internet access\" for this exam.";
+pub const NETWORK_LOCK_TEXT: &str = "This exam blocks other internet access on the laptop, and this laptop's network lock isn't installed or isn't running. Tell your invigilator: reinstall the exam app with its installer (it sets up the network lock), or turn off \"Block other internet access\" for this exam.";
 pub const HOTSPOT_TEXT: &str = "This exam needs your laptop connected to your phone's hotspot over Wi-Fi. Turn on your phone's hotspot, connect this laptop to it, then tell your invigilator.";
 const PROOF_REFRESH: Duration = Duration::from_secs(17 * 60);
 const SIGN_IN_AGAIN_MIN: Duration = Duration::from_secs(30);
@@ -98,6 +98,7 @@ pub struct ExamSession {
     pub last_sign_in: Mutex<Option<Instant>>,
     /// Keyboard and window lockdown: this OS's backend (pp-lockdown), driven by the GUI heartbeat.
     pub lockdown: Mutex<pp_lockdown::Controller<Box<dyn pp_lockdown::Backend>>>,
+    pub netlock: Mutex<Option<crate::netlock::NetLock>>,
     /// Live media (LiveKit) for this session, once the agent runs.
     pub media: Mutex<Option<crate::media::Media>>,
     /// The microphone question was put to the candidate in this session.
@@ -349,8 +350,6 @@ impl Controller {
         let mut app_integrity = integrity::app_integrity(self.exe_sha256.clone(), self.deployment_sha256.clone(), &self.webview_debug, self.release);
         app_integrity["synthetic_camera"] = json!(crate::synthetic_camera(&self.deployment));
         append("APP_INTEGRITY", app_integrity);
-        let lock_reason = if self.deployment.development { "development" } else if cfg!(windows) { "service_missing" } else { "unsupported_os" };
-        append("NETWORK_LOCK", json!({"state": "unavailable", "available": false, "reason": lock_reason, "filters": 0, "endpoints": 0, "observed_at": clock::now_s()}));
 
         let proof = match self.api.open_desktop(&credential).await {
             Ok(proof) => proof,
@@ -391,10 +390,13 @@ impl Controller {
             closed: AtomicBool::new(false),
             last_sign_in: Mutex::new(None),
             lockdown: Mutex::new(pp_lockdown::Controller::new(pp_lockdown::platform_backend())),
+            netlock: Mutex::new(None),
             media: Mutex::new(None),
             microphone_asked: AtomicBool::new(false),
             refresh_status: Mutex::new(None),
         });
+        // NETWORK_LOCK: ready or unavailable now, engaged while the exam runs (netlock.rs).
+        *session.netlock.lock().unwrap() = Some(crate::netlock::start(&session, &self.deployment));
         *self.session.lock().unwrap() = Some(session);
         self.update(|s| {
             s.busy = false;
@@ -415,6 +417,10 @@ impl Controller {
             }
             if let Some(terminals) = self.app.try_state::<crate::terminal::Terminals>() {
                 terminals.close_all();
+            }
+            // Media and terminals first, then the network lock lifts.
+            if let Some(netlock) = session.netlock.lock().unwrap().take() {
+                netlock.stop();
             }
             // Unhook and drop topmost on every exit path; a poisoned lock still releases.
             let events = session.lockdown.lock().unwrap_or_else(|e| e.into_inner()).release_all(pp_lockdown::Release::AppExit, clock::now_s());
@@ -483,6 +489,7 @@ impl Controller {
         let host = crate::media::MediaHost::new(self.api.clone(), session.credential.clone(), agent.view.clone(), session.supervisor.clone(),
             session.workspace.clone(), session.platform.clone(), session.journal.clone(), self.workspace_ready.clone());
         agent.microphone.store(host.microphone_device, Ordering::Relaxed);
+        *host.lock.lock().unwrap() = session.netlock.lock().unwrap().as_ref().map(|n| n.handle());
         *session.refresh_status.lock().unwrap() = Some(agent.refresh_status.clone());
         *session.media.lock().unwrap() = Some(crate::media::start(host, self.deployment.development));
         let controller = self.clone();
@@ -640,7 +647,8 @@ impl Controller {
             if let Some(view) = session.agent_view() {
                 if let Some(server) = &view.server {
                     let mut notice = None;
-                    if server["network_lock_required"] == true {
+                    let lock_unavailable = session.netlock.lock().unwrap().as_ref().and_then(|n| n.available()) == Some(false);
+                    if server["network_lock_required"] == true && lock_unavailable {
                         notice = Some(NETWORK_LOCK_TEXT.to_owned());
                     } else if server["hotspot_required"] == true {
                         notice = Some(HOTSPOT_TEXT.to_owned());

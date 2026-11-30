@@ -9,6 +9,8 @@
 !requirements-worker.txt
 !tools/fetch-worker-models.py
 !VERSION
+!runner/
+!deploy/docker/runner-entrypoint.sh
 
 # Never send local build output, dependencies, secrets or state, even inside allowed folders.
 **/node_modules

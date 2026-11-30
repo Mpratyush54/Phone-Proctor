@@ -37,12 +37,18 @@ desktop app; the server side is in place.
   heartbeat from the app for 15 s, the service stopping, shutdown, and at every Windows start.
 - **Recovery:** if a laptop ever has no internet after an exam, restart it, or run as administrator
   `sc stop "PhoneProctorNetLock"` (removing the service's filters), or
-  `"C:\Program Files\Phone-Proctor\netlock-service.exe" --release` which deletes any filter in the
+  `"C:\Program Files\Phone-Proctor Exam\netlock-service.exe" --release` which deletes any filter in the
   Phone-Proctor sublayer even when the service is not running. Uninstalling the app does the same.
 - **What staff see:** the lock engaged, lifted, failed, unavailable or removed during the exam is in
   the candidate's timeline; removal is a high-priority alert ("Laptop's internet block was removed
   during the exam"), a lock that should be on and is not a medium one.
-- **Without the installer** (a source run, a laptop without the service, macOS): the exam app
+- **Linux and macOS:** the same service (`netlock-service`) uses an nftables table on Linux
+  (installed by the `.deb` as the systemd unit `phone-proctor-netlock`; recovery
+  `sudo systemctl stop phone-proctor-netlock` or `sudo netlock-service --release`) and a pf anchor
+  on macOS (registered with `sudo ".../Contents/MacOS/netlock-service" --install` from device
+  management; recovery `sudo pfctl -a com.apple/250.PhoneProctorNetLock -F all`). macOS is not yet
+  tested on a real Mac.
+- **Without the installer** (a source run, a laptop without the service): the exam app
   reports that the lock is unavailable. With the setting on, that laptop cannot start; turn the
   setting off for exams on macOS or bring-your-own laptops without the installer. A development
   build talking to a development server is exempt.

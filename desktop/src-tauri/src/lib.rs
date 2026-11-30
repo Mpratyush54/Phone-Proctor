@@ -10,6 +10,7 @@ mod commands;
 mod controller;
 mod exam_window;
 mod media;
+mod netlock;
 mod platform;
 mod terminal;
 

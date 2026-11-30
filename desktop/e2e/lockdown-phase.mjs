@@ -15,6 +15,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { headSeq, leaveRecovery, sinceSeq } from "./leave-recovery.mjs";
 
 const APP_PROCESS = "phone-proctor-exam";
 
@@ -63,10 +64,27 @@ export async function lockedPhase({ script, shots, sessionId, examId, staff, che
   }
   const box = await find(plainBox);
   await wd("POST", `/element/${box}/click`, {});
+  const head = headSeq(await allEvents(staff, sessionId));
   const result = await attack(script, "locked", shots, "lockdown-locked", " LOCKTYPED");
   const failures = result.results.filter((r) => !r.ok).map((r) => `${r.name} => ${r.detail}`);
-  // The launched apps were leaves: the exam is interrupted until the server acknowledges the return.
-  await find(plainBox, 120_000);
+  // An app that held the front long enough for the leave detection is a leave: the laptop stops
+  // observing (DEGRADED) and only an invigilator brings the exam back (leave-recovery.mjs).
+  await sleep(2000);
+  let resumed;
+  const recovery = await until("the exam back after the forced apps", async () => {
+    const { session } = await staff("GET", `/api/v1/sessions/${sessionId}`);
+    const step = leaveRecovery(session, sinceSeq(await allEvents(staff, sessionId), head), resumed);
+    if (step.action === "resume") {
+      console.log(`  the laptop registered a leave (DEGRADED): resuming as the invigilator would (control generation ${step.generation})`);
+      await staff("POST", `/api/v1/sessions/${sessionId}/commands`, { type: "EXAM_RESUME", idempotency_key: `leave-resume-${sessionId}-${step.generation}`,
+        body: { expected_control_generation: step.generation } });
+      resumed = step.generation;
+      return undefined;
+    }
+    return step.action === "done" ? { leave: step.leave, resumed: resumed !== undefined, head } : undefined;
+  }, 120_000, 1000);
+  check("forced apps: a registered leave is reported, and the exam comes back once resumed", !recovery.leave || recovery.resumed, JSON.stringify(recovery));
+  await find(plainBox, 60_000);
   const typed = await wd("POST", "/execute/sync", { script: "return [...document.querySelectorAll('textarea')].map((t) => t.value).join(' ')", args: [] });
   check("typing reaches the exam page while locked", String(typed).includes("LOCKTYPED"), String(typed).slice(-60));
   await find("//*[contains(@class,'candidate-save-state')][contains(.,'Saved')]", 20_000);
@@ -100,7 +118,7 @@ export async function lockedPhase({ script, shots, sessionId, examId, staff, che
     return found.length ? found : undefined;
   }, 30_000, 2000).catch((e) => ({ error: e.message }));
   check("LOCKDOWN_ATTEMPT finding raised", Array.isArray(findings), JSON.stringify(findings).slice(0, 600));
-  return { report, findings };
+  return { report, findings, recovery };
 }
 
 /** After submit: released, and the desktop is free. */

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/pp-core", "crates/pp-lockdown", "crates/pp-media", "src-tauri"]
+members = ["crates/pp-core", "crates/pp-lockdown", "crates/pp-media", "crates/pp-netlock", "src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

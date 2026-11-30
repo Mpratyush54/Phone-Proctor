@@ -3,4 +3,5 @@ dist/
 target/
 src-tauri/gen/
 *.log
+src-tauri/binaries/
 target-lockdown/
