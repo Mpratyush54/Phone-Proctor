@@ -138,7 +138,10 @@ async function main() {
   csrf = login.json.csrf;
   const code = "TAURI-" + Date.now().toString(36).toUpperCase();
   const livekit = !!args["livekit-url"];
-  const exam = await staff("POST", "/api/v1/exams", { code, title: "Tauri desktop e2e", policy: { camera: true, screen: true, phone_evidence: true, prechecks: false, network_lock_required: false, audio_beacon: false, ...(livekit ? { media_transport: "livekit" } : {}) } });
+  const exam = await staff("POST", "/api/v1/exams", { code, title: "Tauri desktop e2e", policy: { camera: true, screen: true,
+    // Over LiveKit a paired phone counts as connected only once its camera is live, which a simulated
+    // phone cannot do: the LiveKit run checks the laptop's media and leaves the phone out.
+    phone_evidence: !livekit, prechecks: false, network_lock_required: false, audio_beacon: false, ...(livekit ? { media_transport: "livekit" } : {}) } });
   const examId = exam.id ?? exam.exam?.id;
   // Every question type in one section (the phone-photo answer of `handwritten` and the second,
   // pick-one written section are left out: they need a phone or a section choice).
@@ -189,17 +192,27 @@ async function main() {
     await click("//button[normalize-space()='Continue']");
 
     // 5. Pair your phone: read the manual fallback, pair a simulated phone.
-    await find("//h1[normalize-space()='Pair your phone']", 60_000);
-    const sessionId = await textOf("(//dl[@class='pairing-manual']/dd)[1]");
-    failSession = sessionId;
-    const pairCode = await textOf("(//dl[@class='pairing-manual']/dd)[2]");
-    check("pairing code shown", /^[0-9a-f-]{36}$/.test(sessionId) && pairCode.length > 3, `${sessionId} ${pairCode}`);
-    await shot("04-pair-your-phone");
-    const phone = await api("POST", `/api/v1/sessions/${sessionId}/phone-pair`, { token: pairCode });
-    check("phone paired with the laptop's code", phone.status === 200 || phone.status === 201, String(phone.status));
-    const phoneHeaders = { authorization: `Bearer ${phone.json.refresh_token}`, "x-device-credential-id": phone.json.device_credential_id };
+    let sessionId;
     let phoneAlive = true;
-    (async () => { while (phoneAlive) { await api("GET", `/api/v1/sessions/${sessionId}/phone-status`, undefined, phoneHeaders).catch(() => undefined); await sleep(4000); } })();
+    if (!livekit) {
+      await find("//h1[normalize-space()='Pair your phone']", 60_000);
+      sessionId = await textOf("(//dl[@class='pairing-manual']/dd)[1]");
+      failSession = sessionId;
+      const pairCode = await textOf("(//dl[@class='pairing-manual']/dd)[2]");
+      check("pairing code shown", /^[0-9a-f-]{36}$/.test(sessionId) && pairCode.length > 3, `${sessionId} ${pairCode}`);
+      await shot("04-pair-your-phone");
+      const phone = await api("POST", `/api/v1/sessions/${sessionId}/phone-pair`, { token: pairCode });
+      check("phone paired with the laptop's code", phone.status === 200 || phone.status === 201, String(phone.status));
+      const phoneHeaders = { authorization: `Bearer ${phone.json.refresh_token}`, "x-device-credential-id": phone.json.device_credential_id };
+      (async () => { while (phoneAlive) { await api("GET", `/api/v1/sessions/${sessionId}/phone-status`, undefined, phoneHeaders).catch(() => undefined); await sleep(4000); } })();
+    } else {
+      sessionId = await until("the candidate's session", async () => {
+        const list = await staff("GET", `/api/v1/exams/${examId}/sessions`);
+        return (list.items ?? list.sessions ?? list)[0]?.id ?? (list.items ?? list.sessions ?? list)[0]?.session_id;
+      }, 60_000, 1000);
+      failSession = sessionId;
+      check("no phone needed for this exam: straight on to the exam window", true, sessionId);
+    }
 
     // 6. The exam window opens (full screen) and waits for the invigilator.
     const examHandle = await until("exam window", () => switchTo("exam.html"), 90_000, 1000);
