@@ -20,6 +20,7 @@
 //! (server/src/signals.ts LOCKDOWN_ACTIONS / LOCKDOWN_KEYS / LOCKDOWN_REASONS): the protocol is
 //! unchanged.
 
+pub mod enforcer;
 pub mod engine;
 pub mod keys;
 pub mod tally;
