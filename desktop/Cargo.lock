@@ -4608,6 +4608,7 @@ dependencies = [
  "nokhwa",
  "pp-core",
  "pp-lockdown",
+ "pp-media",
  "rand 0.8.8",
  "serde",
  "serde_json",
