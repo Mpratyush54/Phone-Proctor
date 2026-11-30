@@ -497,6 +497,9 @@ async function main() {
       return expectedEvents.every((t) => types.has(t)) ? types : undefined;
     }, 30_000, 2000).catch((e) => e);
     check("journal events reached the server", events instanceof Set, events instanceof Set ? [...events].join(",") : String(events));
+    // The whole journal and the server's own events, passed or not, to compare runs (lifecycle, leaves, lock).
+    const final = await staff("GET", `/api/v1/sessions/${sessionId}`);
+    writeFileSync(join(SHOTS, "session-events.json"), JSON.stringify({ session: final.session, commands: final.commands, server_events: final.server_events, events: await allEvents(sessionId) }, null, 1));
     if (lockdown) await releasedPhase(lockdown);
     phoneAlive = false;
     writeFileSync(join(SHOTS, "result.json"), JSON.stringify({ ok: true, seconds: Math.round((Date.now() - started) / 1000), results, examId, sessionId }, null, 2));
@@ -509,8 +512,8 @@ async function main() {
     if (failSession) {
       try {
         const detail = await staff("GET", `/api/v1/sessions/${failSession}`);
-        const events = await staff("GET", `/api/v1/sessions/${failSession}/events`);
-        writeFileSync(join(SHOTS, "fail-session.json"), JSON.stringify({ session: detail.session, commands: detail.commands, events }, null, 1));
+        const events = await allEvents(failSession);
+        writeFileSync(join(SHOTS, "fail-session.json"), JSON.stringify({ session: detail.session, commands: detail.commands, server_events: detail.server_events, events }, null, 1));
       } catch (e) { console.log(`  session dump failed: ${e.message}`); }
     }
     throw error;
