@@ -38,6 +38,32 @@ const BATCH_TERMINAL_NACKS: [&str; 2] = ["EVENT_CONFLICT", "HASH_MISMATCH"];
 const MAX_IN_FLIGHT: usize = 20;
 const MAX_PREVIEW_BYTES: usize = 60_000;
 
+/// The capabilities the laptop may observe with right now: the agent-status `allowed_capabilities`
+/// (remote.status()), which the live media publisher also follows. The microphone joins only an
+/// otherwise allowed laptop whose exam asks for audio over LiveKit and whose candidate agreed.
+pub fn allowed_capabilities(s: &Supervisor, workspace_present: bool, screen_ready: bool, microphone_ready: bool) -> Vec<&'static str> {
+    let decision = s.decision.as_ref();
+    let mut allowed: Vec<&'static str> = Vec::new();
+    if decision.is_some_and(|d| d.may_start(Capability::Camera)) && s.consent.granted(Capability::Camera) {
+        allowed.push("camera");
+    }
+    if decision.is_some_and(|d| d.may_start(Capability::Screen)) && screen_ready {
+        allowed.push("screen");
+    }
+    if !allowed.is_empty() && microphone_ready && s.consent.granted(Capability::Microphone) {
+        allowed.push("microphone");
+    }
+    if !workspace_present {
+        allowed.clear();
+    }
+    allowed
+}
+
+/// The exam's policy (the `resumed` payload) asks for the laptop microphone over LiveKit.
+pub fn microphone_policy(server: &Value) -> bool {
+    server["microphone_enabled"] == true && server["media_transport"] == "livekit"
+}
+
 /// Full-jitter exponential backoff so a fleet does not reconnect in lockstep.
 pub fn reconnect_delay(failures: u32, base: f64, cap: f64, rng: &mut impl Rng) -> f64 {
     let exponent = failures.saturating_sub(1).min(16) as i32;
@@ -82,6 +108,11 @@ pub struct Agent {
     platform: Arc<dyn Platform>,
     workspace: Arc<WorkspacePresence>,
     pub view: Arc<Mutex<AgentView>>,
+    /// This laptop has a microphone the media publisher can open (set by the app).
+    pub microphone: Arc<std::sync::atomic::AtomicBool>,
+    /// Set by the app when something the status reports changed outside the agent (a consent
+    /// answer): the next pass sends agent-status again.
+    pub refresh_status: Arc<std::sync::atomic::AtomicBool>,
     stop: Arc<tokio::sync::Notify>,
     stopped: Arc<std::sync::atomic::AtomicBool>,
     connected_at: Option<Instant>,
@@ -128,6 +159,8 @@ impl Agent {
             platform,
             workspace,
             view: Arc::new(Mutex::new(AgentView::default())),
+            microphone: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            refresh_status: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stop: Arc::new(tokio::sync::Notify::new()),
             stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             connected_at: None,
@@ -173,19 +206,10 @@ impl Agent {
 
     /// remote.status(): explicit readiness, never a free-form active-state claim.
     pub fn status(&self, workspace_present: Option<bool>) -> Value {
-        let s = self.supervisor.lock().unwrap();
-        let decision = s.decision.clone();
-        let mut allowed: Vec<&str> = Vec::new();
-        if decision.as_ref().is_some_and(|d| d.may_start(Capability::Camera)) && s.consent.granted(Capability::Camera) {
-            allowed.push("camera");
-        }
-        if decision.as_ref().is_some_and(|d| d.may_start(Capability::Screen)) && self.screen_ready {
-            allowed.push("screen");
-        }
+        let microphone = self.microphone.load(std::sync::atomic::Ordering::Relaxed) && self.view.lock().unwrap().server.as_ref().is_some_and(microphone_policy);
         let present = workspace_present.unwrap_or_else(|| self.workspace.snapshot().0);
-        if !present {
-            allowed.clear();
-        }
+        let s = self.supervisor.lock().unwrap();
+        let allowed = allowed_capabilities(&s, present, self.screen_ready, microphone);
         let mut state = s.observed.as_str();
         if s.desired == State::InExam && !s.may_start_ai() {
             state = if state == "BLOCKED" { "BLOCKED" } else { "DEGRADED" };
@@ -455,6 +479,12 @@ impl Agent {
                     self.suspend().await;
                     self.append("OBSERVATION_UNAVAILABLE", json!({"capability": "screen", "observed_at": clock::now_s()}), "high");
                 }
+                let status = self.status(None);
+                if matches!(status["payload"]["observed_lifecycle_state"].as_str(), Some("READY" | "PAUSED" | "DEGRADED" | "BLOCKED")) {
+                    send_status!(status, None);
+                }
+            }
+            if self.refresh_status.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 let status = self.status(None);
                 if matches!(status["payload"]["observed_lifecycle_state"].as_str(), Some("READY" | "PAUSED" | "DEGRADED" | "BLOCKED")) {
                     send_status!(status, None);
@@ -875,5 +905,68 @@ mod tests {
                 assert!(d <= 1.0);
             }
         }
+    }
+
+    /// The agent-status capabilities, which the live media publisher follows too.
+    #[test]
+    fn the_microphone_joins_only_an_allowed_laptop_with_policy_and_consent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (journal, _) = Journal::open(&dir.path().join("j.sqlite"), [9; 32]).unwrap();
+        let platform = Arc::new(FakePlatform::default());
+        let mut s = Supervisor::new(Arc::new(journal), platform, ConsentRecord { camera: true, screen: true, microphone: true, ..Default::default() });
+        s.apply_consent(Some(&[Capability::Camera, Capability::Screen]));
+        assert_eq!(allowed_capabilities(&s, true, true, true), vec!["camera", "screen", "microphone"]);
+        assert_eq!(allowed_capabilities(&s, true, true, false), vec!["camera", "screen"], "no policy or no device: no microphone");
+        assert_eq!(allowed_capabilities(&s, true, false, false), vec!["camera"], "screen not operational");
+        assert!(allowed_capabilities(&s, false, true, true).is_empty(), "nothing while the exam window is not in front");
+        s.consent.microphone = false;
+        assert_eq!(allowed_capabilities(&s, true, true, true), vec!["camera", "screen"], "the candidate said no to the microphone");
+        s.consent = ConsentRecord { microphone: true, ..Default::default() };
+        s.apply_consent(Some(&[Capability::Camera, Capability::Screen]));
+        assert!(!allowed_capabilities(&s, true, false, true).contains(&"microphone"), "never the microphone alone");
+        assert!(microphone_policy(&json!({"microphone_enabled": true, "media_transport": "livekit"})));
+        assert!(!microphone_policy(&json!({"microphone_enabled": true, "media_transport": "preview"})));
+        assert!(!microphone_policy(&json!({"microphone_enabled": false, "media_transport": "livekit"})));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agent_status_lists_the_microphone_when_the_exam_uses_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut rig = rig(port);
+        rig.agent.supervisor.lock().unwrap().consent.microphone = true;
+        rig.agent.microphone.store(true, std::sync::atomic::Ordering::Relaxed);
+        let server = tokio::spawn(async move {
+            let mut ws = accept(&listener, resumed(json!({"microphone_enabled": true, "media_transport": "livekit"}))).await;
+            let status = until(&mut ws, "agent-status", &mut Vec::new()).await;
+            status["payload"]["allowed_capabilities"].clone()
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(5), rig.agent.run(Some(1))).await;
+        assert_eq!(server.await.unwrap(), json!(["camera", "screen", "microphone"]));
+    }
+
+    /// The microphone answer arrives after the connection's first status: the agent sends a new
+    /// one so the server sees the microphone before the exam starts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_later_consent_answer_sends_a_new_status() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut rig = rig(port);
+        rig.agent.microphone.store(true, std::sync::atomic::Ordering::Relaxed);
+        let supervisor = rig.agent.supervisor.clone();
+        let refresh = rig.agent.refresh_status.clone();
+        let server = tokio::spawn(async move {
+            let mut ws = accept(&listener, resumed(json!({"microphone_enabled": true, "media_transport": "livekit"}))).await;
+            let first = until(&mut ws, "agent-status", &mut Vec::new()).await;
+            ws.send(Message::Text(json!({"v": 1, "type": "agent-status-ok"}).to_string())).await.unwrap();
+            supervisor.lock().unwrap().consent.microphone = true;
+            refresh.store(true, std::sync::atomic::Ordering::SeqCst);
+            let second = until(&mut ws, "agent-status", &mut Vec::new()).await;
+            (first["payload"]["allowed_capabilities"].clone(), second["payload"]["allowed_capabilities"].clone())
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(5), rig.agent.run(Some(1))).await;
+        let (first, second) = server.await.unwrap();
+        assert_eq!(first, json!(["camera", "screen"]));
+        assert_eq!(second, json!(["camera", "screen", "microphone"]));
     }
 }
