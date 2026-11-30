@@ -13,6 +13,9 @@ type Drag = { id: string; pointer: number; startX: number; startY: number; origi
 
 export function DiagramCanvas({ diagram, onChange, disabled }: { diagram: Diagram; onChange: (next: Diagram) => void; disabled?: boolean }) {
   const svg = React.useRef<SVGSVGElement>(null);
+  // The drag lives in a ref: pointer events can arrive faster than React renders, and a release
+  // that follows the last move before a render must still see where the component went.
+  const dragging = React.useRef<Drag & { x?: number; y?: number }>();
   const [drag, setDrag] = React.useState<Drag>();
   const [live, setLive] = React.useState<{ id: string; x: number; y: number }>();
   const [selected, setSelected] = React.useState<string>();
@@ -43,19 +46,25 @@ export function DiagramCanvas({ diagram, onChange, disabled }: { diagram: Diagra
     // Screen pixels to diagram units (the SVG scales to the column's width).
     const scale = rect && rect.width > 0 ? width / rect.width : 1;
     (event.currentTarget as Element).setPointerCapture?.(event.pointerId);
-    setDrag({ id: n.id, pointer: event.pointerId, startX: event.clientX, startY: event.clientY, originX: p.x, originY: p.y, scale, moved: false });
+    dragging.current = { id: n.id, pointer: event.pointerId, startX: event.clientX, startY: event.clientY, originX: p.x, originY: p.y, scale, moved: false };
+    setDrag(dragging.current);
     setSelected(n.id);
   }
   function move(event: React.PointerEvent) {
-    if (!drag || event.pointerId !== drag.pointer) return;
-    const dx = (event.clientX - drag.startX) * drag.scale, dy = (event.clientY - drag.startY) * drag.scale;
-    if (!drag.moved && Math.abs(dx) + Math.abs(dy) < 3) return;
-    setDrag({ ...drag, moved: true });
-    setLive({ id: drag.id, x: clampPos(drag.originX + dx), y: clampPos(drag.originY + dy) });
+    const d = dragging.current;
+    if (!d || event.pointerId !== d.pointer) return;
+    const dx = (event.clientX - d.startX) * d.scale, dy = (event.clientY - d.startY) * d.scale;
+    if (!d.moved && Math.abs(dx) + Math.abs(dy) < 3) return;
+    d.moved = true;
+    d.x = clampPos(d.originX + dx);
+    d.y = clampPos(d.originY + dy);
+    setLive({ id: d.id, x: d.x, y: d.y });
   }
   function up(event: React.PointerEvent) {
-    if (!drag || event.pointerId !== drag.pointer) return;
-    if (drag.moved && live) onChange(moveNode(diagram, drag.id, live.x, live.y));
+    const d = dragging.current;
+    if (!d || event.pointerId !== d.pointer) return;
+    dragging.current = undefined;
+    if (d.moved && d.x !== undefined && d.y !== undefined) onChange(moveNode(diagram, d.id, d.x, d.y));
     setDrag(undefined);
     setLive(undefined);
   }
@@ -108,7 +117,7 @@ export function DiagramCanvas({ diagram, onChange, disabled }: { diagram: Diagra
         return <g key={n.id} className={`q-canvas-node${state}`} tabIndex={disabled ? -1 : 0} role="button" data-node={n.id}
           aria-label={`${n.label} (${n.type}) at ${Math.round(p.x)}, ${Math.round(p.y)}`}
           style={{ cursor: disabled ? "default" : connecting ? "crosshair" : drag?.id === n.id ? "grabbing" : "grab", touchAction: "none" }}
-          onPointerDown={(event) => down(event, n, i)} onClick={() => { if (!drag?.moved) pick(n.id); }} onKeyDown={(event) => key(event, n, i)}>
+          onPointerDown={(event) => down(event, n, i)} onClick={() => pick(n.id)} onKeyDown={(event) => key(event, n, i)}>
           <rect x={p.x} y={p.y} width={NODE_W} height={NODE_H} rx={n.type === "db" || n.type === "storage" ? 18 : 6} className={`q-node q-node-${n.type}`}/>
           <text x={p.x + NODE_W / 2} y={p.y + 22} textAnchor="middle" fontSize="13" fontWeight="600">{n.label.slice(0, 22)}</text>
           <text x={p.x + NODE_W / 2} y={p.y + 40} textAnchor="middle" fontSize="11" opacity="0.7">{n.type}</text>

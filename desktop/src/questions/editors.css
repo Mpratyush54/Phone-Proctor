@@ -18,3 +18,6 @@
 .q-canvas-node:focus .q-node, .q-node-selected .q-node { stroke: var(--accent, #2563eb); stroke-width: 2.5; }
 .q-node-source .q-node { stroke: var(--success, #16a34a); stroke-width: 3; }
 .q-canvas .button-small.active { background: var(--accent-soft, #e8efff); border-color: var(--accent, #2563eb); }
+/* A long code line scrolls inside the editor; it never widens the question past its card. */
+.q-question > *, .q-coding, .q-sql, .q-project > *, .q-terminal, .q-canvas { min-width: 0; }
+.q-code-editor .cm-editor { max-width: 100%; }

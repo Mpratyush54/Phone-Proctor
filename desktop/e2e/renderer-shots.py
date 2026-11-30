@@ -156,8 +156,11 @@ def main() -> int:
                         page.get_by_label("Component name").fill(label)
                         page.get_by_role("button", name="Add component").click()
                     node = page.locator(".q-canvas-node", has_text="Redis")
-                    page.locator(".q-diagram-canvas").scroll_into_view_if_needed()
+                    # Centre it: scrolled to the top it would sit under the page's sticky header.
+                    node.evaluate("e => e.scrollIntoView({ block: 'center' })")
                     box = node.bounding_box()
+                    page.evaluate("""() => { window.__ev = []; const s = document.querySelector('.q-diagram-canvas');
+                      for (const t of ['pointerdown', 'pointermove', 'pointerup']) s.addEventListener(t, (e) => window.__ev.push(t + ':' + e.target.tagName + ':' + Math.round(e.clientY)), true); }""")
                     page.mouse.move(box["x"] + 40, box["y"] + 20)
                     page.mouse.down()
                     page.mouse.move(box["x"] + 240, box["y"] + 140, steps=8)
@@ -165,7 +168,7 @@ def main() -> int:
                     page.wait_for_timeout(300)
                     moved = page.locator(".q-canvas-node", has_text="Redis").bounding_box()
                     label = page.locator(".q-canvas-node", has_text="Redis").get_attribute("aria-label")
-                    check("design canvas: dragging moves a component (stored x, y)", moved["y"] > box["y"] + 30 and not label.endswith("at 620, 20"), label)
+                    check("design canvas: dragging moves a component (stored x, y)", moved["y"] > box["y"] + 30 and not label.endswith("at 620, 20"), f"{label} {box} {page.evaluate('window.__ev.slice(0, 4).concat(window.__ev.slice(-2))')}")
                     for a, b in [("Browser", "Load balancer"), ("Load balancer", "URL service"), ("URL service", "Redis"), ("URL service", "Links DB")]:
                         page.get_by_role("button", name="Connect", exact=True).click()
                         page.locator(".q-canvas-node", has_text=a).click()
@@ -179,7 +182,10 @@ def main() -> int:
                     page.locator(".candidate-options input").first.check()
                 seen.append(name)
                 page.wait_for_timeout(700)
+                # Photograph the whole question card (the sticky header would cover part of a long card while it scrolls).
+                unstick = page.add_style_tag(content=".candidate-header { position: static !important; }")
                 page.locator("section.candidate-card", has=page.locator(".q-question")).last.screenshot(path=str(out / f"q{name}.png"))
+                unstick.evaluate("e => e.remove()")
                 buttons = [b for b in ["Next question", "Next section", "Submit section"] if page.get_by_role("button", name=b, exact=True).count()]
                 if not buttons or n + 1 == total:
                     break
