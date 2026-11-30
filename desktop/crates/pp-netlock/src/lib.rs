@@ -10,7 +10,9 @@
 //! - Linux: an nftables table.
 //! - macOS: a pf anchor under `com.apple/`.
 
+pub mod client;
 pub mod endpoints;
+pub mod server;
 pub mod hotspot;
 pub mod ipc;
 pub mod lease;
