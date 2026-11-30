@@ -84,12 +84,20 @@ export async function lockedPhase({ script, shots, sessionId, examId, staff, che
   console.log(`  server lockdown events: ${JSON.stringify(await lockdownEvents(staff, sessionId).catch(() => []))}`.slice(0, 2000));
   check(`every way out blocked (${result.results.length} checks)`, result.failed === 0, failures.join("; "));
   check("attempts reported to the server", !report.error, JSON.stringify(report));
-  const findings = await until("LOCKDOWN_ATTEMPT finding", async () => {
-    const f = await staff("GET", `/api/v1/findings?exam_id=${examId}`);
-    const items = (f.items ?? f.findings ?? []).filter((x) => (x.type ?? x.finding_type) === "LOCKDOWN_ATTEMPT");
-    return items.length ? items : undefined;
+  // Automatic findings (episodes) reach invigilators through the triage queue.
+  const findings = await until("LOCKDOWN_ATTEMPT finding in the triage queue", async () => {
+    const found = [];
+    const walk = (value) => {
+      if (Array.isArray(value)) value.forEach(walk);
+      else if (value && typeof value === "object") {
+        if (value.type === "LOCKDOWN_ATTEMPT") found.push(value);
+        Object.values(value).forEach(walk);
+      }
+    };
+    for (const status of ["open", "resolved"]) walk(await staff("GET", `/api/v1/exams/${examId}/queue?status=${status}`));
+    return found.length ? found : undefined;
   }, 30_000, 2000).catch((e) => ({ error: e.message }));
-  check("LOCKDOWN_ATTEMPT finding raised", Array.isArray(findings), JSON.stringify(findings).slice(0, 400));
+  check("LOCKDOWN_ATTEMPT finding raised", Array.isArray(findings), JSON.stringify(findings).slice(0, 600));
   return { report, findings };
 }
 
