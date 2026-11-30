@@ -1,0 +1,10 @@
+[package]
+name = "pp-lockdown"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Keyboard and window lockdown: policy evaluation and per-OS backends (Phase 2 implements the backends)."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

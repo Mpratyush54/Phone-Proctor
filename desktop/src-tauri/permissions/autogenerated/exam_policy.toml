@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-exam-policy"
+description = "Enables the exam_policy command without any pre-configured scope."
+commands.allow = ["exam_policy"]
+
+[[permission]]
+identifier = "deny-exam-policy"
+description = "Denies the exam_policy command without any pre-configured scope."
+commands.deny = ["exam_policy"]

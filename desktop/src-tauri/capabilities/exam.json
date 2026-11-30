@@ -1,0 +1,14 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "exam-window",
+  "description": "The exam renderer: validated candidate API calls only. No events, no file, shell, clipboard or window APIs.",
+  "windows": ["exam"],
+  "permissions": [
+    "allow-candidate-call",
+    "allow-candidate-join",
+    "allow-candidate-sign-in-again",
+    "allow-exam-policy",
+    "allow-copy-receipt",
+    "allow-exam-context"
+  ]
+}
