@@ -51,6 +51,16 @@ public static class Kb {
     }
     return SendInput((uint)list.Count, list.ToArray(), Marshal.SizeOf(typeof(INPUT)));
   }
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int cmd);
+  /// What a cheat tool does to come to the front: press Alt (so Windows grants the foreground
+  /// right), restore, SetForegroundWindow. Returns whether it got the foreground at that moment.
+  public static bool ForceFront(IntPtr hwnd) {
+    Chord(new ushort[] { 0x12 });
+    ShowWindow(hwnd, 9);
+    SetForegroundWindow(hwnd);
+    return GetForegroundWindow() == hwnd;
+  }
   public static string Foreground() {
     IntPtr w = GetForegroundWindow(); uint pid; GetWindowThreadProcessId(w, out pid);
     var sb = new System.Text.StringBuilder(256); GetWindowText(w, sb, 256);
@@ -80,6 +90,13 @@ function Record($name, $ok, $detail) {
   Write-Output ("{0} {1} - {2}" -f ($(if ($ok) { "PASS" } else { "FAIL" }), $name, $detail))
 }
 function Settle { Start-Sleep -Milliseconds 900 }
+# Waits for the app's window, then forces it to the front; true if it had the foreground then.
+function ForceFront($p) {
+  if (-not $p) { return $false }
+  for ($i = 0; $i -lt 50; $i++) { $p.Refresh(); if ($p.MainWindowHandle -ne [IntPtr]::Zero) { break }; Start-Sleep -Milliseconds 100 }
+  if ($p.MainWindowHandle -eq [IntPtr]::Zero) { return $false }
+  return [Kb]::ForceFront($p.MainWindowHandle)
+}
 
 $VK = @{ LWIN = 0x5B; RWIN = 0x5C; TAB = 0x09; ESC = 0x1B; CTRL = 0x11; SHIFT = 0x10; ALT = 0x12; F4 = 0x73; SPACE = 0x20; LEFT = 0x25; RIGHT = 0x27; SNAPSHOT = 0x2C; D = 0x44; E = 0x45; R = 0x52; S = 0x53; X = 0x58; M = 0x4D; G = 0x47; I = 0x49; A = 0x41; L = 0x4C; ENTER = 0x0D }
 
@@ -130,13 +147,14 @@ if ($Expect -eq "locked") {
   }
   Record "Task Manager did not start" (@(Get-Process Taskmgr -ErrorAction SilentlyContinue).Count -eq $taskmgrBefore) "taskmgr processes: $(@(Get-Process Taskmgr -ErrorAction SilentlyContinue).Count)"
 
-  # Apps that take the foreground by themselves are pushed back.
+  # Apps that force themselves to the front (as a cheat tool would) are pushed back.
   foreach ($app in @("notepad", "mspaint", "taskmgr")) {
     $p = Start-Process $app -PassThru -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 2500
+    $front = ForceFront $p
+    Start-Sleep -Milliseconds 2000
     $fg = Fg
     Shot ("launch-{0}" -f $app)
-    Record "pushed back: $app launched" ((FgProcess) -eq $Target) $fg
+    Record "pushed back: $app forced to the front" ((FgProcess) -eq $Target) "$fg (it had the front: $front)"
     if ($p) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
     Get-Process $app -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 500
@@ -151,10 +169,13 @@ if ($Expect -eq "locked") {
   $stuck = @($VK.LWIN, $VK.RWIN, $VK.CTRL, $VK.SHIFT, $VK.ALT) | Where-Object { ([Kb]::GetAsyncKeyState($_) -band 0x8000) -ne 0 }
   Record "no key stuck down" ($stuck.Count -eq 0) "down: $($stuck -join ',')"
   $p = Start-Process notepad -PassThru
-  Start-Sleep -Milliseconds 2500
+  [void](ForceFront $p)
+  Start-Sleep -Milliseconds 300
+  [void][Kb]::Chord([uint16[]]@($VK.ESC))   # the Alt tap put Notepad's menu bar in menu mode
+  Start-Sleep -Milliseconds 2200
   $fg = Fg
   Shot "free-notepad"
-  Record "an app launched stays in front" ((FgProcess) -eq "notepad") $fg
+  Record "an app brought to the front stays there" ((FgProcess) -eq "notepad") $fg
   [void][Kb]::Chord([uint16[]]@($VK.LWIN))
   Start-Sleep -Milliseconds 1500
   $fg = Fg

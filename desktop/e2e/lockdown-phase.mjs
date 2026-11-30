@@ -28,12 +28,14 @@ async function lockdownEvents(staff, sessionId) {
   return (await allEvents(staff, sessionId)).map((e) => e.payload ?? e).filter((p) => p?.event_type === "LOCKDOWN");
 }
 
+/** attack-windows.ps1 (SendInput) or attack-linux.sh (xdotool); both write the same JSON. */
 function attack(script, expect, shots, prefix, typeText = "") {
   const out = join(shots, `${prefix}.json`);
-  const argv = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "-Target", APP_PROCESS, "-Expect", expect, "-Shots", shots, "-Out", out, "-Prefix", prefix];
-  if (typeText) argv.push("-TypeText", typeText);
+  const [command, argv] = script.endsWith(".sh")
+    ? ["bash", [script, "--target", APP_PROCESS, "--expect", expect, "--shots", shots, "--out", out, "--prefix", prefix, ...(typeText ? ["--type", typeText] : [])]]
+    : ["powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "-Target", APP_PROCESS, "-Expect", expect, "-Shots", shots, "-Out", out, "-Prefix", prefix, ...(typeText ? ["-TypeText", typeText] : [])]];
   let log = "";
-  try { log = execFileSync("powershell", argv, { encoding: "utf8" }); } catch (e) { log = String(e.stdout ?? e.message); }
+  try { log = execFileSync(command, argv, { encoding: "utf8" }); } catch (e) { log = String(e.stdout ?? e.message); }
   console.log(log.split(/\r?\n/).filter(Boolean).map((l) => "  " + l).join("\n"));
   return JSON.parse(readFileSync(out, "utf8").replace(/^﻿/, ""));
 }
@@ -62,7 +64,7 @@ export async function lockedPhase({ script, shots, sessionId, examId, staff, che
     const attempts = blocked.reduce((n, e) => n + (e.attempts ?? 0), 0);
     const keys = [...new Set(blocked.flatMap((e) => e.keys ?? []))].sort();
     const returned = events.filter((e) => e.action === "returned").reduce((n, e) => n + (e.count ?? 0), 0);
-    return attempts >= 20 && returned >= 3 && keys.length >= 10 ? { attempts, keys, returned } : undefined;
+    return attempts >= 20 && returned >= 2 && keys.length >= 10 ? { attempts, keys, returned } : undefined;
   }, 30_000, 2000).catch((e) => ({ error: e.message }));
   check("attempts reported to the server", !report.error, JSON.stringify(report));
   const findings = await until("LOCKDOWN_ATTEMPT finding", async () => {

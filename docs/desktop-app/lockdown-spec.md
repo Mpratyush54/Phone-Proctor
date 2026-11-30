@@ -222,3 +222,58 @@ See `docs/detection-limits.md`.
 
 - **Keyboard:** `XGrabKeyboard` on the exam window, plus EWMH `_NET_WM_STATE_FULLSCREEN` and `_NET_WM_STATE_ABOVE`.
 - **Wayland:** compositors don't allow global grabs. Report `unavailable` / `unsupported_platform`, and document `gnome-kiosk` or `cage` as the managed option.
+
+## Phase 2 status (implemented in `desktop/crates/pp-lockdown`)
+
+The wire protocol is unchanged: every `action`, `reason` and `keys` value is one that `server/src/signals.ts` already knows.
+
+### Where it differs from or adds to the text above
+
+- **Support switch.** `PHONE_PROCTOR_LOCKDOWN=off` is still honoured. While the server wants the lock, the switch is now reported once per wanted period as `unavailable` / `policy_off`, so it is never silent.
+- **macOS permission.** A missing Accessibility permission is reported as `unavailable` / `hook_refused`, because the vocabulary has no `permission_missing`. The kiosk presentation options still engage. The system prompt is shown once, and the tap is retried every 30 s.
+- **Liveness probe start.** "No probe pending" starts at the engage instant, and `probe_seen` and `probe_sent` use the same clock read. Two separate reads were found on Windows Server 2022 to cause a false `hook_removed` 5 s after engaging.
+- **`hook_removed` loop.** A second `hook_removed` within 60 s waits 30 s before the next engage. A tampered `LowLevelHooksTimeout` would otherwise cause a re-engage every few seconds.
+- **Shell UI that will not yield (Windows).** Shell flyouts such as the Networks prompt or Start sit above every topmost window and ignore `SetForegroundWindow`. When a window of `explorer.exe`, `ShellExperienceHost`, `StartMenuExperienceHost`, `SearchHost` or `SearchApp` keeps the foreground for 0.5 s after being forced back, it is dismissed with Escape, marked as the app's own input, at most once a second. Other apps are only forced back and counted (`returned`).
+- **WebView2 popups.** A `<select>` list or the IME window is owned by the exam window but lives in `msedgewebview2.exe`. A window whose root owner belongs to the app counts as the app's own.
+- **Other monitors (Windows).** While locked, every monitor without the exam window is covered by a black, topmost, non-activating window. The covers are re-checked every second.
+- **Capture exclusion (Windows).** The exam window gets `WDA_EXCLUDEFROMCAPTURE` (fallback `WDA_MONITOR`) only when the exam does not stream the screen (`resumed.screen_enabled == false`). With a screen stream, the app's own capture must see the exam.
+- **Keep awake.** Idle sleep and display-off are prevented while locked (`SetThreadExecutionState` on the hook thread). Closing the lid still sleeps the laptop, and the server sees the disconnect.
+- **Linux implementation.** The keyboard and pointer are grabbed with GDK (`gdk_seat_grab`, `owner_events`) on GTK's own connection, so the exam page keeps receiving keys. The window's key handler names and swallows shortcuts (`keys::classify_x11`). The active window is read from `_NET_ACTIVE_WINDOW`, because GTK ignores focus changes made during a grab. The window is re-activated with an X server timestamp, so focus-stealing prevention accepts it. A broken grab is taken back, and one that cannot be retaken within 5 s is `hook_removed`.
+- **Never trapped (Linux, macOS).** The GTK or main-thread tick releases the lock when the app heartbeat is older than 3 s (`not_responding`). If the GTK or main thread itself hangs for 20 s while locked, a watchdog thread ends the process. The X server drops the grab with the connection, and macOS drops the presentation options with the process.
+
+### macOS and Linux shortcut names
+
+| Shortcut | Reason |
+|---|---|
+| Cmd+Tab, Cmd+Shift+Tab, Cmd+\` | `alt_tab` |
+| Cmd+Space, Spotlight key | `search` |
+| Cmd+Opt+Esc (Force Quit) | `task_manager` |
+| Cmd+Q, Cmd+W | `alt_f4` |
+| Cmd+H, Cmd+M, F11 | `show_desktop` |
+| Cmd+Shift+3/4/5/6 | `print_screen` |
+| Mission Control key, F3, Ctrl+Up/Down | `task_view` |
+| Ctrl+Left/Right, Ctrl+1..9 (Spaces) | `virtual_desktop` |
+| Launchpad, F4 | `launch_key` |
+| Ctrl+Cmd+Q (lock), Cmd+Opt+D, Ctrl+Cmd+F | `windows_shortcut` |
+| X11: Super, Super+anything | `windows_key`, then as on Windows |
+| X11: Alt+Tab, Alt+\`, Ctrl+Alt+Tab | `alt_tab` |
+| X11: Ctrl+Alt+arrows, Super+PageUp/Down | `virtual_desktop` |
+| X11: Alt+F1/F2 | `search` |
+| X11: Alt+F7/F8/F10, Ctrl+Alt+L | `windows_shortcut` |
+| X11: Ctrl+Alt+Delete, Ctrl+Alt+Esc, Ctrl+Shift+Esc | `task_manager` |
+| X11: Ctrl+Alt+T, XF86 launcher keys | `launch_key` |
+| X11: Print (any modifiers) | `print_screen` |
+
+### Tests
+
+- **Unit tests (`cargo test -p pp-lockdown`).** These cover the Windows acceptance table of `tests/test_lockdown_windows.py`, the macOS and X11 tables, the rule table, the controller and the hook engine with a fake OS. A mutation check covered 21 mutants of the key tables, rules, watchdog, probe and flush interval, and every mutant was killed.
+- **Real desktop, without the server (`examples/lockdown_probe.rs` with `e2e/lockdown/probe-{windows.ps1,linux.sh}`).** Four checks: shortcuts while locked, a hung GUI heartbeat, a crash while locked, and Wayland honesty.
+- **Real app against a real server (`e2e/run-e2e.mjs --lockdown-attack e2e/lockdown/attack-{windows.ps1,linux.sh}`).** The shortcuts are tried during the exam. The run then checks the `LOCKDOWN` events, the `LOCKDOWN_ATTEMPT` finding, the release on submit, and that the desktop is free afterwards.
+
+### Known gaps
+
+- **Cannot block.** Ctrl+Alt+Del, Win+L and UAC: reported as `secure_desktop`. On Linux, Ctrl+Alt+F*n* VT switches are made by the X server before any grab; they are detected as a leave by workspace presence. Touch and pen edge gestures are countered by forcing the window back.
+- **Elevated windows (Windows).** An elevated window over a non-elevated exam app may refuse to give the foreground back because of UIPI. It is still counted as `returned`. The test VM ran elevated.
+- **macOS.** Untested on a real Mac.
+- **Wayland.** No lock. Managed Linux exam machines can use a kiosk compositor (`cage`, `gnome-kiosk`).
+- **Exam banner.** The banner text from section 9 is not shown on the exam page yet. It belongs to the exam UI.
