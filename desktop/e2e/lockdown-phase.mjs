@@ -49,12 +49,19 @@ export async function lockedPhase({ script, shots, sessionId, examId, staff, che
   check("lockdown engaged while the exam runs", engaged.action === "engaged", JSON.stringify(engaged).slice(0, 200));
 
   // Focus the answer box, then attack. The typed text goes through the real keyboard path.
-  const box = await find("//textarea");
+  // The paper may end on any question type: step back until a plain answer box is shown.
+  const plainBox = "//textarea[not(ancestor::*[contains(@class,'q-xterm') or contains(@class,'cm-editor')])]";
+  for (let i = 0; i < 30 && !(await wd("POST", "/elements", { using: "xpath", value: plainBox })).length; i++) {
+    const previous = await find("//button[normalize-space()='Previous']");
+    await wd("POST", `/element/${previous}/click`, {});
+    await sleep(600);
+  }
+  const box = await find(plainBox);
   await wd("POST", `/element/${box}/click`, {});
   const result = attack(script, "locked", shots, "lockdown-locked", " LOCKTYPED");
   const failures = result.results.filter((r) => !r.ok).map((r) => `${r.name} => ${r.detail}`);
   check(`every way out blocked (${result.results.length} checks)`, result.failed === 0, failures.join("; "));
-  const typed = await wd("POST", "/execute/sync", { script: "return document.querySelector('textarea').value", args: [] });
+  const typed = await wd("POST", "/execute/sync", { script: "return [...document.querySelectorAll('textarea')].map((t) => t.value).join(' ')", args: [] });
   check("typing reaches the exam page while locked", String(typed).includes("LOCKTYPED"), String(typed).slice(-60));
   await find("//*[contains(@class,'candidate-save-state')][contains(.,'Saved')]", 20_000);
 

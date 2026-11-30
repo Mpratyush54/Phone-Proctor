@@ -65,4 +65,16 @@ describe("app screens", () => {
     expect(screen.getByText("Waiting for your invigilator")).toBeTruthy();
   });
 
+  it("the waiting screen says what is shared live, and says so when sharing has trouble", async () => {
+    const waiting = { screen: "waiting" as const, busy: false, can_reconnect: false, waiting: { title: "Your exam is running", detail: "Your exam is in its own full-screen window." } };
+    const t = transport({ get_state: { ...waiting, media: { state: "publishing", published: ["camera", "screen"], frames: {}, failures: 0 } } });
+    render(<App/>);
+    await act(async () => undefined);
+    expect(screen.getByText("Shared live with your invigilator: camera, screen")).toBeTruthy();
+    await act(async () => t.push({ ...waiting, media: { state: "retrying", published: [], frames: {}, failures: 2 } }));
+    expect(screen.getByText(/Live sharing is reconnecting/)).toBeTruthy();
+    await act(async () => t.push({ ...waiting, media: { state: "idle", published: [], frames: {}, failures: 0 } }));
+    expect(screen.queryByText(/Shared live|Live sharing/)).toBeNull();
+  });
+
 });

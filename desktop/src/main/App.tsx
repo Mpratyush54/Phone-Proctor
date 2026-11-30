@@ -20,6 +20,8 @@ export type AppState = {
   waiting?: { title: string; detail: string; tone?: "info" | "warning" } | null;
   error?: { title: string; detail: string; retry: boolean } | null;
   exam_title?: string | null;
+  /** Live media from Rust (LiveKit): what is shared with the invigilator right now. */
+  media?: { state: string; published: string[]; failures: number; frames?: Record<string, number> } | null;
 };
 
 const INITIAL: AppState = { screen: "sign_in", busy: false, can_reconnect: false };
@@ -180,10 +182,24 @@ function Waiting({ state }: { state: AppState }) {
     <section className="candidate-intro"><h1>{waiting.title}</h1></section>
     <section className="candidate-card">
       <p role="status" aria-live="polite">{waiting.detail}</p>
+      <LiveSharing media={state.media}/>
       {state.notice && <div className={`notice ${waiting.tone === "warning" ? "notice-warning" : ""}`} role="alert"><span>{state.notice}</span></div>}
       {state.pairing?.mode === "banner" && <Pairing view={state.pairing}/>}
     </section>
   </>;
+}
+
+const SHARED: Record<string, string> = { camera: "camera", screen: "screen", microphone: "microphone" };
+
+/** Candidates always see when they are streamed live, and when that streaming has trouble. */
+function LiveSharing({ media }: { media?: AppState["media"] }) {
+  if (media?.state === "publishing" && media.published.length) {
+    return <p className="status-dot" data-tone="good" role="status">Shared live with your invigilator: {media.published.map((s) => SHARED[s] ?? s).join(", ")}</p>;
+  }
+  if (media?.state === "retrying") {
+    return <p className="status-dot" data-tone="warn" role="status">Live sharing is reconnecting. Keep this app open; your exam continues.</p>;
+  }
+  return null;
 }
 
 function ErrorScreen({ state, apply }: { state: AppState; apply: (s?: AppState) => void }) {

@@ -70,11 +70,13 @@ pub struct AppState {
     pub waiting: Option<Waiting>,
     pub error: Option<ErrorView>,
     pub exam_title: Option<String>,
+    /// Live media (LiveKit) publishing state: what is shared with the invigilator right now.
+    pub media: Option<Value>,
 }
 
 impl Default for AppState {
     fn default() -> Self {
-        AppState { screen: "sign_in", busy: false, notice: None, can_reconnect: false, choices: vec![], notices: vec![], screen_policy: None, pairing: None, waiting: None, error: None, exam_title: None }
+        AppState { screen: "sign_in", busy: false, notice: None, can_reconnect: false, choices: vec![], notices: vec![], screen_policy: None, pairing: None, waiting: None, error: None, exam_title: None, media: None }
     }
 }
 
@@ -96,6 +98,12 @@ pub struct ExamSession {
     pub last_sign_in: Mutex<Option<Instant>>,
     /// Keyboard and window lockdown: this OS's backend (pp-lockdown), driven by the GUI heartbeat.
     pub lockdown: Mutex<pp_lockdown::Controller<Box<dyn pp_lockdown::Backend>>>,
+    /// Live media (LiveKit) for this session, once the agent runs.
+    pub media: Mutex<Option<crate::media::Media>>,
+    /// The microphone question was put to the candidate in this session.
+    pub microphone_asked: AtomicBool,
+    /// Ask the agent to send agent-status again (a consent answer changed what it reports).
+    pub refresh_status: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 impl ExamSession {
@@ -182,6 +190,11 @@ impl Controller {
             s.busy = false;
             s.error = Some(ErrorView { title: title.into(), detail: detail.into(), retry });
         })
+    }
+
+    /// The app's pinned TLS settings, for connections Rust opens on the page's behalf (terminal).
+    pub fn tls_config(&self) -> Option<rustls::ClientConfig> {
+        self.tls.clone()
     }
 
     pub fn session(&self) -> Option<Arc<ExamSession>> {
@@ -378,6 +391,9 @@ impl Controller {
             closed: AtomicBool::new(false),
             last_sign_in: Mutex::new(None),
             lockdown: Mutex::new(pp_lockdown::Controller::new(pp_lockdown::platform_backend())),
+            media: Mutex::new(None),
+            microphone_asked: AtomicBool::new(false),
+            refresh_status: Mutex::new(None),
         });
         *self.session.lock().unwrap() = Some(session);
         self.update(|s| {
@@ -393,6 +409,12 @@ impl Controller {
             session.closed.store(true, Ordering::SeqCst);
             if let Some(stop) = session.stop.lock().unwrap().take() {
                 stop.stop();
+            }
+            if let Some(media) = session.media.lock().unwrap().take() {
+                media.stop.stop();
+            }
+            if let Some(terminals) = self.app.try_state::<crate::terminal::Terminals>() {
+                terminals.close_all();
             }
             // Unhook and drop topmost on every exit path; a poisoned lock still releases.
             let events = session.lockdown.lock().unwrap_or_else(|e| e.into_inner()).release_all(pp_lockdown::Release::AppExit, clock::now_s());
@@ -457,6 +479,12 @@ impl Controller {
         let mut agent = Agent::new(cfg, session.credential.clone(), session.journal.clone(), session.supervisor.clone(), session.platform.clone(), session.workspace.clone());
         *session.agent_view.lock().unwrap() = Some(agent.view.clone());
         *session.stop.lock().unwrap() = Some(agent.stop_handle());
+        // Live media: publishes from Rust while the exam runs, if the policy selects LiveKit.
+        let host = crate::media::MediaHost::new(self.api.clone(), session.credential.clone(), agent.view.clone(), session.supervisor.clone(),
+            session.workspace.clone(), session.platform.clone(), session.journal.clone(), self.workspace_ready.clone());
+        agent.microphone.store(host.microphone_device, Ordering::Relaxed);
+        *session.refresh_status.lock().unwrap() = Some(agent.refresh_status.clone());
+        *session.media.lock().unwrap() = Some(crate::media::start(host, self.deployment.development));
         let controller = self.clone();
         tauri::async_runtime::spawn(async move {
             let result = agent.run(None).await;
@@ -552,8 +580,44 @@ impl Controller {
                     self.update(|s| s.pairing = None);
                 }
             }
+            self.ask_microphone(&session);
             let interval = session.pairing.lock().unwrap().poll_interval_ms();
             tokio::time::sleep(Duration::from_millis(interval)).await;
+        }
+    }
+
+    /// The exam asks for the microphone over LiveKit: ask the candidate once (agent/remote.py
+    /// microphone_consent). The answer goes to the server with the exact notice text, to the
+    /// journal (CONSENT_CHANGED), and decides whether the microphone track may publish.
+    fn ask_microphone(self: &Arc<Self>, session: &Arc<ExamSession>) {
+        let wanted = session.agent_view().and_then(|v| v.server).is_some_and(|s| pp_core::gateway::microphone_policy(&s));
+        if !wanted || !crate::media::microphone_available() || session.microphone_asked.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(notice) = consent::notice(consent::MICROPHONE_NOTICE) else { return };
+        let controller = self.clone();
+        let session = session.clone();
+        std::thread::spawn(move || {
+            use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+            let mut dialog = controller.app.dialog().message(notice.details.clone()).title(notice.agreement.clone()).kind(MessageDialogKind::Info)
+                .buttons(MessageDialogButtons::OkCancelCustom("Allow the microphone".into(), "Don't allow".into()));
+            if let Some(main) = controller.app.get_webview_window("main") {
+                dialog = dialog.parent(&main);
+            }
+            let granted = dialog.blocking_show();
+            tauri::async_runtime::block_on(controller.answer_microphone(&session, granted));
+        });
+    }
+
+    async fn answer_microphone(&self, session: &Arc<ExamSession>, granted: bool) {
+        let Some(item) = consent::consent_item(consent::MICROPHONE_NOTICE, granted, clock::now_ms()) else { return };
+        let stored = matches!(self.api.post_consent(&session.credential, &[item]).await, Ok(r) if r.status == 201);
+        // Only an answer the server recorded may turn the microphone on; a "no" always applies.
+        let effective = granted && stored;
+        session.supervisor.lock().unwrap().consent.microphone = effective;
+        session.append("CONSENT_CHANGED", json!({"capability": "microphone", "granted": effective, "stored": stored, "observed_at": clock::now_s()}));
+        if let Some(refresh) = session.refresh_status.lock().unwrap().as_ref() {
+            refresh.store(true, Ordering::SeqCst);
         }
     }
 
@@ -604,9 +668,11 @@ impl Controller {
             (State::Paused, true) => ("Your exam is paused", "Your invigilator will resume your exam."),
             _ => ("Waiting for your invigilator", "Your exam is in its own full-screen window and starts there when your invigilator starts it."),
         };
+        let media = session.media.lock().unwrap().as_ref().map(|m| crate::media::health_json(&m.health.lock().unwrap()));
         self.update(|s| {
             s.screen = "waiting";
             s.waiting = Some(Waiting { title: title.into(), detail: detail.into(), tone: "info" });
+            s.media = media;
         });
     }
 

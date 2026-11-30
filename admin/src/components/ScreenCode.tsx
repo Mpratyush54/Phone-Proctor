@@ -1,5 +1,6 @@
 import React from "react";
 import qrcode from "qrcode-generator";
+import { screenCodeReserve } from "../screen-code-layout";
 
 type Code = { code: string; valid_until: number; server_time: number };
 
@@ -30,6 +31,7 @@ export function ScreenCodeBadge() {
     return () => { stopped = true; clearTimeout(timer); };
   }, []);
   const qr = React.useMemo(() => code ? screenCodeQr(code) : undefined, [code]);
+  useReservedSpace(qr ? qr.px + 4 : 0, qr ? qr.px + 4 + CODE_ROW_PX : 0);
   if (!code || !qr) return null;
   return <div aria-label={`Screen code ${code.split("").join(" ")}`} role="img" style={{
     position: "fixed", right: 12, bottom: 12, zIndex: 1000, display: "flex", flexDirection: "column", alignItems: "stretch",
@@ -43,6 +45,31 @@ export function ScreenCodeBadge() {
     <div style={{ padding: "6px 10px", textAlign: "center", background: "#000", color: "#fff",
       font: "700 20px/1 ui-monospace, SFMono-Regular, Consolas, monospace", letterSpacing: "0.18em" }}>{code}</div>
   </div>;
+}
+
+/** Height of the text row under the QR (20 px type, 6 px padding above and below). */
+const CODE_ROW_PX = 32;
+
+/**
+ * Reserve the badge's corner in the page layout (screen-code-layout.ts) so it never covers a
+ * control: the exam column moves clear of it (candidate.css reads these variables).
+ */
+function useReservedSpace(width: number, height: number) {
+  React.useLayoutEffect(() => {
+    const root = document.documentElement;
+    const apply = () => {
+      const reserve = screenCodeReserve(window.innerWidth, width, height);
+      root.style.setProperty("--screen-code-right", `${reserve.right}px`);
+      root.style.setProperty("--screen-code-bottom", `${reserve.bottom}px`);
+    };
+    apply();
+    window.addEventListener("resize", apply);
+    return () => {
+      window.removeEventListener("resize", apply);
+      root.style.removeProperty("--screen-code-right");
+      root.style.removeProperty("--screen-code-bottom");
+    };
+  }, [width, height]);
 }
 
 /** Payload the AI worker decodes from the phone's back camera: `PPSC1:<code>`. */
