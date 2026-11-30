@@ -65,6 +65,8 @@ export async function lockedPhase({ script, shots, sessionId, examId, staff, che
   await wd("POST", `/element/${box}/click`, {});
   const result = await attack(script, "locked", shots, "lockdown-locked", " LOCKTYPED");
   const failures = result.results.filter((r) => !r.ok).map((r) => `${r.name} => ${r.detail}`);
+  // The launched apps were leaves: the exam is interrupted until the server acknowledges the return.
+  await find(plainBox, 120_000);
   const typed = await wd("POST", "/execute/sync", { script: "return [...document.querySelectorAll('textarea')].map((t) => t.value).join(' ')", args: [] });
   check("typing reaches the exam page while locked", String(typed).includes("LOCKTYPED"), String(typed).slice(-60));
   await find("//*[contains(@class,'candidate-save-state')][contains(.,'Saved')]", 20_000);

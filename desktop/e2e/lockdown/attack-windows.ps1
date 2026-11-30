@@ -166,6 +166,14 @@ if ($Expect -eq "locked") {
   }
   Record "Task Manager did not start" (@(Get-Process Taskmgr -ErrorAction SilentlyContinue).Count -eq $taskmgrBefore) "taskmgr processes: $(@(Get-Process Taskmgr -ErrorAction SilentlyContinue).Count)"
 
+  # Typing before the app launches: an app forced to the front is a leave, and the server
+  # interrupts the exam until the return is acknowledged (the answer box is hidden meanwhile).
+  if ($TypeText) {
+    [void][Kb]::Type($TypeText)
+    Start-Sleep -Milliseconds 800
+    Record "typing still reaches the exam" ((FgProcess) -eq $Target) "typed '$TypeText'"
+  }
+
   # Apps that force themselves to the front (as a cheat tool would) are pushed back.
   foreach ($app in @("notepad", "mspaint", "taskmgr")) {
     $p = Start-Process $app -PassThru -ErrorAction SilentlyContinue
@@ -179,11 +187,6 @@ if ($Expect -eq "locked") {
     Start-Sleep -Milliseconds 500
   }
 
-  if ($TypeText) {
-    [void][Kb]::Type($TypeText)
-    Start-Sleep -Milliseconds 800
-    Record "typing still reaches the exam" ((FgProcess) -eq $Target) "typed '$TypeText'"
-  }
 } else {
   $stuck = @($VK.LWIN, $VK.RWIN, $VK.CTRL, $VK.SHIFT, $VK.ALT) | Where-Object { ([Kb]::GetAsyncKeyState($_) -band 0x8000) -ne 0 }
   Record "no key stuck down" ($stuck.Count -eq 0) "down: $($stuck -join ',')"
