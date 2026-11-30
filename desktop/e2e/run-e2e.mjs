@@ -425,7 +425,8 @@ async function main() {
         await typeTerminal("SELECT count(*) AS employees FROM emp;" + KEY.enter);
         // psql reading a pipe may hold its output until end of input: end the session to flush it.
         await sleep(4000);
-        if (!/\b3\b/.test((await js("return document.querySelector('.q-xterm .xterm-rows')?.textContent || ''")).split("SELECT count")[1] || "")) await click("//button[normalize-space()='Send end of input']");
+        // The console now lives for the session (runner 015daff): end the input so it exits cleanly.
+        await click("//button[normalize-space()='Send end of input']");
         // The console session (relay, server, runner) must run the typed statement and end cleanly; the
         // query's own output is recorded (the Postgres console prints it only if psql flushes it).
         const output = await until("SQL console session", async () => { const t = await js("return document.querySelector('.q-xterm .xterm-rows')?.textContent || ''"); return /exited with code 0/.test(t) ? t : undefined; }, 60_000, 1000);
