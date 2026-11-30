@@ -38,7 +38,8 @@ pub const SERVICE_EXE: &str = "netlock-service.exe";
 const PROVIDER_KEY: GUID = GUID::from_u128(0x5b0f3c2e_8a1d_4e47_9d2a_6f1e3c9b7a10);
 const SUBLAYER_KEY: GUID = GUID::from_u128(0x5b0f3c2e_8a1d_4e47_9d2a_6f1e3c9b7a11);
 const FWP_E_ALREADY_EXISTS: u32 = 0x8032_0009;
-const FWP_E_NOT_FOUND: [u32; 3] = [0x8032_0002, 0x8032_0003, 0x8032_0008];
+/// FWP_E_FILTER_NOT_FOUND, FWP_E_PROVIDER_NOT_FOUND, FWP_E_SUBLAYER_NOT_FOUND, FWP_E_NOT_FOUND.
+const FWP_E_NOT_FOUND: [u32; 4] = [0x8032_0003, 0x8032_0005, 0x8032_0007, 0x8032_0008];
 /// SYSTEM: everything. Interactive users: read/write data only (not FILE_APPEND_DATA, which on a
 /// pipe means creating another instance of it). Network logons: nothing.
 const PIPE_SDDL: &str = "D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;0x12018b;;;IU)";
@@ -564,11 +565,11 @@ pub fn cleanup() -> Result<(), String> {
             unsafe { FwpmFilterDeleteById0(engine.0, *id) };
         }
         let rc = unsafe { FwpmSubLayerDeleteByKey0(engine.0, &SUBLAYER_KEY) };
-        if rc != 0 && !FWP_E_NOT_FOUND.contains(&rc) && rc != 0x8032_0007 {
+        if rc != 0 && !FWP_E_NOT_FOUND.contains(&rc) {
             log::warn!("sublayer delete: 0x{rc:08x}");
         }
         let rc = unsafe { FwpmProviderDeleteByKey0(engine.0, &PROVIDER_KEY) };
-        if rc != 0 && !FWP_E_NOT_FOUND.contains(&rc) && rc != 0x8032_0007 {
+        if rc != 0 && !FWP_E_NOT_FOUND.contains(&rc) {
             log::warn!("provider delete: 0x{rc:08x}");
         }
         Ok(())
@@ -745,11 +746,11 @@ fn load_wlan() -> Option<Wlan> {
         }
         let f = |name: &[u8]| GetProcAddress(module, name.as_ptr());
         Some(Wlan {
-            open: std::mem::transmute(f(b"WlanOpenHandle ")?),
-            close: std::mem::transmute(f(b"WlanCloseHandle ")?),
-            enumerate: std::mem::transmute(f(b"WlanEnumInterfaces ")?),
-            query: std::mem::transmute(f(b"WlanQueryInterface ")?),
-            free: std::mem::transmute(f(b"WlanFreeMemory ")?),
+            open: std::mem::transmute(f(b"WlanOpenHandle\0")?),
+            close: std::mem::transmute(f(b"WlanCloseHandle\0")?),
+            enumerate: std::mem::transmute(f(b"WlanEnumInterfaces\0")?),
+            query: std::mem::transmute(f(b"WlanQueryInterface\0")?),
+            free: std::mem::transmute(f(b"WlanFreeMemory\0")?),
         })
     }
 }
