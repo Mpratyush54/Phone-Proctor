@@ -74,6 +74,7 @@ fn hwnd(window: u64) -> HWND {
 struct LoopGuard {
     hook: HHOOK,
     timer: usize,
+    raw_keyboard: Vec<RawRegistration>,
 }
 
 impl Drop for LoopGuard {
@@ -91,6 +92,7 @@ impl Drop for LoopGuard {
             }
         });
         remove_covers();
+        restore_raw_keyboard(&self.raw_keyboard);
     }
 }
 
@@ -238,6 +240,79 @@ thread_local! {
     static HOOK_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// A raw-input registration: usage page, usage, flags, target window.
+type RawRegistration = (u16, u16, u32, isize);
+
+/// Keyboard and keypad usages (HID generic desktop page).
+pub(crate) fn is_keyboard_usage(page: u16, usage: u16) -> bool {
+    page == 0x01 && (usage == 0x06 || usage == 0x07)
+}
+
+/// The registrations to suspend while the hook is installed: the keyboard ones only.
+pub(crate) fn keyboard_registrations(all: &[RawRegistration]) -> Vec<RawRegistration> {
+    all.iter().copied().filter(|&(page, usage, _, _)| is_keyboard_usage(page, usage)).collect()
+}
+
+/// This process's raw-input registrations.
+fn registered_raw_input() -> Vec<RawRegistration> {
+    use windows::Win32::UI::Input::{GetRegisteredRawInputDevices, RAWINPUTDEVICE};
+    let size = std::mem::size_of::<RAWINPUTDEVICE>() as u32;
+    let mut count = 0u32;
+    unsafe {
+        GetRegisteredRawInputDevices(None, &mut count, size);
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut devices = vec![RAWINPUTDEVICE::default(); count as usize];
+        let got = GetRegisteredRawInputDevices(Some(devices.as_mut_ptr()), &mut count, size);
+        if got == u32::MAX {
+            return Vec::new();
+        }
+        devices.truncate(got as usize);
+        devices.iter().map(|d| (d.usUsagePage, d.usUsage, d.dwFlags.0, d.hwndTarget.0 as isize)).collect()
+    }
+}
+
+/// While a raw keyboard registration exists in this process, Windows does not call this process's
+/// low-level keyboard hook for most keys (found on Windows Server 2022: Tauri's windowing layer
+/// registers raw keyboard input, and the hook was called 8 times for dozens of keys; a probe with
+/// the same registration blocked 0 of 41). Remove the keyboard registrations while locked and
+/// give them back on release. Returns what was removed.
+fn suspend_raw_keyboard() -> Vec<RawRegistration> {
+    use windows::Win32::UI::Input::{RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_REMOVE};
+    if std::env::var_os("PHONE_PROCTOR_LOCKDOWN_KEEP_RAW").is_some() {
+        crate::engine::trace("raw keyboard registrations kept (diagnostic switch)");
+        return Vec::new();
+    }
+    let removed = keyboard_registrations(&registered_raw_input());
+    for &(page, usage, _, _) in &removed {
+        let device = RAWINPUTDEVICE { usUsagePage: page, usUsage: usage, dwFlags: RIDEV_REMOVE, hwndTarget: HWND::default() };
+        unsafe {
+            if RegisterRawInputDevices(&[device], std::mem::size_of::<RAWINPUTDEVICE>() as u32).is_err() {
+                crate::engine::trace(&format!("raw keyboard registration {page:#x}/{usage:#x} could not be removed"));
+            }
+        }
+    }
+    if !removed.is_empty() {
+        crate::engine::trace(&format!("raw keyboard registrations suspended while locked: {removed:?}"));
+    }
+    removed
+}
+
+fn restore_raw_keyboard(saved: &[RawRegistration]) {
+    use windows::Win32::UI::Input::{RegisterRawInputDevices, RAWINPUTDEVICE, RAWINPUTDEVICE_FLAGS};
+    for &(page, usage, flags, target) in saved {
+        let window = HWND(target as *mut core::ffi::c_void);
+        if !window.0.is_null() && unsafe { !IsWindow(Some(window)).as_bool() } {
+            continue; // its window is gone
+        }
+        let device = RAWINPUTDEVICE { usUsagePage: page, usUsage: usage, dwFlags: RAWINPUTDEVICE_FLAGS(flags), hwndTarget: window };
+        unsafe {
+            let _ = RegisterRawInputDevices(&[device], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+        }
+    }
+}
+
 const COVER_CLASS: PCWSTR = w!("PhoneProctorLockdownCover");
 
 /// The executable file name of a process ("" when it cannot be read).
@@ -341,17 +416,19 @@ impl HookOs for Win32 {
             // Create this thread's message queue before anyone posts to it.
             let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
             ON_KEY.with(|cell| *cell.borrow_mut() = Some(on_key));
+            let raw_keyboard = suspend_raw_keyboard();
             let module = GetModuleHandleW(PCWSTR::null()).ok().map(|m| HINSTANCE(m.0));
             let hook = match SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), module, 0) {
                 Ok(hook) => hook,
                 Err(_) => {
                     ON_KEY.with(|cell| *cell.borrow_mut() = None);
+                    restore_raw_keyboard(&raw_keyboard);
                     ready(false, thread_id);
                     return;
                 }
             };
             let timer = SetTimer(None, 0, tick_ms.max(10), None);
-            let _guard = LoopGuard { hook, timer };
+            let mut guard = LoopGuard { hook, timer, raw_keyboard };
             // No idle sleep or screen-off while locked (the lid still sleeps: the server sees the
             // disconnect). Per thread: ends with this loop.
             SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
@@ -367,6 +444,7 @@ impl HookOs for Win32 {
                     ticks += 1;
                     if ticks.is_multiple_of(50) {
                         crate::engine::trace(&format!("hook thread alive: {ticks} ticks, hook called {} times", HOOK_CALLS.get()));
+                        guard.raw_keyboard.extend(suspend_raw_keyboard());
                     }
                     if !on_tick() {
                         break;
@@ -527,5 +605,18 @@ impl HookOs for Win32 {
             }
             COVERS.with(|c| *c.borrow_mut() = (others, created));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_keyboard_registrations_are_suspended() {
+        let all = [(0x01, 0x02, 0x100, 7), (0x01, 0x06, 0x100, 7), (0x01, 0x07, 0, 9), (0x0C, 0x01, 0, 7), (0x0D, 0x06, 0, 7)];
+        assert_eq!(keyboard_registrations(&all), vec![(0x01, 0x06, 0x100, 7), (0x01, 0x07, 0, 9)]);
+        assert!(is_keyboard_usage(0x01, 0x06) && is_keyboard_usage(0x01, 0x07));
+        assert!(!is_keyboard_usage(0x01, 0x02) && !is_keyboard_usage(0x0D, 0x06));
     }
 }
