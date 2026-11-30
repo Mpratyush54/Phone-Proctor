@@ -102,6 +102,8 @@ pub struct Core<F: Firewall> {
     last_refresh: u64,
     reported: Deviation,
     reported_foreign: Option<Value>,
+    /// The service is stopping: nothing may engage again.
+    stopping: bool,
 }
 
 fn fail(state: State, error: &str) -> Reply {
@@ -126,6 +128,7 @@ impl<F: Firewall> Core<F> {
             last_refresh: 0,
             reported: Deviation::default(),
             reported_foreign: None,
+            stopping: false,
         }
     }
 
@@ -167,6 +170,9 @@ impl<F: Firewall> Core<F> {
 
     /// Whether `conn` may act on the lock: authorized, and the owner when someone owns it.
     fn gate(&self, conn: u64) -> Result<(), Reply> {
+        if self.stopping {
+            return Err(fail(self.state, "service_stopping"));
+        }
         if !self.authorized.contains(&conn) {
             return Err(fail(self.state, "pipe_denied:no_hello"));
         }
@@ -371,6 +377,7 @@ impl<F: Firewall> Core<F> {
 
     /// The service is stopping or the machine shutting down.
     pub fn shutdown(&mut self, reason: &str) -> Vec<(u64, Event)> {
+        self.stopping = true;
         let owner = self.owner;
         let was = self.state;
         let _ = self.lift();
@@ -614,5 +621,16 @@ pub(crate) mod tests {
         assert_eq!(events[0].1.reason, "service_stopping");
         assert!(fw.applied.lock().unwrap().is_none());
         assert!(c.shutdown("shutdown").is_empty(), "nothing engaged");
+    }
+
+    #[test]
+    fn a_stopping_service_refuses_to_engage_again() {
+        // Found on Linux: the app re-engaged in the moment between the release event and the exit.
+        let (mut c, fw) = engaged();
+        c.shutdown("service_stopping");
+        let r = c.engage(1, "s1", Core::<FakeFw>::endpoints_for(&spec()).unwrap(), &resolved(), sys(), 101);
+        assert_eq!((r.ok, r.error.as_deref()), (false, Some("service_stopping")));
+        assert!(!c.update(1, vec![], &Resolved::new(), 101).ok);
+        assert!(fw.applied.lock().unwrap().is_none());
     }
 }
