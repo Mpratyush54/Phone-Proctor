@@ -1,6 +1,6 @@
 //! The hook-thread lock (lockdown-spec sections 3-6): a keyboard hook on its own thread with its
 //! own message loop, a 100 ms tick on that thread (watchdog, secure desktop, foreground, liveness
-//! probe, assistive replays, other monitors), and the GUI-side [`Backend`] calls.
+//! check, assistive replays, other monitors), and the GUI-side [`Backend`] calls.
 //!
 //! Every OS call is behind [`HookOs`], so this logic runs (and is tested) on any OS with a fake;
 //! `windows.rs` is the real Win32 implementation.
@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::keys::{Action, KeyFilter, OWN_INPUT, VK_PROBE};
+use crate::keys::{Action, KeyFilter, OWN_INPUT};
 use crate::tally::{Note, Tally, MAX_PENDING};
 use crate::{Backend, Policy, Stop, Unavailable};
 
@@ -28,9 +28,9 @@ pub const TICK_MS: u32 = 100;
 /// The GUI renews its heartbeat every 250 ms; this long without one and the hook thread releases
 /// the lock by itself (`not_responding`), so a hung app never traps the candidate.
 pub const HUNG_RELEASE_S: f64 = 3.0;
-/// How often the liveness probe is sent, and how long without seeing it means Windows removed the hook.
-pub const PROBE_EVERY_S: f64 = 2.0;
-pub const PROBE_LOST_S: f64 = 5.0;
+/// This many keyboard events in a row that the system processed but the hook never saw mean
+/// Windows removed the hook (it does so silently when a hook exceeds `LowLevelHooksTimeout`).
+pub const MISSED_KEYS_LIMIT: u32 = 4;
 /// Re-assert topmost / re-cover the other monitors at most this often.
 const TOPMOST_EVERY_S: f64 = 1.0;
 const COVER_EVERY_S: f64 = 1.0;
@@ -49,6 +49,11 @@ pub trait HookOs: Send + Sync + 'static {
     fn input_desktop_is_default(&self) -> bool;
     fn send_keys(&self, chord: &[u32], extra: usize) -> bool;
     fn async_down(&self, vk: u32) -> bool;
+    /// Hook thread: keyboard events in a row that the system processed (raw input) but the hook
+    /// procedure never saw. 0 when the OS cannot tell.
+    fn keys_missed_by_hook(&self) -> u32 {
+        0
+    }
     /// Engage-time protections (capture exclusion), undone by `unprotect`. GUI thread.
     fn protect(&self, _window: u64, _policy: &Policy) {}
     fn unprotect(&self, _window: u64) {}
@@ -68,8 +73,8 @@ const STUBBORN_AFTER_S: f64 = 0.5;
 const DISMISS_EVERY_S: f64 = 1.0;
 
 /// Support diagnostics: `PHONE_PROCTOR_LOCKDOWN_TRACE=<file>` (or an existing
-/// `%TEMP%/phone-proctor-lockdown-trace.log`) appends the probe's life to that
-/// file (no keys, only the app's own probe). Off unless set.
+/// `%TEMP%/phone-proctor-lockdown-trace.log`) appends the lock's foreground losses and
+/// liveness verdicts to that file (never which keys were typed). Off unless set.
 pub(crate) fn trace(line: &str) {
     use std::io::Write;
     static PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
@@ -105,7 +110,6 @@ struct Shared {
     stop: AtomicBool,
     finished: AtomicBool,
     heartbeat: AtomicU64,
-    probe_seen: AtomicU64,
     pending: Mutex<VecDeque<Note>>,
     replays: Mutex<VecDeque<[u32; 2]>>,
     exit: Mutex<Option<Exit>>,
@@ -205,7 +209,6 @@ impl Backend for Engine {
             stop: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             heartbeat: AtomicU64::new(now.to_bits()),
-            probe_seen: AtomicU64::new(now.to_bits()),
             pending: Mutex::new(VecDeque::new()),
             replays: Mutex::new(VecDeque::new()),
             exit: Mutex::new(None),
@@ -222,16 +225,7 @@ impl Backend for Engine {
 
         // The hook procedure's logic: decide and return, nothing else (no I/O, no SendInput).
         let key_shared = shared.clone();
-        let key_clock = self.clock.clone();
         let on_key: KeyFn = Box::new(move |vk, down, alt, extra| {
-            if vk == VK_PROBE && extra != OWN_INPUT {
-                trace(&format!("probe key with foreign extra {extra:#x} down={down}"));
-            }
-            if extra == OWN_INPUT && vk == VK_PROBE {
-                store(&key_shared.probe_seen, key_clock());
-                trace(&format!("probe seen {:.3} down={down}", key_clock()));
-                return true; // the app's own probe never reaches a window
-            }
             if key_shared.stop.load(Ordering::SeqCst) {
                 return false;
             }
@@ -262,7 +256,6 @@ impl Backend for Engine {
             own_pid,
             log_only,
             hung_after_s: self.hung_after_s,
-            engaged_at: now,
         });
 
         let (ready_tx, ready_rx) = mpsc::channel::<(bool, u32)>();
@@ -344,17 +337,13 @@ struct TickCtx {
     own_pid: u32,
     log_only: bool,
     hung_after_s: f64,
-    /// The instant `probe_seen` starts from: "no probe pending" must be exactly that, not a
-    /// second clock read a few microseconds later (that once read as a probe lost after 5 s).
-    engaged_at: f64,
 }
 
 /// The 100 ms tick on the hook thread. Returns false to end the hook loop (which unhooks).
 fn tick_fn(ctx: TickCtx) -> TickFn {
-    let TickCtx { shared, os, clock, window, own_pid, log_only, hung_after_s, engaged_at } = ctx;
+    let TickCtx { shared, os, clock, window, own_pid, log_only, hung_after_s } = ctx;
     let mut lost_since: Option<f64> = None;
     let mut secure = false;
-    let mut probe_sent = engaged_at;
     let mut next_topmost = 0.0;
     let mut next_cover = 0.0;
     let mut next_dismiss = 0.0;
@@ -376,7 +365,6 @@ fn tick_fn(ctx: TickCtx) -> TickFn {
                 return false;
             }
             // Foreground.
-            let mut focused = false;
             if !os.input_desktop_is_default() {
                 // Ctrl+Alt+Del, the lock screen or UAC: no app can block or leave it.
                 if !secure {
@@ -388,7 +376,6 @@ fn tick_fn(ctx: TickCtx) -> TickFn {
                 let fg = os.foreground_window();
                 if fg == window || (fg != 0 && os.window_pid(fg) == own_pid) {
                     // The exam window or one of the app's own dialogs (an invigilator warning).
-                    focused = true;
                     lost_since = None;
                     if !log_only && now >= next_topmost {
                         next_topmost = now + TOPMOST_EVERY_S;
@@ -416,21 +403,16 @@ fn tick_fn(ctx: TickCtx) -> TickFn {
                     }
                 }
             }
-            // Liveness probe: Windows silently removes a hook that times out.
-            let seen = load(&shared.probe_seen);
-            if seen < probe_sent {
-                if !focused {
-                    store(&shared.probe_seen, probe_sent); // the probe cannot reach the hook now: not judged
-                } else if now - probe_sent > PROBE_LOST_S {
-                    trace(&format!("probe lost sent={probe_sent:.3} seen={seen:.3} now={now:.3}"));
+            // Liveness: Windows silently removes a hook that times out. Keys the system processed
+            // that never reached the hook mean it is gone (judged on the normal desktop only).
+            if !secure {
+                let missed = os.keys_missed_by_hook();
+                if missed >= MISSED_KEYS_LIMIT {
+                    trace(&format!("hook removed: {missed} keys bypassed it at {now:.3}"));
                     *shared.exit.lock().unwrap_or_else(|e| e.into_inner()) = Some(Exit::HookRemoved);
                     drop_topmost(&os);
                     return false;
                 }
-            } else if focused && now - probe_sent >= PROBE_EVERY_S {
-                probe_sent = now;
-                let sent = os.send_keys(&[VK_PROBE], OWN_INPUT);
-                trace(&format!("probe sent {now:.3} ok={sent} fg={:#x}", os.foreground_window()));
             }
             // Assistive replays: never from inside the hook procedure.
             let replays: Vec<[u32; 2]> = shared.replays.lock().map(|mut r| r.drain(..).collect()).unwrap_or_default();
@@ -466,7 +448,7 @@ mod tests {
         sent: Vec<Vec<u32>>,
         desktop_default: bool,
         keys_down: HashSet<u32>,
-        deliver_probe: bool,
+        missed: u32,
         hooked: bool,
         installs: u32,
         unhooks: u32,
@@ -490,7 +472,7 @@ mod tests {
     impl FakeOs {
         fn new() -> Arc<FakeOs> {
             Arc::new(FakeOs {
-                state: Mutex::new(FakeState { foreground: EXAM, desktop_default: true, deliver_probe: true, ..FakeState::default() }),
+                state: Mutex::new(FakeState { foreground: EXAM, desktop_default: true, ..FakeState::default() }),
                 on_key: Mutex::new(None),
                 on_tick: Mutex::new(None),
                 wake: std::sync::Condvar::new(),
@@ -586,22 +568,12 @@ mod tests {
         fn input_desktop_is_default(&self) -> bool {
             self.st().desktop_default
         }
-        fn send_keys(&self, chord: &[u32], extra: usize) -> bool {
-            let deliver = {
-                let mut st = self.st();
-                st.sent.push(chord.to_vec());
-                chord == [VK_PROBE] && st.hooked && st.deliver_probe
-            };
-            if deliver {
-                // The real hook sees the probe on the same thread, after the tick returns; the
-                // tick holds no lock on on_key, so deliver it directly.
-                if let Ok(mut key) = self.on_key.try_lock() {
-                    if let Some(key) = key.as_mut() {
-                        key(VK_PROBE, true, false, extra);
-                    }
-                }
-            }
+        fn send_keys(&self, chord: &[u32], _extra: usize) -> bool {
+            self.st().sent.push(chord.to_vec());
             true
+        }
+        fn keys_missed_by_hook(&self) -> u32 {
+            self.st().missed
         }
         fn async_down(&self, vk: u32) -> bool {
             self.st().keys_down.contains(&vk)
@@ -648,7 +620,7 @@ mod tests {
     #[test]
     fn a_quiet_lock_with_a_real_clock_is_not_judged_removed() {
         // Found on Windows Server 2022: with no key pressed after engaging, the hook was reported
-        // removed after 5 s because "no probe pending" was two clock reads apart.
+        // removed after 5 s (an injected probe that the hook never saw). A quiet lock stays.
         let (mut engine, os, clock) = make_ticking();
         engine.engage(EXAM, &policy(&[])).unwrap();
         for _ in 0..80 {
@@ -656,7 +628,6 @@ mod tests {
             engine.drain(false);
             assert!(os.tick(), "the hook is still there");
         }
-        assert!(os.st().sent.iter().filter(|c| **c == vec![VK_PROBE]).count() >= 3, "probes were sent and seen");
     }
 
     #[test]
@@ -813,60 +784,46 @@ mod tests {
     }
 
     #[test]
-    fn a_hook_windows_removed_is_noticed_by_the_probe() {
+    fn keys_that_bypass_the_hook_mean_windows_removed_it() {
         let (mut engine, os, clock) = make(false);
         engine.engage(EXAM, &policy(&[])).unwrap();
-        os.st().deliver_probe = false;
-        clock.advance(PROBE_EVERY_S);
-        engine.drain(false);
-        assert!(os.tick()); // probe sent, never seen
-        assert_eq!(*os.st().sent.last().unwrap(), vec![VK_PROBE]);
-        clock.advance(PROBE_LOST_S + 0.1);
+        os.st().missed = MISSED_KEYS_LIMIT - 1;
+        assert!(os.tick(), "a few keys can race the hook");
+        os.st().missed = MISSED_KEYS_LIMIT;
+        clock.advance(0.1);
         engine.drain(false);
         assert!(!os.tick());
         wait_finished(&engine);
+        assert_eq!(*os.st().topmost.last().unwrap(), (EXAM, false));
         assert_eq!(engine.stopped(), Some(Stop { reason: "hook_removed", unavailable: Some(Unavailable::HookRemoved) }));
     }
 
     #[test]
-    fn a_delivered_probe_keeps_the_hook_and_never_reaches_a_window() {
+    fn nothing_is_injected_to_check_the_hook() {
         let (mut engine, os, clock) = make(false);
         engine.engage(EXAM, &policy(&[])).unwrap();
-        for _ in 0..5 {
-            clock.advance(PROBE_EVERY_S);
+        for _ in 0..50 {
+            clock.advance(0.5);
             engine.drain(false);
             assert!(os.tick());
         }
-        assert!(os.st().hooked);
-        assert_eq!(os.st().sent.iter().filter(|c| **c == vec![VK_PROBE]).count(), 5);
-        assert!(os.press(VK_PROBE, true, false, OWN_INPUT), "the probe is swallowed");
+        assert!(os.st().sent.is_empty(), "no probe keys: the check is passive");
     }
 
     #[test]
-    fn a_probe_while_the_secure_desktop_has_input_is_not_judged() {
+    fn keys_missed_on_the_secure_desktop_are_not_judged() {
         let (mut engine, os, clock) = make(false);
         engine.engage(EXAM, &policy(&[])).unwrap();
-        os.st().deliver_probe = false;
-        clock.advance(PROBE_EVERY_S);
-        engine.drain(false);
-        os.tick();
-        os.st().desktop_default = false; // Ctrl+Alt+Del screen for a while
+        {
+            let mut st = os.st();
+            st.desktop_default = false; // Ctrl+Alt+Del screen: its keys never reach any hook
+            st.missed = 50;
+        }
         for _ in 0..10 {
             clock.advance(1.0);
             engine.drain(false);
             assert!(os.tick());
         }
-        assert!(os.st().hooked);
-        // Back on the exam: the probe sent before the switch (never seen) is not held against the
-        // hook; a fresh one is sent and seen.
-        {
-            let mut st = os.st();
-            st.desktop_default = true;
-            st.deliver_probe = true;
-        }
-        clock.advance(0.1);
-        engine.drain(false);
-        assert!(os.tick(), "the old probe is not judged when the exam comes back");
         assert!(os.st().hooked);
     }
 

@@ -41,10 +41,7 @@ pub const VK_LMENU: u32 = 0xA4;
 pub const VK_RMENU: u32 = 0xA5;
 pub const VK_OEM_PLUS: u32 = 0xBB;
 pub const VK_OEM_MINUS: u32 = 0xBD;
-/// An unassigned virtual-key code: the hook's liveness probe (Windows silently removes a
-/// low-level hook that times out, so the app checks it still sees its own probe).
-pub const VK_PROBE: u32 = 0x88;
-/// `dwExtraInfo` of the app's own injected input (probe, assistive replays): "PPLK".
+/// `dwExtraInfo` of the app's own injected input (assistive replays, Escape to shell UI): "PPLK".
 pub const OWN_INPUT: usize = 0x5050_4C4B;
 
 /// Keyboard keys that open a browser, mail, media player or calculator (VK_BROWSER_BACK ..
