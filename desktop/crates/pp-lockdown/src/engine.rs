@@ -730,6 +730,17 @@ mod tests {
             assert!(os.tick());
         }
         assert!(os.st().hooked);
+        // Back on the exam: the probe sent before the switch (never seen) is not held against the
+        // hook; a fresh one is sent and seen.
+        {
+            let mut st = os.st();
+            st.desktop_default = true;
+            st.deliver_probe = true;
+        }
+        clock.advance(0.1);
+        engine.drain(false);
+        assert!(os.tick(), "the old probe is not judged when the exam comes back");
+        assert!(os.st().hooked);
     }
 
     #[test]
