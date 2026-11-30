@@ -13,6 +13,10 @@ param(
   [int]$LiveKitPort = 7880,
   [string]$RunnerUrl = "",
   [string]$RunnerSecret = "",
+  # Also run the lockdown phase (e2e/lockdown-phase.mjs): every shortcut tried with SendInput.
+  [switch]$Lockdown,
+  # Start the app from this script (the logged-on session) and only attach WebDriver to it.
+  [switch]$Attach,
   # A LiveKit server on another host (ws://host:7880), with its key and secret: live media then has to
   # cross the network (and the network lock) instead of staying on loopback.
   [string]$RemoteLiveKit = "",
@@ -97,12 +101,14 @@ $metricsArgs = @(); if ($RemoteLiveKitMetrics) { $metricsArgs = @("--livekit-met
 $netlockArgs = @()
 $netlock = Join-Path $Root "app\netlock-service.exe"
 if ((Test-Path $netlock) -and (Get-Service PhoneProctorNetLock -ErrorAction SilentlyContinue)) { $netlockArgs = @("--netlock-service", $netlock); Log "network lock phase on" }
+$lockdownArgs = if ($Lockdown) { @("--lockdown-attack", (Join-Path $Root "desktop\e2e\lockdown\attack-windows.ps1")) } else { @() }
+if ($Attach) { $lockdownArgs += @("--attach-port", "9222") }
 & (Join-Path $node "node.exe") (Join-Path $Root "desktop\e2e\run-e2e.mjs") --app (Join-Path $Root "app\phone-proctor-exam.exe") `
   --driver (Join-Path $Root "tools\tauri-driver.exe") --native-driver (Join-Path $driverDir "msedgedriver.exe") `
   --api "http://127.0.0.1:$ApiPort" --gateway "ws://127.0.0.1:$GatewayPort/agent" --dev-secret $secret --shots $shots `
   --paper (Join-Path $Root "bundle\contracts\v1\examples\paper__all-types.json") `
   --livekit-url $(if ($RemoteLiveKit) { $RemoteLiveKit } elseif ($lkProc) { "ws://127.0.0.1:$LiveKitPort" } else { "" }) --livekit-key $lkKey --livekit-secret $lkSecret `
-  @metricsArgs @netlockArgs 2>&1 | Tee-Object -FilePath (Join-Path $Root "e2e-run.log")
+  @metricsArgs @netlockArgs @lockdownArgs 2>&1 | Tee-Object -FilePath (Join-Path $Root "e2e-run.log")
 $code = $LASTEXITCODE
 Log "e2e exit $code"
 Stop-Process -Id $serverProc.Id -Force -ErrorAction SilentlyContinue

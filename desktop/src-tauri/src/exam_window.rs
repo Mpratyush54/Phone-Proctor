@@ -158,6 +158,27 @@ fn app_in_foreground(exam_focused: bool) -> bool {
     exam_focused
 }
 
+/// The exam window's native handle for the lockdown backend: HWND, NSWindow* or GtkWindow*.
+fn native_handle<R: Runtime>(window: &WebviewWindow<R>) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        window.hwnd().ok().map(|hwnd| hwnd.0 as isize as u64)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        window.ns_window().ok().map(|ns| ns as u64)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        window.gtk_window().ok().map(|gtk| pp_lockdown::linux::gtk_window_handle(&gtk))
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let _ = window;
+        None
+    }
+}
+
 /// The GUI heartbeat (250 ms): workspace presence, monitor count, lockdown rules, clipboard.
 pub fn start_monitor(app: AppHandle) {
     std::thread::Builder::new()
@@ -200,7 +221,7 @@ pub fn start_monitor(app: AppHandle) {
                     let board = clipboard.get_or_insert_with(|| arboard::Clipboard::new().expect("clipboard"));
                     let _ = board.clear();
                 }
-                // Lockdown rules (Phase 2 backends; Phase 1 reports unavailable once per period).
+                // Lockdown (pp-lockdown): rules, engage/release, and the backend's heartbeat.
                 let view = session.agent_view();
                 let (desired, ended) = {
                     let s = session.supervisor.lock().unwrap();
@@ -218,8 +239,8 @@ pub fn start_monitor(app: AppHandle) {
                     window_minimized: minimized,
                     support_off: std::env::var("PHONE_PROCTOR_LOCKDOWN").map(|v| v == "off").unwrap_or(false),
                 };
-                let handle = exam.as_ref().map(|_| 1u64);
-                let events = session.lockdown.lock().unwrap().tick(&inputs, handle, started.elapsed().as_secs_f64(), pp_core::clock::now_s());
+                let handle = exam.as_ref().and_then(native_handle);
+                let events = session.lockdown.lock().unwrap_or_else(|e| e.into_inner()).tick(&inputs, handle, started.elapsed().as_secs_f64(), pp_core::clock::now_s());
                 for event in events {
                     session.append("LOCKDOWN", event);
                 }

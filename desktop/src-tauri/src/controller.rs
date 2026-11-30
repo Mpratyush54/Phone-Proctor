@@ -96,7 +96,8 @@ pub struct ExamSession {
     pub exam_active: AtomicBool,
     pub closed: AtomicBool,
     pub last_sign_in: Mutex<Option<Instant>>,
-    pub lockdown: Mutex<pp_lockdown::Controller<pp_lockdown::UnsupportedBackend>>,
+    /// Keyboard and window lockdown: this OS's backend (pp-lockdown), driven by the GUI heartbeat.
+    pub lockdown: Mutex<pp_lockdown::Controller<Box<dyn pp_lockdown::Backend>>>,
     pub netlock: Mutex<Option<crate::netlock::NetLock>>,
     /// Live media (LiveKit) for this session, once the agent runs.
     pub media: Mutex<Option<crate::media::Media>>,
@@ -388,7 +389,7 @@ impl Controller {
             exam_active: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             last_sign_in: Mutex::new(None),
-            lockdown: Mutex::new(pp_lockdown::Controller::new(pp_lockdown::UnsupportedBackend)),
+            lockdown: Mutex::new(pp_lockdown::Controller::new(pp_lockdown::platform_backend())),
             netlock: Mutex::new(None),
             media: Mutex::new(None),
             microphone_asked: AtomicBool::new(false),
@@ -411,16 +412,19 @@ impl Controller {
             if let Some(stop) = session.stop.lock().unwrap().take() {
                 stop.stop();
             }
-            if let Some(netlock) = session.netlock.lock().unwrap().take() {
-                netlock.stop();
-            }
             if let Some(media) = session.media.lock().unwrap().take() {
                 media.stop.stop();
             }
             if let Some(terminals) = self.app.try_state::<crate::terminal::Terminals>() {
                 terminals.close_all();
             }
-            if let Some(event) = session.lockdown.lock().unwrap().release_all(pp_lockdown::Release::AppExit, clock::now_s()) {
+            // Media and terminals first, then the network lock lifts.
+            if let Some(netlock) = session.netlock.lock().unwrap().take() {
+                netlock.stop();
+            }
+            // Unhook and drop topmost on every exit path; a poisoned lock still releases.
+            let events = session.lockdown.lock().unwrap_or_else(|e| e.into_inner()).release_all(pp_lockdown::Release::AppExit, clock::now_s());
+            for event in events {
                 session.append("LOCKDOWN", event);
             }
             let _ = session.journal.mark_clean_exit();
