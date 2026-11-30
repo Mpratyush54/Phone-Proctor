@@ -76,7 +76,8 @@ mod tests {
         assert!(!l.held());
         l.start(100);
         l.beat(90);
-        assert!(l.expired(116), "a stale timestamp does not extend the lease");
+        assert!(!l.expired(110), "a stale timestamp does not shorten the lease");
+        assert!(l.expired(116), "nor extend it");
         l.end();
         assert!(!l.held() && !l.expired(10_000));
     }
