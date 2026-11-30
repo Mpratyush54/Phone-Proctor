@@ -6,6 +6,8 @@
 export type Transport = {
   invoke<T>(command: string, args?: Record<string, unknown>): Promise<T>;
   listen<T>(event: string, handler: (payload: T) => void): Promise<() => void>;
+  /** A one-way message channel from Rust into this page, passed as a command argument (the terminal relay). */
+  channel?<T>(handler: (message: T) => void): unknown;
 };
 
 let transport: Transport | undefined;
@@ -19,8 +21,16 @@ async function tauri(): Promise<Transport> {
   transport = {
     invoke: (command, args) => core.invoke(command, args),
     listen: async (event, handler) => events.listen(event, (e) => handler(e.payload as never)),
+    channel: (handler) => { const channel = new core.Channel<never>(); channel.onmessage = handler; return channel; },
   };
   return transport;
+}
+
+/** A Rust-to-page channel for one command (needs no event permission: it belongs to that call only). */
+export async function channel<T>(handler: (message: T) => void): Promise<unknown> {
+  const t = await tauri();
+  if (!t.channel) throw new Error("channels are not available");
+  return t.channel<T>(handler);
 }
 
 export async function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {

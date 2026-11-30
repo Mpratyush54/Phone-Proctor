@@ -1,0 +1,20 @@
+/* Exam-window editors (CodeMirror, xterm.js, KaTeX, the design canvas) in the console's design language. */
+.q-code-editor { width: 100%; }
+.q-code-editor .cm-content, .q-code-editor .cm-line, .q-xterm, .q-xterm textarea { user-select: text; -webkit-user-select: text; }
+.q-code-editor .cm-editor[aria-readonly="true"], .q-code-editor .cm-content[aria-readonly="true"] { background: var(--surface-sunken, #f4f5f7); }
+.q-project { align-items: start; }
+.q-xterm { background: #111418; border-radius: 6px; padding: 8px; min-height: 260px; overflow: hidden; }
+.q-xterm .xterm { height: 100%; }
+.q-terminal { display: grid; gap: 8px; }
+.q-terminal-box > summary { cursor: pointer; font-weight: var(--weight-semibold, 600); padding: 4px 0; }
+.q-expression { display: grid; gap: 8px; }
+.q-expression-preview { display: grid; gap: 4px; padding: 8px 12px; border: 1px dashed var(--border, #dde1e6); border-radius: 6px; overflow-x: auto; }
+.q-math-raw { font-family: var(--font-mono, ui-monospace, Consolas, monospace); }
+.q-text .katex { font-size: 1.05em; }
+.q-math-display .katex-display { margin: 6px 0; }
+.q-canvas { display: grid; gap: 6px; }
+.q-diagram-canvas { max-height: 520px; background: var(--surface, #fff); user-select: none; touch-action: none; }
+.q-canvas-node:focus { outline: none; }
+.q-canvas-node:focus .q-node, .q-node-selected .q-node { stroke: var(--accent, #2563eb); stroke-width: 2.5; }
+.q-node-source .q-node { stroke: var(--success, #16a34a); stroke-width: 3; }
+.q-canvas .button-small.active { background: var(--accent-soft, #e8efff); border-color: var(--accent, #2563eb); }
