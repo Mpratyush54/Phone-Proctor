@@ -51,4 +51,8 @@ e2e = []
 # Live media over LiveKit (libwebrtc) and the microphone. On in shipped builds; a build without it
 # keeps the legacy preview path only (used for quick local checks).
 livekit = ["pp-media/livekit", "pp-media/microphone"]
+# Explicit opt-out for a release build without live media (it cannot start an exam: the server
+# refuses EXAM_START without the laptop's video). Without it, a release build lacking `livekit`
+# fails to compile, so no shipped or CI build can lose live video silently.
+no-media = []
 default = ["custom-protocol", "livekit"]

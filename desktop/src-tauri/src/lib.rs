@@ -25,6 +25,14 @@ use pp_core::keystore::{MemoryStore, OsKeystore, SecretStore, SERVICE};
 
 pub const RELEASE: bool = !cfg!(debug_assertions);
 
+// A release build without live media looks fine but can never start an exam (the server refuses
+// EXAM_START without the laptop's video). Refuse to build one unless asked for by name.
+#[cfg(all(not(debug_assertions), not(feature = "livekit"), not(feature = "no-media")))]
+compile_error!(
+    "release build without live video: enable the `livekit` feature (default), or pass `--features no-media` \
+     to build a test binary that cannot start an exam. On Windows, libwebrtc needs MSVC 14.44+ (VS Build Tools 17.14)."
+);
+
 /// Development deployments (plaintext to loopback, synthetic camera, WebDriver) exist only in debug
 /// builds and in the separately built `e2e` test binary. A shipped release build refuses them:
 /// otherwise a candidate could set `development: true`, run a loopback proxy to the real server

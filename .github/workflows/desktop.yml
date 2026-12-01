@@ -3,7 +3,7 @@ name: Candidate desktop app (Tauri)
 # Linux (AppImage + .deb). Signing steps run only when their secrets exist (docs/releasing.md).
 on:
   push:
-    branches: [master, "feat/desktop-*"]
+    branches: [master, "feat/desktop-*", "phase0/**"]
     paths: ["desktop/**", "admin/src/**", "server/consent/**", ".github/workflows/desktop.yml"]
   pull_request:
     paths: ["desktop/**", "admin/src/**", "server/consent/**", ".github/workflows/desktop.yml"]
@@ -76,6 +76,14 @@ jobs:
         with: { workspaces: desktop, key: "${{ matrix.name }}" }
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS
+      - name: Require MSVC 14.44+ (prebuilt libwebrtc links against its STL)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $v = Get-ChildItem "$vs\VC\Tools\MSVC" | ForEach-Object { [version]$_.Name } | Sort-Object | Select-Object -Last 1
+          Write-Output "MSVC toolset $v at $vs"
+          if ($v -lt [version]'14.44') { Write-Output "::error::MSVC $v is older than 14.44; the live-video library (libwebrtc) will not link."; exit 1 }
       - run: npm ci
       - name: Stamp version
         if: inputs.version != ''
@@ -135,4 +143,36 @@ jobs:
             desktop/target/universal-apple-darwin/release/bundle/dmg/*.dmg
             desktop/target/release/bundle/appimage/*.AppImage
             desktop/target/release/bundle/deb/*.deb
+          if-no-files-found: error
+
+  windows-dev:
+    # Test build for hands-on runs against a local server (loopback http deployment allowed, live
+    # video on). Never released: release.yml publishes only the signed installers above.
+    name: Build windows-dev (test only)
+    needs: test
+    runs-on: windows-latest
+    defaults: { run: { working-directory: desktop, shell: bash } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: desktop/package-lock.json }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: desktop, key: windows-dev }
+      - run: npm ci
+      - run: npm run build
+      - name: Build (live video + development deployments)
+        working-directory: desktop/src-tauri
+        run: cargo build --release --features e2e
+      - name: Package
+        run: |
+          mkdir -p dev-out
+          cp target/release/phone-proctor-exam.exe dev-out/
+          echo '{"api":"http://127.0.0.1:8080","gateway":"ws://127.0.0.1:8081/agent","development":true}' > dev-out/desktop-deployment.json
+          echo 'TEST BUILD - not for real exams. Keep desktop-deployment.json beside the exe and edit api/gateway to point at your local server.' > dev-out/README.txt
+          sha256sum dev-out/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phone-proctor-exam-windows-dev
+          path: desktop/dev-out/*
           if-no-files-found: error
