@@ -18,7 +18,7 @@ import { ApiError, type Store } from "./store.js";
 export type ConsentDevice = "laptop" | "phone";
 export type ConsentCapability = "camera" | "screen" | "microphone" | "integrity" | "snapshot" | "live_video" | "sensors";
 
-type Row = { id: string; sessionId: string; deviceKind: ConsentDevice; capabilities: string[]; granted: boolean; recordedAt: number; noticeVersion: string };
+type Row = { id: string; sessionId: string; deviceKind: ConsentDevice; capabilities: string[]; granted: boolean; recordedAt: number; noticeVersion: string; noticeId?: string };
 type Index = { ref: Map<string, unknown>; size: number; bySession: Map<string, Row[]> };
 
 const indexes = new WeakMap<Store, Index>();
@@ -101,6 +101,19 @@ export function integrityAllowed(store: Store, sessionId: string): boolean {
   if (integrity) return integrity.granted === true;
   const laptop = sessionRows(store, sessionId).filter((row) => row.deviceKind === "laptop" && store.consents.has(row.id));
   return laptop.length > 0 && laptop.every((row) => row.noticeVersion === "v1" || row.noticeVersion === "v2");
+}
+
+/**
+ * Whether the candidate agreed to the notice that names the running-app and device audit
+ * (laptop.integrity.v2 or later, docs/desktop-app/integrity-audit-spec.md). A session that agreed
+ * only to laptop.integrity.v1 (or to no integrity notice, see integrityAllowed) keeps its original
+ * hints; the audit fields are dropped on arrival.
+ */
+export function integrityAuditAllowed(store: Store, sessionId: string): boolean {
+  const row = latestConsents(store, sessionId, "laptop").get("integrity");
+  if (!row?.granted || typeof row.noticeId !== "string") return false;
+  const version = /^laptop\.integrity\.v(\d+)$/.exec(row.noticeId)?.[1];
+  return version !== undefined && Number(version) >= 2;
 }
 
 /** The capability a live media source publishes under (LiveKit track source names). */

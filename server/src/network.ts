@@ -98,7 +98,9 @@ export function networkHash(store: Store, sessionId: string, kind: "ssid" | "bss
   return createHash("sha256").update(`network:${store.pepper}:${sessionId}:${kind}:${v}`).digest("hex").slice(0, 24);
 }
 
-type LaptopNet = { at: number; seq: number; wifi: boolean; ssid?: string; bssid?: string; subnet?: string; peers?: number; txKbps?: number; rxKbps?: number };
+type LaptopNet = { at: number; seq: number; wifi: boolean; ssid?: string; bssid?: string; subnet?: string; peers?: number; txKbps?: number; rxKbps?: number;
+  /** Set only when the policy lists allowed network names: whether the laptop's is one of them. */
+  ssidAllowed?: boolean };
 type PhoneNet = { at: number; tethering?: boolean; ssid?: string; bssid?: string };
 export type NetworkState = {
   lock?: { state: LockState; available: boolean; reason?: string; at: number; seq: number };
@@ -110,9 +112,15 @@ export type NetworkState = {
 
 type SessionRow = Store["sessions"] extends Map<string, infer S> ? S : never;
 
+/**
+ * The exam's network rules (validation.ts): the lock and the hotspot, the Wi-Fi names allowed (empty:
+ * any network verified as the phone's hotspot), the other devices allowed on the hotspot, and the
+ * traffic that counts as a data spike (NETWORK_LIMITS when the policy sets none).
+ */
 function policyOf(store: Store, examId: string) {
   const p = store.capturePolicy(examId);
-  return { lockRequired: p.networkLockRequired, hotspotRequired: p.hotspotRequired };
+  return { lockRequired: p.networkLockRequired, hotspotRequired: p.hotspotRequired, allowedSsids: p.hotspotAllowedSsids,
+    maxPeers: p.hotspotMaxDevices ?? NETWORK_LIMITS.maxPeers, txKbps: p.dataSpikeTxKbps ?? NETWORK_LIMITS.txKbps, rxKbps: p.dataSpikeRxKbps ?? NETWORK_LIMITS.rxKbps };
 }
 
 const net = (s: SessionRow) => signalState(s).network ??= {};
@@ -134,7 +142,8 @@ const reportTime = (observed: unknown, floor: number, now: number) => {
  */
 export function prepareNetworkStatus(store: Store, sessionId: string, payload: Record<string, unknown>): { payload: Record<string, unknown>; apply: boolean } {
   const session = store.sessions.get(sessionId);
-  if (!session || !policyOf(store, session.examId).hotspotRequired) return { payload: { event_type: "NETWORK_STATUS", withheld: "not_required" }, apply: false };
+  const policy = session ? policyOf(store, session.examId) : undefined;
+  if (!session || !policy?.hotspotRequired) return { payload: { event_type: "NETWORK_STATUS", withheld: "not_required" }, apply: false };
   if (!integrityAllowed(store, sessionId)) return { payload: { event_type: "NETWORK_STATUS", withheld: "no_consent" }, apply: false };
   const wifi = (payload.wifi && typeof payload.wifi === "object" && !Array.isArray(payload.wifi) ? payload.wifi : {}) as Record<string, unknown>;
   const kept: Record<string, unknown> = { event_type: "NETWORK_STATUS", wifi_connected: wifi.connected === true };
@@ -144,6 +153,8 @@ export function prepareNetworkStatus(store: Store, sessionId: string, payload: R
   if (ssid) kept.ssid_hash = ssid;
   if (bssid) kept.bssid_hash = bssid;
   if (subnet) kept.gateway_subnet = subnet;
+  // The policy's allowed network names are compared here, on arrival; the name itself is never kept.
+  if (policy.allowedSsids.length) kept.ssid_allowed = typeof wifi.ssid === "string" && policy.allowedSsids.includes(wifi.ssid.trim());
   const peers = finiteNumber(payload.hotspot_peers, 255);
   if (peers !== undefined && Number.isInteger(peers)) kept.hotspot_peers = peers;
   const traffic = (payload.traffic && typeof payload.traffic === "object" && !Array.isArray(payload.traffic) ? payload.traffic : {}) as Record<string, unknown>;
@@ -182,7 +193,8 @@ export function noteNetworkStatus(store: Store, sessionId: string, seq: number, 
     ...(typeof body.ssid_hash === "string" ? { ssid: body.ssid_hash } : {}), ...(typeof body.bssid_hash === "string" ? { bssid: body.bssid_hash } : {}),
     ...(typeof body.gateway_subnet === "string" ? { subnet: body.gateway_subnet } : {}),
     ...(typeof body.hotspot_peers === "number" ? { peers: body.hotspot_peers } : {}),
-    ...(typeof body.tx_kbps === "number" ? { txKbps: body.tx_kbps } : {}), ...(typeof body.rx_kbps === "number" ? { rxKbps: body.rx_kbps } : {}) };
+    ...(typeof body.tx_kbps === "number" ? { txKbps: body.tx_kbps } : {}), ...(typeof body.rx_kbps === "number" ? { rxKbps: body.rx_kbps } : {}),
+    ...(typeof body.ssid_allowed === "boolean" ? { ssidAllowed: body.ssid_allowed } : {}) };
   evaluate(store, s, at, now, true);
 }
 
@@ -210,6 +222,7 @@ export function hotspotVerdict(n: NetworkState | undefined, now: number): Hotspo
   if (!laptop) return { verdict: "unknown", reason: "not_reported" };
   if (now - laptop.at > NETWORK_TIMING.statusStaleMs) return { verdict: "unknown", reason: "stale" };
   if (!laptop.wifi) return { verdict: "off", reason: "not_wifi" };
+  if (laptop.ssidAllowed === false) return { verdict: "off", reason: "ssid_not_allowed" };
   const phone = n?.phone;
   if (phone?.bssid && laptop.bssid) return phone.bssid === laptop.bssid ? { verdict: "on", reason: "bssid" } : { verdict: "off", reason: "bssid_mismatch" };
   if (phone?.ssid && laptop.ssid) return phone.ssid === laptop.ssid ? { verdict: "on", reason: "ssid" } : { verdict: "off", reason: "ssid_mismatch" };
@@ -248,11 +261,11 @@ function wanted(store: Store, s: SessionRow, now: number): Map<string, FindingDe
     // A stale or missing report says nothing new (a disconnect is its own finding); a fresh one that cannot be verified does.
     if (v.verdict === "off" || (v.verdict === "unknown" && v.reason !== "stale" && v.reason !== "not_reported")) out.set("NOT_ON_HOTSPOT", { reason: v.reason });
     const peers = n?.laptop?.peers;
-    if ((v.verdict === "on" || v.verdict === "likely") && typeof peers === "number" && peers > NETWORK_LIMITS.maxPeers) out.set("HOTSPOT_EXTRA_DEVICES", { devices: peers });
+    if ((v.verdict === "on" || v.verdict === "likely") && typeof peers === "number" && peers > policy.maxPeers) out.set("HOTSPOT_EXTRA_DEVICES", { devices: peers });
   }
   const laptop = n?.laptop;
   if (laptop && now - laptop.at <= NETWORK_TIMING.statusStaleMs
-      && ((laptop.txKbps ?? 0) > NETWORK_LIMITS.txKbps || (laptop.rxKbps ?? 0) > NETWORK_LIMITS.rxKbps)) {
+      && ((laptop.txKbps ?? 0) > policy.txKbps || (laptop.rxKbps ?? 0) > policy.rxKbps)) {
     out.set("NETWORK_DATA_SPIKE", { tx_kbps: laptop.txKbps ?? 0, rx_kbps: laptop.rxKbps ?? 0 });
   }
   return out;
@@ -330,6 +343,7 @@ const HOTSPOT_REFUSAL: Record<string, string> = {
   not_reported: "The laptop has not reported its network yet.",
   stale: "The laptop's network report is out of date.",
   not_wifi: "The laptop is not on Wi-Fi.",
+  ssid_not_allowed: "The laptop's Wi-Fi network is not one this exam allows.",
   bssid_mismatch: "The laptop is on a different Wi-Fi network from the phone's hotspot.",
   ssid_mismatch: "The laptop is on a different Wi-Fi network from the phone's hotspot.",
   phone_hotspot_off: "The phone reports its hotspot is off.",

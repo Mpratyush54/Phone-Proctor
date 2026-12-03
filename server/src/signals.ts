@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { LIFECYCLE_TYPES, type Store } from "./store.js";
 import { mediaPolicy } from "./media.js";
-import { consentGranted, consentWithdrawn, integrityAllowed, latestConsents, type ConsentCapability, type ConsentDevice } from "./consent-gate.js";
+import { consentGranted, consentWithdrawn, integrityAllowed, integrityAuditAllowed, latestConsents, type ConsentCapability, type ConsentDevice } from "./consent-gate.js";
 import { supervisionLapsedAt } from "./supervision.js";
 import { persistItem, recordEpisode, type FindingDetails, type FindingSource, type FindingType, type TriageItem } from "./triage.js";
 import { networkWork, type NetworkState } from "./network.js";
@@ -33,6 +33,9 @@ export const NETWORK_TIMING = {
  * - Laptop integrity hints (agent/integrity.py, INTEGRITY_HINT events): more than one display,
  *   remote access, a virtual machine, a virtual camera, another app's window hidden from capture
  *   (app name only). Only with the candidate's laptop.integrity consent (#123, prepareIntegrityHint).
+ *   From laptop.integrity.v2 on, also the running-app and device audit (desktop pp-core audit.rs,
+ *   docs/desktop-app/integrity-audit-spec.md): unsigned apps, blocked apps, script engines,
+ *   remote-desktop connections, Bluetooth/virtual audio, capture cards, USB storage, mirrored displays.
  * - Exam page signals (candidate page → POST /candidate/signal): the page hidden or out of full
  *   screen beyond a short grace period, and blocked copy/paste attempts.
  * - Stream and device loss the server observes itself: the phone lost or unpaired, the laptop
@@ -206,6 +209,13 @@ const SPECS: Record<string, Spec> = {
   VM: { type: "VM", source: "laptop", detector: "laptop-hints", openAfterMs: 0, closeAfterMs: T.hintCloseAfterMs, confidence: 0.8 },
   VIRTUAL_CAMERA: { type: "VIRTUAL_CAMERA", source: "laptop", detector: "laptop-hints", openAfterMs: 0, closeAfterMs: T.hintCloseAfterMs, confidence: 0.7 },
   HIDDEN_OVERLAY: { type: "HIDDEN_OVERLAY", source: "laptop", detector: "laptop-hints", openAfterMs: 0, closeAfterMs: T.hintCloseAfterMs, confidence: 0.9 },
+  // The running-app and device audit (laptop.integrity.v2): the laptop's own report.
+  UNSIGNED_APP: { type: "UNSIGNED_APP", source: "laptop", detector: "laptop-audit", openAfterMs: 0, closeAfterMs: T.hintCloseAfterMs, confidence: 0.7 },
+  BLOCKED_APP: { type: "BLOCKED_APP", source: "laptop", detector: "laptop-audit", openAfterMs: 0, closeAfterMs: T.hintCloseAfterMs, confidence: 0.8 },
+  SCRIPT_ENGINE: { type: "SCRIPT_ENGINE", source: "laptop", detector: "laptop-audit", openAfterMs: 0, closeAfterMs: T.hintCloseAfterMs, confidence: 0.7 },
+  AUDIO_DEVICE: { type: "AUDIO_DEVICE", source: "laptop", detector: "laptop-audit", openAfterMs: 0, closeAfterMs: T.hintCloseAfterMs, confidence: 0.7 },
+  CAPTURE_DEVICE: { type: "CAPTURE_DEVICE", source: "laptop", detector: "laptop-audit", openAfterMs: 0, closeAfterMs: T.hintCloseAfterMs, confidence: 0.7 },
+  USB_STORAGE: { type: "USB_STORAGE", source: "laptop", detector: "laptop-audit", openAfterMs: 0, closeAfterMs: T.hintCloseAfterMs, confidence: 0.7 },
   HINTS_UNAVAILABLE: { type: "HINTS_UNAVAILABLE", source: "server", detector: "hint-stream", openAfterMs: 0, closeAfterMs: 0, confidence: 1 },
   EXAM_WINDOW_LEFT: { type: "EXAM_WINDOW_LEFT", source: "exam_page", detector: "exam-page", openAfterMs: T.windowGraceMs, closeAfterMs: T.windowCloseAfterMs, confidence: 0.9 },
   PHONE_LOST: { type: "PHONE_LOST", source: "server", detector: "phone-presence", openAfterMs: 0, closeAfterMs: 0, confidence: 1 },
@@ -528,7 +538,15 @@ function follow(store: Store, s: SessionRow, key: string, facts: Facts | undefin
 
 // ---------------------------------------------------------------- laptop integrity hints
 
-const HINT_FIELDS = ["monitor_count", "remote_session", "remote_tools", "hypervisor", "virtual_cameras", "capture_excluded_windows"] as const;
+/** The original hints (agent/integrity.py, laptop.integrity.v1). */
+const BASE_HINT_FIELDS = ["monitor_count", "remote_session", "remote_tools", "hypervisor", "virtual_cameras", "capture_excluded_windows"] as const;
+/**
+ * The running-app and device audit (desktop pp-core audit.rs, docs/desktop-app/integrity-audit-spec.md),
+ * kept only from a laptop whose candidate agreed to laptop.integrity.v2 or later (integrityAuditAllowed).
+ */
+export const AUDIT_HINT_FIELDS = ["display_targets", "untrusted_processes", "blocked_apps", "script_engines", "remote_connections", "audio_devices",
+  "capture_devices", "usb_storage"] as const;
+const HINT_FIELDS = [...BASE_HINT_FIELDS, ...AUDIT_HINT_FIELDS] as const;
 type HintField = typeof HINT_FIELDS[number];
 const UNKNOWN = Symbol("unknown");
 const INVALID = Symbol("invalid");
@@ -565,16 +583,85 @@ function excludedWindows(value: unknown) {
   return list;
 }
 
+/** Signature states the laptop reports for an app outside the trusted publishers. */
+export const APP_SIGNATURE_STATUSES = ["unsigned", "invalid", "untrusted_signer"] as const;
+/** Block-list categories the laptop reports (audit.rs BLOCKLIST; script engines come as `script_engines`). */
+export const BLOCKED_APP_CATEGORIES = ["browser", "chat", "remote", "recorder"] as const;
+export const AUDIO_KINDS = ["bluetooth", "virtual", "loopback"] as const;
+export const REMOTE_PROTOCOLS = ["rdp", "vnc", "teamviewer", "anydesk"] as const;
+/** Rows of a list field the server keeps (the laptop sends at most 20). */
+const MAX_AUDIT_ROWS = 20;
+
+type UntrustedApp = { name: string; status: typeof APP_SIGNATURE_STATUSES[number]; signer?: string };
+type BlockedApp = { name: string; category: typeof BLOCKED_APP_CATEGORIES[number]; has_window: boolean; connections?: number };
+type RemoteConnection = { process: string; port: number; protocol: string; direction: "inbound" | "outbound" };
+type AudioDevice = { name: string; kind: typeof AUDIO_KINDS[number] };
+
+const isRow = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+const oneOf = <T extends string>(list: readonly T[], v: unknown): T | undefined => typeof v === "string" && (list as readonly string[]).includes(v) ? v as T : undefined;
+const count = (v: unknown, max: number) => typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= max ? v : undefined;
+
+/** A list of objects, each kept by `row` (undefined: the whole field is invalid). */
+function rows<T>(value: unknown, row: (r: Record<string, unknown>) => T | undefined): T[] | typeof INVALID {
+  if (!Array.isArray(value) || !value.every(isRow)) return INVALID;
+  const out: T[] = [];
+  for (const r of value.slice(0, MAX_AUDIT_ROWS)) {
+    const kept = row(r);
+    if (kept === undefined) return INVALID;
+    out.push(kept);
+  }
+  return out;
+}
+
+const untrustedRow = (r: Record<string, unknown>): UntrustedApp | undefined => {
+  const status = oneOf(APP_SIGNATURE_STATUSES, r.status);
+  if (typeof r.name !== "string" || !status || (r.signer !== undefined && typeof r.signer !== "string")) return undefined;
+  return { name: text(r.name, 60), status, ...(typeof r.signer === "string" ? { signer: text(r.signer) } : {}) };
+};
+const blockedRow = (r: Record<string, unknown>): BlockedApp | undefined => {
+  const category = oneOf(BLOCKED_APP_CATEGORIES, r.category);
+  const connections = r.connections === undefined ? undefined : count(r.connections, 100_000);
+  if (typeof r.name !== "string" || !category || typeof r.has_window !== "boolean" || (r.connections !== undefined && connections === undefined)) return undefined;
+  return { name: text(r.name, 60), category, has_window: r.has_window, ...(connections !== undefined ? { connections } : {}) };
+};
+const connectionRow = (r: Record<string, unknown>): RemoteConnection | undefined => {
+  const port = count(r.port, 65_535);
+  const direction = oneOf(["inbound", "outbound"] as const, r.direction);
+  if (typeof r.process !== "string" || port === undefined || !direction) return undefined;
+  return { process: text(r.process, 60), port, protocol: oneOf(REMOTE_PROTOCOLS, r.protocol) ?? "other", direction };
+};
+const audioRow = (r: Record<string, unknown>): AudioDevice | undefined => {
+  const kind = oneOf(AUDIO_KINDS, r.kind);
+  return typeof r.name === "string" && kind ? { name: text(r.name, 60), kind } : undefined;
+};
+
 function parseField(field: HintField, value: unknown) {
   if (value === "unknown" || value === undefined) return UNKNOWN;
   switch (field) {
-    case "monitor_count": return Number.isInteger(value) && (value as number) >= 1 && (value as number) <= 64 ? value as number : INVALID;
+    case "monitor_count":
+    case "display_targets": return Number.isInteger(value) && (value as number) >= (field === "monitor_count" ? 1 : 0) && (value as number) <= 64 ? value as number : INVALID;
     case "remote_session":
     case "hypervisor": return typeof value === "boolean" ? value : INVALID;
     case "remote_tools":
-    case "virtual_cameras": return names(value);
+    case "virtual_cameras":
+    case "script_engines":
+    case "capture_devices":
+    case "usb_storage": return names(value);
     case "capture_excluded_windows": return excludedWindows(value);
+    case "untrusted_processes": return rows(value, untrustedRow);
+    case "blocked_apps": return rows(value, blockedRow);
+    case "remote_connections": return rows(value, connectionRow);
+    case "audio_devices": return rows(value, audioRow);
   }
+}
+
+/** Only the known keys of each row of an audit field (rows the server cannot read are kept as they are, and flagged as conflicting). */
+function minimalAudit(field: typeof AUDIT_HINT_FIELDS[number], value: unknown) {
+  const keep = { untrusted_processes: ["name", "status", "signer"], blocked_apps: ["name", "category", "has_window", "connections"],
+    remote_connections: ["process", "port", "protocol", "direction"], audio_devices: ["name", "kind"] } as Record<string, string[]>;
+  const keys = keep[field];
+  if (!keys || !Array.isArray(value)) return value;
+  return value.slice(0, MAX_AUDIT_ROWS).map((row) => isRow(row) ? Object.fromEntries(keys.filter((k) => row[k] !== undefined).map((k) => [k, row[k]])) : row);
 }
 
 /**
@@ -584,19 +671,51 @@ function parseField(field: HintField, value: unknown) {
  * reduced to its app name (and the capture-affinity flag): a title an older laptop app still sends
  * is dropped on arrival, because the app name is enough to raise the review signal and a title can
  * reveal private content (a chat partner, a document name, a medical result).
+ *
+ * The running-app and device audit (AUDIT_HINT_FIELDS and its `process_summary` counts) is kept only
+ * when the candidate agreed to laptop.integrity.v2 or later, the notice that names it; each of its
+ * rows keeps only its known keys. A laptop whose candidate agreed to laptop.integrity.v1 keeps
+ * sending the original six hints.
  */
 export function prepareIntegrityHint(store: Store, sessionId: string, payload: Record<string, unknown>): { payload: Record<string, unknown>; apply: boolean } {
   if (!integrityAllowed(store, sessionId)) return { payload: { event_type: "INTEGRITY_HINT", withheld: "no_consent" }, apply: false };
   const hints = payload.hints;
   if (!hints || typeof hints !== "object" || Array.isArray(hints)) return { payload, apply: true };
-  const windows = (hints as Record<string, unknown>).capture_excluded_windows;
-  if (!Array.isArray(windows)) return { payload, apply: true };
-  const minimal = windows.map((w) => {
-    if (!w || typeof w !== "object" || Array.isArray(w)) return w;
-    const row = w as { process?: unknown; affinity?: unknown };
-    return { ...(row.process !== undefined ? { process: row.process } : {}), ...(row.affinity !== undefined ? { affinity: row.affinity } : {}) };
-  });
-  return { payload: { ...payload, hints: { ...hints, capture_excluded_windows: minimal } }, apply: true };
+  const kept: Record<string, unknown> = { ...hints };
+  const windows = kept.capture_excluded_windows;
+  if (Array.isArray(windows)) {
+    kept.capture_excluded_windows = windows.map((w) => {
+      if (!w || typeof w !== "object" || Array.isArray(w)) return w;
+      const row = w as { process?: unknown; affinity?: unknown };
+      return { ...(row.process !== undefined ? { process: row.process } : {}), ...(row.affinity !== undefined ? { affinity: row.affinity } : {}) };
+    });
+  }
+  const audit = integrityAuditAllowed(store, sessionId);
+  for (const field of AUDIT_HINT_FIELDS) {
+    if (!(field in kept)) continue;
+    if (audit) kept[field] = minimalAudit(field, kept[field]);
+    else delete kept[field];
+  }
+  if ("process_summary" in kept) {
+    const summary = kept.process_summary;
+    if (audit && isRow(summary)) {
+      kept.process_summary = Object.fromEntries(["total", "trusted", "unsigned", "invalid", "untrusted_signer", "unverified"]
+        .map((k) => [k, count(summary[k], 100_000)]).filter(([, v]) => v !== undefined));
+    } else delete kept.process_summary;
+  }
+  let changed = payload.changed;
+  if (!audit && Array.isArray(changed)) changed = changed.filter((f) => !(AUDIT_HINT_FIELDS as readonly unknown[]).includes(f));
+  return { payload: { ...payload, hints: kept, ...(changed !== undefined ? { changed } : {}) }, apply: true };
+}
+
+/**
+ * Which blocked apps count (BLOCKED_APP). Chat, meeting and recording apps count whenever they run:
+ * one minimised to the tray still shows messages or records. A browser counts when it shows a window
+ * (on any virtual desktop): Edge and Chrome keep window-less background processes on many laptops.
+ * Remote-access apps are REMOTE_CONTROL.
+ */
+export function blockedAppsThatCount(list: readonly BlockedApp[]): BlockedApp[] {
+  return list.filter((a) => a.category === "chat" || a.category === "recorder" || (a.category === "browser" && a.has_window));
 }
 
 /**
@@ -643,16 +762,49 @@ export function noteIntegrityHint(store: Store, sessionId: string, seq: number, 
     const value = values[field] as never;
     if (on(value)) hold(store, s, key, at, details(value), now); else release(store, s, key, at);
   };
-  flag("MULTI_MONITOR", "monitor_count", (n: number) => n >= 2, (n: number) => ({ monitors: n }));
+  const distinct = (list: string[]) => [...new Set(list)].slice(0, MAX_NAMES);
+
+  // More than one display: the desktop's monitor count, or active display outputs (a mirrored
+  // display is one monitor to the desktop). Either sign holds it; only every known one clear releases it.
+  const monitors = known("monitor_count") ? values.monitor_count as number : undefined;
+  const targets = known("display_targets") ? values.display_targets as number : undefined;
+  if ((monitors ?? 0) >= 2 || (targets ?? 0) >= 2) {
+    hold(store, s, "MULTI_MONITOR", at, { ...(monitors !== undefined ? { monitors } : {}), ...((targets ?? 0) >= 2 && targets !== monitors ? { display_targets: targets! } : {}) }, now);
+  } else if (monitors !== undefined || targets !== undefined) release(store, s, "MULTI_MONITOR", at);
+
   flag("VM", "hypervisor", (v: boolean) => v, () => ({}));
   flag("VIRTUAL_CAMERA", "virtual_cameras", (list: string[]) => list.length > 0, (list: string[]) => ({ cameras: list }));
   flag("HIDDEN_OVERLAY", "capture_excluded_windows", (list: string[]) => list.length > 0,
     (list: string[]) => ({ windows: list, ...(impersonated.has(list) ? { impersonation: true } : {}) }));
-  // Remote access: either sign is enough to hold it; only both known and clear release it.
+
+  // The running-app and device audit.
+  flag("UNSIGNED_APP", "untrusted_processes", (list: UntrustedApp[]) => list.some((a) => a.status !== "untrusted_signer"), (list: UntrustedApp[]) => {
+    const unsigned = distinct(list.filter((a) => a.status === "unsigned").map((a) => a.name));
+    const invalid = distinct(list.filter((a) => a.status === "invalid").map((a) => a.name));
+    return { ...(unsigned.length ? { unsigned } : {}), ...(invalid.length ? { invalid } : {}) };
+  });
+  flag("BLOCKED_APP", "blocked_apps", (list: BlockedApp[]) => blockedAppsThatCount(list).length > 0, (list: BlockedApp[]) => {
+    const counted = blockedAppsThatCount(list);
+    const connected = distinct(counted.filter((a) => (a.connections ?? 0) > 0).map((a) => a.name));
+    return { apps: distinct(counted.map((a) => a.name)), categories: distinct(counted.map((a) => a.category)).sort(), ...(connected.length ? { connected } : {}) };
+  });
+  flag("SCRIPT_ENGINE", "script_engines", (list: string[]) => list.length > 0, (list: string[]) => ({ engines: list }));
+  flag("AUDIO_DEVICE", "audio_devices", (list: AudioDevice[]) => list.length > 0,
+    (list: AudioDevice[]) => ({ devices: distinct(list.map((d) => d.name)), kinds: distinct(list.map((d) => d.kind)).sort() }));
+  flag("CAPTURE_DEVICE", "capture_devices", (list: string[]) => list.length > 0, (list: string[]) => ({ devices: list }));
+  flag("USB_STORAGE", "usb_storage", (list: string[]) => list.length > 0, (list: string[]) => ({ devices: list }));
+
+  // Remote access: a remote session, a remote-access app (by the original name list or the audit's
+  // block list) or a connection on a remote-desktop port. Any sign holds it; it is released when the
+  // session and the original app list are known and clear and no other known sign remains.
   const tools = known("remote_tools") ? values.remote_tools as string[] : undefined;
   const session = known("remote_session") ? values.remote_session as boolean : undefined;
-  if (session === true || (tools && tools.length)) hold(store, s, "REMOTE_CONTROL", at, { tools: tools ?? [], remote_session: session === true }, now);
-  else if (session === false && tools) release(store, s, "REMOTE_CONTROL", at);
+  const remoteApps = known("blocked_apps") ? (values.blocked_apps as BlockedApp[]).filter((a) => a.category === "remote").map((a) => a.name) : [];
+  const connections = known("remote_connections") ? (values.remote_connections as RemoteConnection[]).map((c) => `${c.process} ${c.protocol} ${c.direction}`) : [];
+  const allTools = distinct([...(tools ?? []), ...remoteApps]);
+  if (session === true || allTools.length || connections.length) {
+    hold(store, s, "REMOTE_CONTROL", at, { tools: allTools, remote_session: session === true, ...(connections.length ? { connections: distinct(connections) } : {}) }, now);
+  } else if (session === false && tools) release(store, s, "REMOTE_CONTROL", at);
 }
 
 // ---------------------------------------------------------------- Windows exam lockdown

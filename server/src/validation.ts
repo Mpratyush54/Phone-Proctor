@@ -21,6 +21,21 @@ const capabilityShape = {
   /** The laptop must be connected over Wi-Fi to the paired phone's hotspot (network.ts). Off by default. */
   hotspot_required: z.boolean().optional(),
   /**
+   * Hotspot exams only (network.ts). Wi-Fi network names (SSIDs) the laptop may use; empty or absent:
+   * any network that is verifiably the paired phone's hotspot. A name outside the list counts as not on
+   * the hotspot (`ssid_not_allowed`). Compared on arrival and never stored (only per-session hashes are).
+   */
+  hotspot_allowed_ssids: z.array(z.string().trim().min(1).max(32)).max(20)
+    .refine((names) => new Set(names).size === names.length, "network names must not repeat").optional(),
+  /** Other devices allowed on the phone's hotspot besides the laptop (default 0). */
+  hotspot_max_devices: z.number().int().min(0).max(20).optional(),
+  /**
+   * Laptop traffic (kbit/s, sustained for a minute) that counts as a data spike (NETWORK_DATA_SPIKE).
+   * Defaults 8000 up and 20000 down (network.ts NETWORK_LIMITS); the exam's own live media sends up to about 4000.
+   */
+  data_spike_tx_kbps: z.number().int().min(1_000).max(1_000_000).optional(),
+  data_spike_rx_kbps: z.number().int().min(1_000).max(10_000_000).optional(),
+  /**
    * Windows exam lockdown in the candidate desktop app: while the exam runs the app blocks the shortcuts
    * that leave the exam window, keeps it on top and reports attempts (LOCKDOWN events, signals.ts).
    * Default on for new exams (SECURE_DEFAULT_POLICY); absent on an older policy means off.
