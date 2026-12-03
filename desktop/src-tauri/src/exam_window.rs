@@ -205,7 +205,8 @@ pub fn start_monitor(app: AppHandle) {
                 // The main window in front is a leave; the exam window or one of its dialogs is not.
                 let main_focused = app.get_webview_window("main").and_then(|w| w.is_focused().ok()).unwrap_or(false);
                 let focused = focused || (!main_focused && exists && app_in_foreground(false));
-                let present = exists && visible && !minimized && fullscreen && focused;
+                // Other apps still open before a locked exam: not ready (crate::apps).
+                let present = exists && visible && !minimized && fullscreen && focused && session.apps_clear.load(Ordering::SeqCst);
                 session.workspace.update(present);
                 controller.workspace_ready.store(session.workspace.ready(), Ordering::Relaxed);
                 let active = session.exam_active.load(Ordering::SeqCst);

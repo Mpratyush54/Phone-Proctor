@@ -13,6 +13,7 @@
     "allow-choose-exam",
     "allow-back-to-sign-in",
     "allow-submit-consent",
-    "allow-retry"
+    "allow-retry",
+    "allow-close-other-apps"
   ]
 }

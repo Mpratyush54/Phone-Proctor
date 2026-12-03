@@ -65,11 +65,25 @@ pub trait HookOs: Send + Sync + 'static {
     fn dismiss_shell_ui(&self, _window: u64) -> bool {
         false
     }
+    /// Hook thread, every tick: whether `window` is on the virtual desktop the user is looking at.
+    /// `None` when the OS cannot tell (no virtual desktops, the shell's service is unavailable).
+    /// Must never block: Windows answers from the last check a worker made.
+    fn window_on_current_desktop(&self, _window: u64) -> Option<bool> {
+        None
+    }
+    /// Hook thread: move `window` (one of the app's own) onto the virtual desktop the user is
+    /// looking at. Must never block (Windows: done on a worker).
+    fn move_to_current_desktop(&self, _window: u64) -> bool {
+        false
+    }
 }
 
 /// A window that keeps the foreground this long despite being forced back is dismissed if it is
 /// shell UI, at most once per this interval.
 const STUBBORN_AFTER_S: f64 = 0.5;
+/// No foreground window at all for this long, although the exam window is forced back every
+/// tick, is a leave (a switch in progress settles well within it).
+const NO_FOREGROUND_LEAVE_S: f64 = 1.0;
 const DISMISS_EVERY_S: f64 = 1.0;
 
 /// Support diagnostics: `PHONE_PROCTOR_LOCKDOWN_TRACE=<file>` (or an existing
@@ -343,6 +357,7 @@ struct TickCtx {
 fn tick_fn(ctx: TickCtx) -> TickFn {
     let TickCtx { shared, os, clock, window, own_pid, log_only, hung_after_s } = ctx;
     let mut lost_since: Option<f64> = None;
+    let mut no_foreground_since: Option<f64> = None;
     let mut secure = false;
     let mut next_topmost = 0.0;
     let mut next_cover = 0.0;
@@ -374,7 +389,17 @@ fn tick_fn(ctx: TickCtx) -> TickFn {
             } else {
                 secure = false;
                 let fg = os.foreground_window();
-                if fg == window || (fg != 0 && os.window_pid(fg) == own_pid) {
+                // A touchpad swipe to another virtual desktop is not a key the hook can swallow:
+                // the exam window stays behind on the old desktop, where forcing it to the front
+                // fails silently, and the foreground is often nothing at all.
+                let off_desktop = os.window_on_current_desktop(window) == Some(false);
+                let ours = fg == window || (fg != 0 && os.window_pid(fg) == own_pid);
+                if fg == 0 {
+                    no_foreground_since.get_or_insert(now);
+                } else {
+                    no_foreground_since = None;
+                }
+                if ours && !off_desktop {
                     // The exam window or one of the app's own dialogs (an invigilator warning).
                     lost_since = None;
                     if !log_only && now >= next_topmost {
@@ -386,13 +411,28 @@ fn tick_fn(ctx: TickCtx) -> TickFn {
                         os.cover_other_monitors(window);
                     }
                 } else {
-                    if fg != 0 && lost_since.is_none() {
-                        // Another app took the foreground (none at all is a switch in progress).
-                        lost_since = Some(now);
-                        shared.note(Note::Returned);
-                        trace(&format!("foreground lost {now:.3} to {fg:#x} pid {}", os.window_pid(fg)));
+                    if lost_since.is_none() {
+                        // Another virtual desktop, or another app in front, is a leave at once. No
+                        // foreground at all is a switch in progress, unless it lasts.
+                        let no_foreground_for = no_foreground_since.map_or(0.0, |since| now - since);
+                        let note = if off_desktop {
+                            Some(Note::VirtualDesktop)
+                        } else if fg != 0 || no_foreground_for >= NO_FOREGROUND_LEAVE_S {
+                            Some(Note::Returned)
+                        } else {
+                            None
+                        };
+                        if let Some(note) = note {
+                            lost_since = Some(now);
+                            shared.note(note);
+                            trace(&format!("foreground lost {now:.3} to {fg:#x} pid {} ({note:?})", if fg == 0 { 0 } else { os.window_pid(fg) }));
+                        }
                     }
                     if !log_only {
+                        if off_desktop {
+                            // Onto the desktop the candidate is looking at, then to the front.
+                            os.move_to_current_desktop(window);
+                        }
                         os.force_foreground(window);
                         // Shell UI (a flyout above every topmost window) that will not yield.
                         let stubborn = lost_since.is_some_and(|since| now - since >= STUBBORN_AFTER_S);
@@ -461,6 +501,11 @@ mod tests {
         /// The next this many forces fail (the app keeps the foreground for now).
         fail_forces: u32,
         dismissed: Vec<u64>,
+        /// Virtual desktops: `None` when the fake OS has none (it cannot tell).
+        current_desktop: Option<u32>,
+        /// The virtual desktop the exam window is on.
+        exam_desktop: u32,
+        moved: Vec<u64>,
     }
 
     /// Stands in for user32: records every call; the hook loop blocks until stopped like the real one.
@@ -480,8 +525,9 @@ mod tests {
                 wake: std::sync::Condvar::new(),
             })
         }
+        /// Poison-tolerant: a failed assertion must not turn into an abort when the engine drops.
         fn st(&self) -> std::sync::MutexGuard<'_, FakeState> {
-            self.state.lock().unwrap()
+            self.state.lock().unwrap_or_else(|e| e.into_inner())
         }
         fn press(&self, vk: u32, down: bool, alt: bool, extra: usize) -> bool {
             let mut key = self.on_key.lock().unwrap();
@@ -526,7 +572,7 @@ mod tests {
             ready(true, 42);
             let mut st = self.st();
             while !st.stopped && !st.fail_loop {
-                st = self.wake.wait_timeout(st, Duration::from_secs(30)).unwrap().0;
+                st = self.wake.wait_timeout(st, Duration::from_secs(30)).unwrap_or_else(|e| e.into_inner()).0;
             }
             st.hooked = false;
             st.unhooks += 1;
@@ -553,6 +599,10 @@ mod tests {
         fn force_foreground(&self, window: u64) -> bool {
             let mut st = self.st();
             st.forced.push(window);
+            if window == EXAM && st.current_desktop.is_some_and(|d| d != st.exam_desktop) {
+                // Like SetForegroundWindow on a window of another virtual desktop: fails silently.
+                return false;
+            }
             if st.stubborn {
                 return false; // shell UI above every topmost window keeps the foreground
             }
@@ -592,6 +642,22 @@ mod tests {
         }
         fn cover_other_monitors(&self, _window: u64) {
             self.st().covers += 1;
+        }
+        fn window_on_current_desktop(&self, window: u64) -> Option<bool> {
+            let st = self.st();
+            let current = st.current_desktop?;
+            Some(window != EXAM || st.exam_desktop == current)
+        }
+        fn move_to_current_desktop(&self, window: u64) -> bool {
+            let mut st = self.st();
+            st.moved.push(window);
+            match st.current_desktop {
+                Some(current) if window == EXAM => {
+                    st.exam_desktop = current;
+                    true
+                }
+                _ => false,
+            }
         }
     }
 
@@ -927,6 +993,118 @@ mod tests {
         os.tick();
         clock.advance(2.0);
         assert!(!actions(&engine.drain(false)).contains(&"returned".to_owned()));
+    }
+
+    /// The candidate swipes (four-finger touchpad gesture) to virtual desktop 2: nothing is in the
+    /// foreground there, and the exam window stays behind on desktop 1.
+    fn swipe_to_another_desktop(os: &FakeOs) {
+        let mut st = os.st();
+        st.current_desktop = Some(2);
+        st.foreground = 0;
+    }
+
+    #[test]
+    fn a_swipe_to_another_virtual_desktop_brings_the_exam_onto_it_and_counts_once() {
+        let (mut engine, os, clock) = make(false);
+        os.st().current_desktop = Some(1);
+        os.st().exam_desktop = 1;
+        engine.engage(EXAM, &policy(&[])).unwrap();
+        let mut events = engine.drain(true);
+        os.st().forced.clear();
+        swipe_to_another_desktop(&os);
+        os.tick();
+        assert_eq!(os.st().moved, vec![EXAM], "moved onto the desktop the candidate is looking at");
+        assert_eq!(os.st().exam_desktop, 2);
+        assert_eq!(os.st().foreground, EXAM, "and forced back in front");
+        for _ in 0..5 {
+            clock.advance(0.1);
+            events.extend(engine.drain(false));
+            os.tick();
+        }
+        assert_eq!(os.st().moved.len(), 1, "nothing more to do once it is back");
+        clock.advance(2.0);
+        events.extend(engine.drain(true));
+        assert_eq!(events, vec![serde_json::json!({"action": "returned", "count": 1, "virtual_desktop": 1})]);
+    }
+
+    #[test]
+    fn a_swipe_to_a_desktop_with_another_app_in_front_is_still_a_virtual_desktop_return() {
+        let (mut engine, os, clock) = make(false);
+        os.st().current_desktop = Some(1);
+        os.st().exam_desktop = 1;
+        engine.engage(EXAM, &policy(&[])).unwrap();
+        let mut events = engine.drain(true);
+        swipe_to_another_desktop(&os);
+        os.st().foreground = OTHER; // a browser left open on desktop 2
+        os.tick();
+        let (desktop, foreground) = {
+            let st = os.st();
+            (st.exam_desktop, st.foreground)
+        };
+        assert_eq!((desktop, foreground), (2, EXAM));
+        clock.advance(2.0);
+        events.extend(engine.drain(true));
+        assert_eq!(events, vec![serde_json::json!({"action": "returned", "count": 1, "virtual_desktop": 1})]);
+    }
+
+    #[test]
+    fn log_only_counts_a_virtual_desktop_switch_but_moves_nothing() {
+        let (mut engine, os, clock) = make(true);
+        os.st().current_desktop = Some(1);
+        os.st().exam_desktop = 1;
+        engine.engage(EXAM, &policy(&[])).unwrap();
+        swipe_to_another_desktop(&os);
+        os.tick();
+        os.tick();
+        assert!(os.st().moved.is_empty() && os.st().forced.is_empty());
+        clock.advance(2.0);
+        assert!(engine.drain(true).contains(&serde_json::json!({"action": "returned", "count": 1, "virtual_desktop": 1})));
+    }
+
+    #[test]
+    fn no_foreground_window_for_a_second_is_a_leave_even_when_desktops_are_unknown() {
+        // The fake cannot tell virtual desktops apart (as when the shell's service is missing):
+        // a foreground that stays empty although the exam is forced back is still a leave.
+        let (mut engine, os, clock) = make(false);
+        engine.engage(EXAM, &policy(&[])).unwrap();
+        let mut events = engine.drain(true);
+        {
+            let mut st = os.st();
+            st.foreground = 0;
+            st.fail_forces = 1000;
+        }
+        os.tick();
+        clock.advance(0.5);
+        events.extend(engine.drain(false));
+        os.tick();
+        assert!(!actions(&events).contains(&"returned".to_owned()), "half a second: still a switch in progress");
+        clock.advance(0.6);
+        events.extend(engine.drain(false));
+        os.tick();
+        for _ in 0..10 {
+            clock.advance(0.1);
+            events.extend(engine.drain(false));
+            os.tick();
+        }
+        assert!(os.st().forced.len() >= 12, "forced back on every tick meanwhile");
+        clock.advance(2.0);
+        events.extend(engine.drain(true));
+        assert_eq!(events, vec![serde_json::json!({"action": "returned", "count": 1})], "one leave, counted once");
+    }
+
+    #[test]
+    fn the_exam_on_the_current_desktop_is_not_moved() {
+        let (mut engine, os, clock) = make(false);
+        os.st().current_desktop = Some(1);
+        os.st().exam_desktop = 1;
+        engine.engage(EXAM, &policy(&[])).unwrap();
+        for _ in 0..10 {
+            clock.advance(0.5);
+            engine.drain(false);
+            os.tick();
+        }
+        assert!(os.st().moved.is_empty());
+        assert!(engine.drain(true).is_empty());
     }
 
     #[test]

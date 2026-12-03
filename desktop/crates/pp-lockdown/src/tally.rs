@@ -17,6 +17,10 @@ pub enum Note {
     Blocked(&'static str),
     /// Another app took the foreground and the exam window was brought back.
     Returned,
+    /// The candidate switched to another virtual desktop (Windows: Win+Ctrl+arrows are blocked,
+    /// but a touchpad swipe is not) and the exam window was moved onto it and brought back.
+    /// Reported as a `returned` with a `virtual_desktop` count of its own.
+    VirtualDesktop,
     /// The secure desktop (Ctrl+Alt+Del, lock screen, UAC) took the input.
     SecureDesktop,
     /// Ctrl+Alt+Del itself was seen (it cannot be blocked).
@@ -31,6 +35,7 @@ pub struct Tally {
     blocked: u64,
     keys: BTreeSet<&'static str>,
     returned: u64,
+    virtual_desktop: u64,
     secure: u64,
     ctrl_alt_del: u64,
     tools: BTreeSet<&'static str>,
@@ -49,6 +54,10 @@ impl Tally {
                 self.keys.insert(reason);
             }
             Note::Returned => self.returned += 1,
+            Note::VirtualDesktop => {
+                self.returned += 1;
+                self.virtual_desktop += 1;
+            }
             Note::SecureDesktop => self.secure += 1,
             Note::CtrlAltDel => self.ctrl_alt_del += 1,
             Note::Replayed(tool) => {
@@ -73,7 +82,13 @@ impl Tally {
             events.push(json!({"action": verb, "attempts": self.blocked, "keys": self.keys.iter().collect::<Vec<_>>()}));
         }
         if self.returned > 0 {
-            events.push(json!({"action": "returned", "count": self.returned}));
+            // `count` includes the virtual-desktop returns, so a server that does not know the
+            // `virtual_desktop` field still counts every one of them.
+            let mut event = json!({"action": "returned", "count": self.returned});
+            if self.virtual_desktop > 0 {
+                event["virtual_desktop"] = json!(self.virtual_desktop);
+            }
+            events.push(event);
         }
         if self.secure > 0 || self.ctrl_alt_del > 0 {
             events.push(json!({"action": "secure_desktop", "count": self.secure, "ctrl_alt_del": self.ctrl_alt_del}));
@@ -116,6 +131,17 @@ mod tests {
             tally.flush(0.5, true),
             vec![json!({"action": "secure_desktop", "count": 1, "ctrl_alt_del": 1}), json!({"action": "assistive", "tools": ["narrator"]})]
         );
+    }
+
+    #[test]
+    fn a_virtual_desktop_switch_is_a_return_with_its_own_count() {
+        let mut tally = Tally::new(false);
+        tally.add(Note::Returned);
+        tally.add(Note::VirtualDesktop);
+        tally.add(Note::VirtualDesktop);
+        assert_eq!(tally.flush(10.0, false), vec![json!({"action": "returned", "count": 3, "virtual_desktop": 2})]);
+        tally.add(Note::Returned);
+        assert_eq!(tally.flush(20.0, false), vec![json!({"action": "returned", "count": 1})], "no field when there was none");
     }
 
     #[test]

@@ -20,6 +20,7 @@
 //! (server/src/signals.ts LOCKDOWN_ACTIONS / LOCKDOWN_KEYS / LOCKDOWN_REASONS): the protocol is
 //! unchanged.
 
+pub mod apps;
 pub mod enforcer;
 pub mod engine;
 pub mod keys;
@@ -28,6 +29,8 @@ pub mod tally;
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(windows)]
+pub mod vdesktop;
 #[cfg(windows)]
 pub mod windows;
 

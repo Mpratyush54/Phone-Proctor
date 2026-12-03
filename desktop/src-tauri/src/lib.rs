@@ -6,6 +6,7 @@
 //! their capability lists. Phase 2 adds the privileged network-lock service as a second process
 //! (named pipe, docs/desktop-app/network-lock-spec.md) and the lockdown backends (pp-lockdown).
 
+mod apps;
 mod commands;
 mod controller;
 mod exam_window;
@@ -169,7 +170,8 @@ pub fn run() {
             match controller {
                 Ok(controller) => {
                     app.manage(Arc::new(controller));
-                    exam_window::start_monitor(handle);
+                    exam_window::start_monitor(handle.clone());
+                    apps::start_monitor(handle);
                     Ok(())
                 }
                 Err(message) => fail(&handle, message),
@@ -218,6 +220,7 @@ pub fn run() {
             commands::back_to_sign_in,
             commands::submit_consent,
             commands::retry,
+            commands::close_other_apps,
             commands::candidate_call,
             commands::candidate_join,
             commands::candidate_sign_in_again,

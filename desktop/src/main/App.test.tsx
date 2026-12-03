@@ -77,4 +77,51 @@ describe("app screens", () => {
     expect(screen.queryByText(/Shared live|Live sharing/)).toBeNull();
   });
 
+  describe("close other apps (locked exam)", () => {
+    const apps = [{ id: 101, title: "Untitled - Notepad", app: "notepad" }, { id: 202, title: "Downloads", app: "File Explorer" }, { id: 303, title: "Settings", app: "" }];
+    const closing = { screen: "close_apps" as const, busy: false, can_reconnect: false, other_apps: apps };
+
+    it("lists every other app and offers no way on while any is open", async () => {
+      transport({ get_state: closing });
+      render(<App/>);
+      await act(async () => undefined);
+      expect(screen.getByText("Close your other apps")).toBeTruthy();
+      expect(screen.getByRole("status").textContent).toBe("3 apps are still open");
+      const list = screen.getByRole("list", { name: "Apps to close" });
+      expect([...list.querySelectorAll("li b")].map((b) => b.textContent)).toEqual(["Untitled - Notepad", "Downloads", "Settings"]);
+      expect(list.textContent).toContain("File Explorer");
+      expect(screen.queryByText(/^Continue$/)).toBeNull();
+      expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual(["Close them for me"]);
+    });
+
+    it("Close them for me asks Rust to close them and shows what happened", async () => {
+      const notice = "Your other apps were asked to close. If one asks whether to save your work, answer it. This list updates by itself.";
+      const t = transport({ get_state: closing, close_other_apps: { ...closing, notice } });
+      render(<App/>);
+      await act(async () => undefined);
+      await act(async () => { fireEvent.click(screen.getByText("Close them for me")); });
+      expect(t.calls.filter(([c]) => c === "close_other_apps")).toEqual([["close_other_apps", undefined]]);
+      expect(screen.getByText(notice)).toBeTruthy();
+    });
+
+    it("the list updates live, and the screen moves on only when Rust says so", async () => {
+      const t = transport({ get_state: closing });
+      render(<App/>);
+      await act(async () => undefined);
+      await act(async () => t.push({ ...closing, other_apps: [apps[0]] }));
+      expect(screen.getByRole("status").textContent).toBe("1 app is still open");
+      expect(screen.queryByText("Downloads")).toBeNull();
+      await act(async () => t.push({ screen: "waiting", busy: false, can_reconnect: false, waiting: { title: "Waiting for your invigilator", detail: "Keep this app open." } }));
+      expect(screen.getByText("Waiting for your invigilator")).toBeTruthy();
+      expect(screen.queryByText("Close your other apps")).toBeNull();
+    });
+
+    it("an empty list (before Rust moves on) cannot be closed again", async () => {
+      transport({ get_state: { ...closing, other_apps: [] } });
+      render(<App/>);
+      await act(async () => undefined);
+      expect((screen.getByText("Close them for me") as HTMLButtonElement).disabled).toBe(true);
+    });
+  });
+
 });
