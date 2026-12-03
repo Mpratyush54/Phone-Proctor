@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en-IN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Privacy, consent and retention · Phone-Proctor</title>
+<meta name="description" content="What Phone-Proctor collects during an online exam, how consent works, what is recorded, how long it is kept, and how candidates can get or erase their data.">
+<link rel="canonical" href="https://mpratyush54.github.io/Phone-Proctor/privacy.html">
+<meta name="theme-color" content="#ffffff">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Phone-Proctor">
+<meta property="og:title" content="Privacy, consent and retention · Phone-Proctor">
+<meta property="og:description" content="What is collected during an exam, how consent works, what is recorded and for how long.">
+<meta property="og:url" content="https://mpratyush54.github.io/Phone-Proctor/privacy.html">
+<meta property="og:image" content="https://mpratyush54.github.io/Phone-Proctor/static/og-image.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="icon" href="favicon.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="static/apple-touch-icon.png">
+<link rel="preload" href="static/fonts/inter-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="static/site.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="site-header">
+  <div class="wrap header-inner">
+    <a class="brand" href="./" aria-label="Phone-Proctor home">
+      <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 8 3v6c0 5-8 9-8 9S4 17 4 12V6Z"/><path d="m8.5 12 2.5 2.5 4.5-5"/></svg></span>
+      <span>Phone-Proctor</span>
+    </a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="./#how-it-works">How it works</a>
+      <a href="./#product">Product</a>
+      <a href="./#checks">What it flags</a>
+      <a href="privacy.html" aria-current="page">Privacy</a>
+      <a href="./#faq">Limits</a>
+    </nav>
+    <div class="header-actions">
+      <a class="btn btn-primary btn-sm" href="./#contact">Request a demo</a>
+    </div>
+  </div>
+</header>
+
+<main id="main" class="doc">
+  <div class="wrap">
+    <article class="doc-inner">
+      <h1>Privacy, consent and retention</h1>
+      <p class="lede">A plain-language summary of what Phone-Proctor collects during an online exam, who sees it, how long it is kept and how candidates can get or erase it.</p>
+      <p class="meta">Summary of the product’s <a href="https://github.com/Mpratyush54/Phone-Proctor/blob/phase0/hardening/docs/privacy.md">privacy, consent and retention document</a>. It describes what the software does today and is not legal advice.</p>
+
+      <nav class="toc" aria-label="On this page">
+        <strong>On this page</strong>
+        <ul>
+          <li><a href="#roles">Who is responsible</a></li>
+          <li><a href="#collected">What is collected</a></li>
+          <li><a href="#recordings">What is recorded</a></li>
+          <li><a href="#consent">Consent</a></li>
+          <li><a href="#minors">Candidates under 18</a></li>
+          <li><a href="#storage">Where data is stored</a></li>
+          <li><a href="#retention">How long it is kept</a></li>
+          <li><a href="#rights">Candidates’ rights</a></li>
+          <li><a href="#access-log">Access logging</a></li>
+          <li><a href="#breach">If something goes wrong</a></li>
+        </ul>
+      </nav>
+
+      <h2 id="roles">Who is responsible</h2>
+      <p>Under India’s Digital Personal Data Protection Act, 2023:</p>
+      <div class="table-wrap"><table>
+        <thead><tr><th scope="col">Role</th><th scope="col">Who</th><th scope="col">Responsible for</th></tr></thead>
+        <tbody>
+          <tr><td>Data fiduciary</td><td>The institution running the exam</td><td>Why and how candidate data is processed, the consent notice, retention periods, answering candidates’ requests, notifying the Data Protection Board and affected people of a breach</td></tr>
+          <tr><td>Data processor</td><td>Phone-Proctor (hosted service)</td><td>Processing only on the institution’s instructions, keeping data in the India region, security safeguards, reporting a breach without delay, deleting data on schedule</td></tr>
+          <tr><td>Data principal</td><td>The candidate, or the parent or guardian of a candidate under 18</td><td>Giving or refusing consent, asking for their data or its erasure</td></tr>
+        </tbody>
+      </table></div>
+
+      <h2 id="collected">What is collected</h2>
+      <p>Only what the exam’s policy asks for, and only after the candidate agrees on that device.</p>
+      <div class="table-wrap"><table>
+        <thead><tr><th scope="col">Source</th><th scope="col">Data</th><th scope="col">Kept?</th></tr></thead>
+        <tbody>
+          <tr><td>Laptop camera</td><td>Live view and analysis on the server</td><td>Live only, except flag stills, flag clips and video of the ID and face check</td></tr>
+          <tr><td>Laptop screen</td><td>Whole-screen share, if the exam asks</td><td>Live only, never stored</td></tr>
+          <tr><td>Laptop microphone</td><td>Live audio, if the exam asks</td><td>Live only, except a clip starting at a speech flag</td></tr>
+          <tr><td>Laptop integrity hints</td><td>Number of displays, remote-session and remote-access app names, a virtual-machine sign, virtual camera names, and the app name (never the window title) of windows hidden from screen capture</td><td>Yes, as session events</td></tr>
+          <tr><td>Exam page</td><td>When the page was hidden, left full screen or lost focus, and blocked copy or paste. Nothing about the other windows</td><td>Yes, as the session timeline</td></tr>
+          <tr><td>Phone</td><td>Live video from the back camera (desk and laptop) and front camera (room and candidate); still photos of the desk</td><td>Stills encrypted; video only for the recorded checks and flag clips</td></tr>
+          <tr><td>Face template</td><td>A face embedding from the check-in photo, compared with the ID photo and the live webcam</td><td>Encrypted while the session runs; deleted when it ends</td></tr>
+          <tr><td>Exam work</td><td>Answers, saved revisions, submission receipt, marks and results</td><td>Yes, until the candidate’s data is erased</td></tr>
+          <tr><td>Staff actions</td><td>Flags, queue items, review findings, appeals and notes</td><td>Yes, with the session’s evidence</td></tr>
+        </tbody>
+      </table></div>
+      <p>Voice templates are not collected.</p>
+
+      <h2 id="recordings">What is recorded</h2>
+      <p>Live views are watched, not recorded. The only recordings are:</p>
+      <ul>
+        <li><strong>Flag still:</strong> the frame that raised a flag, downscaled.</li>
+        <li><strong>Flag clip:</strong> every live camera of the candidate (and the microphone only for a speech flag, never the screen), usually 30 seconds and at most 2 minutes. Clips start at the flag, never before it: keeping a rolling recording of everyone to provide a “before” would mean recording everyone all the time.</li>
+        <li><strong>Check video:</strong> the room scan, desk check, ear check, phone placement, and ID and face check, while they run (at most 3 minutes each).</li>
+      </ul>
+      <p>Recordings are encrypted in the evidence store, and every view of them is logged.</p>
+
+      <h2 id="consent">Consent</h2>
+      <p>Each device shows its notice before it collects anything. The server stores a consent record: which notice, a fingerprint of the exact text shown, what it covers, the answer, the time and the device. It refuses a text it did not publish.</p>
+      <p><strong>The server enforces the answers.</strong> Without a stored yes it refuses live media for that source, phone snapshots, uploads, pre-exam checks that capture media and clip recording. A later no withdraws consent at once: the device is disconnected from that source, running clips stop and further uploads are refused. If the laptop cannot store an answer, it stops and asks the candidate to reconnect, rather than carrying on.</p>
+
+      <h2 id="minors">Candidates under 18</h2>
+      <p>Staff mark a roster entry as a minor. Until they record the parent’s or guardian’s consent reference, <strong>nothing about that candidate is captured</strong>: no consent recording, no phone pairing, no media, no pre-exam checks and no exam start. Recording the reference is audited; the reference itself stays on the roster entry and is erased with the candidate.</p>
+
+      <h2 id="storage">Where data is stored</h2>
+      <p>The hosted service runs in an India cloud region. The database, the encrypted evidence store, backups and the live video server stay in that region. Evidence files are encrypted at rest with a key managed separately from the database.</p>
+
+      <h2 id="retention">How long it is kept</h2>
+      <p>Periods count from when the exam closes; evidence of an exam that is still open never expires.</p>
+      <div class="table-wrap"><table>
+        <thead><tr><th scope="col">Data</th><th scope="col">Default</th><th scope="col">Configurable</th></tr></thead>
+        <tbody>
+          <tr><td>Evidence of a flagged candidate</td><td>365 days</td><td>30–1095 days per organisation, and per exam</td></tr>
+          <tr><td>Evidence of a cleared candidate</td><td>90 days</td><td>7–365 days, never longer than the flagged period</td></tr>
+          <tr><td>Live views</td><td>Never stored</td><td>No</td></tr>
+          <tr><td>Face template and other check references</td><td>Deleted when the session ends or the exam closes</td><td>No</td></tr>
+          <tr><td>Access log</td><td>7 years</td><td>1–10 years, never shorter than the longest evidence period</td></tr>
+          <tr><td>Answers, results, consent records, roster</td><td>Until the candidate’s data is erased</td><td>Erase per candidate</td></tr>
+        </tbody>
+      </table></div>
+      <p>Nothing is deleted while a session is under legal hold or one of its findings has an undecided appeal.</p>
+
+      <h2 id="rights">Candidates’ rights</h2>
+      <ul>
+        <li><strong>Access and export:</strong> an archive with the session timeline, consent records, answers and receipt, flags, marks and results, the pre-exam checks and a list of evidence files. Evidence images are included on request. Every export is logged.</li>
+        <li><strong>Erasure:</strong> after the retention period, or on a verified request. Staff review what will be removed and confirm. Erasure is blocked during a legal hold, an undecided appeal, or while the candidate is still taking the exam. The roster keeps an anonymous entry and the access log keeps id-only entries.</li>
+        <li><strong>Correction and grievance:</strong> handled by the institution, and recorded as review notes or appeals where relevant.</li>
+      </ul>
+
+      <h2 id="access-log">Access logging</h2>
+      <p>Every evidence view, export, erasure and retention change is written to a hash-chained access log, so tampering shows. Because the log outlives erasure, it holds ids, actions, times and fingerprints only: no names, no staff free text, no marks or scores.</p>
+
+      <h2 id="breach">If something goes wrong</h2>
+      <p>Phone-Proctor contains the incident, assesses what was affected and tells each affected institution without delay, aiming for within 24 hours. The institution, as data fiduciary, informs the Data Protection Board of India and affected candidates or guardians as the law requires; Phone-Proctor supplies the facts and access-log extracts. Reportable cyber incidents go to CERT-In within 6 hours.</p>
+
+      <p class="callout">Institutions should have their data protection officer or counsel review the consent notices, retention periods and guardian consent process before a live exam. Questions? <a href="./#contact">Contact us</a>.</p>
+    </article>
+  </div>
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <div class="footer-inner">
+      <a class="brand" href="./" aria-label="Phone-Proctor home">
+        <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 8 3v6c0 5-8 9-8 9S4 17 4 12V6Z"/><path d="m8.5 12 2.5 2.5 4.5-5"/></svg></span>
+        <span>Phone-Proctor</span>
+      </a>
+      <nav aria-label="Footer">
+        <a href="./#how-it-works">How it works</a>
+        <a href="./#product">Product</a>
+        <a href="./#checks">What it flags</a>
+        <a href="privacy.html">Privacy</a>
+        <a href="./#faq">Limits</a>
+        <a href="./#contact">Contact</a>
+      </nav>
+    </div>
+    <p class="footer-small">Online exam proctoring for institutions, hosted in India.</p>
+  </div>
+</footer>
+<script src="static/site.js" defer></script>
+</body>
+</html>

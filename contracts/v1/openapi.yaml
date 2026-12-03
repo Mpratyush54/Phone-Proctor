@@ -20,6 +20,7 @@ tags:
   - name: Findings
   - name: Health
   - name: Platform
+  - name: Results
 security:
   - staffCookie: []
 paths:
@@ -330,6 +331,17 @@ paths:
           description: Assignment
         default:
           $ref: "#/components/responses/Error"
+    get:
+      tags: [Exams]
+      summary: List exam staff assignments
+      operationId: listExamStaff
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
   /api/v1/exams/{id}/readiness:
     get:
       tags: [Exams]
@@ -403,6 +415,9 @@ paths:
                 properties:
                   id: { type: string }
                   token: { type: string }
+        "409":
+          description: "ENROLLMENT_ERASED: the candidate's data was erased (re-add them to the roster to admit them again); CONFLICT: the exam is closed or the candidate's session ended"
+          $ref: "#/components/responses/Error"
   /api/v1/enroll:
     post:
       tags: [Enrollments]
@@ -434,6 +449,91 @@ paths:
         "401":
           $ref: "#/components/responses/Error"
         "409":
+          description: "ENROLLMENT_ERASED: the candidate's data was erased (re-add them to the roster to admit them again); CONFLICT: the code was already used, enrollment is not open, or the session ended"
+          $ref: "#/components/responses/Error"
+  /api/v1/candidate/sign-in:
+    post:
+      tags: [Enrollments]
+      summary: Candidate signs in on the laptop with User ID and password (enrolls the laptop)
+      description: |
+        The primary way a candidate connects. The User ID is the candidate's roster ID
+        (`student_external_id`, case-insensitive); the password is the one staff generated
+        (8 Crockford base32 characters, case-insensitive, spaces and dashes ignored).
+        The password is checked before the request enters the write queue. Failed attempts
+        are limited per User ID only (5 free, then 30 s doubling to 5 minutes; staff clear a
+        lockout by resetting the password); there is no per-address limit, so a whole room can
+        sign in from one network address. Wrong passwords and unknown User IDs get the same
+        401 answer.
+
+        On success the laptop is enrolled exactly as with a laptop token (a new device
+        credential; any earlier laptop of the candidate is revoked), unless `devices` holds this
+        laptop's saved, still valid credential for the chosen exam, which is kept (`reused`). When
+        more than one exam is open for the candidate and `exam_id` is absent, the response lists
+        them in `choose_exam` and nothing is enrolled.
+      security: []
+      operationId: candidateSignIn
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user_id, password]
+              properties:
+                user_id: { type: string, maxLength: 200 }
+                password: { type: string, maxLength: 64 }
+                exam_id: { type: string, description: The exam chosen from `choose_exam` }
+                fingerprint: { type: string, description: Diagnostic only, never authentication }
+                devices:
+                  type: array
+                  maxItems: 5
+                  description: This laptop's saved device credentials for the candidate, to keep instead of enrolling again
+                  items:
+                    type: object
+                    properties:
+                      session_id: { type: string }
+                      device_credential_id: { type: string }
+                      refresh_token: { type: string }
+      responses:
+        "200":
+          description: Signed in (device credential, `refresh_token` only when newly enrolled) or an exam to choose
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  exam:
+                    type: object
+                    properties:
+                      id: { type: string }
+                      title: { type: string }
+                      code: { type: string }
+                  session_id: { type: string }
+                  device_credential_id: { type: string }
+                  refresh_token: { type: string }
+                  family_id: { type: string }
+                  reused: { type: boolean }
+                  choose_exam:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        exam_id: { type: string }
+                        title: { type: string }
+                        code: { type: string }
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          description: "AUTH_DENIED: the User ID or password is incorrect (the same answer for an unknown User ID)"
+          $ref: "#/components/responses/Error"
+        "409":
+          description: "NO_OPEN_EXAM: no exam is open for this candidate (or not the chosen one); CONFLICT: the candidate's session ended"
+          $ref: "#/components/responses/Error"
+        "429":
+          description: "QUOTA: too many failed attempts for this User ID; wait for Retry-After"
+          $ref: "#/components/responses/Error"
+        "503":
+          description: "OVERLOADED: too many sign-ins are being checked at once; retry after Retry-After"
           $ref: "#/components/responses/Error"
   /api/v1/sessions/{id}:
     get:
@@ -480,6 +580,9 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AcceptedCommand"
+        "409":
+          description: "PHONE_NOT_PAIRED: EXAM_START while the policy requires a phone that is not paired and connected; NOT_ON_HOTSPOT; NETWORK_LOCK_UNAVAILABLE; PRECHECK_INCOMPLETE; CONFLICT"
+          $ref: "#/components/responses/Error"
         default:
           $ref: "#/components/responses/Error"
   /api/v1/sessions/{id}/claim:
@@ -539,6 +642,9 @@ paths:
                   token: { type: string }
                   expires_s: { type: integer }
                   can_register_agent: { type: boolean, const: false }
+        "409":
+          description: "ENROLLMENT_ERASED: the candidate's data was erased (re-add them to the roster to admit them again); CONFLICT: the exam is closed or the session ended; GUARDIAN_CONSENT_REQUIRED"
+          $ref: "#/components/responses/Error"
   /api/v1/sessions/{id}/phone-pair:
     post:
       tags: [Sessions]
@@ -557,6 +663,9 @@ paths:
       responses:
         "200":
           description: Phone device credential
+        "409":
+          description: "ENROLLMENT_ERASED: the candidate's data was erased (re-add them to the roster to admit them again); CONFLICT: the code was already used, the exam is closed or the session ended; GUARDIAN_CONSENT_REQUIRED"
+          $ref: "#/components/responses/Error"
         default:
           $ref: "#/components/responses/Error"
   /api/v1/sessions/{id}/phone-pair/revoke:
@@ -653,6 +762,9 @@ paths:
                   object_key: { type: string }
                   url: { type: string }
                   expires_s: { type: integer }
+        "409":
+          description: "SESSION_ERASED: the candidate was erased or the session's evidence purged; nothing more is stored for it"
+          $ref: "#/components/responses/Error"
   /api/v1/media/{id}/verify:
     post:
       tags: [Media]
@@ -762,6 +874,17 @@ paths:
           description: Hold frozen
         "403":
           $ref: "#/components/responses/Error"
+    get:
+      tags: [Media]
+      summary: A session's legal hold
+      operationId: getLegalHold
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
   /api/v1/sessions/{id}/findings:
     post:
       tags: [Findings]
@@ -783,10 +906,14 @@ paths:
       responses:
         "200":
           description: Provisional finding
+        "409":
+          description: "SESSION_ERASED: the candidate was erased or the session's evidence purged; nothing more is stored for it"
+          $ref: "#/components/responses/Error"
   /api/v1/findings/{id}/reviewers:
     post:
       tags: [Findings]
       summary: Assign two reviewers
+      description: Exam admin or lead invigilator on the finding's exam. Both are reviewers on that exam; neither is the caller nor the finding's author.
       operationId: assignReviewers
       security:
         - staffCookie: []
@@ -810,6 +937,7 @@ paths:
     post:
       tags: [Findings]
       summary: Appeal finding
+      description: Exam admin or lead invigilator on the finding's exam. The appeal reviewer is a reviewer on that exam and never the caller.
       operationId: appealFinding
       security:
         - staffCookie: []
@@ -827,6 +955,9 @@ paths:
       responses:
         "200":
           description: Appeal created
+        "409":
+          description: "SESSION_ERASED: the candidate was erased or the session's evidence purged; nothing more is stored for it; CONFLICT: the finding is not appealable or already has an appeal"
+          $ref: "#/components/responses/Error"
   /api/v1/models/{alias}:
     put:
       tags: [Platform]
@@ -874,7 +1005,7 @@ paths:
     get:
       tags: [Health]
       summary: Health aggregator
-      security: []
+      description: Staff with platform.ops.
       operationId: healthAggregate
       responses:
         "200":
@@ -903,6 +1034,2235 @@ paths:
                   event_partitioning: { type: boolean }
                   kafka: { type: boolean }
                   checks: { type: object }
+  /api/v1/exams/{id}/results:
+    get:
+      tags: [Results]
+      summary: Results per candidate
+      description: |
+        Needs `results.mark` on the exam; staff not assigned to the exam get 404.
+        Pages hold 50 candidates. Multiple-choice points are computed on read;
+        written answers count once marked.
+      operationId: listResults
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - in: query
+          name: offset
+          schema: { type: integer, minimum: 0, default: 0 }
+        - in: query
+          name: status
+          schema:
+            $ref: "#/components/schemas/ResultStatus"
+        - in: query
+          name: order
+          description: "`unmarked` puts candidates with answers still to mark first."
+          schema: { type: string, enum: [unmarked] }
+      responses:
+        "200":
+          description: Page of results with counts per status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResultsPage"
+        "400":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/results.csv:
+    get:
+      tags: [Results]
+      summary: Export results as CSV
+      description: |
+        Needs `results.export`. Audited as `results.exported`. Columns:
+        `student_external_id, display_name, q1_points … qN_points, total, max, status, receipt_digest`.
+        Cells that start with `= + - @`, tab or carriage return are prefixed with `'`.
+      operationId: exportResults
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: 'CSV attachment (`content-disposition: attachment; filename="<code>-results.csv"`)'
+          content:
+            text/csv:
+              schema: { type: string }
+        "403":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/results/{enrollmentId}:
+    get:
+      tags: [Results]
+      summary: One candidate's answers and marks
+      description: |
+        Needs `results.mark`. Available after the candidate submits (409 before).
+        The paper (prompts, rubric, chosen option text and whether it is correct) is
+        included only when the exam is CLOSED, or the caller has `paper.read` on the
+        exam with a recent step-up (`prompts_visible: true`). Otherwise each answer
+        carries its question number, points and, for written questions, the
+        candidate's answer and mark (#122).
+      operationId: getResult
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/EnrollmentId"
+      responses:
+        "200":
+          description: Answers, marks and totals
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResultDetail"
+        "403":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/results/grade:
+    post:
+      tags: [Results]
+      summary: Run hidden tests (coding) and hidden data variants (SQL) on submitted answers
+      description: |
+        Needs `results.mark`. Body `{ force?, enrollmentId? }`. Grades submitted answers not graded yet
+        (all with `force`) in the isolated runner service, then stores the gradings. Audited as
+        `results.code_graded`. Returns `{ graded, failed, pending }`.
+      operationId: gradeCode
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: Counts
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  graded: { type: integer }
+                  failed: { type: integer }
+                  pending: { type: integer }
+        "403":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/results/similarity:
+    post:
+      tags: [Results]
+      summary: Check code similarity across candidates (winnowing)
+      description: |
+        Needs `results.mark`. Body `{ threshold? }` (0.5 to 1, default 0.8). Compares submitted code and
+        SQL answers of the same question and language, ignoring starter code. Raises a low-severity
+        `CODE_SIMILARITY` review item per candidate involved. Similarity never changes a mark and never
+        fails anyone: it is a reason for a person to compare. Returns `{ at, threshold, pairs: [{ question, language, a, b, score, shared }] }`.
+      operationId: checkSimilarity
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: Similar pairs
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  at: { type: integer }
+                  threshold: { type: number }
+                  pairs: { type: array, items: { type: object } }
+        "403":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/results/{enrollmentId}/runs:
+    get:
+      tags: [Results]
+      summary: A candidate's code runs and terminal sessions (evidence)
+      description: Needs `results.mark`. Each run with its code (when changed), input, results and terminal transcript (capped).
+      operationId: listCodeRuns
+      security:
+        - staffCookie: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/EnrollmentId"
+      responses:
+        "200":
+          description: Runs
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { type: object } }
+        "404":
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/results/{enrollmentId}/sheets/{assetId}:
+    get:
+      tags: [Results]
+      summary: A photo of a handwritten answer sheet, for marking
+      description: Needs `results.mark` on the exam. JPEG; every view is audited (`answer_sheet.viewed`).
+      operationId: getAnswerSheet
+      security:
+        - staffCookie: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/EnrollmentId"
+        - in: path
+          name: assetId
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The photo
+          content:
+            image/jpeg:
+              schema: { type: string, format: binary }
+        "404":
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/results/{enrollmentId}/marks/{questionIndex}:
+    put:
+      tags: [Results]
+      summary: Mark a written answer
+      description: |
+        Needs `results.mark`. `version` is the version of the mark the marker
+        loaded (0 when unmarked); a stale version gets 409 with the current mark.
+        Each change is appended to `answer_mark` and audited as `result.marked`.
+        Refused with 409 before submission and while the result is released
+        (reopen it first).
+      operationId: putMark
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/EnrollmentId"
+        - in: path
+          name: questionIndex
+          required: true
+          description: Index of the question in the paper (not the candidate's shuffled order).
+          schema: { type: integer, minimum: 0 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [points, version]
+              properties:
+                points: { type: number, minimum: 0, description: "Up to the question's points, at most two decimal places." }
+                comment: { type: string, maxLength: 2000, default: "" }
+                version: { type: integer, minimum: 0 }
+      responses:
+        "200":
+          description: Mark saved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MarkSaved"
+        "400":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: Not submitted, released, or another marker changed this mark (`current` holds their mark, or null)
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiError"
+                  - type: object
+                    properties:
+                      current:
+                        oneOf:
+                          - $ref: "#/components/schemas/ResultMark"
+                          - type: "null"
+  /api/v1/exams/{id}/results/release:
+    post:
+      tags: [Results]
+      summary: Release marked results
+      description: |
+        Needs `results.release` and a recent step-up. Releases every fully marked
+        candidate. If submitted candidates still have answers to mark, the call
+        is refused with 409 and `held`, unless `partial` is true. Audited as
+        `results.released`; each release is appended to `result_release`.
+      operationId: releaseResults
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                partial: { type: boolean, default: false }
+      responses:
+        "200":
+          description: Results released
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReleaseOutcome"
+        "403":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: Nothing to release, or candidates still to mark (`held`)
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiError"
+                  - type: object
+                    properties:
+                      held:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/HeldResult"
+  /api/v1/exams/{id}/results/{enrollmentId}/reopen:
+    post:
+      tags: [Results]
+      summary: Reopen a released result
+      description: |
+        Needs `results.release` and a recent step-up. Withdraws the candidate's
+        release so marks can change: the candidate stops seeing the score and
+        the result has to be released again. The reason is recorded in the
+        hash-chained audit log (`result.reopened`) and in `result_withdrawal`.
+        409 when the result is not released.
+      operationId: reopenResult
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/EnrollmentId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 5, maxLength: 500, description: Trimmed before the length check. }
+      responses:
+        "200":
+          description: Result reopened
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReopenOutcome"
+        "400":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/queue:
+    get:
+      tags: [Findings]
+      summary: Invigilator triage queue
+      description: |
+        Needs `session.live_view` on the exam. Items come from AI worker findings, the
+        candidate's laptop integrity hints and exam-page signals, server-observed stream and
+        device loss, random spot checks, and exam-wide alarms (`kind: system`, no candidate).
+        Laptop and exam-page findings are reported by the candidate's own device: they are
+        signals for review, not conclusions. `ai_worker.state` is `down` when no AI worker
+        has polled for over 30 s while candidates are taking a live-media exam.
+      operationId: listQueue
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - in: query
+          name: status
+          schema: { type: string, enum: [open, resolved], default: open }
+      responses:
+        "200":
+          description: Queue items, highest priority first
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TriageQueue"
+        "403":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+  /api/v1/candidate/signal:
+    post:
+      tags: [Findings]
+      summary: Exam-page signal from the candidate's browser
+      description: |
+        Candidate cookie, desktop proof and `X-Candidate-CSRF`. Leaving the page (`hidden`,
+        `fullscreen_left`, or `focus_lost`: another window has keyboard focus, sent by the
+        page after a 1.5 s grace) for more than 5 s and blocked copy/paste attempts become
+        EXAM_WINDOW_LEFT and CLIPBOARD_ATTEMPT findings; `visible`, `fullscreen_entered` and
+        `focus_returned` end a period away and are not counted. Short leaves add up: often
+        within 5 minutes (`reason: frequent`), or more than 10 leaves or more than 60 s away
+        over the whole exam (`reason: cumulative`), also raise EXAM_WINDOW_LEFT.
+
+        Round 5 (#135, #136): `occurred_at` and `sent_at` (the page's clock, ms) date a
+        signal from the blur or return itself; the server uses `sent_at - occurred_at`
+        (at most 30 s back), never the page's absolute time unless it is within 30 s of the
+        arrival. `state` is the page's fresh report when it becomes active again (after a
+        pause): `visible` and `focused` end or start a leave (starting one only while the
+        exam is live), `fullscreen: true` ends a full-screen leave. Time paused never counts
+        as time away. `focus_brief` carries blurs shorter than the page's 1.5 s grace
+        (`leaves`, at most 50, each `at` on the page clock and `ms` up to 5 s), each counted
+        as a leave toward the frequent and whole-exam rules.
+      operationId: candidateSignal
+      security:
+        - candidateCookie: []
+          desktopProof: []
+          candidateCsrf: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind]
+              properties:
+                kind: { type: string, enum: [hidden, visible, fullscreen_left, fullscreen_entered, focus_lost, focus_returned, clipboard_blocked, state, focus_brief] }
+                occurred_at: { type: number, description: "When it happened, page clock (ms)" }
+                sent_at: { type: number, description: "When the page sent it, page clock (ms)" }
+                state:
+                  type: object
+                  description: "`state` only: where the page stands now"
+                  properties:
+                    visible: { type: boolean }
+                    focused: { type: boolean }
+                    fullscreen: { type: boolean }
+                leaves:
+                  type: array
+                  maxItems: 50
+                  description: "`focus_brief` only: blurs under the page's grace"
+                  items:
+                    type: object
+                    required: [at, ms]
+                    properties:
+                      at: { type: number, description: "Blur start, page clock (ms)" }
+                      ms: { type: number, description: "How long focus was away (ms)" }
+      responses:
+        "204":
+          description: Recorded
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Error"
+  /api/v1/auth/config:
+    get:
+      tags: [Auth]
+      summary: Sign-in options for the console (development login, OIDC, IdP origin)
+      operationId: authConfig
+      security: []
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/permissions:
+    get:
+      tags: [Auth]
+      summary: The caller's permissions
+      operationId: listPermissions
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}:
+    get:
+      tags: [Exams]
+      summary: One exam
+      operationId: getExam
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/enrollments:
+    get:
+      tags: [Enrollments]
+      summary: Enrollments of an exam
+      operationId: listEnrollments
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/close:
+    post:
+      tags: [Exams]
+      summary: Close exam (exam_admin, recent step-up; force ends active sessions)
+      description: |
+        Closing finalizes every started attempt without a receipt in the same transaction (receipt reason `exam_closed`).
+      operationId: closeExam
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/console/exams:
+    get:
+      tags: [Exams]
+      summary: Exams list for the console
+      description: |
+        Every exam in the caller's scope, 50 per page like `GET /api/v1/exams`, with its candidate
+        counts. `flags_waiting` (open queue items, exam-wide ones included) and `alarms` (exam-wide
+        alarms that are on: `checks`, `behind`, `media`) are given only where the caller has
+        `session.live_view` on the exam; otherwise `flags_waiting` is null. A read: nothing changes.
+      operationId: listConsoleExams
+      parameters:
+        - in: query
+          name: cursor
+          schema: { type: integer, minimum: 0 }
+      responses:
+        "200":
+          description: One page of exams
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConsoleExamList"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/workspace:
+    get:
+      tags: [Exams]
+      summary: Exam workspace header and tab counts
+      description: |
+        Needs `exam.read` on the exam. The exam (status, question paper, policy rules), the caller's
+        permissions on this exam (`my_permissions`, from the roles assigned on it), candidate counts
+        per status, checks waiting for review, flags waiting (null without `session.live_view`),
+        exam-wide alarms and what setup still needs. `sign_in_issued` is null without `roster.import`.
+      operationId: getExamWorkspace
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: Workspace header
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExamWorkspace"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/candidates:
+    get:
+      tags: [Enrollments]
+      summary: Candidates of an exam with their progress
+      description: |
+        Needs `session.read` on the exam. One row per enrolled candidate (erased candidates are left
+        out), sorted by name: their status (`not_joined`, `waiting`, `ready`, `in_exam`, `paused`,
+        `interrupted`, `offline`, `finished`), session, phone, checks before the exam, what a waiting
+        candidate still needs, and their open queue items (null without `session.live_view`).
+        `sign_in` is given only with `roster.import`. `counts` are per status before the filter.
+      operationId: listExamCandidates
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - in: query
+          name: status
+          schema: { type: string, enum: [all, not_joined, waiting, ready, in_exam, paused, interrupted, offline, finished], default: all }
+        - in: query
+          name: q
+          description: Matches the name or the candidate ID (User ID), case-insensitive.
+          schema: { type: string, maxLength: 200 }
+        - in: query
+          name: cursor
+          schema: { type: integer, minimum: 0 }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+      responses:
+        "200":
+          description: One page of candidates
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExamCandidateList"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/sessions:
+    get:
+      tags: [Sessions]
+      summary: Sessions of an exam
+      operationId: listExamSessions
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/staff/{userId}:
+    delete:
+      tags: [Exams]
+      summary: Unassign staff (role query parameter)
+      operationId: unassignStaff
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/UserId"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/assessment:
+    get:
+      tags: [Exams]
+      summary: The exam paper (prompts and answers need paper.read; others see its shape only)
+      operationId: getAssessment
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+    put:
+      tags: [Exams]
+      summary: Write the exam paper (draft exams only)
+      operationId: putAssessment
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/candidate-codes:
+    post:
+      tags: [Enrollments]
+      summary: Issue a one-time candidate access code
+      operationId: issueCandidateCode
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        "409":
+          description: "ENROLLMENT_ERASED: the candidate's data was erased (re-add them to the roster to admit them again)"
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/candidate-credentials:
+    post:
+      tags: [Enrollments]
+      summary: Generate sign-in credentials for candidates without one (passwords shown once)
+      description: |
+        Generates a password for each listed candidate (or every roster candidate when
+        `enrollment_ids` is absent) who has no sign-in credential in the organisation yet. A
+        candidate on several exam rosters has one credential, so they are skipped
+        (`has_credential`) on the others. Passwords are in this response only; the server keeps a
+        salted scrypt hash. Audited as `candidate_credential.generated` (never the password).
+        Requires `roster.import`; the exam must not be closed.
+      operationId: generateCandidateCredentials
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                enrollment_ids: { type: array, maxItems: 1000, items: { type: string } }
+      responses:
+        "201":
+          description: The passwords generated now, and the candidates skipped
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  exam:
+                    type: object
+                    properties:
+                      id: { type: string }
+                      title: { type: string }
+                      code: { type: string }
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        enrollment_id: { type: string }
+                        user_id: { type: string }
+                        display_name: { type: string }
+                        password: { type: string, description: "Shown once, grouped as XXXX-XXXX" }
+                  skipped:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        enrollment_id: { type: string }
+                        reason: { type: string, enum: [has_credential, erased, invalid_user_id] }
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/candidate-credentials/{enrollmentId}/reset:
+    post:
+      tags: [Enrollments]
+      summary: Reset one candidate's password (shown once) and clear a lockout
+      description: |
+        Replaces the candidate's password (or creates their credential) and clears a sign-in
+        lockout for the User ID. An enrolled laptop keeps working. Audited as
+        `candidate_credential.reset` (never the password). Requires `roster.import`.
+      operationId: resetCandidateCredential
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - in: path
+          name: enrollmentId
+          required: true
+          schema: { type: string }
+      responses:
+        "201":
+          description: The new password
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  enrollment_id: { type: string }
+                  user_id: { type: string }
+                  display_name: { type: string }
+                  password: { type: string }
+        "409":
+          description: "ENROLLMENT_ERASED: the candidate's data was erased; CONFLICT: the exam is closed"
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/submissions:
+    get:
+      tags: [Results]
+      summary: Submissions with counters (settles expired attempts first)
+      operationId: listSubmissions
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/submissions/{enrollmentId}:
+    get:
+      tags: [Results]
+      summary: One submission's written answers
+      operationId: getSubmission
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/EnrollmentId"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/submissions/{enrollmentId}/verify:
+    get:
+      tags: [Results]
+      summary: Verify a submission's receipt and answer chain
+      operationId: verifySubmission
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/EnrollmentId"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/commands:
+    post:
+      tags: [Sessions]
+      summary: Dispatch a command to sessions of an exam
+      operationId: examCommands
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/commands/{id}:
+    get:
+      tags: [Sessions]
+      summary: One command and its result
+      operationId: getCommand
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/sessions/{id}/events:
+    get:
+      tags: [Sessions]
+      summary: A session's event timeline
+      operationId: sessionEvents
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/sessions/{id}/live-token:
+    post:
+      tags: [Media]
+      summary: Development LiveKit token (not in production)
+      operationId: devLiveToken
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/sessions/{id}/exam-clock:
+    post:
+      tags: [Sessions]
+      summary: Staff decision on a candidate's exam clock (session.command, audited)
+      description: |
+        Approve or deny offline or interrupted time the server could not confirm (`approve_credit`, `deny_credit`): the
+        pending time is added back within the time-back limit, and a hold still in progress is then credited when it
+        ends. `release_phone` and `release_rescan` override the phone and re-scan gates. See docs/assessment-operations.md.
+      operationId: examClock
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [action]
+              properties:
+                action: { type: string, enum: [approve_credit, deny_credit, release_phone, release_rescan] }
+                reason: { type: string, maxLength: 500 }
+      responses:
+        "200":
+          description: The attempt's clock after the decision
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [session_id, deadline, credited_ms, pending_ms, gates]
+                properties:
+                  session_id: { type: string }
+                  deadline: { type: integer, description: "Effective deadline (ms since epoch)" }
+                  credited_ms: { type: integer }
+                  pending_ms: { type: integer }
+                  gates: { type: array, items: { type: string, enum: [phone_lost, rescan_required] } }
+        "400":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/worker-credentials:
+    get:
+      tags: [Platform]
+      summary: Live AI worker credentials (exam.end or platform.ops, recent step-up)
+      operationId: listWorkerCredentials
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: The exam's live worker credentials
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [credential_id, chain_id, issued_at, chain_started_at, expires_at, revoked_at]
+                      properties:
+                        credential_id: { type: string, format: uuid }
+                        chain_id: { type: string }
+                        issued_at: { type: string, format: date-time }
+                        chain_started_at: { type: string, format: date-time }
+                        expires_at: { type: string, format: date-time }
+                        revoked_at: { type: [string, "null"], format: date-time }
+        "403":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/worker-credentials/revoke:
+    post:
+      tags: [Platform]
+      summary: Revoke a worker credential chain, or all of the exam's (audited)
+      operationId: revokeWorkerCredentials
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                credential_id: { type: string, format: uuid, description: "Revoke this credential's whole refresh chain; omit to revoke every live credential of the exam" }
+      responses:
+        "200":
+          description: Credentials revoked by this call
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revoked]
+                properties:
+                  revoked: { type: array, items: { type: string, format: uuid } }
+        "400":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+  /api/v1/desktop/{id}/open:
+    post:
+      tags: [Sessions]
+      summary: Laptop opens the candidate page and gets a short-lived desktop proof
+      operationId: desktopOpen
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/desktop/{id}/candidate-handoff:
+    post:
+      tags: [Sessions]
+      summary: Signed-in laptop gets a one-time handoff that authorises its exam page
+      description: |
+        Only for a laptop the candidate signed in on with User ID and password
+        (`SIGN_IN_REQUIRED` for a laptop enrolled with a laptop token). The app passes the
+        handoff to its embedded exam page (`/candidate#handoff=...`), which redeems it once at
+        `POST /candidate/join` with this laptop's desktop proof. Valid for 60 seconds and only on
+        this laptop; minting a new one replaces the previous one.
+      operationId: candidateHandoff
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "201":
+          description: One-time handoff
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  handoff: { type: string, description: 64 hex characters }
+                  expires_at: { type: string, format: date-time }
+        "403":
+          description: "SIGN_IN_REQUIRED: the laptop was enrolled with a laptop token; DESKTOP_REQUIRED: the session is closed or the managed computer differs"
+          $ref: "#/components/responses/Error"
+        "409":
+          description: "ENROLLMENT_ERASED; CONFLICT: the exam is not open or has no question paper"
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/desktop/{id}/phone-pairing:
+    post:
+      tags: [Sessions]
+      summary: Laptop gets a phone pairing code and QR deep link for its own session (rate-limited per session)
+      description: |
+        The signed-in desktop app shows the returned `pairing_uri` as a QR code
+        (`phoneproctor://pair?v=1&o=<urlencoded origin>&s=<session uuid>&c=<code>`, the same
+        format as the staff console) and `session_id` + `code` for manual entry. The code is the
+        same one-time, 5-minute phone pairing code staff can issue; a new code replaces any unused
+        earlier one. `origin` is `PUBLIC_API_ORIGIN` when configured, else the address the laptop
+        used; `origin_reachable` is false for a loopback address a phone cannot reach.
+        Only this session's own, unrevoked laptop credential is accepted. At most 10 codes per
+        session in 10 minutes (`QUOTA`, 429), counted per session, never per address.
+      operationId: desktopPhonePairing
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "201":
+          description: Pairing code
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  session_id: { type: string, format: uuid }
+                  code: { type: string }
+                  expires_s: { type: integer }
+                  expires_at: { type: string, format: date-time }
+                  origin: { type: string }
+                  pairing_uri: { type: string }
+                  origin_reachable: { type: boolean }
+        "409":
+          description: "CONFLICT: the policy does not use a phone, or the exam or session is closed; GUARDIAN_CONSENT_REQUIRED; ENROLLMENT_ERASED"
+          $ref: "#/components/responses/Error"
+        "429":
+          description: "QUOTA: too many pairing codes for this session"
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/desktop/{id}/phone:
+    get:
+      tags: [Sessions]
+      summary: "Laptop reads its phone's state: paired, connected, lost"
+      description: |
+        `state`: `not_required` (the policy uses no phone), `not_paired`, `paired` (not heard
+        from yet; on LiveKit also until its camera is live), `connected` (polled within the
+        phone-lost window, and on LiveKit its camera is live) or `lost`. `ready` is what the
+        exam start requires. `phase`: `before_exam`, `in_exam` or `closed`.
+        `exam_paused_for_phone`: the exam's phone gate holds the paper.
+      operationId: desktopPhoneState
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: Phone state
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  required: { type: boolean }
+                  state: { type: string, enum: [not_required, not_paired, paired, connected, lost] }
+                  ready: { type: boolean }
+                  streaming: { type: boolean }
+                  last_seen_s: { type: integer, nullable: true }
+                  phase: { type: string, enum: [before_exam, in_exam, closed] }
+                  exam_paused_for_phone: { type: boolean }
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/candidate/join:
+    post:
+      tags: [Sessions]
+      summary: Join the candidate page with a one-time handoff or code (sets the candidate cookie)
+      description: |
+        Body `{ "handoff": "<64 hex>" }` from a laptop the candidate signed in on
+        (POST /desktop/{id}/candidate-handoff; the app passes it to its page), or the older
+        `{ "code": "<32 hex>" }` candidate code issued by staff. Either works once and binds
+        the candidate cookie to the laptop whose desktop proof made the request.
+      operationId: candidateJoin
+      security:
+        - desktopProof: []
+      responses:
+        "200":
+          description: OK
+        "409":
+          description: "ENROLLMENT_ERASED: the candidate's data was erased (re-add them to the roster to admit them again)"
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/candidate/assessment:
+    get:
+      tags: [Sessions]
+      summary: The candidate's exam status and a question already reached
+      description: |
+        A read: it serves only questions the candidate has already reached and never records progress (#121).
+      operationId: candidateAssessment
+      security:
+        - candidateCookie: []
+          desktopProof: []
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/candidate/open:
+    post:
+      tags: [Sessions]
+      summary: Open a question (Next question)
+      description: |
+        A checkpointed write: opens at most one question past the furthest reached and records it (#118, #121).
+      operationId: candidateOpen
+      security:
+        - candidateCookie: []
+          desktopProof: []
+          candidateCsrf: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [number]
+              properties:
+                number: { type: integer, minimum: 0, maximum: 59 }
+      responses:
+        "200":
+          description: The candidate view with the opened question
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+  /api/v1/candidate/section:
+    post:
+      tags: [Sessions]
+      summary: Move to another section (schemaVersion 2 papers)
+      description: |
+        Body `{ index, version }`. Forward one section at a time; leaving a `noGoingBack` section submits
+        it. Back only into a section still open (not submitted, within its own time). A section's
+        questions are released when it starts; the response is the candidate view at the section's
+        first question. A checkpointed write.
+      operationId: candidateSection
+      security:
+        - candidateCookie: []
+          desktopProof: []
+          candidateCsrf: []
+      responses:
+        "200":
+          description: The candidate view
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/candidate/run:
+    post:
+      tags: [Sessions]
+      summary: Run code or SQL against the visible sample tests (or custom input)
+      description: |
+        Body `{ number, answer, stdin? }` where `answer` has the answer.schema.json shape of a coding or
+        SQL question. Runs in the isolated runner service, never on the laptop. Only the visible samples
+        (or the candidate's own `stdin`) run: hidden tests, hidden SQL variants and the expected query
+        never do here, and their text never reaches the candidate. Limited per attempt (one at a time,
+        10 a minute, 300 an exam: 429), never per address. Every run is logged for staff.
+        Coding: `{ kind: "program", compile: { ok, output }, results: [{ id, status, passed?, input?, expected?, stdout, returned?, stderr, exitCode, timeMs, memoryKb }] }`.
+        SQL: `{ kind: "sql", status, error?, result: { columns, rows }, expected: { columns, rows }, matches, timeMs }` on the visible data.
+      operationId: candidateRun
+      security:
+        - candidateCookie: []
+          desktopProof: []
+          candidateCsrf: []
+      responses:
+        "200":
+          description: Results of the visible tests
+        "429":
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/candidate/terminal:
+    post:
+      tags: [Sessions]
+      summary: Get a one-time ticket for the coding terminal socket
+      description: |
+        Body `{ number }` (a coding or SQL question of the open section). Returns `{ ticket, url, expires, limits }`;
+        the ticket works once within 30 s. Then open a WebSocket to `url` (same path, `?ticket=`) and speak
+        contracts/v1/schemas/terminal.schema.json: first `start`, then `stdin` / `eof` / `resize` / `kill`;
+        the server sends `ready`, `compile`, `stdout`, `stderr`, `exit` and `killed`. The program runs in the
+        isolated runner; sessions are limited in length, input and output and count against the attempt's
+        run limit; each session's input and output is logged for staff.
+      operationId: candidateTerminal
+      security:
+        - candidateCookie: []
+          desktopProof: []
+          candidateCsrf: []
+      responses:
+        "201":
+          description: Terminal ticket
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/candidate/answer:
+    patch:
+      tags: [Sessions]
+      summary: Save an answer (optimistic version)
+      description: |
+        Body `{ number, version, value }`. v1 papers: `value` is a string (an option id, or text). v2 papers:
+        `value` has the shape of contracts/v1/schemas/answer.schema.json for the question's type, or null to
+        clear. Refused when the question's section is closed (submitted, or past its own time and grace).
+      operationId: candidateAnswer
+      security:
+        - candidateCookie: []
+          desktopProof: []
+          candidateCsrf: []
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/candidate/submit:
+    post:
+      tags: [Sessions]
+      summary: Submit the attempt and get the signed receipt
+      operationId: candidateSubmit
+      security:
+        - candidateCookie: []
+          desktopProof: []
+          candidateCsrf: []
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/candidate/screen-code:
+    get:
+      tags: [Sessions]
+      summary: The rotating screen code shown on the exam page
+      operationId: candidateScreenCode
+      security:
+        - candidateCookie: []
+          desktopProof: []
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/candidate/beacon-schedule:
+    get:
+      tags: [Sessions]
+      summary: Audio beacon chirps to play (stored for matching)
+      operationId: candidateBeaconSchedule
+      security:
+        - candidateCookie: []
+          desktopProof: []
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/live-desk:
+    post:
+      tags: [Console]
+      summary: Join the live desk (coverage lease for the exam's candidates)
+      operationId: joinLiveDesk
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+    get:
+      tags: [Console]
+      summary: Live desk state and coverage
+      operationId: getLiveDesk
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+    delete:
+      tags: [Console]
+      summary: Leave the live desk
+      operationId: leaveLiveDesk
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/live-desk/media:
+    post:
+      tags: [Console]
+      summary: Media token for the live desk
+      operationId: liveDeskMedia
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/desktop/{id}/media/token:
+    post:
+      tags: [Media]
+      summary: Laptop LiveKit publish token
+      operationId: desktopMediaToken
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/sessions/{id}/media/token:
+    post:
+      tags: [Media]
+      summary: Phone LiveKit publish token
+      operationId: phoneMediaToken
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/desktop/{id}/beacon-schedule:
+    get:
+      tags: [Media]
+      summary: The laptop's audio beacon schedule
+      operationId: desktopBeaconSchedule
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/desktop/{id}/screen-code:
+    get:
+      tags: [Media]
+      summary: The rotating screen code (laptop credential)
+      operationId: desktopScreenCode
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/media/token:
+    post:
+      tags: [Media]
+      summary: Staff LiveKit subscribe token for an exam room
+      operationId: staffMediaToken
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/media/livekit-webhook:
+    post:
+      tags: [Media]
+      summary: Signed LiveKit webhook (track and participant events)
+      operationId: livekitWebhook
+      security:
+        - livekitWebhook: []
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/worker/credential:
+    post:
+      tags: [Platform]
+      summary: Mint or refresh the AI worker's exam credential (bootstrap token or current credential)
+      operationId: mintWorkerCredential
+      description: |
+        A Bearer token (the current worker credential, or the bootstrap WORKER_SERVICE_TOKEN), or, without
+        one, a staff sign-in with platform.ops or exam.end on the exam and a recent step-up.
+      security:
+        - workerCredential: []
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/media/worker-token:
+    post:
+      tags: [Platform]
+      summary: Hidden, subscribe-only LiveKit token for the AI worker
+      operationId: workerMediaToken
+      security:
+        - workerCredential: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/worker/state:
+    get:
+      tags: [Platform]
+      summary: What the AI worker needs per session (in_exam while desired IN_EXAM and observed IN_EXAM or DEGRADED)
+      operationId: workerState
+      security:
+        - workerCredential: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - name: shard
+          in: query
+          required: false
+          description: "Sharded AI workers (#127): this worker's shard, 0..shards-1. Give both shard and shards or neither. Only sessions whose id hashes to this shard (rendezvous hashing, server/src/shard.ts) are listed, and liveness is watched per shard."
+          schema: { type: integer, minimum: 0, maximum: 63 }
+        - name: shards
+          in: query
+          required: false
+          description: "Number of AI worker shards for this exam (1..64)."
+          schema: { type: integer, minimum: 1, maximum: 64 }
+        - name: behind
+          in: query
+          required: false
+          description: "#154: this worker (shard) cannot keep up: its light (Tier 0) checks fall short of their sampling rate, Tier 1 had to be shed to keep it, or its event loop lags. 1 raises the exam's AI checks to `behind` and an exam-wide `worker_behind` item while it lasts; 0 says it keeps up. Without it, no report (an older worker)."
+          schema: { type: integer, enum: [0, 1] }
+        - name: tier0
+          in: query
+          required: false
+          description: "#154: the shard's Tier 0 sample ratio over the last 10 s (samples taken over samples due), 0..1, at most 3 decimals. Only with behind."
+          schema: { type: number, minimum: 0, maximum: 1 }
+        - name: tier1
+          in: query
+          required: false
+          description: "#154: the share of its Tier 1 budget the shard's load governor allows (1 all, 0 off), 0..1, at most 3 decimals. Only with behind."
+          schema: { type: number, minimum: 0, maximum: 1 }
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/worker/screen-code-check:
+    post:
+      tags: [Platform]
+      summary: Is a code this session's current screen code (read-only)
+      operationId: workerScreenCodeCheck
+      security:
+        - workerCredential: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/worker/findings:
+    post:
+      tags: [Findings]
+      summary: AI worker findings, one or a batch of up to 50 (one result per finding)
+      description: |
+        A single finding (the finding object itself) is answered as a whole: 400 when it is
+        malformed, an error status when it is refused. A batch (`{"findings": [...]}`) fails as
+        a whole only when the envelope is wrong (not 1–50 items): each finding is validated and
+        checked on its own (#134), and the 200 answer has one row per finding in request order.
+        `status` is `accepted`, `duplicate` (already stored; settled) or `rejected` with `code`
+        (`VALIDATION` for a malformed finding, which carries `finding_id` only when it was a
+        string) and `retryable` (false: the same finding fails again; drop it). Details string
+        values match `^[a-z0-9_.: -]{1,32}$` (':' allowed for stream names such as
+        `laptop:screen_share`); keys match `^[a-z_]{1,32}$`, at most 8.
+      operationId: workerFindings
+      security:
+        - workerCredential: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  description: One finding (see server/src/triage.ts findingSchema).
+                  required: [finding_id, episode_id, session_id, type, phase, confidence, started_at, detector]
+                - type: object
+                  required: [findings]
+                  additionalProperties: false
+                  properties:
+                    findings: { type: array, minItems: 1, maxItems: 50, items: { type: object } }
+      responses:
+        "200":
+          description: |
+            For a single finding, its result row (without `index`); for a batch, `results`.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/WorkerFindingResult"
+                  - type: object
+                    required: [results]
+                    properties:
+                      results: { type: array, items: { $ref: "#/components/schemas/WorkerFindingResult" } }
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/worker/check-results:
+    post:
+      tags: [Platform]
+      summary: AI worker verdict on a pre-exam check
+      operationId: workerCheckResults
+      security:
+        - workerCredential: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/worker/check-still:
+    get:
+      tags: [Platform]
+      summary: The still a device attached to a submitted check (JPEG)
+      operationId: workerCheckStill
+      security:
+        - workerCredential: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/worker/baselines:
+    put:
+      tags: [Platform]
+      summary: AI worker stores a baseline derived from pre-exam checks (encrypted at rest)
+      description: 403 CONSENT_REQUIRED unless the notice of the camera the baseline comes from is a yes; a withdrawal drops it.
+      operationId: putWorkerBaseline
+      security:
+        - workerCredential: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+    get:
+      tags: [Platform]
+      summary: AI worker reads a session's baselines after a restart (audited)
+      operationId: getWorkerBaselines
+      security:
+        - workerCredential: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/worker/stills:
+    post:
+      tags: [Platform]
+      summary: AI worker sends the frame that triggered a finding (JPEG up to 300 KB)
+      description: 403 CONSENT_REQUIRED unless the camera's notice (phone:front is phone video) is a yes and was not withdrawn at captured_at.
+      operationId: workerStill
+      security:
+        - workerCredential: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/queue/{itemId}/claim:
+    post:
+      tags: [Findings]
+      summary: Claim a queue item
+      operationId: claimQueueItem
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/ItemId"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/queue/{itemId}/release:
+    post:
+      tags: [Findings]
+      summary: Release a claimed queue item
+      operationId: releaseQueueItem
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/ItemId"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/queue/{itemId}/resolve:
+    post:
+      tags: [Findings]
+      summary: Resolve a queue item with what was done
+      operationId: resolveQueueItem
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/ItemId"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/consent/notices:
+    get:
+      tags: [Enrollments]
+      summary: Published consent notices
+      operationId: consentNotices
+      security: []
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/sessions/{id}/consent:
+    post:
+      tags: [Enrollments]
+      summary: Device consent record (laptop or phone)
+      operationId: recordConsent
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/enrollments/{id}/consents:
+    get:
+      tags: [Enrollments]
+      summary: A candidate's consent records
+      operationId: listConsents
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/enrollments/{id}/guardian-consent:
+    post:
+      tags: [Enrollments]
+      summary: Record guardian consent for a minor
+      operationId: guardianConsent
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/retention:
+    get:
+      tags: [Platform]
+      summary: Retention settings
+      operationId: getRetention
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+    put:
+      tags: [Platform]
+      summary: Update retention settings
+      operationId: putRetention
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/retention/preview:
+    get:
+      tags: [Platform]
+      summary: What the next retention run would delete
+      operationId: previewRetention
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/enrollments/{id}/export:
+    post:
+      tags: [Enrollments]
+      summary: Candidate data export (ZIP, audited)
+      operationId: exportCandidate
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/enrollments/{id}/erasure/preview:
+    post:
+      tags: [Enrollments]
+      summary: Preview a candidate erasure
+      operationId: previewErasure
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/enrollments/{id}/erasure/confirm:
+    post:
+      tags: [Enrollments]
+      summary: Confirm a candidate erasure
+      operationId: confirmErasure
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/audit:
+    get:
+      tags: [Platform]
+      summary: Audit log
+      operationId: listAudit
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/sessions/{id}/checks:
+    get:
+      tags: [Sessions]
+      summary: Pre-exam checks (phone credential)
+      operationId: phoneChecks
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/sessions/{id}/checks/{step}/start:
+    post:
+      tags: [Sessions]
+      summary: Phone starts a pre-exam check step
+      operationId: phoneCheckStart
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Step"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/sessions/{id}/checks/{step}/complete:
+    post:
+      tags: [Sessions]
+      summary: Phone completes a pre-exam check step
+      operationId: phoneCheckComplete
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Step"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/desktop/{id}/checks:
+    get:
+      tags: [Sessions]
+      summary: Pre-exam checks (laptop credential)
+      operationId: desktopChecks
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/desktop/{id}/checks/{step}/start:
+    post:
+      tags: [Sessions]
+      summary: Laptop starts a pre-exam check step
+      operationId: desktopCheckStart
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Step"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/desktop/{id}/checks/{step}/complete:
+    post:
+      tags: [Sessions]
+      summary: Laptop completes a pre-exam check step
+      operationId: desktopCheckComplete
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Step"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/exams/{id}/checks:
+    get:
+      tags: [Sessions]
+      summary: Pre-exam checks per session, needing review first
+      operationId: examChecks
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/sessions/{id}/checks/{step}/approve:
+    post:
+      tags: [Sessions]
+      summary: Staff approve a pre-exam check step
+      operationId: approveCheck
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Step"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/sessions/{id}/checks/{step}/redo:
+    post:
+      tags: [Sessions]
+      summary: Staff ask for a pre-exam check step to be redone
+      operationId: redoCheck
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Step"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/media/{id}/clip:
+    get:
+      tags: [Media]
+      summary: Play an evidence clip (Range supported; audited)
+      description: An access-log row for a request from byte 0, and for any request when the caller has no logged play of the clip in the last 10 minutes.
+      operationId: playClip
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/media/{id}/content:
+    get:
+      tags: [Media]
+      summary: Full evidence media (audited)
+      operationId: mediaContent
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/media/{id}/thumbnail:
+    get:
+      tags: [Media]
+      summary: Evidence thumbnail
+      operationId: mediaThumbnail
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/sessions/{id}/evidence:
+    get:
+      tags: [Media]
+      summary: Flag stills, flag clips and recorded pre-exam checks of one session
+      operationId: sessionEvidence
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/sessions/{id}/phone-status:
+    get:
+      tags: [Sessions]
+      summary: Phone polls its session status (keeps the phone present)
+      description: Also says what the phone may do, from its policy and the candidate's answers (`consent.snapshot`, `consent.live_video`, `consent.sensors`), and `sensors_enabled`, true while the phone should send sensor telemetry (POST phone-sensors, lockdown mode).
+      operationId: phoneStatus
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/sessions/{id}/phone-unpair:
+    post:
+      tags: [Sessions]
+      summary: Phone ends its own pairing
+      operationId: phoneUnpair
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/sessions/{id}/phone-network:
+    post:
+      tags: [Sessions]
+      summary: Phone reports its hotspot
+      description: |
+        For exams with `hotspot_required` and the candidate's laptop.integrity consent. The paired
+        phone says whether its Wi-Fi hotspot (tethering) is on and, when the operating system lets it
+        read them, the hotspot's SSID and BSSID. The server keeps only per-session keyed hashes of the
+        names and compares them with the laptop's NETWORK_STATUS report (server/src/network.ts). Send
+        `null` for what the phone cannot read. Repeat on change and at least every 5 minutes.
+      operationId: phoneNetwork
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                tethering: { type: [boolean, "null"], description: The phone's hotspot is on (null when unknown) }
+                ssid: { type: [string, "null"], maxLength: 64, description: The hotspot's network name }
+                bssid: { type: [string, "null"], maxLength: 32, description: "The hotspot's access point MAC, aa:bb:cc:dd:ee:ff" }
+      responses:
+        "204":
+          description: Recorded
+        "409":
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/sessions/{id}/answer-sheets:
+    get:
+      tags: [Sessions]
+      summary: Handwritten questions the paired phone may photograph now
+      description: |
+        The candidate's handwritten questions (question type `handwritten`) already reached in an
+        open section: `{ items: [{ number, max_images, images, prompt }] }`. Empty when the paper is
+        locked, paused or submitted. The laptop's exam page shows the count of photos received.
+      operationId: answerSheetsOpen
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: Open handwritten questions
+        default:
+          $ref: "#/components/responses/Error"
+    post:
+      tags: [Sessions]
+      summary: Phone uploads a photo of the answer sheet (or removes one)
+      description: |
+        Body `{ number, content_type: "image/jpeg", data_base64, sha256 }` (one JPEG, at most 1.5 MB and
+        8 megapixels) or `{ number, remove: "<asset id>" }`. The photo is stored encrypted with the
+        evidence, and the answer (the list of photo ids) is saved with a new answer version and an
+        answer-chain entry. 409 when the question is not open; 429 faster than one photo every 2 s.
+      operationId: answerSheetUpload
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "201":
+          description: "`{ asset_id, number, images, version }`"
+        "200":
+          description: "Removed: `{ number, images, version }`"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/sessions/{id}/phone-sensors:
+    post:
+      tags: [Sessions]
+      summary: Phone sends sensor telemetry (lockdown mode)
+      description: |
+        Phone lockdown mode (SDD §12.6). While phone-status says `sensors_enabled`, the paired phone
+        sends compact per-second sensor features (never raw readings, never location) about every
+        5 s, in batches with sequence numbers, and queues them while offline (bounded; batches it
+        had to drop are counted in `dropped`). Only this session's own phone credential is accepted,
+        with the candidate's yes to the `phone.sensors.v1` notice, during a phone-evidence exam the
+        candidate has started. The server dates the samples on its own clock and decides every
+        review signal (PHONE_MOVED, PHONE_TO_EAR, PHONE_COVERED, MAGNETIC_ANOMALY); missing
+        telemetry from a phone that should send it is PHONE_SENSORS_UNAVAILABLE. A batch already
+        taken is acknowledged again without being applied (`duplicates`). At most one request every
+        2 s (429).
+      operationId: phoneSensors
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PhoneSensorBatch" }
+      responses:
+        "200":
+          description: Taken (or already taken)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accepted, duplicates, last_seq, interval_s]
+                properties:
+                  accepted: { type: integer, minimum: 0 }
+                  duplicates: { type: integer, minimum: 0 }
+                  last_seq: { type: integer, minimum: 0 }
+                  interval_s: { type: number, description: How often to send. }
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/sessions/{id}/phone-snapshots:
+    post:
+      tags: [Media]
+      summary: Phone uploads a snapshot
+      operationId: phoneSnapshot
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/findings:
+    get:
+      tags: [Findings]
+      summary: Findings
+      operationId: listFindings
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/findings/{id}/decision:
+    post:
+      tags: [Findings]
+      summary: Confirm or clear a provisional finding (assigned reviewers only, never the author)
+      operationId: decideFinding
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/appeals:
+    get:
+      tags: [Findings]
+      summary: Appeals
+      operationId: listAppeals
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/appeals/{id}/decision:
+    post:
+      tags: [Findings]
+      summary: Record an appeal outcome
+      operationId: decideAppeal
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/staff:
+    get:
+      tags: [Exams]
+      summary: List organization staff with a role
+      operationId: listStaff
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/health/exams/{id}:
+    get:
+      tags: [Health]
+      summary: Health of one exam (exam.read)
+      operationId: examHealth
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/platform/health:
+    get:
+      tags: [Platform]
+      summary: Platform health (platform.ops)
+      operationId: platformHealth
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/dev/ingest:
+    post:
+      tags: [Platform]
+      summary: Development event ingest (not in production)
+      operationId: devIngest
+      security:
+        - staffCookie: []
+          csrfHeader: []
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
 components:
   securitySchemes:
     staffCookie:
@@ -913,10 +3273,60 @@ components:
       type: apiKey
       in: header
       name: x-csrf-token
+    deviceCredential:
+      type: http
+      scheme: bearer
+      description: Laptop or phone refresh token, with its X-Device-Credential-Id.
+    deviceCredentialId:
+      type: apiKey
+      in: header
+      name: x-device-credential-id
+    candidateCookie:
+      type: apiKey
+      in: cookie
+      name: pp_candidate
+    desktopProof:
+      type: apiKey
+      in: header
+      name: x-exam-desktop
+      description: Short-lived proof from POST /desktop/{id}/open, sent by the exam app's page.
+    candidateCsrf:
+      type: apiKey
+      in: header
+      name: x-candidate-csrf
+    workerCredential:
+      type: http
+      scheme: bearer
+      description: AI worker exam credential (at most 30 min), or the bootstrap WORKER_SERVICE_TOKEN to mint one.
+    livekitWebhook:
+      type: apiKey
+      in: header
+      name: Authorization
+      description: LiveKit's signed webhook token (sha256 of the body).
   parameters:
     Id:
       in: path
       name: id
+      required: true
+      schema: { type: string }
+    EnrollmentId:
+      in: path
+      name: enrollmentId
+      required: true
+      schema: { type: string }
+    UserId:
+      in: path
+      name: userId
+      required: true
+      schema: { type: string }
+    ItemId:
+      in: path
+      name: itemId
+      required: true
+      schema: { type: string }
+    Step:
+      in: path
+      name: step
       required: true
       schema: { type: string }
   responses:
@@ -927,6 +3337,21 @@ components:
           schema:
             $ref: "#/components/schemas/ApiError"
   schemas:
+    WorkerFindingResult:
+      type: object
+      required: [status]
+      additionalProperties: true
+      properties:
+        index: { type: integer, minimum: 0, description: "Position in the batch (batches only)." }
+        finding_id: { type: string, description: "Absent only for a malformed finding without a string finding_id." }
+        status: { type: string, enum: [accepted, duplicate, rejected] }
+        duplicate: { type: boolean }
+        code: { type: string, description: "Rejected only: VALIDATION, EXAM_CLOSED, NOT_FOUND, CONFLICT, SESSION_NOT_IN_EXAM, SESSION_ERASED (the candidate was erased or the evidence purged; final), ..." }
+        error: { type: string }
+        retryable: { type: boolean, description: "Rejected only. False: sending the same finding again cannot succeed." }
+        risk: { type: number }
+        placement_accepted_at: { type: [integer, "null"] }
+        queue_item_id: { type: string }
     ApiError:
       type: object
       required: [code]
@@ -1055,3 +3480,455 @@ components:
       $ref: ./health.schema.json
     Register:
       $ref: ./register.schema.json
+    ResultStatus:
+      type: string
+      enum: [not_started, in_progress, submitted, marked, released]
+      description: "`submitted` means answers are still to mark; `marked` is ready to release."
+    Score:
+      type: object
+      required: [points, max]
+      properties:
+        points: { type: number }
+        max: { type: number }
+    ResultRow:
+      type: object
+      required: [enrollmentId, studentExternalId, displayName, status, auto, points, max, unmarked, written]
+      properties:
+        enrollmentId: { type: string }
+        studentExternalId: { type: string }
+        displayName: { type: string }
+        status: { $ref: "#/components/schemas/ResultStatus" }
+        auto: { $ref: "#/components/schemas/Score" }
+        points: { type: number }
+        max: { type: number }
+        unmarked: { type: integer, minimum: 0 }
+        written:
+          type: array
+          items:
+            type: object
+            properties:
+              index: { type: integer }
+              max: { type: number }
+              points: { type: [number, "null"] }
+        submittedAt: { type: integer, description: Epoch milliseconds }
+        releasedAt: { type: integer, description: Epoch milliseconds }
+    ResultsPage:
+      type: object
+      required: [items, total, counts, questions, max, exam]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/ResultRow" }
+        total: { type: integer }
+        counts:
+          type: object
+          description: Candidates per status, before the status filter.
+          additionalProperties: { type: integer }
+        questions:
+          type: array
+          items:
+            type: object
+            properties:
+              index: { type: integer }
+              type: { type: string, enum: [choice, written] }
+              max: { type: number }
+        max: { type: number }
+        exam:
+          type: object
+          properties:
+            id: { type: string }
+            code: { type: string }
+            title: { type: string }
+            status: { type: string }
+    ResultMark:
+      type: object
+      required: [points, comment, markerId, markedAt, version]
+      properties:
+        points: { type: number }
+        comment: { type: string }
+        markerId: { type: string }
+        markerName: { type: string }
+        markedAt: { type: integer, description: Epoch milliseconds }
+        version: { type: integer, minimum: 1 }
+    ResultRelease:
+      type: object
+      properties:
+        at: { type: integer, description: Epoch milliseconds }
+        by: { type: string }
+        points: { type: number }
+        total: { type: number }
+    ResultDetail:
+      type: object
+      required: [enrollmentId, studentExternalId, displayName, status, points, max, auto, unmarked, submittedAt, prompts_visible, answers]
+      properties:
+        enrollmentId: { type: string }
+        studentExternalId: { type: string }
+        displayName: { type: string }
+        status: { $ref: "#/components/schemas/ResultStatus" }
+        points: { type: number }
+        max: { type: number }
+        auto: { $ref: "#/components/schemas/Score" }
+        unmarked: { type: integer }
+        submittedAt: { type: integer }
+        receiptDigest: { type: string }
+        released: { $ref: "#/components/schemas/ResultRelease" }
+        prompts_visible: { type: boolean, description: "False: prompt, rubric, choice answer and correct are omitted." }
+        answers:
+          type: array
+          items:
+            oneOf:
+              - type: object
+                required: [index, type, max, points]
+                properties:
+                  index: { type: integer }
+                  type: { const: choice }
+                  prompt: { type: string }
+                  max: { type: number }
+                  answer: { type: [string, "null"], description: Text of the chosen option. }
+                  correct: { type: boolean }
+                  points: { type: [number, "null"] }
+              - type: object
+                required: [index, type, max, answer, mark]
+                properties:
+                  index: { type: integer }
+                  type: { const: written }
+                  prompt: { type: string }
+                  rubric: { type: string }
+                  max: { type: number }
+                  answer: { type: string }
+                  mark:
+                    oneOf:
+                      - $ref: "#/components/schemas/ResultMark"
+                      - type: "null"
+    MarkSaved:
+      type: object
+      required: [mark, status, points, max, unmarked]
+      properties:
+        mark: { $ref: "#/components/schemas/ResultMark" }
+        status: { $ref: "#/components/schemas/ResultStatus" }
+        points: { type: number }
+        max: { type: number }
+        unmarked: { type: integer }
+    HeldResult:
+      type: object
+      properties:
+        enrollmentId: { type: string }
+        displayName: { type: string }
+        unmarked: { type: integer }
+    ReleaseOutcome:
+      type: object
+      required: [released, held, inProgress]
+      properties:
+        released:
+          type: array
+          items:
+            type: object
+            properties:
+              enrollmentId: { type: string }
+              displayName: { type: string }
+              points: { type: number }
+              total: { type: number }
+        held:
+          type: array
+          items: { $ref: "#/components/schemas/HeldResult" }
+        inProgress: { type: integer, description: Candidates who have not submitted yet. }
+    ReopenOutcome:
+      type: object
+      required: [enrollmentId, status, points, max, unmarked, reopenedAt]
+      properties:
+        enrollmentId: { type: string }
+        status: { $ref: "#/components/schemas/ResultStatus" }
+        points: { type: number }
+        max: { type: number }
+        unmarked: { type: integer }
+        reopenedAt: { type: integer, description: Epoch milliseconds }
+    PhoneSensorBatch:
+      type: object
+      additionalProperties: false
+      required: [sent_at, sensors, batches]
+      properties:
+        sent_at: { type: integer, description: The phone's clock (ms) when the request was sent; the server dates samples from its own clock. }
+        sensors:
+          type: object
+          additionalProperties: false
+          required: [accelerometer, gyroscope, proximity, light, magnetometer]
+          description: Which sensors the phone has and reads (iOS has no light sensor API).
+          properties:
+            accelerometer: { type: boolean }
+            gyroscope: { type: boolean }
+            proximity: { type: boolean }
+            light: { type: boolean }
+            magnetometer: { type: boolean }
+        batches:
+          type: array
+          minItems: 1
+          maxItems: 12
+          description: In sequence order.
+          items:
+            type: object
+            additionalProperties: false
+            required: [seq, samples]
+            properties:
+              seq: { type: integer, minimum: 1 }
+              dropped: { type: integer, minimum: 0, description: Batches dropped from the phone's capped offline queue since the previous one. }
+              samples:
+                type: array
+                maxItems: 15
+                description: One per second, in time order. A sensor the phone does not have sends null.
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [t, motion, motion_var, rotation, tilt, proximity, light, magnetic]
+                  properties:
+                    t: { type: integer, description: The phone's clock (ms) at the end of the second. }
+                    motion: { type: [number, "null"], minimum: 0, maximum: 200, description: Linear acceleration RMS (m/s²). }
+                    motion_var: { type: [number, "null"], minimum: 0, description: Variance of the acceleration magnitude. }
+                    rotation: { type: [number, "null"], minimum: 0, description: Mean turn rate (degrees per second). }
+                    tilt: { type: [number, "null"], minimum: 0, maximum: 180, description: Degrees turned from the phone's position when the exam started. }
+                    proximity: { type: [string, "null"], enum: [near, far, null] }
+                    light: { type: [integer, "null"], minimum: 0, maximum: 4, description: "Light bucket: 0 under 5 lx, 1 under 50, 2 under 200, 3 under 1000, 4 brighter." }
+                    magnetic: { type: [number, "null"], minimum: 0, description: Change of the magnetic field's magnitude from its exam-start value (µT). }
+    FindingType:
+      type: string
+      description: |
+        Triage finding types (server/src/triage.ts). The AI worker reports FACE_ABSENT through
+        LOOKING_AWAY_PATTERN. The control plane derives the rest: laptop integrity hints
+        (MULTI_MONITOR, REMOTE_CONTROL, VM, VIRTUAL_CAMERA, HIDDEN_OVERLAY), exam-page signals
+        (EXAM_WINDOW_LEFT, CLIPBOARD_ATTEMPT), the hint stream itself (HINTS_UNAVAILABLE,
+        HINTS_INCONSISTENT), and stream and device loss (PHONE_LOST, PHONE_UNPAIRED,
+        LAPTOP_DISCONNECTED, STREAM_LOST, LAPTOP_DEGRADED), consent withdrawn mid-exam
+        (CONSENT_WITHDRAWN), and the laptop's network lock and the phone's hotspot (NETWORK_LOCK_OFF,
+        NETWORK_LOCK_TAMPERED, NETWORK_LOCK_UNAVAILABLE, NOT_ON_HOTSPOT, HOTSPOT_EXTRA_DEVICES,
+        NETWORK_DATA_SPIKE; from the laptop's NETWORK_LOCK and NETWORK_STATUS journal events), and the
+        phone's sensor telemetry in lockdown mode (PHONE_MOVED, PHONE_TO_EAR, PHONE_COVERED,
+        MAGNETIC_ANOMALY, PHONE_SENSORS_UNAVAILABLE; source `phone`, except PHONE_SENSORS_UNAVAILABLE,
+        which the server observes), and the Windows exam lockdown's LOCKDOWN events (LOCKDOWN_ATTEMPT:
+        shortcuts blocked, exam window brought back, Ctrl+Alt+Del or the lock screen, grouped per
+        2 minutes; LOCKDOWN_UNAVAILABLE: the lock could not engage or stopped).
+      enum: [FACE_ABSENT, MULTIPLE_FACES, SCREEN_CODE_MISSING, SCREEN_CODE_MISMATCH, PHONE_VIEW_CHANGED, SPEECH_DETECTED, SECOND_PERSON, PHONE_ON_DESK, BOOK_OR_PAPER, IDENTITY_MISMATCH, LOOKING_AWAY_PATTERN, STREAM_STALLED, MULTI_MONITOR, REMOTE_CONTROL, VM, VIRTUAL_CAMERA, HIDDEN_OVERLAY, EXAM_WINDOW_LEFT, CLIPBOARD_ATTEMPT, HINTS_UNAVAILABLE, HINTS_INCONSISTENT, PHONE_LOST, PHONE_UNPAIRED, LAPTOP_DISCONNECTED, STREAM_LOST, LAPTOP_DEGRADED, CONSENT_WITHDRAWN, NETWORK_LOCK_OFF, NETWORK_LOCK_TAMPERED, NETWORK_LOCK_UNAVAILABLE, NOT_ON_HOTSPOT, HOTSPOT_EXTRA_DEVICES, NETWORK_DATA_SPIKE, PHONE_MOVED, PHONE_TO_EAR, PHONE_COVERED, MAGNETIC_ANOMALY, PHONE_SENSORS_UNAVAILABLE, LOCKDOWN_ATTEMPT, LOCKDOWN_UNAVAILABLE]
+    TriageFinding:
+      type: object
+      required: [type, source, started_at, ended_at]
+      properties:
+        type: { $ref: "#/components/schemas/FindingType" }
+        source: { type: string, enum: [worker, laptop, exam_page, phone, server], description: Who observed it. laptop, exam_page and phone are reported by the candidate's device. }
+        started_at: { type: integer, description: Epoch milliseconds }
+        ended_at: { type: [integer, "null"], description: Epoch milliseconds; null while ongoing }
+        confidence: { type: number, minimum: 0, maximum: 1 }
+        details:
+          type: object
+          description: Plain facts for staff, for example monitors, tools, cameras, windows, how, attempts, reason, fields, stream.
+          additionalProperties:
+            oneOf:
+              - { type: string }
+              - { type: number }
+              - { type: boolean }
+              - { type: array, items: { type: string } }
+    AiWorkerStatus:
+      type: object
+      required: [state, last_seen_at]
+      properties:
+        state: { type: string, enum: [idle, ok, down, behind], description: "behind (#154): a worker shard reports it cannot keep up; down wins over it" }
+        last_seen_at: { type: [integer, "null"], description: Last AI worker poll, epoch milliseconds }
+        silent_s: { type: integer, description: Seconds without a poll (when down) }
+        since: { type: integer, description: "When down: the poll the silence counts from; when behind: when the first shard behind said so" }
+        shards_behind: { type: integer, description: Shards reporting they are behind (when behind) }
+        tier0_ratio: { type: [number, "null"], description: Lowest Tier 0 sample ratio among the shards behind (when behind) }
+        tier1_scale: { type: [number, "null"], description: Lowest Tier 1 share among the shards behind (when behind) }
+    TriageQueueItem:
+      type: object
+      required: [id, session_id, display_name, kind, severity, reason, types, findings, status]
+      properties:
+        id: { type: string, format: uuid }
+        session_id: { type: [string, "null"], description: null for an exam-wide (system) item }
+        display_name: { type: string }
+        kind: { type: string, enum: [alert, spot_check, system] }
+        severity: { type: string, enum: [high, medium, low] }
+        reason: { type: string }
+        types:
+          type: array
+          items: { $ref: "#/components/schemas/FindingType" }
+        findings:
+          type: array
+          items: { $ref: "#/components/schemas/TriageFinding" }
+        risk: { type: number }
+        status: { type: string, enum: [open, resolved] }
+        escalated: { type: boolean }
+        review:
+          type: object
+          description: |
+            CLOCK_HOLD_REVIEW items only: the facts behind the clock decision, worded by the console.
+            `offline_ms` / `interrupted_ms`: unconfirmed laptop offline (under any hold) or
+            self-reported interrupted time waiting for approval; `paused_since` / `cap_ms` /
+            `hold_reason`: a hold (staff pause, phone, re-scan, lost supervision) past the time-back limit.
+          properties:
+            offline_ms: { type: [integer, "null"] }
+            interrupted_ms: { type: [integer, "null"] }
+            paused_since: { type: [integer, "null"] }
+            cap_ms: { type: [integer, "null"] }
+            hold_reason: { type: [string, "null"] }
+        alarm:
+          type: object
+          description: |
+            Exam-wide (system) alarms only, worded by the console at view time. `worker_silent`: the
+            automatic checks stopped; `worker_behind` (#154): a worker shard cannot keep up, so flags may
+            come late or be missed; `media_outage`: live video stopped for most candidates at once.
+            `ended` (#152 F2, media_outage only): null while the alarm is on; `recovered` when it cleared; `capped`
+            (media_outage) when the holds ran out, or the server's own evidence of an outage stopped,
+            while streams were still lost: those are now flagged one by one, and the media server may
+            still be down.
+          required: [kind, since, recovered_at]
+          properties:
+            kind: { type: string, enum: [worker_silent, worker_behind, media_outage] }
+            since: { type: integer }
+            recovered_at: { type: [integer, "null"] }
+            ended: { type: [string, "null"], enum: [recovered, capped, null] }
+    ConsoleExamList:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        next_cursor: { type: integer }
+        items:
+          type: array
+          items:
+            type: object
+            required: [id, code, title, status, version, candidates, flags_waiting, alarms]
+            properties:
+              id: { type: string }
+              code: { type: string }
+              title: { type: string }
+              status: { type: string, enum: [DRAFT, OPEN, CLOSED] }
+              version: { type: integer }
+              closed_at: { type: [integer, "null"] }
+              duration_minutes: { type: [integer, "null"] }
+              candidates:
+                type: object
+                required: [total, joined, in_exam, finished]
+                properties:
+                  total: { type: integer }
+                  joined: { type: integer }
+                  in_exam: { type: integer }
+                  finished: { type: integer }
+              flags_waiting: { type: [integer, "null"] }
+              alarms:
+                type: array
+                items: { type: string, enum: [checks, behind, media] }
+    ExamWorkspace:
+      type: object
+      required: [exam, my_permissions, counts, alarms, setup, server_time]
+      properties:
+        exam:
+          type: object
+          required: [id, code, title, status, version, has_question_paper, question_count, policy]
+          properties:
+            id: { type: string }
+            code: { type: string }
+            title: { type: string }
+            status: { type: string }
+            version: { type: integer }
+            closed_at: { type: [integer, "null"] }
+            has_question_paper: { type: boolean }
+            question_count: { type: integer }
+            duration_minutes: { type: [integer, "null"] }
+            policy:
+              type: object
+              required: [version, immutable, rules]
+              properties:
+                version: { type: integer }
+                immutable: { type: boolean }
+                rules:
+                  type: object
+                  description: camera, screen, phone_evidence, prechecks, network_lock_required, hotspot_required
+                  additionalProperties: { type: boolean }
+        my_permissions:
+          type: array
+          items: { type: string }
+        counts:
+          type: object
+          required: [roster, joined, not_joined, waiting, ready, in_exam, paused, interrupted, offline, finished, checks_review, flags_waiting]
+          properties:
+            roster: { type: integer }
+            joined: { type: integer }
+            not_joined: { type: integer }
+            waiting: { type: integer }
+            ready: { type: integer }
+            in_exam: { type: integer }
+            paused: { type: integer }
+            interrupted: { type: integer }
+            offline: { type: integer }
+            finished: { type: integer }
+            checks_review: { type: integer }
+            flags_waiting: { type: [integer, "null"] }
+        alarms:
+          type: array
+          items: { type: string, enum: [checks, behind, media] }
+        setup:
+          type: object
+          required: [question_paper, roster, sign_in_issued, staff_assigned, policy_locked]
+          properties:
+            question_paper: { type: boolean }
+            roster: { type: integer }
+            sign_in_issued: { type: [integer, "null"] }
+            staff_assigned: { type: integer }
+            policy_locked: { type: boolean }
+        server_time: { type: integer }
+    ExamCandidateList:
+      type: object
+      required: [items, total, next_cursor, counts, server_time]
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            required: [enrollment_id, user_id, display_name, status, session_id, phone, checks, waiting_for, flags_waiting]
+            properties:
+              enrollment_id: { type: string }
+              user_id: { type: string }
+              display_name: { type: string }
+              minor: { type: boolean }
+              status: { type: string, enum: [not_joined, waiting, ready, in_exam, paused, interrupted, offline, finished] }
+              session_id: { type: [string, "null"] }
+              lifecycle: { type: [string, "null"] }
+              desired: { type: [string, "null"] }
+              connectivity: { type: [string, "null"] }
+              phone:
+                type: [object, "null"]
+                properties:
+                  required: { type: boolean }
+                  state: { type: string }
+                  ready: { type: boolean }
+              checks:
+                type: [object, "null"]
+                properties:
+                  required: { type: integer }
+                  passed: { type: integer }
+                  review: { type: integer }
+                  ready: { type: boolean }
+              waiting_for:
+                type: array
+                items: { type: string }
+              flags_waiting: { type: [integer, "null"] }
+              risk: { type: number }
+              sign_in:
+                type: object
+                properties:
+                  issued: { type: boolean }
+                  issued_at: { type: [string, "null"] }
+                  locked_until: { type: [string, "null"] }
+        total: { type: integer }
+        next_cursor: { type: [integer, "null"] }
+        counts:
+          type: object
+          additionalProperties: { type: integer }
+        server_time: { type: integer }
+    TriageQueue:
+      type: object
+      required: [exam_id, server_time, items, total, ai_worker]
+      properties:
+        exam_id: { type: string, format: uuid }
+        server_time: { type: integer }
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/TriageQueueItem" }
+        total: { type: integer }
+        ai_worker: { $ref: "#/components/schemas/AiWorkerStatus" }

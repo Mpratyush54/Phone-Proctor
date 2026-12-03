@@ -64,6 +64,9 @@ def test_bootstrap_constructs_supervisor(tmp_path, monkeypatch):
     try:
         assert isinstance(runtime.supervisor, AgentSupervisor)
         assert runtime.supervisor.may_start_ai() is False
+        assert runtime.supervisor.consent.camera is False
+        assert runtime.supervisor.consent.microphone is False
+        assert runtime.supervisor.consent.network_monitor is False
         assert runtime.consent_gate is runtime.supervisor.gate
         assert runtime.enroll_token == "tok"
         started: list[int] = []

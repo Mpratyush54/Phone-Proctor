@@ -1,0 +1,112 @@
+{
+ "faults": [
+  {
+   "fault": "runtime",
+   "t": 1795944713361
+  },
+  {
+   "fault": "livekit",
+   "t": 1795944893465
+  },
+  {
+   "fault": "postgres",
+   "t": 1795945134195
+  }
+ ],
+ "windows": {
+  "0:runtime": {
+   "control_plane_ready_after_ms": 3854,
+   "probes_503": 1,
+   "media": {
+    "disconnects": 0,
+    "sdk_resumed": 0,
+    "reconnect": {
+     "n": 0,
+     "p50": null,
+     "p95": null,
+     "max": null
+    }
+   },
+   "agents": {
+    "kinds": {
+     "disconnect": 74,
+     "reconnected": 60,
+     "recovered": 60
+    },
+    "recovered": {
+     "n": 60,
+     "p50": 105,
+     "p95": 399,
+     "max": 441
+    },
+    "reconnect": {
+     "n": 60,
+     "p50": 2689,
+     "p95": 5919,
+     "max": 6170
+    }
+   },
+   "worker": null
+  },
+  "1:livekit": {
+   "control_plane_ready_after_ms": null,
+   "probes_503": 0,
+   "media": {
+    "disconnects": 0,
+    "sdk_resumed": 120,
+    "reconnect": {
+     "n": 0,
+     "p50": null,
+     "p95": null,
+     "max": null
+    }
+   },
+   "agents": {
+    "kinds": {},
+    "recovered": {
+     "n": 0,
+     "p50": null,
+     "p95": null,
+     "max": null
+    },
+    "reconnect": {
+     "n": 0,
+     "p50": null,
+     "p95": null,
+     "max": null
+    }
+   },
+   "worker": null
+  },
+  "2:postgres": {
+   "control_plane_ready_after_ms": 3991,
+   "probes_503": 0,
+   "media": {
+    "disconnects": 0,
+    "sdk_resumed": 0,
+    "reconnect": {
+     "n": 0,
+     "p50": null,
+     "p95": null,
+     "max": null
+    }
+   },
+   "agents": {
+    "kinds": {},
+    "recovered": {
+     "n": 0,
+     "p50": null,
+     "p95": null,
+     "max": null
+    },
+    "reconnect": {
+     "n": 0,
+     "p50": null,
+     "p95": null,
+     "max": null
+    }
+   },
+   "worker": null
+  }
+ }
+}

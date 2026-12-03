@@ -1,0 +1,41 @@
+[package]
+name = "pp-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Phone-Proctor candidate desktop core: gateway protocol, journal, lifecycle, sign-in, pairing, TLS."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+log.workspace = true
+rusqlite = { version = "0.32", features = ["bundled"] }
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4", "v5"] }
+rand = "0.8"
+url = "2"
+httpdate = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "0.26"
+rustls-native-certs = "0.8"
+rustls-pemfile = "2"
+x509-parser = "0.16"
+reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "rustls-tls-manual-roots-no-provider"] }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake", "__rustls-tls"] }
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_RemoteDesktop", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_ProcessStatus"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "test-util"] }
+tempfile = "3"
+rcgen = "0.13"

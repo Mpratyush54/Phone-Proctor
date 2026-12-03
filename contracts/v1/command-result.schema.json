@@ -18,7 +18,8 @@
         "command_id": { "type": "string" },
         "ok": { "type": "boolean" },
         "observed_lifecycle_state": { "type": "string" },
-        "error": { "type": "string" }
+        "error": { "type": "string" },
+        "displayed_at": { "type": "number", "description": "WARN only: epoch seconds when the device showed the warning to the candidate" }
       }
     }
   }

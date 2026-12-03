@@ -321,8 +321,8 @@
                     IP: <span id="server-ip">Scanning...</span>
                 </div>
 
-                <button class="btn" onclick="nextStep()" style="display: none;" id="continue-btn">Continue to
-                    Exam</button>
+                <p>This is the local device check. To take an assessment, open the Candidate workspace address supplied by your invigilator in your browser.</p>
+                <button class="btn" onclick="nextStep()" style="display: none;" id="continue-btn">Review exam setup</button>
             </div>
         </div>
 
@@ -348,14 +348,6 @@
         </div>
     </div>
 
-    <div id="exam-questions" style="display: none; width: 100%; height: 100%;">
-        <iframe src="https://en.wikipedia.org/wiki/Special:Random"
-            style="width: 100%; height: 100%; border: none;"></iframe>
-        <button onclick="endSession()"
-            style="position: fixed; top: 20px; right: 20px; z-index: 1000; background: #dc2626; color: white; border: none; padding: 10px 20px; border-radius: 5px; cursor: pointer; font-weight: bold; box-shadow: 0 4px 6px rgba(0,0,0,0.3);">End
-            Session</button>
-    </div>
-
     <script>
         let currentStep = 1;
 
@@ -367,58 +359,14 @@
                 document.querySelector('h2').style.color = "white"; // Reset gradient if needed
 
                 const p = document.querySelector('p');
-                p.innerText = "Please look at the screen and ensure your room is lit. Analyzing environment...";
+                p.innerText = "Check lighting and camera placement. Your invigilator authorizes the session through the Candidate workspace.";
                 p.style.opacity = "1";
 
                 document.querySelector('.phone-connect-qr').style.display = 'none';
                 document.querySelector('.step-indicator .step:nth-child(2)').classList.add('active');
 
-                // Hide button briefly to simulate check
                 const btn = document.getElementById('continue-btn');
                 btn.style.display = 'none';
-                btn.innerText = "Start Exam";
-
-                // Simulate check
-                setTimeout(() => {
-                    p.innerHTML = "Environment <strong>Secure</strong>. You may proceed.";
-                    p.style.color = "#4ade80"; // green-400
-                    btn.style.display = 'block';
-                    btn.onclick = startExam;
-                }, 3000);
-            }
-        }
-
-        function startExam() {
-            currentStep = 3;
-            document.querySelector('.step-indicator .step:nth-child(3)').classList.add('active');
-
-            // Hide Setup
-            document.getElementById('setup-screen').style.display = 'none';
-            document.querySelector('.sidebar').style.display = 'none';
-
-            // Show Exam
-            const examDiv = document.getElementById('exam-questions');
-            examDiv.style.display = 'block';
-
-            // Enforce fullscreen coverage via JS since CSS was tricky
-            examDiv.style.position = 'fixed';
-            examDiv.style.top = '0';
-            examDiv.style.left = '0';
-            examDiv.style.width = '100vw';
-            examDiv.style.height = '100vh';
-            examDiv.style.zIndex = '10';
-            examDiv.style.background = '#fff';
-        }
-
-        function endSession() {
-            if (confirm("Are you sure you want to end the session and submit?")) {
-                // In a Qt WebEngine, window.close() might just close the view
-                // We can also try a specific signal if we had a QWebChannel
-                // But for now, window.close() is standard
-                document.body.innerHTML = "<h1 style='color:white; text-align:center; margin-top:20%'>Session Ended. Closing...</h1>";
-                setTimeout(() => {
-                    window.close();
-                }, 1000);
             }
         }
 

@@ -1,0 +1,113 @@
+{
+  "label": "cf60-impaired",
+  "offset": 50,
+  "count": 10,
+  "duration_s": 962.196,
+  "counters": {
+    "command.EXAM_START": 10,
+    "events.sent": 938,
+    "events.acked": 936,
+    "save.ok": 437,
+    "save.400.VALIDATION": 1,
+    "poll.neterr": 7,
+    "save.neterr": 3,
+    "ws.close.1006": 20,
+    "ws.error.ECONNREFUSED": 10,
+    "save.409.CONFLICT": 4,
+    "wal.replayed": 1,
+    "command.EXAM_RESUME": 20,
+    "poll.409.CONFLICT": 3,
+    "resume.invigilator": 10,
+    "resume.409.CONFLICT": 10,
+    "resume.sent": 10,
+    "nack.UNAVAILABLE": 2,
+    "poll.503.UNAVAILABLE": 2,
+    "audit.checked": 102,
+    "audit.lost": 0,
+    "command.EXAM_END": 10,
+    "submit.ok": 10
+  },
+  "histograms": {
+    "ack": {
+      "n": 872,
+      "mean": 437.7,
+      "p50": 434,
+      "p95": 613.1,
+      "p99": 1223.2,
+      "max": 1740
+    },
+    "heartbeat": {
+      "n": 1882,
+      "mean": 351.5,
+      "p50": 344.7,
+      "p95": 487,
+      "p99": 1029.2,
+      "max": 1774
+    },
+    "save": {
+      "n": 437,
+      "mean": 452.3,
+      "p50": 434,
+      "p95": 971.6,
+      "p99": 1453.8,
+      "max": 1803.9
+    },
+    "poll": {
+      "n": 1687,
+      "mean": 374.2,
+      "p50": 344.7,
+      "p95": 817.5,
+      "p99": 1453.8,
+      "max": 2803.5
+    },
+    "join": {
+      "n": 10,
+      "mean": 737.4,
+      "p50": 687.9,
+      "p95": 1631.2,
+      "p99": 1631.2,
+      "max": 1623
+    },
+    "start": {
+      "n": 20,
+      "mean": 131276.9,
+      "p50": 771.8,
+      "p95": 97162.8,
+      "p99": 97162.8,
+      "max": 277069
+    },
+    "downtime": {
+      "n": 10,
+      "mean": 4518.2,
+      "p50": 4340.1,
+      "p95": 6130.6,
+      "p99": 6130.6,
+      "max": 6170
+    },
+    "recovery": {
+      "n": 10,
+      "mean": 398.7,
+      "p50": 386.8,
+      "p95": 434,
+      "p99": 434,
+      "max": 441
+    },
+    "command": {
+      "n": 0,
+      "mean": null,
+      "p50": null,
+      "p95": null,
+      "p99": null,
+      "max": 0
+    }
+  },
+  "consoles": [
+    {
+      "messages": 3467,
+      "bytes": 719376,
+      "deltas": 3020,
+      "queue": 372,
+      "reconnects": 1
+    }
+  ]
+}

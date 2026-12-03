@@ -1,0 +1,182 @@
+{
+ "label": "c250",
+ "window_s": 458,
+ "window_note": "steady state: from start + ramp + 60 s to the end of the run - 20 s (analyze.py summarise)",
+ "control_plane": {
+  "candidates": 250,
+  "runtime_cpu_pct_of_one_core": 17.26,
+  "runtime_rss_mb_end": 247,
+  "cpu_ms_per_candidate_second": 0.69,
+  "cpu_formula": "runtime_cpu_pct_of_one_core / 100 * 1000 ms / candidates",
+  "write_batches_per_s": 10.83,
+  "batch_ms_p50": 10.04,
+  "batch_ms_p99_p95": 89.6,
+  "event_ack_ms": {
+   "n": 14171,
+   "mean": 68.7,
+   "p50": 68.8,
+   "p95": 115.5,
+   "p99": 154,
+   "max": 367
+  },
+  "answer_save_ms": {
+   "n": 6971,
+   "mean": 70.4,
+   "p50": 72.9,
+   "p95": 122.3,
+   "p99": 154,
+   "max": 330.1
+  },
+  "poll_ms": {
+   "n": 27233,
+   "mean": 8.5,
+   "p50": 1,
+   "p95": 57.9,
+   "p99": 122.3,
+   "max": 491.5
+  },
+  "join_ms": {
+   "n": 250,
+   "mean": 127.3,
+   "p50": 122.3,
+   "p95": 230.4,
+   "p99": 258.5,
+   "max": 279
+  },
+  "host_cpu_pct_mean_2vcpu": 11.06,
+  "host_mem_used_mb_end": 866,
+  "source": "cp/probe.jsonl (probe.mjs), cp/sys-cp.jsonl (sysmon.py), gen1/agents-gen1.summary.json"
+ },
+ "postgres": {
+  "commits_per_s": 14.6,
+  "inserts_per_s": 484.73,
+  "updates_per_s": 280.27,
+  "wal_kb_per_s": 1122.18,
+  "db_mb_start": 29.6,
+  "db_mb_end": 49.5,
+  "db_growth_mb_per_h": 159.0,
+  "postgres_cpu_pct_of_one_core": 3.62,
+  "source": "cp/pg.jsonl (pgstat.ts), cp/sys-cp.jsonl"
+ },
+ "livekit": {
+  "media_candidates": 100,
+  "cpu_pct_of_one_core": 59.63,
+  "rss_mb_end": 1609,
+  "ingest_mbps": 125.48,
+  "egress_mbps": 50.34,
+  "cores_per_media_candidate": 0.00596,
+  "ingest_mbps_per_media_candidate": 1.255,
+  "formula": "LiveKit process CPU / 100 / media candidates; LiveKit byte counters (prometheus) / media candidates",
+  "source": "lk/sys-lk.jsonl (sysmon.py --prom)"
+ },
+ "ai_worker": {
+  "shards": "4 of 10 (one process per vCPU, c7i.xlarge)",
+  "watched_candidates": 41,
+  "watched_formula": "media candidates whose session hashes (ai_worker.shard.shard_of) to a running shard",
+  "cpu_cores_total": 3.99,
+  "host_cpu_pct_mean": 99.96,
+  "cpu_ms_per_candidate_second": 97.3,
+  "cpu_formula": "sum of shard process CPU (psutil, all threads incl. WebRTC decoding) * 1000 ms / watched candidates",
+  "rss_mb_total_end": 3227,
+  "tier0_samples_per_s": 10.78,
+  "tier0_samples_expected_per_s": 82.0,
+  "saturated": true,
+  "detectors_wall_ms_per_s": {
+   "frozen_check": {
+    "calls_per_s": 10.77,
+    "ms_per_call": 46.7,
+    "busy_ms_per_s": 503.3
+   },
+   "head_pose": {
+    "calls_per_s": 5.63,
+    "ms_per_call": 2.7,
+    "busy_ms_per_s": 15.2
+   },
+   "objects_detect": {
+    "calls_per_s": 11.34,
+    "ms_per_call": 363.8,
+    "busy_ms_per_s": 4125.2
+   },
+   "placement_compare": {
+    "calls_per_s": 5.37,
+    "ms_per_call": 13.9,
+    "busy_ms_per_s": 74.9
+   },
+   "qr_read": {
+    "calls_per_s": 5.37,
+    "ms_per_call": 171.0,
+    "busy_ms_per_s": 918.1
+   },
+   "tier0_face_count": {
+    "calls_per_s": 5.41,
+    "ms_per_call": 68.3,
+    "busy_ms_per_s": 369.6
+   },
+   "vad_feed": {
+    "calls_per_s": 947.05,
+    "ms_per_call": 0.4,
+    "busy_ms_per_s": 406.4
+   },
+   "yunet_faces": {
+    "calls_per_s": 5.64,
+    "ms_per_call": 210.2,
+    "busy_ms_per_s": 1185.3
+   }
+  },
+  "note": "detector times are wall time inside the call (include waiting for the CPU when the host is saturated)",
+  "source": "wk/worker-*.jsonl (worker_shard.py), wk/sys-wk.jsonl"
+ },
+ "pipeline_latency": {
+  "injected_candidates_watched": [
+   0,
+   1
+  ],
+  "to_worker_sample_ms": {
+   "p50": 4273,
+   "p95": 7621,
+   "max": 7621,
+   "n": 3
+  },
+  "to_stored_ms": {
+   "p50": 28945,
+   "p95": 32010,
+   "max": 32010,
+   "n": 3
+  },
+  "to_queue_item_ms": {
+   "p50": 31900,
+   "p95": 37664,
+   "max": 37664,
+   "n": 4
+  },
+  "to_console_ms": {
+   "p50": 31999,
+   "p95": 37677,
+   "max": 37677,
+   "n": 4
+  },
+  "stored_to_console_ms": {
+   "p50": 204,
+   "p95": 240,
+   "max": 240,
+   "n": 4
+  },
+  "source": "gen1/latency.jsonl (latency.ts) joined with gen1/media-gen1-*.jsonl inject rows (analyze.py)"
+ },
+ "generators": {
+  "gen1": {
+   "cpu_pct_mean": 43.32,
+   "cores": 4,
+   "mem_used_mb_end": 3181,
+   "net_tx_mbps": 133.77,
+   "net_rx_mbps": 2.59
+  },
+  "gen2": {
+   "cpu_pct_mean": 9.71,
+   "cores": 2,
+   "mem_used_mb_end": 2418,
+   "net_tx_mbps": 0.89,
+   "net_rx_mbps": 0.5
+  }
+ }
+}

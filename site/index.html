@@ -1,0 +1,437 @@
+<!doctype html>
+<html lang="en-IN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Phone-Proctor · Online exam proctoring with a second view of the desk</title>
+<meta name="description" content="Online exam proctoring through the candidate’s laptop and a paired Android phone that watches the desk and the room. Checks run on servers in India and raise flags; invigilators review the evidence and decide.">
+<link rel="canonical" href="https://mpratyush54.github.io/Phone-Proctor/">
+<meta name="theme-color" content="#ffffff">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Phone-Proctor">
+<meta property="og:title" content="Phone-Proctor · See the whole desk, not just a face">
+<meta property="og:description" content="A laptop app and a paired phone give invigilators two views of every candidate. Flags arrive with the frame and a clip; a person decides. Hosted in India.">
+<meta property="og:url" content="https://mpratyush54.github.io/Phone-Proctor/">
+<meta property="og:image" content="https://mpratyush54.github.io/Phone-Proctor/static/og-image.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The Phone-Proctor live desk: a grid of candidates, each with screen, webcam and phone desk views, three of them flagged.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="icon" href="favicon.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="static/apple-touch-icon.png">
+<link rel="preload" href="static/fonts/inter-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="static/site.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <defs>
+    <symbol id="i-laptop" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="11" rx="1.5"/><path d="M2 19h20"/></symbol>
+    <symbol id="i-phone" viewBox="0 0 24 24"><rect x="7" y="2.5" width="10" height="19" rx="2"/><path d="M11 18h2"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m8 12 3 3 5-6"/><rect x="3.5" y="3.5" width="17" height="17" rx="3"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12Z"/><circle cx="12" cy="12" r="2.8"/></symbol>
+    <symbol id="i-flag" viewBox="0 0 24 24"><path d="M5 21V4"/><path d="M5 4h12l-2.5 4L17 12H5"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6Z"/></symbol>
+    <symbol id="i-film" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3Z"/></symbol>
+    <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.8"/><path d="M4.5 20.5a7.5 7.5 0 0 1 15 0"/></symbol>
+    <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.4"/><path d="M2.8 20a6.2 6.2 0 0 1 12.4 0"/><path d="M16 4.8a3.4 3.4 0 0 1 0 6.4M18 14.2a6 6 0 0 1 3.3 5.8"/></symbol>
+    <symbol id="i-scan" viewBox="0 0 24 24"><path d="M3.5 8V5.5a2 2 0 0 1 2-2H8M16 3.5h2.5a2 2 0 0 1 2 2V8M20.5 16v2.5a2 2 0 0 1-2 2H16M8 20.5H5.5a2 2 0 0 1-2-2V16"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.3-4.3L4 8.5"/><path d="M4 4v4.5h4.5"/><path d="M4 13a8 8 0 0 0 14.3 4.3l1.7-1.8"/><path d="M20 20v-4.5h-4.5"/></symbol>
+    <symbol id="i-pin" viewBox="0 0 24 24"><path d="M12 21s6.5-5.6 6.5-11.2a6.5 6.5 0 0 0-13 0C5.5 15.4 12 21 12 21Z"/><circle cx="12" cy="9.8" r="2.3"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="10" rx="2"/><path d="M8.5 10.5V7.5a3.5 3.5 0 0 1 7 0v3"/></symbol>
+    <symbol id="i-list" viewBox="0 0 24 24"><path d="M9 6.5h11M9 12h11M9 17.5h11"/><path d="M4.5 6.5h.01M4.5 12h.01M4.5 17.5h.01"/></symbol>
+    <symbol id="i-erase" viewBox="0 0 24 24"><path d="M4 7h16M9.5 7V4.5h5V7M6.5 7l1 13h9l1-13"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3.5 2.5 20h19Z"/><path d="M12 10v4.2M12 17.2h.01"/></symbol>
+    <symbol id="i-server" viewBox="0 0 24 24"><rect x="3.5" y="4" width="17" height="6.5" rx="1.6"/><rect x="3.5" y="13.5" width="17" height="6.5" rx="1.6"/><path d="M7.5 7.25h.01M7.5 16.75h.01"/></symbol>
+    <symbol id="i-mail" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3.5 6.5 8.5 6.5 8.5-6.5"/></symbol>
+  </defs>
+</svg>
+
+
+<header class="site-header">
+  <div class="wrap header-inner">
+    <a class="brand" href="./" aria-label="Phone-Proctor home">
+      <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 8 3v6c0 5-8 9-8 9S4 17 4 12V6Z"/><path d="m8.5 12 2.5 2.5 4.5-5"/></svg></span>
+      <span>Phone-Proctor</span>
+    </a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="#how-it-works">How it works</a>
+      <a href="#product">Product</a>
+      <a href="#checks">What it flags</a>
+      <a href="#privacy">Privacy</a>
+      <a href="#faq">Limits</a>
+    </nav>
+    <div class="header-actions">
+      <a class="btn btn-primary btn-sm" href="#contact">Request a demo</a>
+    </div>
+  </div>
+</header>
+
+<main id="main">
+
+  <!-- Hero -->
+  <section class="hero" aria-labelledby="hero-title">
+    <div class="wrap">
+      <span class="hero-pill"><span class="sq blue" aria-hidden="true"><svg><use href="#i-pin"/></svg></span>Online exam proctoring, hosted in India</span>
+      <h1 id="hero-title">See the whole desk, not just a face.</h1>
+      <p class="hero-sub">Phone-Proctor supervises online exams through the candidate’s laptop and a paired Android phone that watches the desk and the room. Checks run on our servers and raise flags. Your invigilators look at the evidence and decide.</p>
+      <div class="hero-actions">
+        <a class="btn btn-primary btn-lg" href="#contact">Request a demo</a>
+        <a class="btn btn-quiet btn-lg" href="#how-it-works">See how it works</a>
+      </div>
+      <p class="hero-note">For universities, schools and exam boards running supervised exams online.</p>
+    </div>
+    <div class="hero-shot">
+      <figure class="frame">
+        <div class="frame-bar" aria-hidden="true"><span class="frame-dots"><i></i><i></i><i></i></span><span class="frame-url">Live desk</span></div>
+        <picture>
+          <source media="(max-width: 640px)" type="image/webp" srcset="static/img/wall-1x.webp 800w, static/img/wall-2x.webp 1600w" sizes="100vw" width="960" height="513">
+          <source type="image/webp" srcset="static/img/desk-1x.webp 1280w, static/img/desk-2x.webp 2400w" sizes="(max-width: 1240px) 100vw, 1192px">
+          <img src="static/img/desk.png" width="1440" height="900" fetchpriority="high" decoding="async"
+            alt="The live desk for an Engineering Mathematics exam: 16 of 16 candidates joined and 4 open items. Each candidate tile shows the screen, the webcam and the phone’s desk view; three tiles are flagged, for more than one face in the room, the exam page not in view and a laptop disconnection.">
+        </picture>
+      </figure>
+      <p class="caption">The live desk during a sample exam. Names and data are fictional; camera views are drawn placeholders.</p>
+    </div>
+  </section>
+
+  <!-- How it works -->
+  <section class="section" id="how-it-works" aria-labelledby="how-title">
+    <div class="wrap">
+      <div class="section-head">
+        <h2 class="h2" id="how-title">Two devices at the desk. A person behind every decision.</h2>
+        <p class="lead">The candidate sits the exam on a laptop and props up a paired phone beside it. Everything the devices send is checked on our servers, and every flag lands in front of a person.</p>
+      </div>
+      <ol class="steps">
+        <li class="step">
+          <div class="step-top"><span class="sq sq-lg blue" aria-hidden="true"><svg><use href="#i-laptop"/></svg></span><span class="step-num">Step 1</span></div>
+          <h3>The laptop runs the exam</h3>
+          <p>An installed app for Windows and macOS opens the paper in a locked, full-screen window that only loads your institution’s exam.</p>
+          <ul class="ticks">
+            <li>Webcam, plus screen and microphone if the exam asks</li>
+            <li>Time away from the exam page is noticed and measured</li>
+            <li>Reports extra displays, remote access and virtual cameras</li>
+          </ul>
+        </li>
+        <li class="step">
+          <div class="step-top"><span class="sq sq-lg violet" aria-hidden="true"><svg><use href="#i-phone"/></svg></span><span class="step-num">Step 2</span></div>
+          <h3>The phone watches the desk</h3>
+          <p>A paired Android phone gives an independent second view: the back camera on the desk and laptop screen, the front camera on the room.</p>
+          <ul class="ticks">
+            <li>A full room scan before the exam starts</li>
+            <li>Desk, ear and phone placement checks</li>
+            <li>Notices when the desk view moves from where staff accepted it</li>
+          </ul>
+        </li>
+        <li class="step">
+          <div class="step-top"><span class="sq sq-lg orange" aria-hidden="true"><svg><use href="#i-check"/></svg></span><span class="step-num">Step 3</span></div>
+          <h3>Invigilators decide</h3>
+          <p>Automatic checks run on our servers, not on the candidate’s devices. They raise flags; they never decide on their own.</p>
+          <ul class="ticks">
+            <li>Each flag arrives with the frame and a short clip</li>
+            <li>Random spot checks, including candidates with no flags</li>
+            <li>Findings reviewed by two people, and open to appeal</li>
+          </ul>
+        </li>
+      </ol>
+    </div>
+  </section>
+
+  <!-- Product -->
+  <section class="section band" id="product" aria-labelledby="product-title">
+    <div class="wrap">
+      <div class="section-head">
+        <h2 class="h2" id="product-title">One console for the whole exam day.</h2>
+        <p class="lead">Set the rules, watch the room, work the queue and settle the clock. These are real screens from the staff console.</p>
+      </div>
+
+      <div class="feature">
+        <div class="feature-text">
+          <span class="sq sq-lg blue" aria-hidden="true"><svg><use href="#i-eye"/></svg></span>
+          <h3 class="h3">Every candidate, three views, one wall.</h3>
+          <p>The live desk shows each candidate’s screen, webcam and phone desk view side by side. Anyone with an open flag moves to the front, so the next thing to look at is always top left.</p>
+          <ul class="feature-list">
+            <li><span class="sq green" aria-hidden="true"><svg><use href="#i-check"/></svg></span><span><strong>Checks at a glance.</strong> Each tile shows how many pre-exam checks passed.</span></li>
+            <li><span class="sq orange" aria-hidden="true"><svg><use href="#i-alert"/></svg></span><span><strong>Severity, not noise.</strong> High, medium and low flags, with the reason in plain words.</span></li>
+            <li><span class="sq violet" aria-hidden="true"><svg><use href="#i-users"/></svg></span><span><strong>No supervision, no paper.</strong> The exam starts only while an invigilator covers the desk.</span></li>
+          </ul>
+        </div>
+        <div class="stage bleed">
+          <figure class="frame">
+            <picture>
+              <source type="image/webp" srcset="static/img/wall-1x.webp 800w, static/img/wall-2x.webp 1600w" sizes="(max-width: 1020px) 100vw, 880px">
+              <img src="static/img/wall.png" width="960" height="513" loading="lazy" decoding="async"
+                alt="Close-up of the candidate wall: four tiles, each with screen, webcam and phone desk view and Checks 6/6. Priya Nair is flagged High for more than one face visible in the phone’s room view, Rohan Mehta and Ishaan Gupta Medium, and Meera Pillai Low for speech detected.">
+            </picture>
+          </figure>
+        </div>
+      </div>
+
+      <div class="feature flip">
+        <div class="feature-text">
+          <span class="sq sq-lg rose" aria-hidden="true"><svg><use href="#i-flag"/></svg></span>
+          <h3 class="h3">A flag comes with its evidence.</h3>
+          <p>The review queue orders flags by what needs attention first. Open one and you see the frame that raised it and a clip from every camera, so you can look before you act.</p>
+          <ul class="feature-list">
+            <li><span class="sq blue" aria-hidden="true"><svg><use href="#i-film"/></svg></span><span><strong>Clips start at the flag.</strong> Usually 30 seconds, at most 2 minutes. Nothing before the flag is recorded.</span></li>
+            <li><span class="sq teal" aria-hidden="true"><svg><use href="#i-user"/></svg></span><span><strong>Claim, then decide.</strong> One invigilator handles a candidate at a time, and every action carries their name.</span></li>
+            <li><span class="sq orange" aria-hidden="true"><svg><use href="#i-check"/></svg></span><span><strong>Written down, not guessed.</strong> Reviewers record what they observed, not intent.</span></li>
+          </ul>
+        </div>
+        <div class="stage">
+          <figure class="frame is-cropped">
+            <picture>
+              <source type="image/webp" srcset="static/img/queue-1x.webp 800w, static/img/queue-2x.webp 1432w" sizes="(max-width: 1020px) 100vw, 600px">
+              <img src="static/img/queue.png" width="960" height="1012" loading="lazy" decoding="async"
+                alt="The review queue. A High flag for Priya Nair, more than one face visible in the phone’s room view, shows two flag stills and two 30-second clips, with the note that clips start when the flag is raised.">
+            </picture>
+          </figure>
+        </div>
+      </div>
+
+      <div class="feature">
+        <div class="feature-text">
+          <span class="sq sq-lg violet" aria-hidden="true"><svg><use href="#i-scan"/></svg></span>
+          <h3 class="h3">The phone sees what the webcam can’t.</h3>
+          <p>Before the exam, the phone does a full turn of the room, shows the desk and the candidate’s ears, and settles where it can see the laptop screen. Anything unclear goes to a person, who approves it or asks for a redo.</p>
+          <ul class="feature-list">
+            <li><span class="sq violet" aria-hidden="true"><svg><use href="#i-scan"/></svg></span><span><strong>Room scan.</strong> The phone must turn at least 300° and come back to where it started.</span></li>
+            <li><span class="sq blue" aria-hidden="true"><svg><use href="#i-user"/></svg></span><span><strong>ID card and face.</strong> Compared at check-in, then matched again every 10 to 20 minutes.</span></li>
+            <li><span class="sq orange" aria-hidden="true"><svg><use href="#i-phone"/></svg></span><span><strong>Placement that holds.</strong> If the desk view drifts or the phone drops off, it’s flagged and the paper locks.</span></li>
+          </ul>
+        </div>
+        <div class="stage">
+          <figure class="frame is-cropped">
+            <picture>
+              <source type="image/webp" srcset="static/img/checks-1x.webp 800w, static/img/checks-2x.webp 1168w" sizes="(max-width: 1020px) 100vw, 600px">
+              <img src="static/img/checks.png" width="960" height="1224" loading="lazy" decoding="async"
+                alt="Before the exam, for one candidate: phone paired, ID card and face, room scan, desk check, ear check and phone placement, each passed on the first of three attempts, with the time of its evidence. The room scan was approved by an invigilator.">
+            </picture>
+          </figure>
+        </div>
+      </div>
+
+      <div class="feature flip">
+        <div class="feature-text">
+          <span class="sq sq-lg green" aria-hidden="true"><svg><use href="#i-clock"/></svg></span>
+          <h3 class="h3">Outages don’t cost candidates time.</h3>
+          <p>When a laptop drops, the paper locks and the clock stops. Every stop and every second given back is on the candidate’s timeline, so you can explain any result later.</p>
+          <ul class="feature-list">
+            <li><span class="sq green" aria-hidden="true"><svg><use href="#i-clock"/></svg></span><span><strong>Time back, automatically.</strong> Confirmed outages on our side are added back. A candidate’s own outage is added back when an invigilator approves it.</span></li>
+            <li><span class="sq blue" aria-hidden="true"><svg><use href="#i-refresh"/></svg></span><span><strong>Clean reconnects resume.</strong> A laptop that comes back unchanged picks up where it left off. Anything unusual waits for a person.</span></li>
+            <li><span class="sq rose" aria-hidden="true"><svg><use href="#i-alert"/></svg></span><span><strong>One alarm, not hundreds.</strong> If live video fails for most of an exam at once, staff get a single exam-wide alarm.</span></li>
+          </ul>
+        </div>
+        <div class="stage">
+          <figure class="frame is-cropped">
+            <picture>
+              <source type="image/webp" srcset="static/img/timeline-1x.webp 800w, static/img/timeline-2x.webp 1168w" sizes="(max-width: 1020px) 100vw, 600px">
+              <img src="static/img/timeline.png" width="960" height="1019" loading="lazy" decoding="async"
+                alt="A candidate’s timeline: laptop disconnected and exam clock stopped at 2:17 pm, laptop reconnected and exam resumed automatically 48 seconds later, then 48 seconds added back, and later an automatic flag for more than one face in the room view.">
+            </picture>
+          </figure>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- What it flags -->
+  <section class="section" id="checks" aria-labelledby="checks-title">
+    <div class="wrap">
+      <div class="section-head">
+        <h2 class="h2" id="checks-title">Plain rules, with the thresholds written down.</h2>
+        <p class="lead">Each flag names what was seen and on which camera. These are the rules in use today; exam owners get the full list, with what each one can’t prove.</p>
+      </div>
+      <div class="checks">
+        <div class="check-card">
+          <h3><span class="sq blue" aria-hidden="true"><svg><use href="#i-laptop"/></svg></span>Exam page and laptop</h3>
+          <dl>
+            <div><dt>Page hidden, out of full screen or not in focus</dt><dd>over 5 s</dd></div>
+            <div><dt>Leaving the page often</dt><dd>5 leaves in 5 min</dd></div>
+            <div><dt>Time away over the whole exam</dt><dd>over 60 s or 10 leaves</dd></div>
+            <div><dt>Second display, remote access, virtual machine or camera</dt><dd>reported by the laptop</dd></div>
+            <div><dt>Laptop offline</dt><dd>after 30 s</dd></div>
+          </dl>
+        </div>
+        <div class="check-card">
+          <h3><span class="sq teal" aria-hidden="true"><svg><use href="#i-user"/></svg></span>Identity and people</h3>
+          <dl>
+            <div><dt>Face compared with the ID card photo</dt><dd>at check-in</dd></div>
+            <div><dt>Live face matched again</dt><dd>every 10–20 min</dd></div>
+            <div><dt>No face, or more than one face</dt><dd>webcam and room view</dd></div>
+            <div><dt>Speech, when the exam uses the microphone</dt><dd>laptop microphone</dd></div>
+          </dl>
+        </div>
+        <div class="check-card">
+          <h3><span class="sq violet" aria-hidden="true"><svg><use href="#i-phone"/></svg></span>Phone</h3>
+          <dl>
+            <div><dt>Room scan turns far enough and returns to its start</dt><dd>300° and back</dd></div>
+            <div><dt>Desk view moved from the accepted view</dt><dd>10 s, or 30% of 2 min</dd></div>
+            <div><dt>Phone lost or unpaired</dt><dd>paper locks until it’s back</dd></div>
+          </dl>
+        </div>
+        <div class="check-card">
+          <h3><span class="sq orange" aria-hidden="true"><svg><use href="#i-film"/></svg></span>Video and audio streams</h3>
+          <dl>
+            <div><dt>Webcam, screen share or desk view stops</dt><dd>after 15 s</dd></div>
+            <div><dt>Picture frozen, or dark</dt><dd>20 s frozen, 10 s dark</dd></div>
+            <div><dt>Camera or microphone muted</dt><dd>2 s (phone 12 s)</dd></div>
+            <div><dt>Live video lost for most of an exam</dt><dd>one exam-wide alarm</dd></div>
+          </dl>
+        </div>
+      </div>
+      <div class="notes">
+        <p class="note"><span class="sq rose" aria-hidden="true"><svg><use href="#i-flag"/></svg></span><span><strong>A flag is a signal, not proof.</strong> A hand reaching past the phone or a change of light can raise one. Reviewers open the frame and the clip before anything is recorded.</span></p>
+        <p class="note"><span class="sq teal" aria-hidden="true"><svg><use href="#i-eye"/></svg></span><span><strong>What software doesn’t check.</strong> The screen share is shown to invigilators but not analysed, so staff sample it. Voice templates are never collected.</span></p>
+      </div>
+    </div>
+  </section>
+
+  <!-- Privacy -->
+  <section class="section band" id="privacy" aria-labelledby="privacy-title">
+    <div class="wrap">
+      <div class="feature">
+        <div class="feature-text">
+          <span class="sq sq-lg teal" aria-hidden="true"><svg><use href="#i-shield"/></svg></span>
+          <h2 class="h2" id="privacy-title">Record less. Keep it for less.</h2>
+          <p>Written for India’s Digital Personal Data Protection Act, 2023. Your institution decides why and how candidate data is used; Phone-Proctor processes it on your instructions.</p>
+          <ul class="feature-list">
+            <li><span class="sq teal" aria-hidden="true"><svg><use href="#i-lock"/></svg></span><span><strong>Consent on each device.</strong> The laptop and the phone each show a notice first. Without a stored yes, the server refuses to capture.</span></li>
+            <li><span class="sq violet" aria-hidden="true"><svg><use href="#i-users"/></svg></span><span><strong>Guardians for under-18s.</strong> Nothing about a minor is captured until staff record a parent’s or guardian’s consent.</span></li>
+            <li><span class="sq blue" aria-hidden="true"><svg><use href="#i-eye"/></svg></span><span><strong>Live views aren’t recorded.</strong> Only the flag frame, the clip from the flag and the pre-exam check videos are kept. The screen share never is.</span></li>
+          </ul>
+          <p class="feature-more"><a class="btn btn-quiet" href="privacy.html">Read the privacy summary</a></p>
+        </div>
+        <div>
+          <div class="stage">
+            <figure class="frame is-cropped">
+              <picture>
+                <source type="image/webp" srcset="static/img/setup-1x.webp 800w, static/img/setup-2x.webp 1168w" sizes="(max-width: 1020px) 100vw, 600px">
+                <img src="static/img/setup.png" width="960" height="1219" loading="lazy" decoding="async"
+                  alt="The observation policy for a draft exam: camera, live screen sharing, phone evidence and checks before the exam are on; microphone, keystroke and network signals are marked not available. The note reads: candidates are asked to consent to each setting that is on.">
+              </picture>
+            </figure>
+          </div>
+        </div>
+      </div>
+      <div class="facts facts-row">
+        <div class="fact"><span class="sq orange" aria-hidden="true"><svg><use href="#i-clock"/></svg></span><h3>Retention you set</h3><p>Evidence is deleted 90 days after the exam closes, or 365 days if a flag wasn’t cleared. Nothing goes while an appeal or legal hold is open.</p></div>
+        <div class="fact"><span class="sq rose" aria-hidden="true"><svg><use href="#i-erase"/></svg></span><h3>Export and erasure</h3><p>Export everything held about a candidate as one archive, or erase it on a verified request. Face templates go when the session ends.</p></div>
+        <div class="fact"><span class="sq green" aria-hidden="true"><svg><use href="#i-list"/></svg></span><h3>Every view is logged</h3><p>Who viewed, exported or deleted evidence goes into a hash-chained access log that holds ids, not names or scores.</p></div>
+        <div class="fact"><span class="sq blue" aria-hidden="true"><svg><use href="#i-lock"/></svg></span><h3>Encrypted evidence</h3><p>Recordings are encrypted at rest, with a key kept separately from the database.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- India hosting and scale -->
+  <section class="section" id="hosting" aria-labelledby="hosting-title">
+    <div class="wrap split">
+      <div>
+        <span class="sq sq-lg orange" aria-hidden="true"><svg><use href="#i-server"/></svg></span>
+        <h2 class="h2" id="hosting-title">Hosted in India. Sized for whole cohorts.</h2>
+        <!-- CAPACITY: measured in AWS campaign 2 (docs/capacity-and-cost.md). Update if a later load test changes it. -->
+        <p class="lead">In our load test in AWS Mumbai, one small server ran the exam service for 1,000 simulated candidates at once, with no answers lost. We size the deployment for your class, your connections and your invigilator numbers, then run a rehearsal before a live exam.</p>
+      </div>
+      <div class="facts">
+        <div class="fact"><span class="sq blue" aria-hidden="true"><svg><use href="#i-pin"/></svg></span><h3>India cloud region</h3><p>The database, the encrypted evidence store, backups and the live video server all run in India.</p></div>
+        <div class="fact"><span class="sq violet" aria-hidden="true"><svg><use href="#i-shield"/></svg></span><h3>The devices are never the judge</h3><p>Laptops and phones belong to the people being supervised, so what they send is a claim to check. Detection runs on the server.</p></div>
+        <div class="fact"><span class="sq teal" aria-hidden="true"><svg><use href="#i-lock"/></svg></span><h3>Questions one at a time</h3><p>Questions go only to the enrolled laptop, in order. The paper can’t be fetched ahead, and correct answers never leave the server.</p></div>
+        <div class="fact"><span class="sq green" aria-hidden="true"><svg><use href="#i-check"/></svg></span><h3>Answers saved one by one</h3><p>Each answer is saved with a server version, so an older copy can’t overwrite a newer one.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Limits and FAQ -->
+  <section class="section band" id="faq" aria-labelledby="faq-title">
+    <div class="wrap">
+      <div class="section-head center">
+        <h2 class="h2" id="faq-title">What it can and can’t do.</h2>
+        <p class="lead">The questions exam boards and data protection officers ask us first, answered plainly.</p>
+      </div>
+      <div class="faq">
+        <details open>
+          <summary>Does a flag mean the candidate cheated?</summary>
+          <div class="answer"><p>No. A flag means something is worth a look: a second face in the room view, a long time away from the exam page, a camera that stopped. A person opens the frame and the clip and decides. The automatic checks never decide on their own, and a person can always overrule them.</p></div>
+        </details>
+        <details>
+          <summary>Can a determined candidate get around it?</summary>
+          <div class="answer"><p>Some checks, yes. The laptop and phone apps run on the candidate’s hardware, so someone able to modify them can send plausible but false signals. A renamed virtual camera, an overlay that never takes the focus, or a display hidden by special hardware may not be reported.</p><p>That is why detection runs on the server, why the phone gives an independent view, and why we recommend institution-managed laptops and live spot checks for high-stakes exams. No flag is not proof that nothing happened.</p></div>
+        </details>
+        <details>
+          <summary>Does the room scan prove the room is empty?</summary>
+          <div class="answer"><p>No. It proves the phone turned roughly a full circle and came back to where it started. It can’t see under the desk, behind the phone, or a person who stays out of frame, and an honest scan over a blank wall may go to a person for review.</p></div>
+        </details>
+        <details>
+          <summary>Is the whole exam recorded?</summary>
+          <div class="answer"><p>No. Live views are watched, not recorded. We keep the frame that raised a flag, a clip that starts at the flag (usually 30 seconds, at most 2 minutes, never from before it) and video of the pre-exam checks. Recording everyone all the time would go beyond what candidates consent to.</p></div>
+        </details>
+        <details>
+          <summary>What do candidates need?</summary>
+          <div class="answer"><p>A Windows or macOS laptop with a webcam and the Phone-Proctor app supplied by the institution, and, when the exam uses phone evidence, an Android phone. There is no iPhone app today. Each exam chooses whether to ask for the screen, the microphone and the phone.</p></div>
+        </details>
+        <details>
+          <summary>Can students use their own laptops?</summary>
+          <div class="answer"><p>Yes, but a laptop someone else controls can’t be made fully trustworthy. For high-stakes exams, use institution-managed laptops with a device certificate, a non-administrator exam account and an app allowlist.</p></div>
+        </details>
+        <details>
+          <summary>What happens if a candidate’s internet drops?</summary>
+          <div class="answer"><p>Saved answers stay saved and the paper locks. A clean reconnect resumes by itself. Time lost to an outage on our side is added back automatically; a candidate’s own outage is added back if an invigilator approves it. Long outages ask for a fresh room scan before the exam continues.</p></div>
+        </details>
+        <details>
+          <summary>How many candidates can one exam have?</summary>
+          <!-- CAPACITY: measured in AWS campaign 2 (docs/capacity-and-cost.md). -->
+          <div class="answer"><p>In our load test, one small server ran the exam service for 1,000 simulated candidates at once with no answers lost; the automatic video checks scale by adding worker machines. Real capacity depends on connection quality and how many invigilators you staff, so we plan it with you and rehearse at your class size before a live exam.</p></div>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <!-- Contact -->
+  <section class="section" id="contact" aria-labelledby="contact-title">
+    <div class="wrap">
+      <div class="cta-card">
+        <div>
+          <h2 class="h2" id="contact-title">See it with your own exam.</h2>
+          <p class="lead">We’ll walk your team through setup, the live desk and the review queue, and go through the limits that matter for your exams.</p>
+        </div>
+        <div class="cta-box">
+          <ul>
+            <li><span class="sq blue" aria-hidden="true"><svg><use href="#i-eye"/></svg></span>A demo on sample candidates</li>
+            <li><span class="sq orange" aria-hidden="true"><svg><use href="#i-users"/></svg></span>Capacity planned for your class size</li>
+            <li><span class="sq teal" aria-hidden="true"><svg><use href="#i-shield"/></svg></span>Answers for your data protection officer</li>
+          </ul>
+          <!-- CONTACT: the only place the contact address appears. Change both the href and the visible text. -->
+          <a class="btn btn-primary btn-lg" href="mailto:demo@example.com?subject=Phone-Proctor%20demo">Request a demo</a>
+          <p class="cta-email">or write to <a href="mailto:demo@example.com">demo@example.com</a></p>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <div class="footer-inner">
+      <a class="brand" href="./" aria-label="Phone-Proctor home">
+        <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 8 3v6c0 5-8 9-8 9S4 17 4 12V6Z"/><path d="m8.5 12 2.5 2.5 4.5-5"/></svg></span>
+        <span>Phone-Proctor</span>
+      </a>
+      <nav aria-label="Footer">
+        <a href="#how-it-works">How it works</a>
+        <a href="#product">Product</a>
+        <a href="#checks">What it flags</a>
+        <a href="privacy.html">Privacy</a>
+        <a href="#faq">Limits</a>
+        <a href="#contact">Contact</a>
+      </nav>
+    </div>
+    <p class="footer-small">Online exam proctoring for institutions, hosted in India.</p>
+    <p class="credits" id="credits">Image credits: every product image is a screenshot of the Phone-Proctor staff console running on synthetic data. The institution, exams, candidates and staff are fictional, and camera views are drawn placeholders, not photographs of people. Inter typeface by Rasmus Andersson, SIL Open Font License.</p>
+  </div>
+</footer>
+<script src="static/site.js" defer></script>
+</body>
+</html>

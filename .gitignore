@@ -28,3 +28,10 @@ coverage/
 .env
 .env.local
 infra/.terraform/
+.local/
+logs-*.txt
+artifacts/
+
+# Model weights (download separately)
+*.pt
+__pycache__/

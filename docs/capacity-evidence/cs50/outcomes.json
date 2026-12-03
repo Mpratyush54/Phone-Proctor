@@ -1,0 +1,62 @@
+{
+ "exam": "bb806358-d324-4f6a-a764-b1418f25d3a2",
+ "at": 1795947378706,
+ "sessions": 50,
+ "attempts": 50,
+ "submitted": 50,
+ "credited": {
+  "sessions": 0,
+  "total_ms": 0,
+  "by_reason": {}
+ },
+ "pending": {},
+ "open_holds": {},
+ "gates": {},
+ "observed": {
+  "ENDED": 50
+ },
+ "queue": {
+  "by_kind_status": {
+   "alert:open": 21,
+   "spot_check:open": 5,
+   "system:open": 1
+  },
+  "types": {
+   "STREAM_STALLED": 19,
+   "SCREEN_CODE_MISSING": 20,
+   "HINTS_UNAVAILABLE": 21,
+   "MULTIPLE_FACES": 1,
+   "LOOKING_AWAY_PATTERN": 1
+  },
+  "system": [
+   {
+    "id": "32c77ffd-b99d-444f-9b36-dcd3c9f0d635",
+    "types": [],
+    "severity": "high",
+    "status": "open",
+    "reason": "Automatic checks have stopped. Watch candidates directly until this clears.",
+    "alarm": {
+     "kind": "worker_silent",
+     "since": 1795945526618
+    },
+    "created_at": 1795945556739,
+    "updated_at": 1795945556739
+   }
+  ],
+  "clock_reviews": []
+ },
+ "findings": {
+  "by_type": {
+   "HINTS_UNAVAILABLE": 50,
+   "STREAM_STALLED": 19,
+   "MULTIPLE_FACES": 7,
+   "LOOKING_AWAY_PATTERN": 3,
+   "SCREEN_CODE_MISSING": 20
+  }
+ },
+ "timeline": {
+  "by_type": {
+   "STREAM_LOST:track_unpublished": 14
+  }
+ }
+}

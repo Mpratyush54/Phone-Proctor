@@ -1,0 +1,72 @@
+{
+ "exam": "1134775e-9647-41e0-9b2a-2f1f4bbdbec8",
+ "at": 1795942140503,
+ "sessions": 500,
+ "attempts": 500,
+ "submitted": 423,
+ "credited": {
+  "sessions": 0,
+  "total_ms": 0,
+  "by_reason": {}
+ },
+ "pending": {},
+ "open_holds": {
+  "device_offline": 77
+ },
+ "gates": {},
+ "observed": {
+  "IN_EXAM": 321,
+  "ENDED": 179
+ },
+ "queue": {
+  "by_kind_status": {
+   "alert:open": 116,
+   "spot_check:open": 2,
+   "system:open": 1
+  },
+  "types": {
+   "STREAM_STALLED": 101,
+   "HINTS_UNAVAILABLE": 116,
+   "SCREEN_CODE_MISSING": 19,
+   "STREAM_LOST": 19,
+   "FACE_ABSENT": 4,
+   "SCREEN_CODE_MISMATCH": 1
+  },
+  "system": [
+   {
+    "id": "d4d608f0-b5fe-4447-8dd5-0df9583ed5a4",
+    "types": [],
+    "severity": "high",
+    "status": "open",
+    "reason": "Automatic checks have stopped. Watch candidates directly until this clears.",
+    "alarm": {
+     "kind": "worker_silent",
+     "since": 1795941492327
+    },
+    "created_at": 1795941522424,
+    "updated_at": 1795941522424
+   }
+  ],
+  "clock_reviews": []
+ },
+ "findings": {
+  "by_type": {
+   "HINTS_UNAVAILABLE": 500,
+   "STREAM_STALLED": 404,
+   "SCREEN_CODE_MISSING": 19,
+   "STREAM_LOST": 60,
+   "FACE_ABSENT": 5,
+   "SCREEN_CODE_MISMATCH": 1
+  }
+ },
+ "timeline": {
+  "by_type": {
+   "STREAM_LOST:participant_left": 59,
+   "DISCONNECTED:heartbeat_timeout": 52,
+   "EXAM_CLOCK_STOPPED:device_offline": 77,
+   "EXAM_OUTAGE_CONFIRMED:device_offline": 77,
+   "DISCONNECTED:laptop connection closed": 25,
+   "STREAM_LOST:track_unpublished": 5
+  }
+ }
+}
