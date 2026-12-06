@@ -42,6 +42,15 @@ jobs:
           done
           exit $status
 
+      # Cloudflare and browsers keep /static/ for 7 days, so each build links its own copy
+      # of the stylesheet and script (?v=<commit>); a deploy never pairs new HTML with old CSS.
+      - name: Version the CSS and JS links
+        run: |
+          set -eu
+          v="${GITHUB_SHA::8}"
+          sed -i -E "s#(static/site\.(css|js))\"#\1?v=${v}\"#g" site/*.html
+          grep -c "?v=${v}" site/index.html
+
       # The server is ARM64 (Oracle Ampere); the smoke test below runs the amd64 build.
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
