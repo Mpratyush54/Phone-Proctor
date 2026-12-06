@@ -306,3 +306,6 @@ ol.steps { padding: 0; margin: 0; }
   .header-actions .btn { padding: 0 10px; font-size: 13.5px; }
   .brand { font-size: 15px; }
 }
+
+/* Icon sprite: kept out of the layout (a class, not a style attribute, for the CSP). */
+.sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
