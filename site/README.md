@@ -29,7 +29,7 @@ Preview locally with any static server from the repository root, for example `np
 - **Contact address.** It appears in one place: the `CONTACT` comment in the contact section of `index.html` (`sales@invigil.tech`). Every other "Request a demo" link points to that section.
 - **Site address.** The canonical, Open Graph, `robots.txt` and `sitemap.xml` URLs use `https://invigil.tech/`. Replace that string in `index.html`, `privacy.html`, `terms.html`, `robots.txt` and `sitemap.xml` if the address changes.
 - **Product name and logo.** "Invigil" is used in page titles, the header and footer, and the copy. The logo is an "i" made of a camera lens (the dot) and a phone (the stem), white on the action blue `#2563eb`: inline in each page, `favicon.svg`, and `favicon.png` / `static/apple-touch-icon.png` / the mark on `static/og-image.png` drawn from the same shapes.
-- **Legal pages.** Invigil is a product of Neural Nexus. A grey placeholder (`<span class="tbd">`) in `privacy.html` clause 3.1 and `terms.html` clause 1.1 marks where the legal form, registration number and registered office address go. Arbitration sits in the city of the registered office. Website logs are kept 180 days (CERT-In); see Hosting. Have counsel review both. Change the effective date when either changes.
+- **Legal pages.** Invigil is a product of Neural Nexus. Arbitration sits in the city of the registered office. Website logs are kept 180 days (CERT-In); see Hosting. Have counsel review both. Change the effective date when either changes.
 
 ## Hosting
 
