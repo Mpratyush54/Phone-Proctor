@@ -229,7 +229,6 @@ ol.steps { padding: 0; margin: 0; }
 .site-footer nav a { color: var(--muted); }
 .site-footer nav a:hover { color: var(--ink); }
 .footer-small { margin-top: 20px; color: var(--faint); font-size: 13px; }
-.credits { margin-top: 8px; color: var(--faint); font-size: 13px; max-width: 90ch; }
 
 /* Document pages (privacy, 404) */
 .doc { padding: 72px 0 112px; }

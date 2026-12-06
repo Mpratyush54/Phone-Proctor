@@ -5,7 +5,8 @@ The marketing page for Invigil (the product built in this repository, formerly P
 | File | What it is |
 | --- | --- |
 | `index.html` | Landing page |
-| `privacy.html` | Summary of `docs/privacy.md` |
+| `privacy.html` | Privacy Policy (DPDP Act 2023): website and exam service |
+| `terms.html` | Terms of Service |
 | `404.html` | Not-found page (sets its own base path, so it works at any depth) |
 | `static/site.css`, `static/site.js` | Styles (light only: white surfaces, hairline borders, one blue for actions) and the sticky-header shadow |
 | `static/img/` | Console screenshots: `<name>-1x.webp`, `<name>-2x.webp` and a `<name>.png` fallback |
@@ -13,7 +14,7 @@ The marketing page for Invigil (the product built in this repository, formerly P
 
 ## Images
 
-Every product image is a real screenshot of the staff console (`admin/`) running against a mocked API with synthetic data: a fictional institution (Lakeview Institute), exams and candidates. Camera tiles have no real feed when mocked, so they show drawn, neutral placeholders (an exam page, a head-and-shoulders silhouette, a laptop on a desk), never photos of people. The page's footer credits say so.
+Every product image is a real screenshot of the staff console (`admin/`) running against a mocked API with synthetic data: a fictional institution (Lakeview Institute), exams and candidates. Camera tiles have no real feed when mocked, so they show drawn, neutral placeholders (an exam page, a head-and-shoulders silhouette, a laptop on a desk), never photos of people.
 
 To retake them: start the console (`npm --prefix admin run dev -- --port 5199`), capture at 2x device pixel ratio with Playwright, serving the API from fixtures, then resize to WebP at 1x and 2x and a 256-colour PNG fallback. Keep the file names so the `srcset`s in `index.html` still match, and update each `<img>`'s `width` and `height` if the aspect ratio changes.
 
@@ -26,9 +27,9 @@ Preview locally with any static server from the repository root, for example `np
 ## Before launch
 
 - **Contact address.** It appears in one place: the `CONTACT` comment in the contact section of `index.html` (`sales@invigil.tech`). Every other "Request a demo" link points to that section.
-- **Site address.** The canonical, Open Graph, `robots.txt` and `sitemap.xml` URLs use `https://invigil.tech/`. Replace that string in `index.html`, `privacy.html`, `robots.txt` and `sitemap.xml` if the address changes.
+- **Site address.** The canonical, Open Graph, `robots.txt` and `sitemap.xml` URLs use `https://invigil.tech/`. Replace that string in `index.html`, `privacy.html`, `terms.html`, `robots.txt` and `sitemap.xml` if the address changes.
 - **Product name and logo.** "Invigil" is used in page titles, the header and footer, and the copy. The logo is an "i" made of a camera lens (the dot) and a phone (the stem), white on the action blue `#2563eb`: inline in each page, `favicon.svg`, and `favicon.png` / `static/apple-touch-icon.png` / the mark on `static/og-image.png` drawn from the same shapes.
-- **Privacy document link.** `privacy.html` links to `docs/privacy.md` on `phase0/hardening`; point it at `master` once that branch is merged.
+- **Legal pages.** Invigil is a product of Neural Nexus. `LEGAL` comments in `privacy.html` and `terms.html` mark what to fill in before launch: the registered legal form and address of Neural Nexus, the Grievance Officer, and the city for jurisdiction. Have counsel review both. Change the effective date when either changes.
 
 ## Hosting
 

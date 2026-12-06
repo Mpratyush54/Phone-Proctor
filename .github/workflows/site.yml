@@ -29,12 +29,12 @@ jobs:
       - name: Check the site
         run: |
           set -eu
-          for f in index.html privacy.html 404.html favicon.svg favicon.png static/site.css static/site.js static/og-image.png; do
+          for f in index.html privacy.html terms.html 404.html favicon.svg favicon.png static/site.css static/site.js static/og-image.png; do
             test -s "site/$f" || { echo "::error::site/$f is missing"; exit 1; }
           done
           # Every local href/src in the pages must point to a file that exists.
           status=0
-          for page in site/index.html site/privacy.html; do
+          for page in site/index.html site/privacy.html site/terms.html; do
             for ref in $(grep -oE '(href|src)="[^"#]+' "$page" | sed -E 's/^(href|src)="//' | sort -u); do
               case "$ref" in ./|/*|*:*) continue ;; esac
               test -e "site/$ref" || { echo "::error file=$page::broken link: $ref"; status=1; }
@@ -74,7 +74,7 @@ jobs:
           set -eu
           docker run -d --name site -p 8080:8080 --read-only --tmpfs /tmp ghcr.io/mpratyush54/invigil-site:${{ github.sha }}
           for i in $(seq 1 20); do curl -fs http://127.0.0.1:8080/healthz && break; sleep 1; done
-          for p in / /privacy.html /static/site.css /favicon.svg; do curl -fsS -o /dev/null "http://127.0.0.1:8080$p"; done
+          for p in / /privacy.html /terms.html /static/site.css /favicon.svg; do curl -fsS -o /dev/null "http://127.0.0.1:8080$p"; done
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/missing)" = 404
 
   # Pin the new image in site/k8s/kustomization.yaml. Pushes made with GITHUB_TOKEN start no
