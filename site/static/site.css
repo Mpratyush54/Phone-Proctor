@@ -1,4 +1,4 @@
-/* Phone-Proctor public site. Light only: white surfaces, hairline borders, one blue for actions.
+/* Invigil public site. Light only: white surfaces, hairline borders, one blue for actions.
    Tokens follow the staff console (admin/DESIGN.md), so the screenshots and the page read as one product. */
 
 @font-face {
@@ -89,7 +89,7 @@ strong { font-weight: 600; }
 .header-inner { display: flex; align-items: center; gap: 32px; height: 60px; }
 .brand { display: inline-flex; align-items: center; gap: 10px; white-space: nowrap; color: var(--ink); font-weight: 600; font-size: 16px; letter-spacing: -.015em; }
 .brand:hover { text-decoration: none; }
-.brand-mark { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 7px; background: var(--ink); color: #fff; }
+.brand-mark { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 7px; background: var(--blue); color: #fff; }
 .brand-mark svg { width: 15px; height: 15px; }
 .site-nav { display: flex; gap: 4px; margin-right: auto; }
 .site-nav a { white-space: nowrap; padding: 6px 10px; border-radius: 6px; color: var(--muted); font-size: 14.5px; font-weight: 450; }

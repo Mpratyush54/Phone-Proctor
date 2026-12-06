@@ -1,6 +1,6 @@
 # Public site
 
-The marketing page for Phone-Proctor, published to GitHub Pages by `.github/workflows/pages.yml` on pushes to `master` or `phase0/hardening` that touch `site/`, or by running the **Pages** workflow by hand. Plain HTML and CSS, no build step. Tokens and type follow the staff console (`admin/DESIGN.md`); Inter is bundled under `static/fonts/` (SIL Open Font License, `LICENSE-Inter.txt`), so the site makes no third-party requests.
+The marketing page for Invigil (the product built in this repository, formerly Phone-Proctor), published to GitHub Pages by `.github/workflows/pages.yml` on pushes to `master` or `phase0/hardening` that touch `site/`, or by running the **Pages** workflow by hand. Plain HTML and CSS, no build step. Tokens and type follow the staff console (`admin/DESIGN.md`); Inter is bundled under `static/fonts/` (SIL Open Font License, `LICENSE-Inter.txt`), so the site makes no third-party requests.
 
 | File | What it is |
 | --- | --- |
@@ -26,14 +26,14 @@ Preview locally with any static server from the repository root, for example `np
 ## Before launch
 
 - **Contact address.** It appears in one place: the `CONTACT` comment in the contact section of `index.html` (`demo@example.com`, a placeholder). Every other "Request a demo" link points to that section.
-- **Site address.** The canonical, Open Graph, `robots.txt` and `sitemap.xml` URLs use `https://mpratyush54.github.io/Phone-Proctor/`. Replace that string in `index.html`, `privacy.html`, `robots.txt` and `sitemap.xml` if the address changes.
-- **Product name.** "Phone-Proctor" is used in page titles, the header and footer, and the copy.
+- **Site address.** The canonical, Open Graph, `robots.txt` and `sitemap.xml` URLs use `https://invigil.tech/`. Replace that string in `index.html`, `privacy.html`, `robots.txt` and `sitemap.xml` if the address changes.
+- **Product name and logo.** "Invigil" is used in page titles, the header and footer, and the copy. The logo is an "i" made of a camera lens (the dot) and a phone (the stem), white on the action blue `#2563eb`: inline in each page, `favicon.svg`, and `favicon.png` / `static/apple-touch-icon.png` / the mark on `static/og-image.png` drawn from the same shapes.
 - **Privacy document link.** `privacy.html` links to `docs/privacy.md` on `phase0/hardening`; point it at `master` once that branch is merged.
 
-## Custom domain (not set)
+## Custom domain: invigil.tech
 
-With a workflow-deployed site, GitHub ignores a `CNAME` file; the domain is a repository setting.
+The pages already use `https://invigil.tech/` as their address. Until the domain is set, the site is still served at https://mpratyush54.github.io/Phone-Proctor/.
 
-1. At the DNS provider, add a `CNAME` record from the subdomain (for example `www.example.in`) to `mpratyush54.github.io`. For an apex domain, add `A` records to 185.199.108.153, 185.199.109.153, 185.199.110.153 and 185.199.111.153.
-2. Set the domain: **Settings → Pages → Custom domain**, or `gh api -X PUT repos/Mpratyush54/Phone-Proctor/pages -f cname=www.example.in`. Turn on **Enforce HTTPS** once the certificate is issued.
-3. Replace the site address above with the new domain. Relative links already work at the domain root, and `404.html` detects whether it is served under `/Phone-Proctor/` or at `/`.
+1. At the DNS provider for `invigil.tech`, add four `A` records for the apex (`@`): 185.199.108.153, 185.199.109.153, 185.199.110.153, 185.199.111.153. Optionally the IPv6 `AAAA` records 2606:50c0:8000::153, 2606:50c0:8001::153, 2606:50c0:8002::153, 2606:50c0:8003::153. Add a `CNAME` record from `www` to `mpratyush54.github.io`. If the DNS is on Cloudflare, set these to DNS only (grey cloud) so GitHub can issue the certificate.
+2. Set the domain (a workflow-deployed site ignores a `CNAME` file): **Settings → Pages → Custom domain** = `invigil.tech`, or `gh api -X PUT repos/Mpratyush54/Phone-Proctor/pages -f cname=invigil.tech`. Then turn on **Enforce HTTPS** once the certificate is issued (usually within an hour).
+3. `404.html` detects whether it is served under `/Phone-Proctor/` or at `/`, so it works at both addresses.
