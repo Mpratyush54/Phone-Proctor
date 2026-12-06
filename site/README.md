@@ -25,7 +25,7 @@ Preview locally with any static server from the repository root, for example `np
 
 ## Before launch
 
-- **Contact address.** It appears in one place: the `CONTACT` comment in the contact section of `index.html` (`demo@example.com`, a placeholder). Every other "Request a demo" link points to that section.
+- **Contact address.** It appears in one place: the `CONTACT` comment in the contact section of `index.html` (`sales@invigil.tech`). Every other "Request a demo" link points to that section.
 - **Site address.** The canonical, Open Graph, `robots.txt` and `sitemap.xml` URLs use `https://invigil.tech/`. Replace that string in `index.html`, `privacy.html`, `robots.txt` and `sitemap.xml` if the address changes.
 - **Product name and logo.** "Invigil" is used in page titles, the header and footer, and the copy. The logo is an "i" made of a camera lens (the dot) and a phone (the stem), white on the action blue `#2563eb`: inline in each page, `favicon.svg`, and `favicon.png` / `static/apple-touch-icon.png` / the mark on `static/og-image.png` drawn from the same shapes.
 - **Privacy document link.** `privacy.html` links to `docs/privacy.md` on `phase0/hardening`; point it at `master` once that branch is merged.
