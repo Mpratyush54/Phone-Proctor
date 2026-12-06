@@ -1,0 +1,92 @@
+# Builds the public site (site/) into a container image and pins it for Argo CD.
+# Argo CD on the 140.238.227.95 k3s server (Application "invigil-site") syncs site/k8s, so a push
+# that changes the site is live about three minutes later at https://invigil.tech.
+# Replaces the GitHub Pages deploy.
+name: Site
+
+on:
+  push:
+    branches: [master, phase0/hardening]
+    paths:
+      - "site/**"
+      - "!site/k8s/kustomization.yaml"
+      - ".github/workflows/site.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the site
+        run: |
+          set -eu
+          for f in index.html privacy.html 404.html favicon.svg favicon.png static/site.css static/site.js static/og-image.png; do
+            test -s "site/$f" || { echo "::error::site/$f is missing"; exit 1; }
+          done
+          # Every local href/src in the pages must point to a file that exists.
+          status=0
+          for page in site/index.html site/privacy.html; do
+            for ref in $(grep -oE '(href|src)="[^"#]+' "$page" | sed -E 's/^(href|src)="//' | sort -u); do
+              case "$ref" in ./|/*|*:*) continue ;; esac
+              test -e "site/$ref" || { echo "::error file=$page::broken link: $ref"; status=1; }
+            done
+          done
+          exit $status
+
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: site
+          file: site/deploy/Dockerfile
+          push: true
+          tags: |
+            ghcr.io/mpratyush54/invigil-site:${{ github.sha }}
+            ghcr.io/mpratyush54/invigil-site:latest
+
+      - name: Serve the image and fetch the pages
+        run: |
+          set -eu
+          docker run -d --name site -p 8080:8080 --read-only --tmpfs /tmp ghcr.io/mpratyush54/invigil-site:${{ github.sha }}
+          for i in $(seq 1 20); do curl -fs http://127.0.0.1:8080/healthz && break; sleep 1; done
+          for p in / /privacy.html /static/site.css /favicon.svg; do curl -fsS -o /dev/null "http://127.0.0.1:8080$p"; done
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/missing)" = 404
+
+  # Pin the new image in site/k8s/kustomization.yaml. Pushes made with GITHUB_TOKEN start no
+  # workflows, and that file is excluded from the trigger paths anyway, so this cannot loop.
+  pin:
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    concurrency:
+      group: site-pin-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref_name }}
+      - name: Pin ${{ github.sha }}
+        run: |
+          set -eu
+          sed -i -E "s/^(    newTag: ).*/\1${GITHUB_SHA}/" site/k8s/kustomization.yaml
+          if git diff --quiet; then echo "Already pinned."; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -qam "chore(site): pin image ${GITHUB_SHA::7}"
+          for i in 1 2 3; do git push origin "HEAD:${GITHUB_REF_NAME}" && exit 0; git pull --rebase -q origin "${GITHUB_REF_NAME}"; done
+          exit 1

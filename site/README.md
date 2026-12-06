@@ -1,6 +1,6 @@
 # Public site
 
-The marketing page for Invigil (the product built in this repository, formerly Phone-Proctor), published to GitHub Pages by `.github/workflows/pages.yml` on pushes to `master` or `phase0/hardening` that touch `site/`, or by running the **Pages** workflow by hand. Plain HTML and CSS, no build step. Tokens and type follow the staff console (`admin/DESIGN.md`); Inter is bundled under `static/fonts/` (SIL Open Font License, `LICENSE-Inter.txt`), so the site makes no third-party requests.
+The marketing page for Invigil (the product built in this repository, formerly Phone-Proctor), served at https://invigil.tech from the k3s server at 140.238.227.95 (see **Hosting** below). Plain HTML and CSS, no build step. Tokens and type follow the staff console (`admin/DESIGN.md`); Inter is bundled under `static/fonts/` (SIL Open Font License, `LICENSE-Inter.txt`), so the site makes no third-party requests.
 
 | File | What it is |
 | --- | --- |
@@ -30,10 +30,16 @@ Preview locally with any static server from the repository root, for example `np
 - **Product name and logo.** "Invigil" is used in page titles, the header and footer, and the copy. The logo is an "i" made of a camera lens (the dot) and a phone (the stem), white on the action blue `#2563eb`: inline in each page, `favicon.svg`, and `favicon.png` / `static/apple-touch-icon.png` / the mark on `static/og-image.png` drawn from the same shapes.
 - **Privacy document link.** `privacy.html` links to `docs/privacy.md` on `phase0/hardening`; point it at `master` once that branch is merged.
 
-## Custom domain: invigil.tech
+## Hosting
 
-The pages already use `https://invigil.tech/` as their address. Until the domain is set, the site is still served at https://mpratyush54.github.io/Phone-Proctor/.
+The site runs as a container on the k3s server at 140.238.227.95 (the `mongo.pratyushes.dev` host), not on GitHub Pages.
 
-1. At the DNS provider for `invigil.tech`, add four `A` records for the apex (`@`): 185.199.108.153, 185.199.109.153, 185.199.110.153, 185.199.111.153. Optionally the IPv6 `AAAA` records 2606:50c0:8000::153, 2606:50c0:8001::153, 2606:50c0:8002::153, 2606:50c0:8003::153. Add a `CNAME` record from `www` to `mpratyush54.github.io`. If the DNS is on Cloudflare, set these to DNS only (grey cloud) so GitHub can issue the certificate.
-2. Set the domain (a workflow-deployed site ignores a `CNAME` file): **Settings → Pages → Custom domain** = `invigil.tech`, or `gh api -X PUT repos/Mpratyush54/Phone-Proctor/pages -f cname=invigil.tech`. Then turn on **Enforce HTTPS** once the certificate is issued (usually within an hour).
-3. `404.html` detects whether it is served under `/Phone-Proctor/` or at `/`, so it works at both addresses.
+1. **Image.** `.github/workflows/site.yml` runs on pushes to `master` or `phase0/hardening` that touch `site/`. It checks that every local link resolves, builds `site/deploy/Dockerfile` (unprivileged nginx, `site/deploy/nginx.conf`), pushes `ghcr.io/mpratyush54/invigil-site:<sha>` and `:latest`, serves the image once to fetch the pages, then pins the sha in `site/k8s/kustomization.yaml`.
+2. **Deploy.** The Argo CD Application `invigil-site` (namespace `argocd` on that server) syncs `site/k8s` from this repository's `phase0/hardening` branch into the namespace `invigil-site`, automatically and with self-heal. Two replicas, read-only root filesystem, a NodePort Service on 30480. When `phase0/hardening` is merged, point it at `master`: `kubectl -n argocd patch application invigil-site --type merge -p '{"spec":{"source":{"targetRevision":"master"}}}'`.
+3. **TLS and domain.** Host nginx (`/etc/nginx/sites-enabled/invigil.tech.conf`) terminates HTTPS with a Let's Encrypt certificate from certbot (renewed by its timer) and proxies to `127.0.0.1:30480`. DNS (Cloudflare zone `invigil.tech`): `A` records for `invigil.tech` and `www.invigil.tech` to 140.238.227.95; `www` redirects to the apex.
+
+Roll back by reverting the pin commit in `site/k8s/kustomization.yaml`, or with `argocd app rollback invigil-site`.
+
+### Changing the domain
+
+Add an `A` record for the new name to 140.238.227.95, add it to `server_name` in the host nginx file, run `certbot --nginx -d <domain>`, and replace `https://invigil.tech/` in `index.html`, `privacy.html`, `robots.txt` and `sitemap.xml`.

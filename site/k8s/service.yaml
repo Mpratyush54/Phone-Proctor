@@ -1,0 +1,10 @@
+# Host nginx on the server terminates TLS for invigil.tech and proxies to this NodePort.
+apiVersion: v1
+kind: Service
+metadata:
+  name: invigil-site
+spec:
+  type: NodePort
+  selector: { app: invigil-site }
+  ports:
+    - { name: http, port: 80, targetPort: http, nodePort: 30480 }
