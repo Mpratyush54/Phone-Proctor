@@ -576,3 +576,23 @@ ol.steps { padding: 0; margin: 0; }
 @media (max-width: 720px) { ol.steps { padding-left: 26px; } .step::before { left: -26px; } .steps::before, .steps::after { left: 6px; } }
 .feature-text > p.eyebrow { margin-top: 0; color: var(--blue); font-size: 13.5px; }
 .menu-btn, .tab, .shot, .dots button { -webkit-tap-highlight-color: transparent; } .menu-btn:active { background: var(--band); }
+
+/* Legal documents: numbered clauses, lettered lists, definition tables */
+.doc .cl { display: inline-block; min-width: 2.6em; margin-right: 4px; color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
+.doc ol { padding-left: 26px; margin-top: 12px; }
+.doc ol.alpha { list-style: lower-alpha; }
+.doc ol li + li { margin-top: 8px; }
+.doc ul + p, .doc ol + p, .doc .table-wrap + p { margin-top: 14px; }
+.doc p + .table-wrap, .doc p + ul, .doc p + ol { margin-top: 12px; }
+.doc tbody th { font-weight: 500; color: var(--ink); white-space: nowrap; }
+.doc code { font-size: .92em; padding: 1px 5px; border-radius: 4px; background: var(--band); }
+
+/* Phone header: brand on the left, demo button and menu on the right */
+@media (max-width: 900px) {
+  .site-nav + .header-actions { margin-left: auto; }
+  .header-inner { gap: 12px; }
+  .header-actions { gap: 4px; }
+}
+@media (max-width: 360px) {
+  .header-actions .btn { padding: 0 9px; font-size: 13px; }
+}
