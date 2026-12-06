@@ -596,3 +596,4 @@ ol.steps { padding: 0; margin: 0; }
 @media (max-width: 360px) {
   .header-actions .btn { padding: 0 9px; font-size: 13px; }
 }
+.doc .tbd { color: var(--faint); }
