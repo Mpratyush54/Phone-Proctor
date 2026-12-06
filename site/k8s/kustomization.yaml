@@ -1,4 +1,4 @@
-# The public site (invigil.tech). Argo CD on the 140.238.227.95 k3s server syncs this folder
+# The public site (invigil.tech). Argo CD on our k3s server syncs this folder
 # into the namespace invigil-site (Application "invigil-site"; see site/README.md).
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization

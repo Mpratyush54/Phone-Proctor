@@ -1,6 +1,6 @@
 # Public site
 
-The marketing page for Invigil (the product built in this repository, formerly Phone-Proctor), served at https://invigil.tech from the k3s server at 140.238.227.95 (see **Hosting** below). Plain HTML and CSS, no build step. Tokens and type follow the staff console (`admin/DESIGN.md`); Inter is bundled under `static/fonts/` (SIL Open Font License, `LICENSE-Inter.txt`), so the site makes no third-party requests.
+The marketing page for Invigil (the product built in this repository, formerly Phone-Proctor), served at https://invigil.tech from our k3s server (see **Hosting** below). Plain HTML and CSS, no build step. Tokens and type follow the staff console (`admin/DESIGN.md`); Inter is bundled under `static/fonts/` (SIL Open Font License, `LICENSE-Inter.txt`), so the site makes no third-party requests.
 
 | File | What it is |
 | --- | --- |
@@ -32,14 +32,14 @@ Preview locally with any static server from the repository root, for example `np
 
 ## Hosting
 
-The site runs as a container on the k3s server at 140.238.227.95 (the `mongo.pratyushes.dev` host), not on GitHub Pages.
+The site runs as a container on our k3s server, not on GitHub Pages.
 
 1. **Image.** `.github/workflows/site.yml` runs on pushes to `master` or `phase0/hardening` that touch `site/`. It checks that every local link resolves, builds `site/deploy/Dockerfile` (unprivileged nginx, `site/deploy/nginx.conf`), pushes `ghcr.io/mpratyush54/invigil-site:<sha>` and `:latest`, serves the image once to fetch the pages, then pins the sha in `site/k8s/kustomization.yaml`.
 2. **Deploy.** The Argo CD Application `invigil-site` (namespace `argocd` on that server) syncs `site/k8s` from this repository's `phase0/hardening` branch into the namespace `invigil-site`, automatically and with self-heal. Two replicas, read-only root filesystem, a NodePort Service on 30480. When `phase0/hardening` is merged, point it at `master`: `kubectl -n argocd patch application invigil-site --type merge -p '{"spec":{"source":{"targetRevision":"master"}}}'`.
-3. **TLS and domain.** Host nginx (`/etc/nginx/sites-enabled/invigil.tech.conf`) terminates HTTPS with a Let's Encrypt certificate from certbot (renewed by its timer) and proxies to `127.0.0.1:30480`. DNS (Cloudflare zone `invigil.tech`): `A` records for `invigil.tech` and `www.invigil.tech` to 140.238.227.95; `www` redirects to the apex.
+3. **TLS and domain.** Host nginx (`/etc/nginx/sites-enabled/invigil.tech.conf`) terminates HTTPS with a Let's Encrypt certificate from certbot (renewed by its timer) and proxies to `127.0.0.1:30480`. DNS (Cloudflare zone `invigil.tech`): `A` records for `invigil.tech` and `www.invigil.tech` to the server's public address; `www` redirects to the apex.
 
 Roll back by reverting the pin commit in `site/k8s/kustomization.yaml`, or with `argocd app rollback invigil-site`.
 
 ### Changing the domain
 
-Add an `A` record for the new name to 140.238.227.95, add it to `server_name` in the host nginx file, run `certbot --nginx -d <domain>`, and replace `https://invigil.tech/` in `index.html`, `privacy.html`, `robots.txt` and `sitemap.xml`.
+Add an `A` record for the new name to the server's public address, add it to `server_name` in the host nginx file, run `certbot --nginx -d <domain>`, and replace `https://invigil.tech/` in `index.html`, `privacy.html`, `robots.txt` and `sitemap.xml`.

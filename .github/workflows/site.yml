@@ -1,5 +1,5 @@
 # Builds the public site (site/) into a container image and pins it for Argo CD.
-# Argo CD on the 140.238.227.95 k3s server (Application "invigil-site") syncs site/k8s, so a push
+# Argo CD on our k3s server (Application "invigil-site") syncs site/k8s, so a push
 # that changes the site is live about three minutes later at https://invigil.tech.
 # Replaces the GitHub Pages deploy.
 name: Site
