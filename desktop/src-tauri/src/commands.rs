@@ -95,6 +95,48 @@ pub async fn submit_consent(webview: Webview, controller: C<'_>, camera: bool, i
     Ok(controller.submit_consent(camera, integrity, screen).await)
 }
 
+// --- pre-exam checks (main window) -------------------------------------------------------------
+
+#[tauri::command]
+pub async fn check_begin(webview: Webview, controller: C<'_>, step: String) -> Result<Value, IpcError> {
+    require(&webview, "main")?;
+    let controller = controller.inner().clone();
+    Ok(controller.check_begin(step.chars().take(40).collect()).await?)
+}
+
+#[tauri::command]
+pub fn check_preview(webview: Webview, controller: C<'_>) -> Result<Option<String>, IpcError> {
+    require(&webview, "main")?;
+    Ok(controller.check_preview())
+}
+
+#[tauri::command]
+pub fn check_photo(webview: Webview, controller: C<'_>) -> Result<String, IpcError> {
+    require(&webview, "main")?;
+    Ok(controller.check_photo()?)
+}
+
+#[tauri::command]
+pub async fn check_finish(webview: Webview, controller: C<'_>, step: String) -> Result<Value, IpcError> {
+    require(&webview, "main")?;
+    let controller = controller.inner().clone();
+    Ok(controller.check_finish(step.chars().take(40).collect()).await?)
+}
+
+#[tauri::command]
+pub async fn check_cancel(webview: Webview, controller: C<'_>, step: String) -> Result<Value, IpcError> {
+    require(&webview, "main")?;
+    let controller = controller.inner().clone();
+    Ok(controller.check_cancel(step.chars().take(40).collect()).await?)
+}
+
+#[tauri::command]
+pub fn check_microphone(webview: Webview, controller: C<'_>) -> Result<(), IpcError> {
+    require(&webview, "main")?;
+    controller.inner().clone().check_microphone();
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn candidate_call(webview: Webview, controller: C<'_>, call: Value) -> Result<Value, IpcError> {
     require(&webview, "exam")?;

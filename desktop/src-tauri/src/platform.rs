@@ -155,6 +155,16 @@ mod tests {
         assert!(worker.frame.lock().unwrap().is_some(), "a frame is ready when START succeeds");
         worker.commands.send(CameraCommand::Stop).unwrap();
     }
+
+    #[test]
+    fn the_id_photo_fits_the_server_limit() {
+        let image = synthetic_frame(3);
+        let jpeg = super::still_jpeg(&image, 300_000).unwrap();
+        assert!(jpeg.len() <= 300_000 && jpeg.starts_with(&[0xff, 0xd8]));
+        // Noise compresses badly: it is made smaller until it fits.
+        let noise = RgbImage::from_fn(640, 480, |x, y| image::Rgb([((x * 7919 + y * 104729) % 251) as u8, ((x * 31 + y * 17) % 253) as u8, ((x ^ y) % 255) as u8]));
+        assert!(super::still_jpeg(&noise, 20_000).unwrap().len() <= 20_000);
+    }
 }
 
 fn jpeg(image: &DynamicImage, max_w: u32, max_h: u32) -> Option<Vec<u8>> {
@@ -165,6 +175,23 @@ fn jpeg(image: &DynamicImage, max_w: u32, max_h: u32) -> Option<Vec<u8>> {
         if out.len() <= MAX_PREVIEW_BYTES {
             return Some(out);
         }
+    }
+    None
+}
+
+/// The ID photo for the `id_face` check: the camera picture as a JPEG of at most `max_bytes`
+/// (best quality that fits, then smaller), kept in memory only.
+pub fn still_jpeg(image: &RgbImage, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut current = DynamicImage::ImageRgb8(image.clone());
+    for _ in 0..3 {
+        for quality in [90u8, 80, 70, 60] {
+            let mut out = Vec::new();
+            JpegEncoder::new_with_quality(&mut out, quality).encode_image(&current.to_rgb8()).ok()?;
+            if out.len() <= max_bytes {
+                return Some(out);
+            }
+        }
+        current = current.resize(current.width() / 2, current.height() / 2, FilterType::Triangle);
     }
     None
 }

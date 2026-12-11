@@ -12,10 +12,11 @@ use std::time::{Duration, Instant};
 
 use pp_core::api::Api;
 use pp_core::credentials::DeviceCredential;
-use pp_core::gateway::{allowed_capabilities, microphone_policy, AgentView};
+use pp_core::gateway::{allowed_capabilities, microphone_policy, precheck_capabilities, AgentView};
 use pp_core::journal::Journal;
 use pp_core::lifecycle::{State, Supervisor};
 use pp_core::platform::Platform;
+use pp_core::prechecks::Capture;
 use pp_core::workspace::WorkspacePresence;
 use pp_media::{Health, Host, Source, VideoFrame};
 
@@ -45,20 +46,49 @@ pub struct MediaHost {
     screen_ready: Mutex<(Option<Instant>, bool)>,
     /// The network lock: told where the media goes so exactly that stays reachable (no wildcards).
     pub lock: Mutex<Option<pp_netlock::client::Handle>>,
+    /// A laptop pre-exam check window is open (controller.rs): what it publishes until it closes.
+    pub precheck: Arc<Mutex<Option<Capture>>>,
 }
 
 impl MediaHost {
     #[allow(clippy::too_many_arguments)]
     pub fn new(api: Api, credential: DeviceCredential, view: Arc<Mutex<AgentView>>, supervisor: Arc<Mutex<Supervisor>>, workspace: Arc<WorkspacePresence>,
-               platform: Arc<DesktopPlatform>, journal: Arc<Journal>, workspace_ready: Arc<AtomicBool>) -> MediaHost {
+               platform: Arc<DesktopPlatform>, journal: Arc<Journal>, workspace_ready: Arc<AtomicBool>, precheck: Arc<Mutex<Option<Capture>>>) -> MediaHost {
         MediaHost {
-            api, credential, view, supervisor, workspace, platform, journal, workspace_ready,
+            api, credential, view, supervisor, workspace, platform, journal, workspace_ready, precheck,
             microphone_device: microphone_available(),
             #[cfg(feature = "livekit")]
             microphone: Mutex::new(None),
             screen_ready: Mutex::new((None, false)),
             lock: Mutex::new(None),
         }
+    }
+
+    /// Connected and the policy uses LiveKit.
+    fn livekit_connected(&self) -> bool {
+        let view = self.view.lock().unwrap();
+        view.connected && view.server.as_ref().is_some_and(|s| s["media_transport"] == "livekit")
+    }
+
+    /// The exam runs with observation allowed and the exam window in front (agent/remote.py media_active).
+    fn exam_publishing(&self) -> bool {
+        if !self.workspace.ready() {
+            return false;
+        }
+        let s = self.supervisor.lock().unwrap();
+        s.desired == State::InExam && s.may_start_ai()
+    }
+
+    /// A pre-exam check window is open, before the exam (never once it runs, pauses or ends).
+    fn precheck_capture(&self) -> Option<Capture> {
+        let capture = (*self.precheck.lock().unwrap())?;
+        let s = self.supervisor.lock().unwrap();
+        let before_exam = !matches!(s.desired, State::InExam | State::Paused | State::Ended | State::Blocked);
+        before_exam.then_some(capture)
+    }
+
+    fn microphone_ready(&self) -> bool {
+        self.microphone_device && self.view.lock().unwrap().server.as_ref().is_some_and(microphone_policy)
     }
 
     /// Screen capture works and one display is connected (re-checked at most once a second:
@@ -91,22 +121,21 @@ impl Host for MediaHost {
         Box::pin(async move { api.media_token(&credential).await.map_err(|e| e.status) })
     }
 
-    /// Connected, the policy uses LiveKit, the exam runs with observation allowed, and the exam
-    /// window is in front (agent/remote.py media_active).
+    /// Connected, the policy uses LiveKit, and either the exam runs with observation allowed and the
+    /// exam window in front (agent/remote.py media_active), or a pre-exam check window is open (the AI
+    /// worker verifies id_face, gaze_calibration and voice_sample from these tracks).
     fn should_publish(&self) -> bool {
-        let (connected, livekit) = {
-            let view = self.view.lock().unwrap();
-            (view.connected, view.server.as_ref().is_some_and(|s| s["media_transport"] == "livekit"))
-        };
-        if !connected || !livekit || !self.workspace.ready() {
-            return false;
-        }
-        let s = self.supervisor.lock().unwrap();
-        s.desired == State::InExam && s.may_start_ai()
+        self.livekit_connected() && (self.exam_publishing() || self.precheck_capture().is_some())
     }
 
     fn allowed(&self) -> BTreeSet<Source> {
-        let microphone = self.microphone_device && self.view.lock().unwrap().server.as_ref().is_some_and(microphone_policy);
+        let microphone = self.microphone_ready();
+        if !self.exam_publishing() {
+            // Before the exam only an open check window publishes, and only what that step needs.
+            let Some(capture) = self.precheck_capture() else { return BTreeSet::new() };
+            let s = self.supervisor.lock().unwrap();
+            return precheck_capabilities(&s, capture, microphone).into_iter().filter_map(Source::from_capability).collect();
+        }
         let present = self.workspace.snapshot().0;
         let screen = self.screen_ready();
         let s = self.supervisor.lock().unwrap();
