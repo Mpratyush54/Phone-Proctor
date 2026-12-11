@@ -1,0 +1,82 @@
+# Replace certificate paths, public hostname and the private ingress key.
+# Include under nginx's http block. Keep both Node listeners private.
+map $http_upgrade $phone_proctor_connection {
+    default upgrade;
+    '' close;
+}
+
+server {
+    listen 443 ssl;
+    server_name exam.example.edu;
+    ssl_certificate /etc/nginx/tls/public-chain.pem;
+    ssl_certificate_key /etc/nginx/tls/public-key.pem;
+    ssl_client_certificate /etc/nginx/tls/institution-device-ca.pem;
+    ssl_verify_client optional;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    # Configure the institution's certificate revocation checks before use.
+
+    # Managed-desktop routes (mTLS client certificate, desktop trust headers): the exam page, laptop
+    # enrollment, and every laptop route under /api/v1/desktop/<session>/ (open, media/token,
+    # beacon-schedule, screen-code). The paired phone is not a managed computer: its media token
+    # (/api/v1/sessions/<session>/media/token) and snapshots go through "location /" without a
+    # client certificate. server/tests/nginx-example.test.ts checks this list against the server.
+    location ~ ^/(candidate/?$|api/v1/(enroll/?$|desktop/|candidate/)) {
+        if ($ssl_client_verify != SUCCESS) { return 403; }
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Desktop-Client-Fingerprint $ssl_client_fingerprint;
+        proxy_set_header X-Desktop-Gateway-Key "REPLACE_WITH_PRIVATE_DESKTOP_GATEWAY_KEY";
+        proxy_pass http://127.0.0.1:8080;
+    }
+
+    location = /agent {
+        if ($ssl_client_verify != SUCCESS) { return 403; }
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $phone_proctor_connection;
+        proxy_set_header Host $host;
+        # Overwritten (never appended): the gateway caps unauthenticated sockets per client address.
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Desktop-Client-Fingerprint $ssl_client_fingerprint;
+        proxy_set_header X-Desktop-Gateway-Key "REPLACE_WITH_PRIVATE_DESKTOP_GATEWAY_KEY";
+        proxy_read_timeout 1h;
+        proxy_pass http://127.0.0.1:8081;
+    }
+
+    # Staff console push: wss://exam.example.edu/console (topics are subscribed over the socket and
+    # authorized per topic; the legacy ?exam_id=<id>&after_seq=<n> delta feed still works).
+    # The browser sends its pp_session cookie and Origin; the gateway checks both at the upgrade.
+    # It must not receive desktop trust headers. The socket is long-lived: the gateway pings every
+    # 15 s, so these timeouts only end connections that are truly dead; buffering stays off so
+    # pushed batches are not held back.
+    location = /console {
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $phone_proctor_connection;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Desktop-Client-Fingerprint "";
+        proxy_set_header X-Desktop-Gateway-Key "";
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+        proxy_buffering off;
+        proxy_pass http://127.0.0.1:8081;
+    }
+
+    # Run the control plane with TRUST_PROXY=loopback so API rate limits and gateway per-address caps
+    # use X-Forwarded-For (overwritten in every location, never appended).
+    # Scrape metrics on the private listener with METRICS_TOKEN; do not publish them.
+    location = /metrics { return 404; }
+
+    location / {
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Desktop-Client-Fingerprint "";
+        proxy_set_header X-Desktop-Gateway-Key "";
+        proxy_pass http://127.0.0.1:8080;
+    }
+}

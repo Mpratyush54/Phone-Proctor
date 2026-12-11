@@ -34,7 +34,20 @@ def schema_path_for(schema_name: str) -> Path | None:
     return None
 
 
+def local_registry():
+    """Every contract schema by its $id, so $refs between schemas resolve offline (never fetched)."""
+    from referencing import Registry, Resource
+    resources = []
+    for path in ROOT.rglob("*.schema.json"):
+        schema = load(path)
+        if isinstance(schema, dict) and schema.get("$id"):
+            resources.append((schema["$id"], Resource.from_contents(schema)))
+    return Registry().with_resources(resources)
+
+
 def validate_examples() -> int:
+    global REGISTRY
+    REGISTRY = local_registry()
     errors = 0
     examples = sorted((ROOT / "examples").glob("*.json"))
     if not examples:
@@ -50,7 +63,7 @@ def validate_examples() -> int:
             continue
         schema = load(schema_path)
         instance = load(example)
-        validator = Draft202012Validator(schema)
+        validator = Draft202012Validator(schema, registry=REGISTRY)
         errs = sorted(validator.iter_errors(instance), key=lambda e: list(e.path))
         if errs:
             errors += 1

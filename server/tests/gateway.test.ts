@@ -21,10 +21,10 @@ test("C2 hello resume heartbeat and C4 ack without duplicate", async () => {
   const ctx = store.lookupStaff(store.createStaffSession(seeded.orgId, seeded.userId).raw)!;
   const exam = store.createExam(ctx, "G", "g", {});
   store.importRoster(ctx, exam.id, [{ student_external_id: "1", display_name: "A" }]);
+  store.openExam(ctx, exam.id); // enrollment can only be redeemed while the exam is OPEN
   const en = [...store.enrollments.values()][0];
   const tok = store.issueToken(ctx, en.id);
   const cred = store.redeemEnrollment(tok.token, "fp");
-  process.env.GATEWAY_PORT = "0";
   const server = startGateway(store, { listen: false });
   const url = await waitListening(server);
   try {
@@ -33,7 +33,7 @@ test("C2 hello resume heartbeat and C4 ack without duplicate", async () => {
     const recv = () => new Promise<Record<string, unknown>>((resolve) => ws.once("message", (d) => resolve(JSON.parse(String(d)))));
     ws.send(JSON.stringify({ v: 1, type: "hello", msg_id: "1", ts: "2026-01-01T00:00:00Z", payload: { device_credential_id: cred.device_credential_id, session_id: cred.session_id } }));
     assert.equal((await recv()).type, "hello-ok");
-    ws.send(JSON.stringify({ v: 1, type: "resume", msg_id: "2", ts: "2026-01-01T00:00:00Z", payload: { device_credential_id: cred.device_credential_id, session_id: cred.session_id, last_acked_seq: 0 } }));
+    ws.send(JSON.stringify({ v: 1, type: "resume", msg_id: "2", ts: "2026-01-01T00:00:00Z", payload: { device_credential_id: cred.device_credential_id, refresh_token: cred.refresh_token, session_id: cred.session_id, last_acked_seq: 0 } }));
     assert.equal((await recv()).type, "resumed");
     const payload = { event_type: "METRICS", gaze_h: 0.1 };
     const hash = "a".repeat(64);
@@ -72,6 +72,7 @@ test("connection takeover closes previous socket; pending command is delivered",
   const ctx = store.lookupStaff(store.createStaffSession(seeded.orgId, seeded.userId).raw)!;
   const exam = store.createExam(ctx, "T", "t", {});
   store.importRoster(ctx, exam.id, [{ student_external_id: "1", display_name: "A" }]);
+  store.openExam(ctx, exam.id); // enrollment can only be redeemed while the exam is OPEN
   const en = [...store.enrollments.values()][0];
   const cred = store.redeemEnrollment(store.issueToken(ctx, en.id).token, "fp");
   store.acceptCommand(ctx, cred.session_id, "WARN", "k1", {});
@@ -84,7 +85,7 @@ test("connection takeover closes previous socket; pending command is delivered",
       const recv = () => new Promise<Record<string, unknown>>((resolve) => ws.once("message", (d) => resolve(JSON.parse(String(d)))));
       ws.send(JSON.stringify({ v: 1, type: "hello", payload: {} }));
       await recv();
-      ws.send(JSON.stringify({ v: 1, type: "resume", payload: { device_credential_id: cred.device_credential_id, session_id: cred.session_id } }));
+      ws.send(JSON.stringify({ v: 1, type: "resume", payload: { device_credential_id: cred.device_credential_id, refresh_token: cred.refresh_token, session_id: cred.session_id } }));
       await recv();
       return { ws };
     }

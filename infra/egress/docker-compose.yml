@@ -1,0 +1,27 @@
+# LiveKit egress for evidence clips (#107, docs/clips-egress.md): Redis and the egress service,
+# next to an existing LiveKit server (which must use the same Redis: `redis.address` in its config).
+# Linux with Docker only: LiveKit egress has no Windows build.
+services:
+  redis:
+    image: redis:7
+    command: ["redis-server", "--save", "", "--appendonly", "no"]   # dispatch only: nothing to persist
+    ports: ["127.0.0.1:6379:6379"]
+    restart: unless-stopped
+
+  egress:
+    # Pin the egress version you have tested against your LiveKit server version.
+    image: livekit/egress:${EGRESS_VERSION:-v1.9.0}
+    environment:
+      EGRESS_CONFIG_FILE: /etc/egress.yaml
+    volumes:
+      - ./egress.yaml:/etc/egress.yaml:ro
+      # Clip files land here and are picked up, encrypted and deleted by the control plane.
+      - egress-out:/out
+    depends_on: [redis]
+    restart: unless-stopped
+    # Room Composite would need Chrome's sandbox (cap_add: SYS_ADMIN). Track Egress, used here, does not.
+
+volumes:
+  # Mount the same volume (or replace it with a bind mount of a private host directory) into the
+  # control plane, and point EGRESS_OUTPUT_DIR at it.
+  egress-out:

@@ -51,6 +51,17 @@ test("production refuses missing config", () => {
   assert.throws(() => loadConfig({ NODE_ENV: "production" } as NodeJS.ProcessEnv));
 });
 
+test("production requires separate desktop trust and verified staff reauthentication", () => {
+  const env: NodeJS.ProcessEnv = { NODE_ENV: "production", DATABASE_URL: "postgres://example.invalid/exams",
+    SESSION_SECRET: "s".repeat(32), TOKEN_PEPPER: "t".repeat(32), DESKTOP_GATEWAY_KEY: "d".repeat(32),
+    OIDC_ISSUER: "https://identity.example.edu", OIDC_CLIENT_SECRET: "configured-value", OIDC_CLIENT_ID: "proctor",
+    OIDC_REDIRECT_URL: "https://exam.example.edu/api/v1/auth/callback", OIDC_STEP_UP_ACR: "institution:mfa", ORIGIN_ALLOWLIST: "https://exam.example.edu" };
+  assert.equal(loadConfig(env).production, true);
+  assert.throws(() => loadConfig({ ...env, DESKTOP_GATEWAY_KEY: "" }), /DESKTOP_GATEWAY_KEY/);
+  assert.throws(() => loadConfig({ ...env, OIDC_STEP_UP_ACR: "" }), /OIDC_STEP_UP_ACR/);
+  assert.throws(() => loadConfig({ ...env, DESKTOP_GATEWAY_KEY: env.SESSION_SECRET }), /distinct/);
+});
+
 test("dev defaults bind localhost", () => {
   const cfg = loadConfig({ NODE_ENV: "development" } as NodeJS.ProcessEnv);
   assert.equal(cfg.API_HOST, "127.0.0.1");
@@ -81,7 +92,7 @@ test("staff oauth csrf rbac exam roster session command media finding", async ()
       method: "POST",
       cookies,
       headers: h,
-      body: JSON.stringify({ code: "CS101", title: "Algo", policy: { camera: true } }),
+      body: JSON.stringify({ code: "CS101", title: "Algo", policy: { camera: true, prechecks: false } }),
     });
     assert.equal(exam.status, 201);
     const examId = (exam.json as { id: string }).id;
@@ -195,6 +206,7 @@ test("refresh replay revokes family", () => {
   const ctx = store.lookupStaff(store.createStaffSession([...store.orgs.keys()][0], [...store.users.keys()][0]).raw)!;
   const exam = store.createExam(ctx, "C", "c", {});
   store.importRoster(ctx, exam.id, [{ student_external_id: "1", display_name: "A" }]);
+  store.openExam(ctx, exam.id); // enrollment can only be redeemed while the exam is OPEN
   const en = [...store.enrollments.values()][0];
   const tok = store.issueToken(ctx, en.id);
   const cred = store.redeemEnrollment(tok.token, "fp");

@@ -31,6 +31,7 @@ def test_a1_a5_and_c_vertical(tmp_path, monkeypatch):
     wal = EventWal(tmp_path / "w.sqlite")
     sup = AgentSupervisor(wal=wal, consent=ConsentRecord(camera=True))
     assert sup.may_start_ai() is False
+    sup.apply_consent()
     sup.handle_command({"type": "EXAM_START", "idempotency_key": "s"})
     assert sup.may_start_ai() is True
     monkeypatch.setenv("PHONE_PROCTOR_MODE", "product")

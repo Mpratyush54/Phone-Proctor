@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-candidate-sign-in-again"
+description = "Enables the candidate_sign_in_again command without any pre-configured scope."
+commands.allow = ["candidate_sign_in_again"]
+
+[[permission]]
+identifier = "deny-candidate-sign-in-again"
+description = "Denies the candidate_sign_in_again command without any pre-configured scope."
+commands.deny = ["candidate_sign_in_again"]

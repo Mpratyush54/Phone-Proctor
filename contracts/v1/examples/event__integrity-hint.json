@@ -1,0 +1,22 @@
+{
+  "v": 1,
+  "type": "event",
+  "seq_no": 1,
+  "batch_id": "integrity-example",
+  "payload_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "payload": {
+    "event_type": "INTEGRITY_HINT",
+    "capability": "workspace",
+    "hints": {
+      "monitor_count": 2,
+      "remote_session": false,
+      "remote_tools": ["anydesk.exe"],
+      "hypervisor": false,
+      "virtual_cameras": ["OBS Virtual Camera"],
+      "capture_excluded_windows": "unknown",
+      "errors": ["capture_excluded_windows: OSError"]
+    },
+    "changed": ["monitor_count", "remote_session", "remote_tools", "hypervisor", "virtual_cameras", "capture_excluded_windows", "errors"],
+    "observed_at": 1764288000.5
+  }
+}

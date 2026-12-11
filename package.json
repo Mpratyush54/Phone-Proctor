@@ -1,0 +1,12 @@
+{
+  "name": "phone-proctor-workspace",
+  "private": true,
+  "scripts": {
+    "dev": "pwsh -NoProfile -File tools/start-dev.ps1",
+    "setup": "pwsh -NoProfile -File tools/start-dev.ps1 -SetupOnly",
+    "stop": "pwsh -NoProfile -File tools/start-dev.ps1 -Stop",
+    "build": "npm --prefix server run build && npm --prefix admin run build",
+    "test": "npm --prefix server test && npm --prefix admin test",
+    "test:integration": "npm --prefix server run test:integration"
+  }
+}

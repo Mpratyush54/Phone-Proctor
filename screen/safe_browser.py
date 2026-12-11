@@ -102,31 +102,11 @@ class SecurePage(QWebEnginePage):
         settings.setAttribute(settings.Accelerated2dCanvasEnabled, True)
         settings.setAttribute(settings.LocalStorageEnabled, True)
 
-        # 🔥 ADDED: Media Permissions
         self.featurePermissionRequested.connect(self.handle_permission)
 
-    # 🔥 ADDED: Auto grant camera + mic
     def handle_permission(self, url, feature):
-        print(f"[PERMISSION REQUEST] {feature} from {url.host()}")
-
-        if feature in (
-            QWebEnginePage.MediaAudioCapture,
-            QWebEnginePage.MediaVideoCapture,
-            QWebEnginePage.MediaAudioVideoCapture,
-        ):
-            self.setFeaturePermission(
-                url,
-                feature,
-                QWebEnginePage.PermissionGrantedByUser,
-            )
-            print("[PERMISSION] Granted")
-        else:
-            self.setFeaturePermission(
-                url,
-                feature,
-                QWebEnginePage.PermissionDeniedByUser,
-            )
-            print("[PERMISSION] Denied")
+        # The consented local agent owns capture. Embedded pages may not start it.
+        self.setFeaturePermission(url, feature, QWebEnginePage.PermissionDeniedByUser)
 
     def javaScriptConsoleMessage(self, level, message, lineNumber, sourceID):
         print(f"[JS] {message}")

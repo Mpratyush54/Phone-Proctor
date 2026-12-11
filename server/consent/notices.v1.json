@@ -1,0 +1,47 @@
+{
+  "version": "v1",
+  "default_locale": "en",
+  "description": "Consent notices shown to candidates. The device sends the notice id and the SHA-256 (hex) of the exact UTF-8 text it displayed; the server stores both. Institutions may add translations under `translations` (same id, a new locale); a changed text needs a new notice id and file version.",
+  "notices": [
+    {
+      "id": "laptop.camera.v1",
+      "device": "laptop",
+      "capabilities": ["camera"],
+      "text": {
+        "en": "I agree to camera analysis and live camera viewing while the exam is active."
+      }
+    },
+    {
+      "id": "laptop.screen.v1",
+      "device": "laptop",
+      "capabilities": ["screen"],
+      "text": {
+        "en": "I agree to share the whole display with authorized invigilators while the exam is active."
+      }
+    },
+    {
+      "id": "laptop.microphone.v1",
+      "device": "laptop",
+      "capabilities": ["microphone"],
+      "text": {
+        "en": "This exam uses your microphone\n\nYour exam asks to hear the room through this laptop's microphone while the exam is running.\n\nWho hears it: only the invigilators assigned to this exam, live, while they watch your exam.\nWhat is kept: nothing is recorded, except short clips around a moment the system flags for review.\nWhen it stops: as soon as your exam ends, is paused or you close this app."
+      }
+    },
+    {
+      "id": "phone.snapshot.v1",
+      "device": "phone",
+      "capabilities": ["snapshot"],
+      "text": {
+        "en": "This phone will take still photos of your desk and screen while your exam is running and send them to your institution's exam service. Invigilators assigned to your exam can see them. Photos linked to a flag are kept for review for up to one year after the exam closes; other photos are deleted about 90 days after the exam closes, unless your institution must keep them longer for an appeal or a legal reason."
+      }
+    },
+    {
+      "id": "phone.live_video.v1",
+      "device": "phone",
+      "capabilities": ["live_video"],
+      "text": {
+        "en": "This phone will stream live video of your desk to the invigilators assigned to your exam while it is running. Live video is watched as it happens and is not recorded or stored."
+      }
+    }
+  ]
+}

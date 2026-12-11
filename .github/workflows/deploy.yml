@@ -1,0 +1,177 @@
+# Deploy a released version of the control plane to staging or production. See docs/releasing.md.
+#
+# Runs in the GitHub Environment named by the `environment` input, so that environment's secrets
+# and protection rules apply (production: required reviewers = manual approval before this job
+# starts). Over SSH it copies deploy/compose/docker-compose.prod.yml and
+# deploy/scripts/remote-deploy.sh from the release tag, writes control-plane.env from the
+# CONTROL_PLANE_ENV secret, then runs `remote-deploy.sh deploy <version>`: pull, pg_dump backup,
+# stop, migrate, start, /health/ready; any failure after the stop starts the previous version again.
+name: Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment
+        type: choice
+        options: [staging, production]
+        required: true
+      version:
+        description: Released version to deploy (X.Y.Z or vX.Y.Z; the tag and images must exist)
+        type: string
+        required: true
+      no_live_exam:
+        description: I confirm no exam is running on this environment (the control plane restarts)
+        type: boolean
+        default: false
+
+run-name: Deploy ${{ inputs.version }} to ${{ inputs.environment }}
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: deploy-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy ${{ inputs.version }} to ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ vars.PUBLIC_URL }}
+    env:
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+      DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+      DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+      CONTROL_PLANE_ENV: ${{ secrets.CONTROL_PLANE_ENV }}
+      GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
+      GHCR_PULL_USER: ${{ vars.GHCR_PULL_USER }}
+      DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
+      DEPLOY_PATH: ${{ vars.DEPLOY_PATH || '/opt/phone-proctor' }}
+      PUBLIC_URL: ${{ vars.PUBLIC_URL }}
+      TARGET: ${{ inputs.environment }}
+      NO_LIVE_EXAM: ${{ inputs.no_live_exam }}
+      VERSION_INPUT: ${{ inputs.version }}
+    steps:
+      - name: Check inputs and configuration (fail fast)
+        id: check
+        run: |
+          set -euo pipefail
+          errors=()
+          version="${VERSION_INPUT#v}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || errors+=("version '$VERSION_INPUT' is not X.Y.Z or X.Y.Z-pre")
+          [[ "$NO_LIVE_EXAM" == "true" ]] || errors+=("tick 'no_live_exam': the deploy restarts the control plane, so it must not run during an exam")
+          missing=()
+          for name in DEPLOY_HOST DEPLOY_USER DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS CONTROL_PLANE_ENV; do
+            value="${!name:-}"
+            [[ -n "${value//[[:space:]]/}" ]] || missing+=("$name")
+          done
+          if (( ${#missing[@]} )); then
+            errors+=("secret(s) not configured for environment '$TARGET': ${missing[*]} (Settings -> Environments -> $TARGET; see docs/releasing.md#configuration)")
+          fi
+          if [[ -n "${CONTROL_PLANE_ENV:-}" ]] && ! grep -qE '^[[:space:]]*DATABASE_URL=.+' <<< "$CONTROL_PLANE_ENV"; then
+            errors+=("CONTROL_PLANE_ENV has no DATABASE_URL line")
+          fi
+          if [[ -n "${GHCR_PULL_TOKEN:-}" && -z "${GHCR_PULL_USER:-}" ]]; then
+            errors+=("GHCR_PULL_TOKEN is set but the GHCR_PULL_USER variable is not")
+          fi
+          if (( ${#errors[@]} )); then
+            for e in "${errors[@]}"; do echo "::error title=Deploy not started::$e"; done
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/phone-proctor-control-plane" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ steps.check.outputs.tag }}
+
+      - name: Check that the release image exists
+        env:
+          IMAGE: ${{ steps.check.outputs.image }}:${{ steps.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin >/dev/null
+          docker manifest inspect "$IMAGE" >/dev/null || { echo "::error::Image $IMAGE not found. Was release ${{ steps.check.outputs.tag }} published by the Release workflow?"; exit 1; }
+          docker logout ghcr.io >/dev/null
+
+      - name: Set up SSH
+        run: |
+          set -euo pipefail
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+          # Pinned host keys only (ssh-keyscan output checked by the owner); no trust on first use.
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts && chmod 600 ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<EOF
+          Host target
+            HostName $DEPLOY_HOST
+            User $DEPLOY_USER
+            Port $DEPLOY_PORT
+            IdentityFile ~/.ssh/deploy_key
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+            ServerAliveInterval 15
+            ConnectTimeout 20
+          EOF
+          ssh target 'docker version --format "docker {{.Server.Version}}" && docker compose version' \
+            || { echo "::error::SSH to $DEPLOY_USER@$DEPLOY_HOST:$DEPLOY_PORT failed, or Docker / the compose plugin is missing there (the user must be in the docker group)."; exit 1; }
+
+      - name: Copy the deploy files and the environment file
+        run: |
+          set -euo pipefail
+          ssh target "mkdir -p '$DEPLOY_PATH' && chmod 750 '$DEPLOY_PATH'"
+          scp -q deploy/compose/docker-compose.prod.yml deploy/scripts/remote-deploy.sh "target:$DEPLOY_PATH/"
+          # Written with umask 077 through stdin: the secret never appears in a command line or log.
+          printf '%s\n' "$CONTROL_PLANE_ENV" | ssh target "umask 077 && cat > '$DEPLOY_PATH/control-plane.env.new' && mv '$DEPLOY_PATH/control-plane.env.new' '$DEPLOY_PATH/control-plane.env'"
+
+      - name: Log the host in to GHCR
+        run: |
+          set -euo pipefail
+          if [[ -n "$GHCR_PULL_TOKEN" ]]; then user="$GHCR_PULL_USER"; token="$GHCR_PULL_TOKEN"
+          else user="${{ github.actor }}"; token="${{ secrets.GITHUB_TOKEN }}"; fi
+          printf '%s' "$token" | ssh target "docker login ghcr.io -u '$user' --password-stdin" >/dev/null
+
+      - name: Deploy (backup, migrate, start, health check, rollback on failure)
+        id: deploy
+        env:
+          IMAGE_REPO: ${{ steps.check.outputs.image }}
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          ssh target "cd '$DEPLOY_PATH' && PP_IMAGE_REPO='$IMAGE_REPO' bash remote-deploy.sh deploy '$VERSION'"
+
+      - name: Check the public endpoint
+        if: env.PUBLIC_URL != ''
+        run: |
+          set -euo pipefail
+          url="${PUBLIC_URL%/}/health/ready"
+          for i in $(seq 1 20); do
+            code="$(curl -s -o /dev/null -m 10 -w '%{http_code}' "$url" || true)"
+            if [[ "$code" == "200" ]]; then echo "$url -> 200"; exit 0; fi
+            echo "attempt $i: $url -> ${code:-no answer}"; sleep 6
+          done
+          echo "::error::$url did not answer 200 through the public proxy; rolling back."
+          ssh target "cd '$DEPLOY_PATH' && bash remote-deploy.sh rollback" || true
+          exit 1
+
+      - name: Log the host out of GHCR
+        if: always() && steps.check.outcome == 'success'
+        run: ssh target "docker logout ghcr.io" >/dev/null 2>&1 || true
+
+      - name: Summary
+        if: always() && steps.check.outcome == 'success'
+        run: |
+          status="$(ssh target "cd '$DEPLOY_PATH' && bash remote-deploy.sh status" 2>/dev/null || echo 'status unavailable')"
+          {
+            echo "### Deploy ${{ steps.check.outputs.version }} to $TARGET: ${{ job.status }}"
+            echo '```'
+            echo "$status"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

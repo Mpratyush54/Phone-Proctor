@@ -1,0 +1,121 @@
+{
+  "label": "cs50",
+  "offset": 0,
+  "count": 50,
+  "duration_s": 1803.717,
+  "counters": {
+    "command.EXAM_START": 50,
+    "events.sent": 8892,
+    "events.acked": 8892,
+    "save.ok": 4450,
+    "save.400.VALIDATION": 4,
+    "audit.checked": 1101,
+    "audit.lost": 0,
+    "command.EXAM_END": 50,
+    "submit.ok": 50
+  },
+  "histograms": {
+    "ack": {
+      "n": 8892,
+      "mean": 83.4,
+      "p50": 109,
+      "p95": 109,
+      "p99": 122.3,
+      "max": 156
+    },
+    "heartbeat": {
+      "n": 17859,
+      "mean": 1.2,
+      "p50": 1,
+      "p95": 1,
+      "p99": 13,
+      "max": 108
+    },
+    "save": {
+      "n": 4450,
+      "mean": 83.8,
+      "p50": 102.9,
+      "p95": 109,
+      "p99": 115.5,
+      "max": 145.2
+    },
+    "poll": {
+      "n": 17003,
+      "mean": 7.1,
+      "p50": 1.2,
+      "p95": 68.8,
+      "p99": 109,
+      "max": 201.1
+    },
+    "join": {
+      "n": 50,
+      "mean": 204,
+      "p50": 217.5,
+      "p95": 230.4,
+      "p99": 244.1,
+      "max": 238
+    },
+    "start": {
+      "n": 50,
+      "mean": 97.3,
+      "p50": 102.9,
+      "p95": 109,
+      "p99": 109,
+      "max": 107
+    },
+    "downtime": {
+      "n": 0,
+      "mean": null,
+      "p50": null,
+      "p95": null,
+      "p99": null,
+      "max": 0
+    },
+    "recovery": {
+      "n": 0,
+      "mean": null,
+      "p50": null,
+      "p95": null,
+      "p99": null,
+      "max": 0
+    },
+    "command": {
+      "n": 0,
+      "mean": null,
+      "p50": null,
+      "p95": null,
+      "p99": null,
+      "max": 0
+    }
+  },
+  "consoles": [
+    {
+      "messages": 5283,
+      "bytes": 739662,
+      "deltas": 5090,
+      "queue": 68,
+      "reconnects": 0
+    },
+    {
+      "messages": 5283,
+      "bytes": 739662,
+      "deltas": 5090,
+      "queue": 68,
+      "reconnects": 0
+    },
+    {
+      "messages": 5283,
+      "bytes": 739662,
+      "deltas": 5090,
+      "queue": 68,
+      "reconnects": 0
+    },
+    {
+      "messages": 5283,
+      "bytes": 739662,
+      "deltas": 5090,
+      "queue": 68,
+      "reconnects": 0
+    }
+  ]
+}
