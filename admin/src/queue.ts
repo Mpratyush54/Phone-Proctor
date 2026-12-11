@@ -72,10 +72,6 @@ export const FINDING_LABELS: Record<string, string> = {
   MAGNETIC_ANOMALY: "Phone senses a magnet or device nearby", PHONE_SENSORS_UNAVAILABLE: "Phone sensors not reporting",
   LOCKDOWN_ATTEMPT: "Tried to leave the locked exam window (blocked)", LOCKDOWN_UNAVAILABLE: "Laptop lock could not be turned on",
   APPS_LEFT_OPEN: "Candidate left other apps open before the exam",
-  // The laptop's running-app and device audit (laptop.integrity.v2).
-  UNSIGNED_APP: "App without a valid code signature running on the laptop", BLOCKED_APP: "Chat, AI, recording or other blocked app running",
-  SCRIPT_ENGINE: "Command prompt or script running on the laptop", AUDIO_DEVICE: "Bluetooth, virtual or loopback audio device in use",
-  CAPTURE_DEVICE: "Video capture card connected to the laptop", USB_STORAGE: "Removable drive, such as a memory stick, connected to the laptop",
 };
 
 const LOOK_DIRECTIONS: Record<string, string> = { left: "to their left", right: "to their right", down: "down" };
