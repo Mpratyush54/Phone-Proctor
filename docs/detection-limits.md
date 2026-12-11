@@ -324,6 +324,36 @@ server alone decides what they mean, but the numbers themselves come from the ca
 - proximity sensors on many phones only say near or far (about 5 cm); a hand hovering over the screen
   reads as near. "Held to the ear" also needs the phone raised at least 35° from where it lay.
 
+### Lips, eyes and where the candidate looks (laptop camera)
+
+The AI worker reads the face with a face-mesh model (468 points, `ai_worker/facemesh.py`) on top of
+the face detector's five points. What it can and cannot tell:
+
+- **Speech while the lips stay still** (`SPEECH_NOT_CANDIDATE`) compares the laptop microphone's
+  speech detector with the mouth opening in camera samples taken during the speech (about 1 to 3 a
+  second). A soft speaker who barely opens their mouth can look "still"; a moustache, a hand over the
+  mouth, a face turned more than 35° or a low, blurry webcam picture weaken the reading. The rule needs
+  3 s of speech in 10 s and 5 still samples, and a person reviews every flag. The thresholds (spread
+  under 0.05 is still, 0.08 or more is moving) were set on drawn faces and published face images, **not
+  yet on recordings of real candidates talking**: tune them on real sessions before relying on this flag.
+  It says nothing about who is talking: a second person, a phone on speaker and a video playing all look
+  the same. Whispering into a muted microphone, or mouthing words, is not flagged at all.
+- **Eyes** are read without an iris model (the iris variant of the mesh needs operators OpenCV cannot
+  load): the iris is the darkest part of each eye opening. Glasses with reflections, very dark or very
+  light eyes against the eyelids, narrowed eyes and webcams under about 12 pixels per eye give no
+  reading or a noisy one; then the head pose alone is judged. Eye angles are calibrated per candidate
+  during the nine-dot calibration (or the first minutes in the exam); a session calibrated before this
+  feature, or whose eyes could not be read then, is judged on the head alone.
+- **Glances at one spot** (`GLANCE_TARGET_PATTERN`) tell that the candidate keeps looking at the same
+  place off the screen, not what is there. Telling that the place is the phone (master's 3D
+  triangulation between the webcam's head pose and the phone's side view) needs the phone's position
+  relative to the laptop, which nothing measures yet: the placement still and screen code could anchor
+  it; until then, staff compare the flag with the desk view.
+- **Extra screens** (`EXTRA_SCREEN`) come from a general object detector: a picture frame or a dark
+  window can be read as a monitor, and a tablet is found only when the detector calls it a laptop or a
+  TV. The desk view's routine pass runs every 30 s, so a screen shown for a moment between passes can
+  be missed.
+
 ## Thresholds in use
 
 These are the defaults. A candidate who stays under every one of them is not flagged by that rule,
