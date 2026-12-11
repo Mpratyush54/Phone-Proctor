@@ -251,7 +251,7 @@ function save(store: Store, session: SessionRow, step: CheckStep, record: CheckR
 function decide(store: Store, session: SessionRow, step: CheckStep, record: CheckRecord, state: CheckState,
   via: NonNullable<CheckRecord["decidedVia"]>, reasons: string[], now: number, extra: Partial<CheckRecord> = {}, eventType = EVENT[state]) {
   const next: CheckRecord = { ...record, ...extra, state, reasons, decidedVia: via, decidedAt: now };
-  if (state === "failed" && !next.message) next.message = record.attempt >= MAX_ATTEMPTS ? "This did not work. Your invigilator will help you." : "This did not work. Try again.";
+  if (state === "failed" && !next.message) next.message = failMessage(step, reasons, record.attempt);
   if (state === "needs_review") next.message = "An invigilator will look at this.";
   if (state === "passed") delete next.message;
   save(store, session, step, next, eventType, { via, ...(reasons.length ? { reasons } : {}), ...(extra.decidedBy ? { by: extra.decidedBy } : {}) }, now);
@@ -385,6 +385,40 @@ export const verdictSchema = z.strictObject({
   attempt: z.number().int().min(1).max(MAX_ATTEMPTS),
   started_at: z.number().int().nonnegative(),
 });
+
+/**
+ * What the candidate reads when a step failed: what to do differently, from the verifier's reasons.
+ * After the last attempt only staff can pass the step, so the message says so.
+ */
+export function failMessage(step: CheckStep, reasons: string[], attempt: number): string {
+  if (attempt >= MAX_ATTEMPTS) return "This did not work. Your invigilator will help you.";
+  if (step === "room_scan") {
+    if (reasons.includes("multiple_people")) return "Someone else was seen in the room. Make sure you are alone, then scan the room again.";
+    if (reasons.includes("camera_covered")) return "The camera saw almost nothing. Uncover the back camera, switch on a light, then turn slowly in a full circle.";
+    return "The camera did not see the whole room. Turn slowly in a full circle, about 30 seconds for the whole turn. "
+      + "Keep the phone upright at chest height with the back camera facing out, and stop where you started.";
+  }
+  return "This did not work. Try again.";
+}
+
+/**
+ * room_scan: the phone's own report of its movement (its `complete` notes, a JSON object): the gyroscope
+ * turn `gyro_deg` and how the turn went. A client hint for the worker, which compares it with the video;
+ * only bounded numbers are passed on, anything else in the notes is ignored.
+ */
+const MOTION_FIELDS: Record<string, number> = { gyro_deg: 360, duration_ms: 600_000, max_dps: 10_000, fast_warnings: 1_000 };
+export function reportedMotion(notes: string | undefined): Record<string, number> | undefined {
+  if (!notes || notes[0] !== "{") return undefined;
+  let parsed: unknown;
+  try { parsed = JSON.parse(notes); } catch { return undefined; }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+  const out: Record<string, number> = {};
+  for (const [key, max] of Object.entries(MOTION_FIELDS)) {
+    const value = (parsed as Record<string, unknown>)[key];
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) out[key] = Math.min(value, max);
+  }
+  return Object.keys(out).length ? out : undefined;
+}
 
 /** The AI worker's verdict on a submitted step. */
 export function workerVerdict(store: Store, examId: string, body: z.infer<typeof verdictSchema>, now = Date.now()) {
@@ -533,7 +567,9 @@ export function workerChecks(session: SessionRow) {
   for (const step of WORKER_STEPS) {
     const r = (session as WithChecks).checks?.[step];
     if (r && (r.state === "in_progress" || r.state === "submitted")) {
-      out.push({ step, state: r.state, attempt: r.attempt, started_at: r.startedAt ?? null, ended_at: r.endedAt ?? null });
+      const motion = step === "room_scan" ? reportedMotion(r.notes) : undefined;
+      out.push({ step, state: r.state, attempt: r.attempt, started_at: r.startedAt ?? null, ended_at: r.endedAt ?? null,
+        ...(motion ? { motion } : {}) });
     }
   }
   // A passed calibration stays listed until the exam starts (the head-pose baseline); at most one entry per step.

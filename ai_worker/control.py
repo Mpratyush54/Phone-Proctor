@@ -74,6 +74,9 @@ class WorkerConfig:
     stats_interval_s: float = 60.0
     #: Sampling rate while a pre-exam check window is open on a track (optical flow needs close frames).
     check_fps: float = 4.0
+    #: Sampling rate on the phone camera while a room_scan window is open (frame-to-frame pan of a
+    #: handheld turn: 30-60 degrees a second is 5-10 degrees between samples at 6 fps).
+    room_scan_fps: float = 6.0
     #: State poll interval while candidates are still doing pre-exam checks.
     check_poll_s: float = 2.0
     #: Tier 1 (tier1.py): triggered detectors and their budget. Off: Tier 0 only.

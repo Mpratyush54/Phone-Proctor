@@ -605,3 +605,50 @@ test("PostgreSQL: every attempt is a precheck_step row and check state survives 
     if (previous === undefined) delete process.env.DATABASE_URL; else process.env.DATABASE_URL = previous;
   }
 });
+
+test("room_scan: the phone's gyroscope notes reach the worker, and a failed scan tells the candidate what to do", async () => {
+  const f = fixture();
+  const [a] = f.candidates;
+  const { call, close } = await serve(f.store);
+  const verdict = (reasons: string[]) => {
+    const r = checkRecord(a.session, "room_scan");
+    return call("POST", `/exams/${f.exam.id}/worker/check-results`, workerHeaders(f.store, f.exam),
+      { session_id: a.session.id, step: "room_scan", verdict: "fail", reasons, detector_version: "prechecks@1", attempt: r.attempt, started_at: r.startedAt ?? 0 });
+  };
+  const listed = async () => {
+    const state = await call("GET", `/exams/${f.exam.id}/worker/state`, workerHeaders(f.store, f.exam));
+    return state.body.sessions.find((s: { session_id: string }) => s.session_id === a.session.id).checks
+      .find((c: { step: string }) => c.step === "room_scan");
+  };
+  const message = async () => (await call("GET", `/sessions/${a.session.id}/checks`, a.phone)).body.steps
+    .find((s: { step: string }) => s.step === "room_scan").message;
+  try {
+    await call("POST", `/sessions/${a.session.id}/checks/room_scan/start`, a.phone);
+    assert.equal((await listed()).motion, undefined, "nothing reported while the window is open");
+    const notes = JSON.stringify({ duration_ms: 28996, gyro_deg: 360, max_dps: 106, fast_warnings: 2, voice: false, extra: "ignored" });
+    await call("POST", `/sessions/${a.session.id}/checks/room_scan/complete`, a.phone, { notes });
+    assert.deepEqual((await listed()).motion, { gyro_deg: 360, duration_ms: 28996, max_dps: 106, fast_warnings: 2 });
+    assert.equal((await verdict(["coverage_deg:120", "coverage_low"])).body.state, "failed");
+    assert.match(await message(), /Turn slowly in a full circle.*upright/);
+
+    // Notes that are not a JSON object give the worker nothing; a lens covered says so.
+    await call("POST", `/sessions/${a.session.id}/checks/room_scan/start`, a.phone);
+    await call("POST", `/sessions/${a.session.id}/checks/room_scan/complete`, a.phone, { notes: "turned around" });
+    assert.equal((await listed()).motion, undefined);
+    assert.equal((await verdict(["coverage_deg:0", "camera_covered"])).body.state, "failed");
+    assert.match(await message(), /Uncover the back camera/);
+  } finally { await close(); }
+});
+
+test("room_scan failure messages follow the worker's reasons", async () => {
+  const { failMessage, reportedMotion } = await import("../src/prechecks.js");
+  assert.match(failMessage("room_scan", ["coverage_low"], 1), /Turn slowly in a full circle/);
+  assert.match(failMessage("room_scan", ["camera_covered"], 2), /Uncover the back camera/);
+  assert.match(failMessage("room_scan", ["multiple_people"], 1), /alone/);
+  assert.equal(failMessage("room_scan", ["coverage_low"], 3), "This did not work. Your invigilator will help you.");
+  assert.equal(failMessage("placement", ["screen_code_not_seen"], 1), "This did not work. Try again.");
+  assert.deepEqual(reportedMotion(JSON.stringify({ gyro_deg: 9999, max_dps: 1e9 })), { gyro_deg: 360, max_dps: 10_000 });
+  for (const bad of [undefined, "", "turned around", "{not json", JSON.stringify({ gyro_deg: "360", max_dps: -4 }), JSON.stringify([360]), "null"]) {
+    assert.equal(reportedMotion(bad), undefined, String(bad));
+  }
+});

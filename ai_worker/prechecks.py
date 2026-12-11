@@ -26,7 +26,16 @@ approve or ask for a redo, and anything doubtful goes to ``review``.
   of the window; frames too sparse for a reliable estimate give ``review`` (``sparse_frames``, #131).
   Flow alone cannot tell a turn from sliding the phone along a wall, so a pass also needs loop
   closure (#151): after the claimed turn the first view comes back, reached through a chain of
-  overlapping frames; otherwise ``review`` (``no_loop_closure``).
+  overlapping frames; otherwise ``review`` (``no_loop_closure``). Phone frames are turned upright
+  from their rotation metadata first (service.upright): a phone held upright sends landscape
+  buffers, where the turn is vertical. The phone's own gyroscope turn (``motion.gyro_deg`` from the
+  step's notes, listed by /worker/state) is fused in: a client report, so it never passes on its
+  own, but when it says a full turn (``GYRO_FULL_TURN_DEG``) low video coverage is never ``fail``:
+  the video must show a lit, moving camera, at least ``GYRO_FUSED_MIN_VISION_DEG`` of panning and
+  the first view again (``gyro_fused``) to pass, else ``review`` (``gyro_video_disagree`` with
+  ``camera_static`` / ``camera_covered``). A lens covered for most of the window without that
+  claim is ``fail`` (``camera_covered``); a turn measured on the wrong image axis is ``review``
+  (``pan_vertical``).
 * ``placement`` (phone camera): in one and the same frame the screen-code QR decodes to the
   session's current code and at least one face is visible.
 
@@ -55,10 +64,17 @@ STEP_STREAM = {"id_face": "laptop:camera", "room_scan": "phone:camera", "placeme
                "gaze_calibration": "laptop:camera", "voice_sample": "laptop:microphone"}
 
 ROOM_SCAN_MIN_DEG = 300.0
-#: Horizontal field of view assumed for a phone's main back camera.
+#: Field of view assumed for a phone's main back camera along the long side of its picture (a phone
+#: held upright sees about 37 degrees across its short side: the same degrees per pixel).
 PHONE_HFOV_DEG = 66.0
 #: Frames further apart than this are not integrated (the pan between them is unknown).
 MAX_FLOW_GAP_MS = 1500
+#: A pan of at least REVERSAL_MIN_DEG against the last accepted one (itself at least REVERSAL_PREV_DEG, at
+#: most REVERSAL_MAX_MS earlier) is not a hand reversing a turn but a shift too large to match (it wrapped
+#: round to the other side): it is left unmeasured rather than subtracted from the turn.
+REVERSAL_MIN_DEG = 5.0
+REVERSAL_PREV_DEG = 3.0
+REVERSAL_MAX_MS = 400
 #: How long observations are kept per stream.
 KEEP_MS = 180_000
 #: After the window closes, frames already in flight may still arrive.
@@ -81,6 +97,23 @@ MIN_VIEW_TEXTURE = 4.0
 #: room_scan: share of the window's time (first to last frame) the pan must have been measured over
 #: before low coverage counts as a failure; below it frames were too sparse (#131).
 ROOM_SCAN_MIN_MEASURED_SHARE = 0.75
+#: room_scan with the phone's gyroscope (motion.gyro_deg, a client report): a full turn claimed...
+GYRO_FULL_TURN_DEG = 330.0
+#: ...passes on video at least this much panning plus the first view back after LOOP_FUSED_MIN_NET_DEG
+#: (the flow may undercount a fast or blurred turn, but not by more than half)...
+GYRO_FUSED_MIN_VISION_DEG = 180.0
+LOOP_FUSED_MIN_NET_DEG = 150.0
+#: ...and video coverage this far above the gyroscope's turn means they disagree.
+GYRO_DISAGREE_DEG = 150.0
+#: A view signature with a gray-level standard deviation below this shows nothing (lens covered, dark);
+#: the camera counts as covered when at least this share of the window's signatures do.
+COVERED_TEXTURE = 6.0
+COVERED_SHARE = 0.5
+#: The camera moved: at least this much flow (pan and tilt, degrees summed over the window), or at least
+#: this share of consecutive view signatures differing by more than VIEW_CHANGE gray levels on average.
+MOTION_MIN_PATH_DEG = 90.0
+MOTION_MIN_CHANGED_SHARE = 0.5
+VIEW_CHANGE = 6.0
 #: gaze_calibration: share of frames with a face, and the head movement a live person shows.
 GAZE_MIN_FACE_SHARE = 0.6
 GAZE_MIN_POSE_STD_DEG = 2.0
@@ -105,8 +138,15 @@ class Observation(NamedTuple):
     peak: int | None = None
 
 
+    #: Vertical shift since the previous sampled frame, in degrees (phone camera only): a turn measured on
+    #: this axis means the picture was not upright.
+    tilt_deg: float | None = None
+
+
 class PanEstimator:
-    """Horizontal camera rotation between consecutive frames from sparse optical flow."""
+    """Camera rotation between consecutive frames from sparse optical flow: horizontal (`update`'s result)
+    and vertical (`last_tilt`), in degrees. Degrees per pixel come from the long side of the picture
+    (hfov_deg across it), so an upright (portrait) phone frame is not taken for a wide one."""
 
     def __init__(self, hfov_deg: float = PHONE_HFOV_DEG, width: int = 320) -> None:
         import cv2
@@ -115,6 +155,11 @@ class PanEstimator:
         self.width = width
         self.prev: np.ndarray | None = None
         self.prev_at = 0
+        #: Vertical degrees between the last two frames (None when not measured).
+        self.last_tilt: float | None = None
+        #: The last accepted pan and its time, for the implausible-reversal check.
+        self.last_pan: float | None = None
+        self.last_pan_at = 0
 
     def _gray(self, frame: np.ndarray) -> np.ndarray:
         cv2 = self._cv2
@@ -124,16 +169,26 @@ class PanEstimator:
             gray = cv2.resize(gray, (self.width, max(1, int(h * self.width / w))), interpolation=cv2.INTER_AREA)
         return gray
 
-    def shift_px(self, prev: np.ndarray, cur: np.ndarray) -> float | None:
-        """Horizontal displacement (pixels at `width`), or None when it cannot be measured.
+    def focal(self, shape: tuple[int, ...]) -> float:
+        """Focal length in pixels of a (resized) frame: hfov_deg spans its long side."""
+        return (max(shape[:2]) / 2) / math.tan(math.radians(self.hfov) / 2)
 
-        Global phase correlation gives a coarse shift that survives fast turns; sparse
-        Lucas-Kanade optical flow, seeded with it, refines it on tracked features (median)."""
+    def turn(self, prev: np.ndarray, cur: np.ndarray) -> tuple[float, float] | None:
+        """Camera rotation (yaw, pitch) in degrees between two frames, or None when it cannot be measured.
+
+        Global phase correlation gives a coarse shift that survives fast turns; sparse Lucas-Kanade
+        optical flow, seeded with it, refines it on tracked features. Each tracked feature's move is
+        turned into the change of its direction from the camera (a pinhole: atan of its offset from the
+        centre over the focal length), and the median taken: a pixel near the edge of a wide picture is
+        fewer degrees than one in the middle."""
         cv2 = self._cv2
+        if float(prev.std()) < COVERED_TEXTURE or float(cur.std()) < COVERED_TEXTURE:
+            return None  # a covered lens or a dark room: only noise would move
+        f = self.focal(prev.shape)
         a, b = np.float32(prev), np.float32(cur)
         window = cv2.createHanningWindow((a.shape[1], a.shape[0]), cv2.CV_32F)
         (dx0, dy0), response = cv2.phaseCorrelate(a, b, window)
-        coarse = float(dx0) if response > 0.05 else None
+        coarse = (math.degrees(math.atan2(dx0, f)), math.degrees(math.atan2(dy0, f))) if response > 0.05 else None
         points = cv2.goodFeaturesToTrack(prev, maxCorners=200, qualityLevel=0.01, minDistance=7)
         if points is None or len(points) < 12:
             return coarse
@@ -143,9 +198,13 @@ class PanEstimator:
         ok = status.reshape(-1) == 1
         if ok.sum() < 8:
             return coarse
-        refined = float(np.median((moved.reshape(-1, 2) - points.reshape(-1, 2))[ok][:, 0]))
+        start, end = points.reshape(-1, 2)[ok], moved.reshape(-1, 2)[ok]
+        centre = np.float32([(prev.shape[1] - 1) / 2, (prev.shape[0] - 1) / 2])
+        before, after = np.arctan2(start - centre, f), np.arctan2(end - centre, f)
+        refined = tuple(float(v) for v in np.degrees(np.median(after - before, axis=0)))
         # Features that slid onto the wrong texture disagree with the global shift: keep the coarse one.
-        if coarse is not None and abs(refined - coarse) > 0.05 * self.width:
+        limit = math.degrees(math.atan2(0.05 * self.width, f))
+        if coarse is not None and max(abs(refined[0] - coarse[0]), abs(refined[1] - coarse[1])) > limit:
             return coarse
         return refined
 
@@ -154,10 +213,18 @@ class PanEstimator:
         gray = self._gray(frame)
         prev, prev_at = self.prev, self.prev_at
         self.prev, self.prev_at = gray, at
+        self.last_tilt = None
         if prev is None or prev.shape != gray.shape or at - prev_at > MAX_FLOW_GAP_MS:
             return None
-        shift = self.shift_px(prev, gray)
-        return None if shift is None else shift / self.width * self.hfov
+        turned = self.turn(prev, gray)
+        if turned is None:
+            return None
+        pan, last = turned[0], self.last_pan
+        if (last is not None and at - self.last_pan_at <= REVERSAL_MAX_MS and abs(pan) >= REVERSAL_MIN_DEG
+                and abs(last) >= REVERSAL_PREV_DEG and (pan > 0) != (last > 0)):
+            return None
+        self.last_tilt, self.last_pan, self.last_pan_at = turned[1], pan, at
+        return pan
 
 
 def view_signature(frame: np.ndarray) -> np.ndarray:
@@ -169,6 +236,7 @@ def view_signature(frame: np.ndarray) -> np.ndarray:
     h, w = gray.shape[:2]
     small = cv2.resize(gray, (VIEW_WIDTH, max(8, int(round(h * VIEW_WIDTH / max(w, 1))))), interpolation=cv2.INTER_AREA)
     map_x, map_y = _cylinder_maps(small.shape[0], small.shape[1])
+
     return cv2.remap(small, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 
 
@@ -179,7 +247,8 @@ def _cylinder_maps(h: int, w: int) -> tuple[np.ndarray, np.ndarray]:
     """remap() maps from a pinhole image (h x w) to a cylindrical one of the same size, cached per size."""
     maps = _CYLINDER_MAPS.get((h, w))
     if maps is None:
-        half = math.radians(PHONE_HFOV_DEG) / 2
+        # PHONE_HFOV_DEG spans the long side: an upright (portrait) picture is narrower.
+        half = math.radians(PHONE_HFOV_DEG * w / max(w, h)) / 2
         focal = (w / 2) / math.tan(half)
         theta = (np.arange(w, dtype=np.float32) - (w - 1) / 2) / ((w - 1) / 2) * half
         rows = np.arange(h, dtype=np.float32) - (h - 1) / 2
@@ -210,7 +279,7 @@ def views_overlap(a: np.ndarray, b: np.ndarray) -> bool:
     return False
 
 
-def loop_closed(observations: list[Observation]) -> bool | None:
+def loop_closed(observations: list[Observation], min_net_deg: float = LOOP_MIN_NET_DEG) -> bool | None:
     """room_scan loop closure (#151): after at least LOOP_MIN_NET_DEG of measured turning in one direction,
     a frame shows one of the first views again, and that frame is reached from the first one through a chain
     of frames each overlapping the one before (frames that match nothing are skipped; the next must still
@@ -232,20 +301,50 @@ def loop_closed(observations: list[Observation]) -> bool | None:
         if not views_overlap(anchor, view):
             continue
         anchor = view
-        if abs(turned) >= LOOP_MIN_NET_DEG and any(views_overlap(start, view) for start in starts):
+        if abs(turned) >= min_net_deg and any(views_overlap(start, view) for start in starts):
             return True
     return False
 
 
-def coverage_deg(observations: list[Observation]) -> float:
-    """Angle swept: the span (max - min) of the accumulated signed pan, capped at 360."""
+def coverage_deg(observations: list[Observation], axis: str = "pan_deg") -> float:
+    """Angle swept: the span (max - min) of the accumulated signed pan (or `tilt_deg`), capped at 360."""
     total = low = high = 0.0
     for o in observations:
-        if o.pan_deg is None:
+        step = getattr(o, axis)
+        if step is None:
             continue
-        total += o.pan_deg
+        total += step
         low, high = min(low, total), max(high, total)
     return min(360.0, high - low)
+
+
+def camera_covered(observations: list[Observation]) -> bool | None:
+    """Most of the window's view signatures show nothing (lens covered, a dark room). None without signatures."""
+    views = [o.view for o in observations if o.view is not None]
+    if not views:
+        return None
+    blank = sum(1 for v in views if float(v.std()) < COVERED_TEXTURE)
+    return blank >= COVERED_SHARE * len(views)
+
+
+def camera_moved(observations: list[Observation]) -> bool:
+    """The camera moved during the window: enough measured flow on either axis, or consecutive view
+    signatures that keep changing. A phone lying still (or a frozen picture) shows neither."""
+    path = sum(abs(o.pan_deg or 0.0) + abs(o.tilt_deg or 0.0) for o in observations)
+    if path >= MOTION_MIN_PATH_DEG:
+        return True
+    views = [o.view.astype(np.float32) for o in observations if o.view is not None]
+    pairs = list(zip(views, views[1:]))
+    if not pairs:
+        return False
+    changed = sum(1 for a, b in pairs if a.shape == b.shape and float(np.abs(a - b).mean()) > VIEW_CHANGE)
+    return changed >= MOTION_MIN_CHANGED_SHARE * len(pairs)
+
+
+def gyro_turn_deg(motion: dict[str, Any] | None) -> float | None:
+    """The phone's own gyroscope turn for the window (degrees, 0-360), when it reported one."""
+    value = motion.get("gyro_deg") if isinstance(motion, dict) else None
+    return float(min(360.0, max(0.0, value))) if _number(value) else None
 
 
 def sparse_pan(observations: list[Observation]) -> bool:
@@ -285,8 +384,9 @@ def evaluate_gaze(observations: list[Observation], poses: list | None) -> tuple[
     return "pass", ["head_movement"] + reasons
 
 
-def evaluate(step: str, observations: list[Observation]) -> tuple[str, list[str]]:
-    """Verdict ("pass" | "review" | "fail") and reasons for one step's window."""
+def evaluate(step: str, observations: list[Observation], motion: dict[str, Any] | None = None) -> tuple[str, list[str]]:
+    """Verdict ("pass" | "review" | "fail") and reasons for one step's window. `motion` is what the
+    device reported about its own movement (room_scan: the gyroscope turn, a client hint)."""
     if step == "voice_sample":
         heard = [o for o in observations if o.speech_ms is not None]
         if not heard:
@@ -314,21 +414,7 @@ def evaluate(step: str, observations: list[Observation]) -> tuple[str, list[str]
             return "fail", ["no_face"]
         return "review", [f"one_face_pct:{int(one * 100)}"]
     if step == "room_scan":
-        if len(observations) < MIN_ROOM_SCAN_SAMPLES:
-            return "review", ["too_few_frames"]
-        covered = coverage_deg(observations)
-        reasons = [f"coverage_deg:{int(covered)}"]
-        if _multiple(observations):
-            return "fail", reasons + ["multiple_people"]
-        if covered >= ROOM_SCAN_MIN_DEG:
-            # Degrees of flow are not proof of a turn (#151): the first view must come back.
-            if loop_closed(observations) is False:
-                return "review", reasons + ["no_loop_closure"]
-            return "pass", reasons
-        # Missed frames can only hide panning: with too few measured pans a person looks again.
-        if sparse_pan(observations):
-            return "review", reasons + ["sparse_frames"]
-        return "fail", reasons + ["coverage_low"]
+        return evaluate_room_scan(observations, gyro_turn_deg(motion))
     if step == "placement":
         if any(o.code_valid and o.faces >= 1 for o in observations):
             return "pass", ["screen_code_and_face"]
@@ -360,6 +446,48 @@ def voice_level(heard: list[Observation]) -> list[str]:
     return [f"peak_dbfs:{round(20 * math.log10(loudest / 32768))}"]
 
 
+def evaluate_room_scan(observations: list[Observation], gyro: float | None = None) -> tuple[str, list[str]]:
+    """room_scan: video coverage and loop closure, fused with the phone's gyroscope turn (`gyro`, degrees).
+
+    The gyroscope is a client report: it never passes a scan the video does not support, but when it
+    says the student turned a full circle, a low video estimate goes to a person instead of failing."""
+    gyro_reason = [f"gyro_deg:{int(gyro)}"] if gyro is not None else []
+    if len(observations) < MIN_ROOM_SCAN_SAMPLES:
+        return "review", ["too_few_frames"] + gyro_reason
+    covered = coverage_deg(observations)
+    reasons = [f"coverage_deg:{int(covered)}"] + gyro_reason
+    if _multiple(observations):
+        return "fail", reasons + ["multiple_people"]
+    if covered >= ROOM_SCAN_MIN_DEG:
+        if gyro is not None and covered - gyro > GYRO_DISAGREE_DEG:
+            # The picture turned, the phone did not: a person looks at it.
+            return "review", reasons + ["gyro_video_disagree"]
+        # Degrees of flow are not proof of a turn (#151): the first view must come back.
+        if loop_closed(observations) is False:
+            return "review", reasons + ["no_loop_closure"]
+        return "pass", reasons
+    covered_lens = camera_covered(observations)
+    if gyro is not None and gyro >= GYRO_FULL_TURN_DEG:
+        # The phone says it turned a full circle; the video decides whether it agrees. Never fail here.
+        if covered_lens:
+            return "review", reasons + ["gyro_video_disagree", "camera_covered"]
+        if not camera_moved(observations):
+            return "review", reasons + ["gyro_video_disagree", "camera_static"]
+        if covered >= GYRO_FUSED_MIN_VISION_DEG and loop_closed(observations, LOOP_FUSED_MIN_NET_DEG):
+            return "pass", reasons + ["gyro_fused"]
+        extra = ["sparse_frames"] if sparse_pan(observations) else []
+        return "review", reasons + ["gyro_video_disagree"] + extra
+    if covered_lens:
+        return "fail", reasons + ["camera_covered"]
+    if coverage_deg(observations, "tilt_deg") >= ROOM_SCAN_MIN_DEG:
+        # The turn shows on the picture's vertical axis: its orientation was not known. A person looks.
+        return "review", reasons + ["pan_vertical"]
+    # Missed frames can only hide panning: with too few measured pans a person looks again.
+    if sparse_pan(observations):
+        return "review", reasons + ["sparse_frames"]
+    return "fail", reasons + ["coverage_low"]
+
+
 def _number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
@@ -374,6 +502,8 @@ class Window:
     ended_at: int | None  # local clock, once submitted
     #: The window start exactly as the server listed it (server clock): sent back with the verdict.
     server_started_at: int = 0
+    #: What the device reported about its own movement in the window (room_scan: gyro_deg), or None.
+    motion: dict[str, Any] | None = None
 
     @property
     def key(self) -> tuple[str, str, int]:
@@ -406,8 +536,11 @@ class CheckTracker:
                         or (ended is not None and not _number(ended))
                         or (attempt is not None and (type(attempt) is not int or attempt < 1))):
                     continue
+                motion = check.get("motion")
+                motion = {k: v for k, v in motion.items() if isinstance(k, str) and _number(v)} if isinstance(motion, dict) else None
                 window = Window(session_id, step, attempt or 1, str(check.get("state")),
-                                int(started - offset), int(ended - offset) if ended is not None else None, int(started))
+                                int(started - offset), int(ended - offset) if ended is not None else None, int(started),
+                                motion or None)
                 windows[window.key] = window
         with self._lock:
             self.windows = windows

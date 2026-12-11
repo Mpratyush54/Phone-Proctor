@@ -9,6 +9,8 @@ Environment:
                            itself before it expires. At least one of the two is required.
   LIVEKIT_URL              optional: override the media server URL the control plane returns
   AI_WORKER_SAMPLE_FPS     frames sampled per second per video track (default 1)
+  AI_WORKER_CHECK_FPS      ... while a pre-exam check window is open on the track (default 4)
+  AI_WORKER_ROOM_SCAN_FPS  ... on the phone camera during a room scan (default 6; both slow down under CPU backoff)
   AI_WORKER_CPU_BUDGET_MS  processing budget per sample before a track slows down (default 250)
   AI_WORKER_MODEL_DIR      directory holding face_detection_yunet_2023mar.onnx (default: .local/models)
   AI_WORKER_LOG_LEVEL      INFO by default: aggregate counters only. DEBUG adds per-session
@@ -105,6 +107,8 @@ def config_from(argv: list[str] | None = None, env: dict[str, str] | None = None
                         audit_rate=min(1.0, max(0.0, float(env.get("AI_WORKER_AUDIT_RATE", "0.05")))),
                         desk_objects_s=max(0.0, float(env.get("AI_WORKER_DESK_OBJECTS_S", "30"))),
                         mesh=env.get("AI_WORKER_MESH", "1").strip() not in ("0", "false", "off"),
+                        check_fps=min(15.0, max(0.5, float(env.get("AI_WORKER_CHECK_FPS", "4")))),
+                        room_scan_fps=min(15.0, max(0.5, float(env.get("AI_WORKER_ROOM_SCAN_FPS", "6")))),
                         outbox_path=outbox_path, shard_index=shard_index, shard_count=shard_count, cv_threads=cv_threads)
 
 
