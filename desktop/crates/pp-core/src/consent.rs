@@ -9,11 +9,11 @@ use crate::canonical::sha256_hex;
 
 /// The notice file the server publishes. The server stores the SHA-256 of the text shown and
 /// refuses a notice it did not publish, so the app shows exactly this text.
-pub const NOTICES_JSON: &str = include_str!("../../../../server/consent/notices.v4.json");
+pub const NOTICES_JSON: &str = include_str!("../../../../server/consent/notices.v5.json");
 
 pub const CAMERA_NOTICE: &str = "laptop.camera.v3";
 pub const SCREEN_NOTICE: &str = "laptop.screen.v1";
-pub const INTEGRITY_NOTICE: &str = "laptop.integrity.v1";
+pub const INTEGRITY_NOTICE: &str = "laptop.integrity.v2";
 pub const MICROPHONE_NOTICE: &str = "laptop.microphone.v2";
 
 /// The checkbox sentences (agent/desktop_client.py); the details follow them in the notice text.
@@ -189,6 +189,11 @@ mod tests {
         let integrity = notice(INTEGRITY_NOTICE).unwrap();
         assert_eq!(integrity.agreement, INTEGRITY_AGREEMENT);
         assert!(!integrity.details.is_empty());
+        // laptop.integrity.v2 names the running-app and device audit (crate::audit), and only
+        // categories of folders, never paths.
+        for phrase in ["not signed by a publisher", "never the folder's full path", "kinds the exam asks you to close", "USB or removable drives", "Window titles"] {
+            assert!(integrity.details.contains(phrase), "{phrase}");
+        }
         let microphone = notice(MICROPHONE_NOTICE).unwrap();
         assert_eq!(microphone.agreement, MICROPHONE_TITLE);
     }

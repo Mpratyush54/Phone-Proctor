@@ -476,6 +476,10 @@ impl Controller {
     }
 
     fn start_agent(self: &Arc<Self>, session: &Arc<ExamSession>) {
+        // The integrity notice is agreed by now: check every running app's signature once, off any
+        // loop, so the first audit in the exam reuses the per-file cache instead of taking seconds
+        // (pp-sysaudit). Nothing is reported from here.
+        std::thread::Builder::new().name("audit-warmup".into()).spawn(|| drop(pp_core::audit::processes(true))).ok();
         let cfg = AgentConfig {
             gateway_url: self.deployment.gateway.clone(),
             tls: self.tls.clone().map(Arc::new),
