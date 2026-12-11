@@ -30,6 +30,9 @@ use crate::platform::{DesktopPlatform, Gui};
 pub const CONSENT_NOT_SAVED_TEXT: &str = "Your answers to the notices could not be saved with the exam service, so your exam cannot start yet. Check your internet connection, then try again. If this keeps happening, tell your invigilator.";
 pub const DESKTOP_DENIED_TEXT: &str = "Secure desktop access was denied. Ask your invigilator to check device enrollment.";
 pub const NETWORK_LOCK_TEXT: &str = "This exam blocks other internet access on the laptop, and this laptop's network lock isn't installed or isn't running. Tell your invigilator: reinstall the exam app with its installer (it sets up the network lock), or turn off \"Block other internet access\" for this exam.";
+pub const CLOSE_APPS_ASKED_TEXT: &str = "Your other apps were asked to close. If one asks whether to save your work, answer it. This list updates by itself.";
+pub const CLOSE_APPS_REFUSED_TEXT: &str = "Some apps can't be closed for you, because they run as administrator. Close them yourself.";
+pub const CLOSE_APPS_YOURSELF_TEXT: &str = "Apps running in the background can't be closed for you. Quit each one from its icon near the clock (right-click it, then choose Quit or Exit).";
 pub const HOTSPOT_TEXT: &str = "This exam needs your laptop connected to your phone's hotspot over Wi-Fi. Turn on your phone's hotspot, connect this laptop to it, then tell your invigilator.";
 const PROOF_REFRESH: Duration = Duration::from_secs(17 * 60);
 const SIGN_IN_AGAIN_MIN: Duration = Duration::from_secs(30);
@@ -72,11 +75,13 @@ pub struct AppState {
     pub exam_title: Option<String>,
     /// Live media (LiveKit) publishing state: what is shared with the invigilator right now.
     pub media: Option<Value>,
+    /// Screen `close_apps`: the other open apps the candidate must close before a locked exam.
+    pub other_apps: Vec<pp_lockdown::apps::OpenApp>,
 }
 
 impl Default for AppState {
     fn default() -> Self {
-        AppState { screen: "sign_in", busy: false, notice: None, can_reconnect: false, choices: vec![], notices: vec![], screen_policy: None, pairing: None, waiting: None, error: None, exam_title: None, media: None }
+        AppState { screen: "sign_in", busy: false, notice: None, can_reconnect: false, choices: vec![], notices: vec![], screen_policy: None, pairing: None, waiting: None, error: None, exam_title: None, media: None, other_apps: vec![] }
     }
 }
 
@@ -105,6 +110,13 @@ pub struct ExamSession {
     pub microphone_asked: AtomicBool,
     /// Ask the agent to send agent-status again (a consent answer changed what it reports).
     pub refresh_status: Mutex<Option<Arc<AtomicBool>>>,
+    /// The server's checks passed: the exam window opens once no other app is left (crate::apps).
+    pub checks_ready: AtomicBool,
+    /// Other open apps the candidate must close first (crate::apps), and whether there are none.
+    pub other_apps: Mutex<Vec<pp_lockdown::apps::OpenApp>>,
+    pub apps_clear: AtomicBool,
+    /// The apps the candidate said they cannot close, and what the server is told (crate::apps).
+    pub apps_gate: Mutex<pp_lockdown::apps::Gate>,
 }
 
 impl ExamSession {
@@ -394,6 +406,10 @@ impl Controller {
             media: Mutex::new(None),
             microphone_asked: AtomicBool::new(false),
             refresh_status: Mutex::new(None),
+            checks_ready: AtomicBool::new(false),
+            other_apps: Mutex::new(Vec::new()),
+            apps_clear: AtomicBool::new(true),
+            apps_gate: Mutex::new(pp_lockdown::apps::Gate::default()),
         });
         // NETWORK_LOCK: ready or unavailable now, engaged while the exam runs (netlock.rs).
         *session.netlock.lock().unwrap() = Some(crate::netlock::start(&session, &self.deployment));
@@ -544,7 +560,11 @@ impl Controller {
                     self.update(|s| { s.screen = "pairing"; s.pairing = Some(view.clone()); });
                 }
                 Mode::Loading if !exam_open => {}
-                _ if !exam_open && !checks_ready => {
+                _ if !exam_open && checks_ready => {
+                    // Still closing other apps (or back from the pairing screen): try again.
+                    self.open_exam_when_clear(&session).await;
+                }
+                _ if !exam_open => {
                     match self.api.checks(&session.credential).await {
                         Ok(body) if body["ready"] == true => checks_ready = true,
                         Ok(body) => {
@@ -568,7 +588,8 @@ impl Controller {
                         Err(_) => {}
                     }
                     if checks_ready {
-                        self.open_exam(&session);
+                        session.checks_ready.store(true, Ordering::SeqCst);
+                        self.open_exam_when_clear(&session).await;
                     }
                 }
                 _ => {}
@@ -628,6 +649,105 @@ impl Controller {
         }
     }
 
+    /// A locked exam opens only once the candidate has closed every other app (crate::apps).
+    async fn open_exam_when_clear(self: &Arc<Self>, session: &Arc<ExamSession>) {
+        if crate::apps::gate_wanted(session) {
+            let scanning = session.clone();
+            let apps = tauri::async_runtime::spawn_blocking(move || crate::apps::scan(&scanning)).await.unwrap_or_default();
+            crate::apps::store(session, apps);
+            if !session.apps_clear.load(Ordering::SeqCst) {
+                self.show_close_apps(session);
+                return;
+            }
+            crate::apps::passed(session);
+        }
+        if self.state().screen == "close_apps" {
+            self.update(|s| { s.notice = None; s.other_apps = vec![]; });
+        }
+        self.open_exam(session);
+    }
+
+    fn show_close_apps(&self, session: &ExamSession) {
+        let apps = session.other_apps.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        self.update(|s| {
+            s.screen = "close_apps";
+            s.busy = false;
+            s.pairing = None;
+            s.other_apps = apps;
+        });
+    }
+
+    /// The other-apps list changed (crate::apps: the monitor thread, or the candidate's answer).
+    pub fn other_apps_changed(self: &Arc<Self>, session: &Arc<ExamSession>, was_clear: bool) {
+        let clear = session.apps_clear.load(Ordering::SeqCst);
+        if clear {
+            crate::apps::passed(session);
+        }
+        if !session.exam_open.load(Ordering::SeqCst) {
+            if !session.checks_ready.load(Ordering::SeqCst) || self.state().screen == "pairing" {
+                return;
+            }
+            if clear {
+                self.update(|s| { s.notice = None; s.other_apps = vec![]; });
+                self.open_exam(session);
+            } else {
+                self.show_close_apps(session);
+            }
+            return;
+        }
+        if clear {
+            // Back to the exam window, which is still waiting for the invigilator.
+            self.update(|s| { s.notice = None; s.other_apps = vec![]; });
+            self.refresh_from_agent();
+            let _ = exam_window::open(&self.app);
+        } else {
+            if was_clear {
+                // An app opened while the exam window waited: bring the list forward.
+                if let Some(main) = self.app.get_webview_window("main") {
+                    let _ = main.show();
+                    let _ = main.unminimize();
+                    let _ = main.set_focus();
+                }
+            }
+            self.refresh_from_agent();
+        }
+    }
+
+    /// "Close them for me": ask exactly the listed apps' windows to close (WM_CLOSE), never kill
+    /// one; background tools are the candidate's to quit.
+    pub async fn close_other_apps(&self) -> AppState {
+        let Some(session) = self.session() else { return self.state() };
+        if self.state().screen != "close_apps" {
+            return self.state();
+        }
+        let listed = session.other_apps.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let closed = tauri::async_runtime::spawn_blocking(move || pp_lockdown::apps::close_apps(&listed)).await.unwrap_or_default();
+        let notice = if closed.refused > 0 {
+            CLOSE_APPS_REFUSED_TEXT
+        } else if closed.yourself > 0 {
+            CLOSE_APPS_YOURSELF_TEXT
+        } else {
+            CLOSE_APPS_ASKED_TEXT
+        };
+        self.update(|s| s.notice = Some(notice.to_owned()))
+    }
+
+    /// "I can't close them": the exam goes on with the apps listed now left open, and the server
+    /// tells staff which ones (LOCKDOWN `other_apps`, outcome `left_open`).
+    pub async fn cannot_close_apps(self: &Arc<Self>) -> AppState {
+        let Some(session) = self.session() else { return self.state() };
+        if self.state().screen != "close_apps" {
+            return self.state();
+        }
+        crate::apps::waive(&session);
+        let scanning = session.clone();
+        let apps = tauri::async_runtime::spawn_blocking(move || crate::apps::scan(&scanning)).await.unwrap_or_default();
+        let was_clear = session.apps_clear.load(Ordering::SeqCst);
+        crate::apps::store(&session, apps);
+        self.other_apps_changed(&session, was_clear);
+        self.state()
+    }
+
     fn open_exam(self: &Arc<Self>, session: &Arc<ExamSession>) {
         if session.exam_open.swap(true, Ordering::SeqCst) {
             return;
@@ -667,6 +787,10 @@ impl Controller {
             (s.desired, s.observed)
         };
         session.exam_active.store(desired == State::InExam, Ordering::SeqCst);
+        if !session.apps_clear.load(Ordering::SeqCst) && crate::apps::gate_wanted(&session) {
+            self.show_close_apps(&session);
+            return;
+        }
         let connected = session.agent_view().map(|v| v.connected).unwrap_or(false);
         let (title, detail) = match (desired, connected) {
             (State::Ended, _) => ("Your exam has ended", "Your receipt is in the exam window. You can close the app once you have it."),

@@ -65,6 +65,7 @@ export const FINDING_LABELS: Record<string, string> = {
   PHONE_MOVED: "Phone moved from its place", PHONE_TO_EAR: "Phone held to the ear", PHONE_COVERED: "Phone covered or put away",
   MAGNETIC_ANOMALY: "Phone senses a magnet or device nearby", PHONE_SENSORS_UNAVAILABLE: "Phone sensors not reporting",
   LOCKDOWN_ATTEMPT: "Tried to leave the locked exam window (blocked)", LOCKDOWN_UNAVAILABLE: "Laptop lock could not be turned on",
+  APPS_LEFT_OPEN: "Candidate left other apps open before the exam",
 };
 
 const LOOK_DIRECTIONS: Record<string, string> = { left: "to their left", right: "to their right", down: "down" };
@@ -215,6 +216,7 @@ function lockdownDetail(details: Record<string, FindingDetailValue>) {
   const keys = list(details.keys).map((k) => LOCKDOWN_KEYS[k]).filter(Boolean);
   return [n("attempts") ? `${plain(n("attempts"), "shortcut")} blocked${keys.length ? ` (${keys.join(", ")})` : ""}` : "",
     n("returns") ? `another app brought forward ${plain(n("returns"), "time")}, exam window brought back` : "",
+    n("virtual_desktop") ? `switched to another virtual desktop ${plain(n("virtual_desktop"), "time")}, exam window moved there` : "",
     n("secure_desktop") ? `Ctrl+Alt+Del or lock screen ${plain(n("secure_desktop"), "time")}` : ""].filter(Boolean).join("; ");
 }
 const clock = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
@@ -272,6 +274,7 @@ export function describeFindingDetails(type: string, details: Record<string, Fin
       + (details.reason === "intermittent" && typeof details.losses === "number" ? ` (${details.losses} ${details.losses === 1 ? "loss" : "losses"} in 5 minutes)` : "");
     case "LOCKDOWN_ATTEMPT": return lockdownDetail(details);
     case "LOCKDOWN_UNAVAILABLE": return LOCKDOWN_UNAVAILABLE[String(details.reason)] ?? "";
+    case "APPS_LEFT_OPEN": return list(details.apps).length ? `still open: ${list(details.apps).join(", ")}` : "";
     case "CONSENT_WITHDRAWN": return [CAPABILITIES[String(details.capability)] ?? "", details.device === "phone" ? "on the phone" : ""].filter(Boolean).join(" ");
     // The label is the sentence (findingLabel); the details add the worker's quality facts (#136).
     case "STREAM_STALLED": return stallQuality(details, stream);

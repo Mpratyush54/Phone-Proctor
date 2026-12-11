@@ -288,7 +288,13 @@ export type SignalState = {
   clipboard?: { episodeId: string; firstAt: number; lastAt: number; count: number };
   /** Windows exam lockdown attempts, grouped per 2 minutes (noteLockdownEvent). */
   lockdown?: { episodeId: string; firstAt: number; lastAt: number; version: number; attempts: number; keys: string[]; returns: number;
-    secureDesktop: number; ctrlAltDel: number };
+    secureDesktop: number; ctrlAltDel: number; virtualDesktop?: number };
+  /**
+   * Apps the candidate said they could not close before a locked exam (LOCKDOWN `other_apps`,
+   * noteLockdownEvent): reported before the exam is live, raised as APPS_LEFT_OPEN once it is.
+   * `raised`: the names already in a finding.
+   */
+  appsLeftOpen?: { apps: string[]; at: number; raised: string[] };
   /**
    * Hold budget under one media-outage alarm (#150 item 1): `alarm` names it (item id and its start),
    * `usedMs` the time its losses were held back before, `from` since when one is held back now.
@@ -668,14 +674,25 @@ export function lockdownAssistive(value: unknown): string[] {
 /**
  * What the desktop app sends while the laptop is locked (LOCKDOWN events, docs/detection-limits.md):
  * - `blocked`: shortcuts swallowed since the last event (`attempts`, `keys`: which kinds);
- * - `returned`: another app took the foreground and the exam window was brought back (`count`);
+ * - `returned`: another app took the foreground and the exam window was brought back (`count`), of
+ *   which `virtual_desktop` were switches to another Windows virtual desktop (a touchpad swipe, Task
+ *   View): the exam window was moved onto the desktop the candidate was looking at;
  * - `secure_desktop`: Ctrl+Alt+Del, the lock screen or a UAC prompt took the input (`count`), and how
  *   often Ctrl+Alt+Del itself was seen (`ctrl_alt_del`); no app can block it;
  * - `unavailable`: the lock could not engage or stopped working (`reason`); the app then behaves as
  *   without the lock (leave detection only);
  * - `engaged` (`assistive`), `released` (`reason`), `assistive` (`tools`), `would_block` (a log-only test): timeline only.
+ * - `other_apps` (before the exam, the "Close other apps" screen): `outcome` `none` | `closed` |
+ *   `left_open`, `apps` (names of the apps that held the exam back), `left_open` (names the candidate
+ *   said they could not close). App names only, never window titles. Apps left open become an
+ *   APPS_LEFT_OPEN finding once the exam is live.
  */
-export const LOCKDOWN_ACTIONS = ["engaged", "released", "blocked", "would_block", "returned", "secure_desktop", "unavailable", "assistive"] as const;
+export const LOCKDOWN_ACTIONS = ["engaged", "released", "blocked", "would_block", "returned", "secure_desktop", "unavailable", "assistive", "other_apps"] as const;
+export const OTHER_APPS_OUTCOMES = ["none", "closed", "left_open"] as const;
+/** At most this many app names per `other_apps` list. */
+const MAX_APP_NAMES = 20;
+const appNames = (value: unknown) => Array.isArray(value)
+  ? [...new Set(value.filter((v): v is string => typeof v === "string").map((v) => text(v, 60)).filter(Boolean))].slice(0, MAX_APP_NAMES).sort() : [];
 export const LOCKDOWN_KEYS = ["windows_key", "windows_shortcut", "task_view", "show_desktop", "search", "virtual_desktop", "alt_tab", "alt_esc",
   "ctrl_esc", "task_manager", "alt_f4", "alt_space", "print_screen", "launch_key"] as const;
 export const LOCKDOWN_REASONS = ["paused", "ended", "blocked", "not_in_exam", "policy_off", "offline", "window_hidden", "app_exit", "disconnected",
@@ -703,6 +720,12 @@ export function prepareLockdownEvent(store: Store, sessionId: string, payload: R
       ? [...new Set(payload.keys.map((k) => knownValue(LOCKDOWN_KEYS, k)).filter((k): k is typeof LOCKDOWN_KEYS[number] => !!k))].sort() : [];
   }
   if (action === "returned" || action === "secure_desktop") kept.count = tally(payload.count);
+  if (action === "returned" && payload.virtual_desktop !== undefined) kept.virtual_desktop = Math.min(tally(payload.virtual_desktop), kept.count as number);
+  if (action === "other_apps") {
+    kept.outcome = knownValue(OTHER_APPS_OUTCOMES, payload.outcome) ?? "unknown";
+    kept.apps = appNames(payload.apps);
+    kept.left_open = appNames(payload.left_open);
+  }
   if (action === "secure_desktop") kept.ctrl_alt_del = tally(payload.ctrl_alt_del);
   if (action === "released" || action === "unavailable") kept.reason = knownValue(LOCKDOWN_REASONS, payload.reason) ?? "other";
   if (action === "assistive" && Array.isArray(payload.tools)) kept.tools = lockdownAssistive(payload.tools);
@@ -718,25 +741,42 @@ export function prepareLockdownEvent(store: Store, sessionId: string, payload: R
  */
 export function noteLockdownEvent(store: Store, sessionId: string, payload: unknown, now = Date.now()) {
   const s = store.sessions.get(sessionId);
-  if (!s || ended(s) || !live(store, s)) return;
+  if (!s || ended(s)) return;
   const body = (payload ?? {}) as Record<string, unknown>;
+  if (body.action === "other_apps") {
+    const left = appNames(body.left_open);
+    if (!left.length) return;
+    const st = state(s);
+    const pending = st.appsLeftOpen ?? { apps: [], at: now, raised: [] };
+    st.appsLeftOpen = { ...pending, apps: [...new Set([...pending.apps, ...left])].sort().slice(0, MAX_APP_NAMES), at: now };
+    raiseAppsLeftOpen(store, s, now);
+    return;
+  }
+  if (!live(store, s)) return;
+  if (body.action === "engaged") {
+    // The exam is live and locked: apps the candidate left open before it are a finding now.
+    raiseAppsLeftOpen(store, s, now);
+    return;
+  }
   if (body.action === "unavailable") {
     instant(store, s, "LOCKDOWN_UNAVAILABLE", "laptop", "laptop-lockdown", now, { reason: String(body.reason ?? "other") }, now, 0.9);
     return;
   }
   const blocked = body.action === "blocked" ? tally(body.attempts) : 0;
   const returns = body.action === "returned" ? tally(body.count) : 0;
+  const virtualDesktop = Math.min(body.action === "returned" ? tally(body.virtual_desktop) : 0, returns);
   const ctrlAltDel = body.action === "secure_desktop" ? tally(body.ctrl_alt_del) : 0;
   const secure = body.action === "secure_desktop" ? Math.max(tally(body.count), ctrlAltDel) : 0;
   if (!blocked && !returns && !secure) return;
   const st = state(s);
   const group = st.lockdown && now - st.lockdown.lastAt <= LOCKDOWN_MERGE_MS ? st.lockdown
     : st.lockdown = { episodeId: `sig-LOCKDOWN_ATTEMPT-${now}-${randomUUID().slice(0, 8)}`, firstAt: now, lastAt: now, version: 0,
-      attempts: 0, keys: [], returns: 0, secureDesktop: 0, ctrlAltDel: 0 };
+      attempts: 0, keys: [], returns: 0, secureDesktop: 0, ctrlAltDel: 0, virtualDesktop: 0 };
   group.version += 1;
   group.lastAt = Math.max(group.lastAt, now);
   group.attempts += blocked;
   group.returns += returns;
+  group.virtualDesktop = (group.virtualDesktop ?? 0) + virtualDesktop;
   group.secureDesktop += secure;
   group.ctrlAltDel += ctrlAltDel;
   if (blocked && Array.isArray(body.keys)) {
@@ -744,8 +784,23 @@ export function noteLockdownEvent(store: Store, sessionId: string, payload: unkn
   }
   recordEpisode(store, s, { findingKey: `${group.episodeId}:${group.version}`, episodeId: group.episodeId, type: "LOCKDOWN_ATTEMPT", phase: "instant",
     confidence: 0.9, startedAt: group.firstAt, endedAt: group.lastAt, detector: "laptop-lockdown", detectorVersion: DETECTOR_VERSION,
-    details: { attempts: group.attempts, keys: group.keys, returns: group.returns, secure_desktop: group.secureDesktop, ctrl_alt_del: group.ctrlAltDel },
+    details: { attempts: group.attempts, keys: group.keys, returns: group.returns, secure_desktop: group.secureDesktop, ctrl_alt_del: group.ctrlAltDel,
+      ...(group.virtualDesktop ? { virtual_desktop: group.virtualDesktop } : {}) },
     source: "laptop" }, now);
+}
+
+/**
+ * APPS_LEFT_OPEN: the candidate told the laptop app they could not close these apps before a
+ * locked exam. Raised once the exam is live (at once, or when the lock engages), and again only
+ * for names not in a finding yet.
+ */
+function raiseAppsLeftOpen(store: Store, s: SessionRow, now: number) {
+  const pending = s.signals?.appsLeftOpen;
+  if (!pending || !live(store, s)) return;
+  const fresh = pending.apps.filter((app) => !pending.raised.includes(app));
+  if (!fresh.length) return;
+  instant(store, s, "APPS_LEFT_OPEN", "laptop", "laptop-lockdown", now, { apps: pending.apps }, now, 0.9);
+  pending.raised = [...pending.apps];
 }
 
 // ---------------------------------------------------------------- exam page
@@ -1995,9 +2050,9 @@ function sessionWork(store: Store, s: SessionRow, now: number, apply: boolean) {
         if (c.episodeId) { c.clearedAt ??= now; delete st.conditions[key]; report(store, s, key, c, "end", now); } else delete st.conditions[key];
       } else settle(store, s, key, now);
     }
-    if (ended(s) && (st.window || st.clipboard || st.streams || st.lockdown)) {
+    if (ended(s) && (st.window || st.clipboard || st.streams || st.lockdown || st.appsLeftOpen)) {
       due = true;
-      if (apply) { delete st.window; delete st.clipboard; delete st.streams; delete st.lockdown; }
+      if (apply) { delete st.window; delete st.clipboard; delete st.streams; delete st.lockdown; delete st.appsLeftOpen; }
     }
   }
   // A laptop in the exam reporting itself DEGRADED (#121): held from the first tick that sees it.
