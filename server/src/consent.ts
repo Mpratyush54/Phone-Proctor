@@ -37,7 +37,7 @@ export type NoticeFile = { version: string; default_locale: string; notices: Not
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 /** Every notice file, oldest first. The last one is published. */
-export const NOTICE_FILES = ["notices.v1.json", "notices.v2.json", "notices.v3.json", "notices.v4.json"].map((name) => path.resolve(here, "../consent", name));
+export const NOTICE_FILES = ["notices.v1.json", "notices.v2.json", "notices.v3.json", "notices.v4.json", "notices.v5.json"].map((name) => path.resolve(here, "../consent", name));
 /** The published (current) notice file. */
 export const NOTICES_PATH = NOTICE_FILES[NOTICE_FILES.length - 1];
 
@@ -115,6 +115,14 @@ export type ConsentRecord = {
   recordedAt: number; answeredAt?: number;
 };
 
+/**
+ * Replaced notices still accepted from any session: an older laptop app (the Python agent) shows
+ * laptop.integrity.v1. That text still describes exactly what the server keeps from such a session,
+ * because the running-app and device audit that laptop.integrity.v2 added is dropped on arrival
+ * without a v2 answer (signals.ts prepareIntegrityHint, consent-gate.ts integrityAuditAllowed).
+ */
+export const STILL_ACCEPTED: ReadonlySet<string> = new Set(["laptop.integrity.v1"]);
+
 /** Store one consent answer per notice. The device kind comes from the credential, never from the body. */
 export function recordConsent(store: Store, sessionId: string, deviceId: string, body: z.infer<typeof consentSchema>, now = Date.now()) {
   const session = store.sessions.get(sessionId);
@@ -128,7 +136,7 @@ export function recordConsent(store: Store, sessionId: string, deviceId: string,
     if (!found) throw new ApiError("VALIDATION", `unknown consent notice ${answer.notice_id}`, 400);
     const { notice, version, retired } = found;
     if (notice.device !== device.kind) throw new ApiError("VALIDATION", `notice ${notice.id} is not shown on a ${device.kind}`, 400);
-    if (retired && ![...store.consents.values()].some((row) => (row as ConsentRecord).sessionId === sessionId && (row as ConsentRecord).noticeId === notice.id)) {
+    if (retired && !STILL_ACCEPTED.has(notice.id) && ![...store.consents.values()].some((row) => (row as ConsentRecord).sessionId === sessionId && (row as ConsentRecord).noticeId === notice.id)) {
       throw new ApiError("NOTICE_RETIRED", `notice ${notice.id} was replaced; show the current notice from /api/v1/consent/notices`, 409);
     }
     const locale = answer.locale ?? file.default_locale;

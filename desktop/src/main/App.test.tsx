@@ -23,7 +23,7 @@ function transport(replies: Record<string, unknown>) {
 
 const notices = [
   { id: "laptop.camera.v3", text: "I agree to camera… Details.", sha256: "a", agreement: "I agree to camera analysis and live camera viewing while the exam is active.", details: "What is recorded: …" },
-  { id: "laptop.integrity.v1", text: "x", sha256: "b", agreement: "I agree to integrity checks on this laptop while the exam is running.", details: "What is checked: …" },
+  { id: "laptop.integrity.v2", text: "x", sha256: "b", agreement: "I agree to integrity checks on this laptop while the exam is running.", details: "What is checked: …" },
   { id: "laptop.screen.v1", text: "y", sha256: "c", agreement: "I agree to share the whole display with authorized invigilators while the exam is active.", details: "" },
 ];
 

@@ -31,6 +31,7 @@ tokio-tungstenite = { version = "0.24", default-features = false, features = ["c
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 zeroize = "1"
+pp-sysaudit = { path = "../pp-sysaudit" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_RemoteDesktop", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_ProcessStatus"] }

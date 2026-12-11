@@ -26,7 +26,7 @@ Under India's Digital Personal Data Protection Act, 2023 (DPDP Act):
 | Laptop | Microphone (with consent, if the policy asks) | Live only, except a clip that starts at a speech flag (usually 30 s, at most 2 min) | Invigilators assigned to the exam |
 | Laptop | Connection, lifecycle and integrity events (disconnects, window focus, clipboard blocks) | Yes, as the session timeline | Exam staff |
 | Browser (exam page) | Exam-page signals: page hidden or shown, full screen left, another window taking the focus and its return, batched brief window switches with their timings (page clock), a state report when the exam becomes active again, and blocked copy or paste attempts. Nothing about the other windows themselves is collected | Yes, as the session timeline; repeated or long leaves become triage findings (signals for review, not conclusions) | Exam staff |
-| Laptop | Integrity hints during the exam (with consent, `laptop.integrity.v1`), sampled about every 15 s, sent on change and at least once a minute: number of displays, remote session flag and remote-access app names, a virtual-machine sign, virtual camera names, and the **app name only** of any other app's window hidden from screen capture (window titles are never read or kept) | Yes, as events and the session's signal state; matching ones become triage findings (signals for review, not conclusions) | Exam staff |
+| Laptop | Integrity hints during the exam (with consent, `laptop.integrity.v1`, or `laptop.integrity.v2` for the running-app and device audit), sampled about every 15 s, sent on change and at least once a minute: number of displays and active display outputs (a mirrored display counts), remote session flag and remote-access app names, a virtual-machine sign, virtual camera names, and the **app name only** of any other app's window hidden from screen capture (window titles are never read or kept). With `laptop.integrity.v2` also: the running apps not signed by a trusted publisher (**app name, publisher, signature state and the kind of folder it runs from**, for example `program_files`, `user_profile`, `temp` or `removable`; never the path), the running apps of the kinds the exam asks to close (browsers, chat and meeting apps, AI assistants, remote-access, recording and script apps, virtual-machine guest tools: app name, whether it shows a window, how many internet connections it holds), connections on remote-desktop ports (app name, port, direction; no addresses), the names of Bluetooth, virtual and loopback audio devices in use, capture cards and USB or removable drives, and per-exam counts of running apps by signature state (docs/desktop-app/integrity-audit-spec.md) | Yes, as events and the session's signal state; matching ones become triage findings (signals for review, not conclusions) | Exam staff |
 | Laptop | Network lock state (when the exam blocks other internet access): engaged, lifted, failed, unavailable or removed, with a short reason such as `pause` or `service_stopped`. No traffic, addresses or app names | Yes, as events and the session's signal state; a lock that should be on and is not becomes a triage finding | Exam staff |
 | Laptop | Network checks, only when the exam requires the phone's hotspot (with the integrity consent): whether the laptop is on Wi-Fi, the Wi-Fi network's name (SSID) and access point address (BSSID), its gateway address, the number of other devices in the laptop's own address (ARP) table on that network, and the laptop's sent and received byte rates from the operating system's counters. **No packets are captured or inspected and no traffic contents, sites or app names are collected** | The server keeps only a keyed one-way hash of the SSID and BSSID (unique to the session, so it cannot be matched across sessions or read back), the gateway reduced to "default hotspot range or not", the device count and the byte rates; the names and addresses are dropped on arrival | Exam staff see whether the laptop is on the hotspot, the device count and the rates, never the network's name |
 | Phone | Its hotspot (hotspot exams only): whether tethering is on and, where Android allows it, the hotspot's SSID and BSSID | Hashed like the laptop's, on arrival | Nobody in the console; compared by the server only |
@@ -69,10 +69,11 @@ same region. It is recorded only for evidence clips and the recorded checks (see
 
 Each device shows a notice before it starts collecting, and the server keeps a consent record:
 notice id and version, the SHA-256 of the exact text shown, the capabilities it covers, the answer,
-the time and the device. The texts live in versioned files: `server/consent/notices.v4.json` is
-published (English); `notices.v1.json`, `notices.v2.json` and `notices.v3.json` stay unchanged so
-records made under them still verify. v4 adds `phone.sensors.v1` (phone lockdown mode); every v3
-notice is carried over unchanged, so a session that answered v3 keeps its records. Translations can be added under the same notice id with a new locale; changing a
+the time and the device. The texts live in versioned files: `server/consent/notices.v5.json` is
+published (English); `notices.v1.json` to `notices.v4.json` stay unchanged so
+records made under them still verify. v4 adds `phone.sensors.v1` (phone lockdown mode). v5 replaces
+`laptop.integrity.v1` with `laptop.integrity.v2`, which also names the running-app and device audit;
+every other v4 notice is carried over unchanged, so a session that answered v3 or v4 keeps its records. Translations can be added under the same notice id with a new locale; changing a
 text needs a new notice id in a new file version. The server refuses a notice text it did not
 publish. A replaced notice (for example `laptop.microphone.v1`, which wrongly promised "short clips
 around a moment the system flags", or `laptop.camera.v2`, which did not mention the face template)
@@ -86,7 +87,7 @@ Published notices (v4: the v3 notices of #123 plus the phone sensor notice):
 | `laptop.camera.v3` | Laptop | Camera analysis and live view; flag stills and clips; the recorded ID and face check; the **face template** (128-number embedding of the check-in photo) compared with the ID photo and re-matched every 10-20 minutes; the **head-pose baseline** from the eye calibration; when they are deleted |
 | `laptop.screen.v1` | Laptop | Whole-screen share |
 | `laptop.microphone.v2` | Laptop | Live microphone; clips at speech flags |
-| `laptop.integrity.v1` | Laptop | Display count, remote session and remote-access app names, VM sign, virtual camera names, app names of capture-hidden windows (no titles), the managed-computer certificate fingerprint; purpose and retention |
+| `laptop.integrity.v2` | Laptop | Everything `laptop.integrity.v1` named (display count, remote session and remote-access app names, VM sign, virtual camera names, app names of capture-hidden windows (no titles), the managed-computer certificate fingerprint; purpose and retention), plus the running-app and device audit: apps not signed by a trusted publisher (app name, publisher, signature state, folder kind, never the path), running apps of the kinds the exam asks to close, remote-desktop connections, mirrored displays, Bluetooth/virtual/loopback audio, capture cards, USB drives. Replaces `laptop.integrity.v1` in v5; v1 is still accepted from older laptop apps, whose sessions then keep only the original hints |
 | `phone.snapshot.v1` | Phone | Still photos |
 | `phone.live_video.v3` | Phone | Live video from **both** cameras (back: desk and laptop; front: room and candidate, viewed live including at random moments); recorded checks; flag stills and clips; the **phone placement reference** |
 | `phone.sensors.v1` | Phone | Phone lockdown mode: motion, orientation, proximity, light and magnetic sensors, read at most 50 times a second and reduced on the phone to a few numbers per second; why (picked up or moved, held to the ear, covered or put away, near another device); no location, sound or raw readings; reasons to look, never proof; who sees it; recent numbers deleted when the session ends, flags kept with the evidence; stops at pause and end |
@@ -102,8 +103,10 @@ withdrawal. Without a yes the server refuses (403 `CONSENT_REQUIRED`):
 - starting or completing a pre-exam check that captures media (laptop camera checks need
   `camera`, the voice sample `microphone`, phone checks `live_video`);
 - evidence clips: a track whose notice is not a yes is never recorded;
-- integrity hints: without a yes to `laptop.integrity.v1` the event is stored as an empty stub so
-  the sequence stays intact, and nothing of the hint is kept.
+- integrity hints: without a yes to `laptop.integrity.v1` or `v2` the event is stored as an empty stub so
+  the sequence stays intact, and nothing of the hint is kept; the running-app and device audit
+  fields are kept only after a yes to `laptop.integrity.v2` (a session that agreed to v1 keeps only
+  the original hints, the audit fields are dropped on arrival).
 
 A withdrawal takes effect at once: the device's LiveKit participant is removed through the same
 eviction path as a revoked device (it may reconnect with a token without the withdrawn source),

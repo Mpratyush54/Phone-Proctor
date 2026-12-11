@@ -28,6 +28,7 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.7"
+pp-sysaudit = { path = "../pp-sysaudit" }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",

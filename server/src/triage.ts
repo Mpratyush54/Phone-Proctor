@@ -43,7 +43,9 @@ export const SIGNAL_FINDING_TYPES = ["MULTI_MONITOR", "REMOTE_CONTROL", "VM", "V
   // Phone lockdown mode (SDD §12.6): the paired phone's sensor telemetry, judged by the server (signals.ts PHONE_SENSORS).
   "PHONE_MOVED", "PHONE_TO_EAR", "PHONE_COVERED", "MAGNETIC_ANOMALY", "PHONE_SENSORS_UNAVAILABLE",
   // Windows exam lockdown in the desktop app (signals.ts noteLockdownEvent).
-  "LOCKDOWN_ATTEMPT", "LOCKDOWN_UNAVAILABLE", "APPS_LEFT_OPEN"] as const;
+  "LOCKDOWN_ATTEMPT", "LOCKDOWN_UNAVAILABLE", "APPS_LEFT_OPEN",
+  // The laptop's running-app and device audit (signals.ts noteIntegrityHint, laptop.integrity.v2).
+  "UNSIGNED_APP", "BLOCKED_APP", "SCRIPT_ENGINE", "AUDIO_DEVICE", "CAPTURE_DEVICE", "USB_STORAGE"] as const;
 export const FINDING_TYPES = [...WORKER_FINDING_TYPES, ...SIGNAL_FINDING_TYPES] as const;
 export type FindingType = typeof FINDING_TYPES[number];
 /**
@@ -82,10 +84,16 @@ export type TriageLevel = "high" | "medium" | "low";
  * | LAPTOP_DEGRADED       | 2        | yes (medium)   | laptop reports itself DEGRADED > 30 s (#121)     |
  * | CONSENT_WITHDRAWN     | 3        | yes (medium)   | a capability the exam requires withdrawn mid-exam (#128) |
  * | HIDDEN_OVERLAY        | 3        | no             | laptop: another app's window is hidden from capture |
- * | REMOTE_CONTROL        | 3        | no             | laptop: remote session or remote-access tool    |
- * | MULTI_MONITOR         | 2        | no             | laptop: more than one display                   |
+ * | REMOTE_CONTROL        | 3        | no             | laptop: remote session, remote-access tool or a remote-desktop connection |
+ * | MULTI_MONITOR         | 2        | no             | laptop: more than one display, or one mirrored to a second screen |
  * | VIRTUAL_CAMERA        | 2        | no             | laptop: a virtual camera device is present      |
  * | VM                    | 2        | no             | laptop: looks like a virtual machine            |
+ * | BLOCKED_APP           | 2        | medium, at once | laptop: a chat, meeting, AI or recording app runs, or a browser shows a window |
+ * | CAPTURE_DEVICE        | 2        | no             | laptop: a capture card or HDMI grabber is connected |
+ * | UNSIGNED_APP          | 1.5      | medium, at once | laptop: an app without a valid code signature runs |
+ * | SCRIPT_ENGINE         | 1.5      | medium, at once | laptop: a command prompt, PowerShell or script host runs (not the shell that started the app) |
+ * | AUDIO_DEVICE          | 1.5      | no             | laptop: a Bluetooth, virtual or loopback audio device is in use |
+ * | USB_STORAGE           | 1        | no             | laptop: a USB or removable drive is connected   |
  * | EXAM_WINDOW_LEFT      | 2        | no             | exam page hidden, out of full screen or unfocused > 5 s, often or long in total in short bursts (#128), or > 10 leaves or > 60 s away over the exam (#133) |
  * | CLIPBOARD_ATTEMPT     | 1        | no             | blocked copy/paste attempts, grouped per 2 min  |
  * | LOCKDOWN_ATTEMPT      | 1        | no             | locked laptop: shortcuts blocked, exam window pulled back, Ctrl+Alt+Del; per 2 min |
@@ -109,7 +117,9 @@ export type TriageLevel = "high" | "medium" | "low";
  * Laptop and exam-page findings are reported by the candidate's own device, so they are review
  * signals: confidence is below 1, none queues at once on its own, and a missing or contradictory
  * hint stream is itself a finding (signals.ts). SPEECH_DETECTED open for 2 minutes or more queues
- * on its own (`queueAfterMs`), whatever its score.
+ * on its own (`queueAfterMs`), whatever its score. An unsigned app, a blocked app or a script engine
+ * running in the exam queues a medium item at once (the old app logged each as a violation): a
+ * reason for staff to look, never an automatic result.
  *
  * Tier 1 findings come from generic COCO / face models that make mistakes on real desks, so only
  * the two with a strong, specific signal (a second person, a different face) queue at once; the
@@ -130,6 +140,7 @@ export type TriageLevel = "high" | "medium" | "low";
  * | SPEECH_DETECTED + FACE_ABSENT              | 2, queues |
  * | EXAM_WINDOW_LEFT + MULTI_MONITOR           | 2     |
  * | EXAM_WINDOW_LEFT + REMOTE_CONTROL          | 2     |
+ * | EXAM_WINDOW_LEFT + BLOCKED_APP             | 2     |
  * | PHONE_MOVED + PHONE_VIEW_CHANGED           | 2     |
  * | PHONE_TO_EAR + SPEECH_DETECTED             | 3     |
  * | PHONE_COVERED + STREAM_STALLED             | 1     |
@@ -162,6 +173,12 @@ export const RISK = {
     MULTI_MONITOR: { weight: 2, immediate: false },
     VIRTUAL_CAMERA: { weight: 2, immediate: false },
     VM: { weight: 2, immediate: false },
+    BLOCKED_APP: { weight: 2, immediate: false },
+    CAPTURE_DEVICE: { weight: 2, immediate: false },
+    UNSIGNED_APP: { weight: 1.5, immediate: false },
+    SCRIPT_ENGINE: { weight: 1.5, immediate: false },
+    AUDIO_DEVICE: { weight: 1.5, immediate: false },
+    USB_STORAGE: { weight: 1, immediate: false },
     EXAM_WINDOW_LEFT: { weight: 2, immediate: false },
     CLIPBOARD_ATTEMPT: { weight: 1, immediate: false },
     LOCKDOWN_ATTEMPT: { weight: 1, immediate: false },
@@ -184,7 +201,9 @@ export const RISK = {
     PHONE_SENSORS_UNAVAILABLE: { weight: 1, immediate: false },
   } satisfies Record<FindingType, { weight: number; immediate: boolean }>,
   /** An episode of this type open (or lasting) at least this long queues a medium item on its own. */
-  queueAfterMs: { SPEECH_DETECTED: 2 * 60_000, LAPTOP_DEGRADED: 0, CONSENT_WITHDRAWN: 0, NETWORK_LOCK_OFF: 0, NOT_ON_HOTSPOT: 0 } as Partial<Record<FindingType, number>>,
+  queueAfterMs: { SPEECH_DETECTED: 2 * 60_000, LAPTOP_DEGRADED: 0, CONSENT_WITHDRAWN: 0, NETWORK_LOCK_OFF: 0, NOT_ON_HOTSPOT: 0,
+    // The running-app audit (master's process audit): an unsigned or blocked app running in the exam is always worth a look.
+    UNSIGNED_APP: 0, BLOCKED_APP: 0, SCRIPT_ENGINE: 0 } as Partial<Record<FindingType, number>>,
   duration: { floor: 0.5, perMinute: 1, cap: 3 },
   halfLifeMs: 10 * 60_000,
   /** Episodes that touch within this gap count as overlapping (instant findings have no length). */
@@ -200,6 +219,7 @@ export const RISK = {
     { a: "SPEECH_DETECTED", b: "FACE_ABSENT", boost: 2, queues: true },
     { a: "EXAM_WINDOW_LEFT", b: "MULTI_MONITOR", boost: 2 },
     { a: "EXAM_WINDOW_LEFT", b: "REMOTE_CONTROL", boost: 2 },
+    { a: "EXAM_WINDOW_LEFT", b: "BLOCKED_APP", boost: 2 },
     // The phone's sensors agree with what a camera or microphone saw.
     { a: "PHONE_MOVED", b: "PHONE_VIEW_CHANGED", boost: 2 },
     { a: "PHONE_TO_EAR", b: "SPEECH_DETECTED", boost: 3 },
@@ -232,6 +252,12 @@ export const FINDING_LABELS: Record<FindingType, string> = {
   MULTI_MONITOR: "Laptop reports more than one display",
   VIRTUAL_CAMERA: "Laptop reports a virtual camera",
   VM: "Laptop reports a virtual machine",
+  UNSIGNED_APP: "Laptop reports an app without a valid signature",
+  BLOCKED_APP: "Laptop reports a browser, chat, AI or recording app running",
+  SCRIPT_ENGINE: "Laptop reports a command prompt or script running",
+  AUDIO_DEVICE: "Laptop reports a Bluetooth or virtual audio device",
+  CAPTURE_DEVICE: "Laptop reports a video capture device",
+  USB_STORAGE: "Laptop reports a USB or removable drive",
   EXAM_WINDOW_LEFT: "Exam page not in view",
   CLIPBOARD_ATTEMPT: "Copy or paste attempt (blocked)",
   LOCKDOWN_ATTEMPT: "Tried to leave the locked exam window (blocked)",
