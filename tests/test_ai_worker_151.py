@@ -285,8 +285,8 @@ def test_a_pinhole_camera_turning_a_full_circle_passes():
     for degrees in (366, 336, 420):
         verdict, reasons = evaluate("room_scan", scan(pinhole_turn(degrees), 250))
         assert verdict == "pass", (degrees, reasons)
-    # Stopping 42 degrees short (the flow claims just over 300) is left to a person.
-    assert evaluate("room_scan", scan(pinhole_turn(318), 250)) == ("review", ["coverage_deg:303", "no_loop_closure"])
+    # Stopping 42 degrees short (the flow, pinhole angles since the handheld fix, measures it exactly) is left to a person.
+    assert evaluate("room_scan", scan(pinhole_turn(318), 250)) == ("review", ["coverage_deg:318", "no_loop_closure"])
 
 
 def test_without_view_signatures_the_old_rules_apply():

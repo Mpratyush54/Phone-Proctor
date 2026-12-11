@@ -107,6 +107,22 @@ def frame_to_bgr(frame: Any, kinds: Any) -> np.ndarray:
     return cv2.cvtColor(data[:converted.width * converted.height * 3].reshape(converted.height, converted.width, 3), cv2.COLOR_RGB2BGR)
 
 
+def upright(bgr: np.ndarray, rotation: Any) -> np.ndarray:
+    """The frame as the camera's user saw it. A phone sends its sensor's landscape buffer with the
+    rotation (WebRTC's video-orientation metadata, livekit VideoRotation 0-3 or degrees) that turns it
+    upright: held upright, the picture arrives sideways, so faces lie on their side and turning the
+    phone moves the picture vertically. Unknown values leave the frame as it is."""
+    import cv2
+    try:
+        value = int(rotation or 0)
+    except (TypeError, ValueError):
+        return bgr
+    quarter = {1: 1, 2: 2, 3: 3, 90: 1, 180: 2, 270: 3}.get(value)
+    if quarter is None:
+        return bgr
+    return cv2.rotate(bgr, (cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_180, cv2.ROTATE_90_COUNTERCLOCKWISE)[quarter - 1])
+
+
 def tier0_cost(elapsed: float, tier1_spent: float) -> float:
     """What a Tier 0 sample cost (#154 item 4): the sample's time without the Tier 1 work that ran
     inside it. Tier 1 has its own budget (the load governor); charging it to the pacer backed the
@@ -576,7 +592,7 @@ class AiWorker:
                     verdict = "review"
                     reasons = (["no_pose_baseline", "baseline_retry_in_exam"] + [r for r in reasons if r != "head_movement"])[:10]
             else:
-                verdict, reasons = evaluate(window.step, observations)
+                verdict, reasons = evaluate(window.step, observations, window.motion)
             if window.step == "id_face" and self.tier1 is not None:
                 verdict, reasons = await self._identity_verdict(window, verdict, reasons)
             try:
@@ -837,6 +853,7 @@ class AiWorker:
         if view.faces is None:
             view.faces = FaceCounter(self.config.model_dir)
         pan = view.pan.update(frame, at)
+        tilt = view.pan.last_tilt
         faces, _ = view.faces.count(frame)
         code_valid = None
         steps = self.prechecks.steps(view.session_id, "phone:camera")
@@ -852,7 +869,7 @@ class AiWorker:
                 except Exception as error:
                     self.counters["verifier_unavailable"] += 1
                     log.debug("screen code check failed", extra={"error": type(error).__name__})
-        self.prechecks.record(view.session_id, "phone:camera", Observation(at, faces, pan, code_valid, view=signature))
+        self.prechecks.record(view.session_id, "phone:camera", Observation(at, faces, pan, code_valid, view=signature, tilt_deg=tilt))
 
     def phone_sample(self, view: PhoneView, frame: np.ndarray, at: int) -> list[Finding]:
         """One phone frame: screen code, then placement. Runs in a worker thread."""
@@ -1194,10 +1211,18 @@ class AiWorker:
             return False
         return started - last >= work.tier1.interval(steps)
 
+    def _check_interval(self, work: TrackWork, pacer: Pacer) -> float:
+        """Seconds between samples while a check window is open on this track: room_scan_fps during a room
+        scan (the flow needs close frames: about 6 degrees apart at a steady turn), else check_fps. Both slow
+        down with the track's CPU backoff (the pacer), so a busy worker never samples checks at full rate."""
+        fps = self.config.check_fps
+        if work.kind == "phone:camera" and "room_scan" in self.prechecks.open_steps(work.session_id, work.kind):
+            fps = max(fps, self.config.room_scan_fps)
+        return (1.0 / max(fps, 0.1)) * max(1.0, pacer.interval / pacer.base)
+
     async def _video(self, work: TrackWork, track, process: Callable[..., list[Finding]]) -> None:
         rtc = self.rtc
         pacer = Pacer(self.config.sample_fps, self.config.cpu_budget_ms)
-        fast = 1.0 / max(self.config.check_fps, 0.1)
         last = last1 = 0.0
         #: Seconds the previous iteration spent processing (the frame queue was not read meanwhile), for the ledger.
         busy = 0.0
@@ -1211,7 +1236,7 @@ class AiWorker:
                     work.stall.frame(now_ms())
                 started = time.monotonic()
                 checking = self.prechecks.watching(work.session_id, work.kind)
-                tier0 = pacer.due(started) or (checking and started - last >= fast)
+                tier0 = pacer.due(started) or (checking and started - last >= self._check_interval(work, pacer))
                 tier1 = not tier0 and self._tier1_due(work, started, last1)
                 watched = self.authorized(work.session_id) or checking
                 if watched:
@@ -1227,7 +1252,7 @@ class AiWorker:
                 last1 = started
                 if tier0:
                     last = started
-                bgr = frame_to_bgr(event.frame, kinds)
+                bgr = upright(frame_to_bgr(event.frame, kinds), getattr(event, "rotation", 0))
                 self.counters["samples" if tier0 else "tier1_samples"] += 1
                 spent = work.tier1.spent if work.tier1 is not None else 0.0
                 if tier0 and work.tier1 is not None:
