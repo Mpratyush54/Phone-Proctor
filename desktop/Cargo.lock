@@ -4760,6 +4760,7 @@ dependencies = [
  "httpdate",
  "keyring",
  "log",
+ "pp-sysaudit",
  "qrcode",
  "rand 0.8.8",
  "rcgen",
@@ -4819,12 +4820,22 @@ dependencies = [
  "hex",
  "libc",
  "log",
+ "pp-sysaudit",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
  "url",
  "windows-service",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "pp-sysaudit"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
  "windows-sys 0.59.0",
 ]
 

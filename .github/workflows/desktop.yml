@@ -48,7 +48,7 @@ jobs:
       - run: npm ci
       - run: npx vitest run
       - run: npx tsc --noEmit
-      - run: cargo test -p pp-core -p pp-lockdown --locked
+      - run: cargo test -p pp-core -p pp-lockdown -p pp-sysaudit --locked
 
   build:
     name: Build ${{ matrix.name }}

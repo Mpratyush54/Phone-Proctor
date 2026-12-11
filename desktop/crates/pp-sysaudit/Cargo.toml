@@ -1,0 +1,32 @@
+[package]
+name = "pp-sysaudit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "What runs on the candidate's computer and what is plugged into it: processes with their code signatures, the app block list, connections on remote-desktop ports, audio/capture/storage devices, display outputs. Shared by pp-core (integrity hints), pp-netlock (its own signature) and the lockdown's pre-exam screens."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Wdk_System_SystemInformation",
+    "Win32_Foundation",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Display",
+    "Win32_Graphics_Dwm",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Packaging_Appx",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
