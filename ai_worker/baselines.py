@@ -6,8 +6,10 @@ What the worker derives from a session's pre-exam checks and needs for the rest 
 * ``head_pose``           the head-pose baseline (gaze_calibration window);
 * ``placement_reference`` a phone camera's reference view (first in-exam frame, and again after
                           an invigilator accepts a new placement), with the screen-code badge box.
-                          One per camera (#115): the back camera's desk view and the front camera's
-                          room view (``camera: "front"``, slot ``placement_reference:front``).
+                          One per view (#115): the main view (slot ``placement_reference``) and the
+                          room view (``camera: "front"``, slot ``placement_reference:front``). The
+                          ``camera`` names predate the 2026-12-11 role swap: they name the slot, not
+                          the lens (the main view is now the front camera, the room view the back).
 
 The control plane is the source of truth (server/src/worker-baselines.ts): the worker PUTs a
 baseline once it has derived it and, after a restart or for a session it has not seen, GETs it
@@ -36,7 +38,7 @@ from ai_worker.headpose import Baseline
 log = logging.getLogger("ai_worker.baselines")
 
 KINDS = ("identity_template", "head_pose", "placement_reference")
-#: Where the control plane keeps each baseline: its kind, and a slot of its own for the front camera's reference.
+#: Where the control plane keeps each baseline: its kind, and a slot of its own for the room view's reference.
 SLOTS = KINDS + ("placement_reference:front",)
 TEMPLATE_DIM = 128
 
@@ -52,7 +54,8 @@ class PlacementReference:
 
 
 def slot_of(kind: str, camera: str | None = None) -> str:
-    """`placement_reference:front` for the front camera's reference, else the kind (the back camera is the default)."""
+    """`placement_reference:front` for the room view's reference (`camera` "front", a legacy slot name), else the
+    kind (the main view is the default)."""
     return f"{kind}:front" if kind == "placement_reference" and camera == "front" else kind
 
 
@@ -155,7 +158,7 @@ class BaselineSync:
         if accepted_at is not None:
             body["accepted_at"] = int(accepted_at)
         if camera == "front":
-            body["camera"] = "front"  # absent means the back camera, which control planes before #115 also accept
+            body["camera"] = "front"  # the room view's slot; absent means the main view, which control planes before #115 also accept
         slot = slot_of(kind, camera)
         with self._lock:
             self._pending[(session_id, slot)] = body  # a newer baseline for the same slot replaces a queued one

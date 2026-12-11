@@ -264,7 +264,7 @@ test("consent records: device credential, published notice hash, device kind enf
     const record = (await ok.json()).records[0];
     assert.equal(record.device_kind, "laptop");
     assert.deepEqual(record.capabilities, ["camera"]);
-    assert.equal(record.notice_version, "v5");
+    assert.equal(record.notice_version, "v6");
     assert.ok(store.audit.some((a) => a.action === "consent.recorded"));
     // The phone uses the same endpoint with its own credential.
     const pairing = store.issuePairingToken(store.lookupStaff(store.createStaffSession(session.orgId, [...store.users.keys()][0]).raw)!, session.id);

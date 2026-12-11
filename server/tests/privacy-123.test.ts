@@ -85,21 +85,35 @@ async function snapshotBody() {
 
 // ---------------------------------------------------------------- notices v3
 
-test("notice files: v5 is published (v4 with laptop.integrity.v2), v1 and v2 stay byte-for-byte, and each capability has one current notice", () => {
-  assert.equal(NOTICE_FILES.length, 5);
+test("notice files: v6 is published (v5 with phone.live_video.v4), v1 and v2 stay byte-for-byte, and each capability has one current notice", () => {
+  assert.equal(NOTICE_FILES.length, 6);
   const [v1, v2] = noticeFiles();
   assert.deepEqual(Object.fromEntries(v1.notices.map((n) => [n.id, noticeHash(n.text.en)])), V1_HASHES);
   assert.deepEqual(Object.fromEntries(v2.notices.map((n) => [n.id, noticeHash(n.text.en)])), V2_HASHES);
-  assert.equal(notices().version, "v5");
+  assert.equal(notices().version, "v6");
   const published = publishedNotices();
   assert.deepEqual(published.notices.map((n) => n.id),
-    ["laptop.camera.v3", "laptop.screen.v1", "laptop.microphone.v2", "laptop.integrity.v2", "phone.snapshot.v1", "phone.live_video.v3", "phone.sensors.v1"]);
+    ["laptop.camera.v3", "laptop.screen.v1", "laptop.microphone.v2", "laptop.integrity.v2", "phone.snapshot.v1", "phone.live_video.v4", "phone.sensors.v1"]);
   const keys = published.notices.flatMap((n) => n.capabilities.map((c) => `${n.device}:${c}`));
   assert.equal(new Set(keys).size, keys.length);
   assert.deepEqual(findNotice("laptop.integrity.v2")!.notice.capabilities, ["integrity"]);
   assert.equal(findNotice("laptop.integrity.v1")!.retired, true);
   assert.equal(findNotice("laptop.camera.v2")!.retired, true);
   assert.equal(findNotice("phone.live_video.v2")!.retired, true);
+  assert.equal(findNotice("phone.live_video.v3")!.retired, true, "v6 replaced it (swapped camera roles)");
+});
+
+test("phone.live_video.v4 (2026-12-11): the front camera shows the candidate, desk and laptop screen; the back camera the room; the rest is v3's text", () => {
+  const text = (id: string) => findNotice(id)!.notice.text.en;
+  const v4 = text("phone.live_video.v4");
+  assert.match(v4, /The phone stands beside you with its screen facing you: the front camera shows you, your desk and your laptop screen, and you see its picture on the phone so you can aim it\./);
+  assert.match(v4, /The back camera faces away from you and shows the room, and invigilators may look through it at random moments during the exam\./);
+  assert.doesNotMatch(v4, /back camera shows your desk/);
+  assert.doesNotMatch(v4, /front camera shows the room/);
+  const v3 = text("phone.live_video.v3");
+  const rest = (t: string) => t.slice(t.indexOf("Live video is watched as it happens."));
+  assert.equal(rest(v4), rest(v3), "only the camera sentences changed");
+  assert.equal(findNotice("phone.live_video.v4")!.version, "v6");
 });
 
 test("v3 texts name the face template, re-matching, the baselines, the integrity data and both phone cameras", () => {

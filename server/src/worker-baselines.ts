@@ -17,10 +17,12 @@ import { streamConsented } from "./consent-gate.js";
  * | `head_pose`           | gaze_calibration window (YuNet+PnP)  | median yaw/pitch and their spread, and of the gaze angles (head + eyes) when read |
  * | `placement_reference` | first in-exam phone frame, and again | 160 px wide grayscale PNG of the phone's   |
  * |                       | after staff accept a new placement   | view, plus the screen-code badge box       |
- * |                       | (one per phone camera, `camera`)     | (back camera only)                         |
+ * |                       | (one per phone view, `camera`)       | (desk view only)                           |
  *
- * The phone's two cameras (#115) are two views: `back` (desk, screen code) and `front` (room). Each
- * keeps its own placement reference, in its own slot (`placement_reference`, `placement_reference:front`).
+ * The phone's two cameras (#115) are two views: `back` (desk view, screen code) and `front` (room view).
+ * Each keeps its own placement reference, in its own slot (`placement_reference`, `placement_reference:front`).
+ * The `camera` values name the slot, not the lens: since 2026-12-11 the desk view is the phone's front
+ * camera and the room view its back camera, and the values stay so stored references keep matching.
  *
  * The control plane is the source of truth: the worker PUTs a baseline once it derives it and GETs
  * a session's baselines on (re)join, with its exam-scoped credential. Content is sealed with the
@@ -36,7 +38,7 @@ import { streamConsented } from "./consent-gate.js";
 
 export const BASELINE_KINDS = ["identity_template", "head_pose", "placement_reference"] as const;
 export type BaselineKind = (typeof BASELINE_KINDS)[number];
-/** The phone's two cameras (#115): `back` is the desk view, `front` the room view. Each has its own placement reference. */
+/** The phone's two views (#115): `back` is the desk view, `front` the room view (slot names, not lenses). Each has its own placement reference. */
 export type PhoneCamera = "back" | "front";
 /**
  * Where a session's baselines are kept: one per kind, and one placement reference per phone camera.
@@ -54,7 +56,7 @@ export const SLOT_STREAM: Record<BaselineSlot, string> = {
 
 export type SealedBaseline = {
   kind: BaselineKind;
-  /** placement_reference of the phone's front camera; absent for the back camera (the default) and other kinds. */
+  /** placement_reference of the phone's room view; absent for the desk view (the default) and other kinds. */
   camera?: "front";
   orgId: string;
   examId: string;
@@ -197,7 +199,7 @@ export function putBaseline(store: Store, examId: string, body: BaselinePut, now
   return row;
 }
 
-/** The camera a placement reference row names (`back` unless stored for the front camera); undefined for other kinds. */
+/** The view slot a placement reference row names (`back`, the desk view, unless stored for the room view); undefined for other kinds. */
 const cameraOf = (row: SealedBaseline): PhoneCamera | undefined => row.kind === "placement_reference" ? row.camera ?? "back" : undefined;
 
 /**

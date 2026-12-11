@@ -10,7 +10,9 @@ import { baselineKinds, openBaseline, putBaseline, putSchema, readBaselines, exp
 
 /**
  * #115: the phone publishes two camera tracks, `phone-back` (desk view: screen code and
- * placement) and `phone-front` (room view, often muted between short glances). They are two
+ * placement) and `phone-front` (room view, often muted between short glances). Since the
+ * 2026-12-11 role swap the app names them by role, `phone-main` (front camera) and `phone-room`
+ * (back camera); the old names keep their roles for older apps. They are two
  * views end to end: the back camera alone decides whether the phone's camera stream is lost,
  * and each camera keeps its own placement reference.
  */
@@ -90,6 +92,23 @@ test("SID-less events keep the two cameras apart, and a phone with only a front 
   applyWebhook(f.store, ev("track_unpublished", 4, { source: "CAMERA", name: "phone-front" }));
   assert.equal(media().streams["phone:camera"].live, true, "removing the front track leaves the back one alone");
   assert.deepEqual(timeline(f, "STREAM_LOST"), []);
+});
+
+test("role-named tracks (2026-12-11): phone-main (front camera) is the desk view, phone-room (back camera) the room view", () => {
+  const f = fixture();
+  const ev = events(f);
+  applyWebhook(f.store, ev("track_published", 0, { sid: "TR_main", source: "CAMERA", name: "phone-main" }));
+  applyWebhook(f.store, ev("track_published", 1, { sid: "TR_room", source: "CAMERA", name: "phone-room" }));
+  const media = () => f.store.sessions.get(f.session.id)!.media!;
+  assert.equal(media().streams["phone:camera"].live, true, "the front camera's main view is the desk view");
+  assert.equal(media().streams["phone:front"]?.live, true, "the back camera's room view keeps the room-view stream key");
+  applyWebhook(f.store, ev("track_unpublished", 5, { sid: "TR_room", source: "CAMERA", name: "phone-room" }));
+  assert.deepEqual(timeline(f, "STREAM_LOST"), [], "the room view is auxiliary: never reported lost");
+  applyWebhook(f.store, ev("track_unpublished", 10, { sid: "TR_main", source: "CAMERA", name: "phone-main" }));
+  assert.deepEqual(timeline(f, "STREAM_LOST"), ["phone:camera"]);
+  // SID-less events keep them apart too.
+  applyWebhook(f.store, ev("track_published", 20, { source: "CAMERA", name: "phone-room" }));
+  assert.equal(media().streams["phone:camera"].live, false, "the room view does not stand in for the desk view");
 });
 
 // ---------------------------------------------------------------- placement references per camera

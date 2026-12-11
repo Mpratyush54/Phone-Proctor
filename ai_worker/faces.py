@@ -8,7 +8,7 @@ more; each closes with its real end time once faces are back to normal. Only fra
 seen count (#154 item 1): a camera that delivers no frames (a stalled or muted stream, a media
 outage, a track starting or ending) is the stream watchdog's STREAM_STALLED, never "no face", and
 samples on either side of a gap of more than FACE_GAP_RESET_MS are not one run.
-``RoomPeopleMonitor`` does the same for the phone's front camera (room view, #115), where any
+``RoomPeopleMonitor`` does the same for the phone's room view (back camera, #115), where any
 face is someone other than the candidate: SECOND_PERSON.
 """
 
@@ -183,10 +183,12 @@ ROOM_GAP_MS = 8_000
 
 
 class RoomPeopleMonitor:
-    """People in the phone's room view (front camera, `phone:front`, Tier 0, #115).
+    """People in the phone's room view (back camera, track `phone-room`, stream `phone:front`, Tier 0, #115).
 
-    The phone stands behind or beside the candidate with its back camera on the laptop screen, so
-    its front camera looks away from the candidate, into the room: a face there is someone else.
+    The phone stands beside the candidate with its screen and front camera facing them (the main
+    view: candidate, desk, laptop screen), so its back camera looks away from the candidate, into
+    the room: a face there is someone else. (Older apps had the cameras the other way round; the
+    track's role, not its lens, decides, so the rule is the same.)
     SECOND_PERSON opens when at least 2 of the last 4 samples of one continuous run show a face,
     and closes after 3 samples without one. Most phones show this camera only in glances of 3-5 s
     every minute or two: a run ends at a mute or a gap, and an open episode then ends at the last

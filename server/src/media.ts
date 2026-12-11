@@ -247,8 +247,16 @@ export type WebhookEvent = {
   room?: { name?: string }; participant?: { identity?: string; sid?: string }; track?: { source?: string | number; sid?: string; name?: string };
 };
 
-/** The phone's room-view camera track (#115). Its other camera track (`phone-back`, or unnamed from older apps) is the desk view. */
+/**
+ * The phone's camera tracks are named by role (#115). The room view is `phone-room` (the back camera,
+ * since the 2026-12-11 product decision put the main view on the front camera, facing the candidate)
+ * or `phone-front` from older apps, whose cameras had the opposite roles. Every other camera track
+ * (`phone-main`, `phone-back` from older apps, or unnamed) is the desk view, `phone:camera`.
+ */
+export const PHONE_ROOM_TRACK = "phone-room";
+/** The room view's name from phone apps before the role swap (their front camera). */
 export const PHONE_FRONT_TRACK = "phone-front";
+export const PHONE_ROOM_TRACKS: ReadonlySet<string> = new Set([PHONE_ROOM_TRACK, PHONE_FRONT_TRACK]);
 /**
  * Logical streams that are tracked but never reported lost or restored. The phone's room view is
  * muted between short glances on most phones and absent on some; the desk view (`phone:camera`)
@@ -271,7 +279,7 @@ export function staffWebhook(event: WebhookEvent) {
   return { identity, examId: room[1].toLowerCase(), joined: type === "participant_joined" };
 }
 
-/** A track's logical stream: `kind:source`, except the phone's room-view camera, which is `phone:front`. */
+/** A track's logical stream: `kind:source`, except the phone's room-view camera, which is `phone:front` (a legacy key name: the room view, whichever lens carries it). */
 export function streamOf(track: { kind: string; source: string; view?: string }) {
   return track.view === "front" ? `${track.kind}:front` : `${track.kind}:${track.source}`;
 }
@@ -292,9 +300,10 @@ function liveStreams(media: SessionMedia) {
  * SID fall back to one track per identity and source; events with the same timestamp apply in
  * arrival order.
  *
- * The phone publishes two camera tracks (#115): `phone-back`, the desk view (`phone:camera`), and
- * `phone-front`, the room view (`phone:front`, auxiliary: never reported lost). A camera track
- * without a name (older apps) is the desk view.
+ * The phone publishes two camera tracks (#115): `phone-main` (front camera; `phone-back` from older
+ * apps), the desk view (`phone:camera`), and `phone-room` (back camera; `phone-front` from older apps),
+ * the room view (`phone:front`, auxiliary: never reported lost). A camera track without a name
+ * (older apps) is the desk view.
  *
  * Nothing is applied to an erased or purged session (#150 item 4).
  *
@@ -344,7 +353,7 @@ export function applyWebhook(store: Store, event: WebhookEvent, now = Date.now()
     }
   } else {
     const source = trackSource(event.track?.source);
-    const front = kind === "phone" && source === "camera" && event.track?.name === PHONE_FRONT_TRACK ? { view: "front" as const } : {};
+    const front = kind === "phone" && source === "camera" && PHONE_ROOM_TRACKS.has(String(event.track?.name ?? "")) ? { view: "front" as const } : {};
     const sid = typeof event.track?.sid === "string" && SID.test(event.track.sid) ? event.track.sid : undefined;
     const key = sid ?? `${who}|${source}${front.view ? "|front" : ""}`;
     const track = tracks[key];

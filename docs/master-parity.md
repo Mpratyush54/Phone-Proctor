@@ -51,9 +51,9 @@ Status values: Present / Partial / Missing / Changed / WIP-only (only on an unme
 | Phone side-view face = head turned toward phone (`proctor_thread.run` "A. Continuous Side-Angle Monitoring") | `headpose.py:GlanceTargetMonitor` (GLANCE_TARGET_PATTERN: >= 6 glances at one spot off the screen over >= 3 min, from the webcam's head pose/gaze) | Partial (feat/worker-detectors) | Says the candidate keeps looking at one spot, not that it is the phone; no signal from the phone's own view of the head | M | yes |
 | 3D gaze triangulation webcam + phone (`fusion/gaze_triangulation.py:GazeTriangulator.triangulate`, "looking at phone region") | none | Missing | No geometry, no LOOKING_AT_PHONE. Needs phone pose relative to laptop (placement still + screen code could anchor it) | L | yes |
 | Pre-exam room baseline (`analysis/room_scan.py:RoomScanner.feed_baseline_frame/build_baseline`) | `ai_worker/prechecks.py` room_scan (optical-flow coverage >= 300 deg, loop closure, faces <= 1) | Present (different) | Baseline objects/people are not stored for later comparison. See prechecks findings for whether it works | - | yes |
-| In-exam room re-scan vs baseline: new object, second person, scene change (`RoomScanner.scan_frame`) | `faces.py:RoomPeopleMonitor` (phone front glances, SECOND_PERSON), `placement.py:PlacementMonitor` (PHONE_VIEW_CHANGED) | Partial | No "new object in room vs baseline"; objects only Tier 1 on the back camera | M | yes |
+| In-exam room re-scan vs baseline: new object, second person, scene change (`RoomScanner.scan_frame`) | `faces.py:RoomPeopleMonitor` (phone room-view glances, back camera since 2026-12-11, SECOND_PERSON), `placement.py:PlacementMonitor` (PHONE_VIEW_CHANGED) | Partial | No "new object in room vs baseline"; objects only Tier 1 on the back camera | M | yes |
 | Re-scan after an outage | `server/src/prechecks.ts:requireRescan` (room_scan + placement after `rescan_after_offline_seconds`) | Present (new) | - | - | yes |
-| Phone video stream to laptop (`network/webrtc_manager.py`, `network/server.py`) | LiveKit tracks `phone-back`, `phone-front` (`ai_worker/service.py:_track_subscribed`) | Changed | - | - | yes |
+| Phone video stream to laptop (`network/webrtc_manager.py`, `network/server.py`) | LiveKit tracks `phone-main` (front camera, desk view), `phone-room` (back camera, room view); `phone-back`/`phone-front` from older apps (`ai_worker/service.py:_track_subscribed`) | Changed | - | - | yes |
 
 ### Audio
 
@@ -99,7 +99,7 @@ Master phone app was LAN-only (WebSocket :5000, TCP :5001), with no native code.
 |---|---|---|---|---|---|
 | UDP discovery / subnet scan / manual IP (`discovery.js:discoverServer`, `utils/networkScanner.js`) | `PairScreen.js`, `ScannerScreen.js`, `pairingUri.js` (QR/code to server) | Changed | - | - | yes |
 | WS control socket to laptop, commands WEBRTC_ANSWER / START_WS_FRAMES / SET_CAMERA (`App.js:99-111`) | `PhoneSession.js` (HTTPS polling of server) | Changed | No server-commanded camera switch | S | yes |
-| Camera video (`WSFrameService.js:_captureAndSend`, ~5 fps JPEG) | `media/PhoneMediaEngine.kt` (LiveKit `phone-back`, `phone-front` dual or glances) + snapshot fallback | Present (better) | - | - | yes |
+| Camera video (`WSFrameService.js:_captureAndSend`, ~5 fps JPEG) | `media/PhoneMediaEngine.kt` (LiveKit `phone-main` front / `phone-room` back, dual or glances) + snapshot fallback | Present (better) | - | - | yes |
 | Microphone audio (`WebRTCService.js:start`, getUserMedia audio) | none: `android/app/src/main/AndroidManifest.xml:18` removes RECORD_AUDIO, `:16` FOREGROUND_SERVICE_MICROPHONE, `:20` MODIFY_AUDIO_SETTINGS | Missing (restore decided 2026-12-01) | Manifest, LiveKit audio track, consent notice text, server policy for `phone:microphone` | L | yes |
 | Audio level RMS in telemetry (`LockdownService.js:startMonitoring`) | none | Missing | Same as mic | M | yes |
 | Accel/gyro telemetry (`TelemetryService.js`, 2 Hz) | `PhoneSensorSession.js` -> `POST /sessions/{id}/phone-sensors`, `PhoneSensorsModule.kt` | Present (changed transport, per-second features) | - | - | yes |
@@ -184,7 +184,7 @@ Concrete bugs and gaps:
 
 **Wave 2: restore core detection the original had**
 7. Phone microphone + laptop-vs-phone audio comparison (manifest, consent text, LiveKit audio track, worker comparison, new finding type). L, real device.
-8. Object detection continuous at a low rate on the phone back camera (not Tier 1 only); add extra laptop/TV/remote. S-M.
+8. Object detection continuous at a low rate on the phone desk view (not Tier 1 only); add extra laptop/TV/remote. S-M.
 9. Automated ear_check (head-pose turn + ear/earbud check) and desk_sweep (objects over the window) verdicts. M each.
 10. Iris gaze estimation (face landmarks with iris), and looking-away at Tier 0 rate. M.
 11. Lip movement + "speech without lip movement" rule. M.

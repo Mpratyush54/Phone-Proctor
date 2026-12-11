@@ -5,16 +5,26 @@
  * rules are unit-tested in Node (livekit-view.test.ts).
  */
 
-/** `phone` is the phone's back camera (desk view, `phone-back`), `phoneFront` its front camera (room view, `phone-front`, #115). */
+/**
+ * `phone` is the phone's desk view (`phone-main`: its front camera, facing the candidate, since the
+ * 2026-12-11 product decision; `phone-back` from older apps), `phoneFront` its room view (`phone-room`:
+ * the back camera; `phone-front` from older apps, #115). The slot keeps its legacy name.
+ */
 export type Slot = "screen" | "webcam" | "phone" | "phoneFront";
 /** high: the opened candidate (top simulcast layer); low: grid tile (lowest layer, low fps);
  *  paused: subscribed but not forwarded (scrolled away, resumes instantly); off: unsubscribed. */
 export type Layer = "high" | "low" | "paused" | "off";
-/** glances: the room view is muted between the short looks most phones take with their front camera. */
+/** glances: the room view is muted between the short looks most phones take with their room camera. */
 export type Health = "live" | "reconnecting" | "lost" | "waiting" | "paused" | "glances";
 
-/** The phone app's camera track names (#115). A phone camera track without a name (older apps) is the desk view. */
+/**
+ * The phone app's camera track names (#115), by role: the room view is `phone-room`, or `phone-front`
+ * from apps before the 2026-12-11 role swap. Every other phone camera track (`phone-main`,
+ * `phone-back`, or unnamed from older apps) is the desk view.
+ */
+export const PHONE_ROOM_TRACK = "phone-room";
 export const PHONE_FRONT_TRACK = "phone-front";
+export const PHONE_ROOM_TRACKS: ReadonlySet<string> = new Set([PHONE_ROOM_TRACK, PHONE_FRONT_TRACK]);
 export const SLOT_LABELS: Record<Slot, string> = { screen: "Screen", webcam: "Webcam", phone: "Phone – desk view", phoneFront: "Phone – room view" };
 export type RoomState = "connecting" | "connected" | "reconnecting" | "disconnected";
 
@@ -40,7 +50,7 @@ export function parseIdentity(identity: string): { sessionId: string; kind: "lap
 
 /** Which wall tile a published video track fills (the phone's two cameras by track name). Audio and unexpected sources have no tile. */
 export function slotFor(kind: "laptop" | "phone", source: string, name?: string): Slot | undefined {
-  if (kind === "phone") return source === "camera" ? name === PHONE_FRONT_TRACK ? "phoneFront" : "phone" : undefined;
+  if (kind === "phone") return source === "camera" ? PHONE_ROOM_TRACKS.has(name ?? "") ? "phoneFront" : "phone" : undefined;
   return source === "camera" ? "webcam" : source === "screen_share" ? "screen" : undefined;
 }
 
@@ -143,7 +153,7 @@ export type PublicationRow = {
   sid: string;
   identity: string;
   source: string;
-  /** Track name: tells the phone's two cameras apart (`phone-back`, `phone-front`). */
+  /** Track name: tells the phone's two cameras apart (`phone-main` / `phone-room`; `phone-back` / `phone-front` from older apps). */
   name?: string;
   video: boolean;
   subscribed: boolean;

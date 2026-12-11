@@ -6,7 +6,7 @@ environment in `__main__.py`). It reports findings with evidence pointers; a per
 * **Tier 0** (every sampled frame, ~1 fps): face count (`faces.py`), rotating screen code
   (`screen_code.py`), phone placement (`placement.py`), speech (`vad.py`), pre-exam check
   verdicts (`prechecks.py`), and a frame watchdog (`stall.py`): `STREAM_STALLED` when a watched
-  stream is muted beyond its grace period (12 s on the phone's back camera, where glances mute it;
+  stream is muted beyond its grace period (12 s on the phone's desk view, where room-view glances mute it;
   2 s on the laptop camera, screen share and microphone, #128), is muted more than 30 % of the
   last 2 minutes over repeated short mutes (`muted_often`), sends nothing for its arrival limit
   during the exam (`no_frames`: 3 s on the laptop camera, 2 s on the microphone, 15 s on the desk
@@ -23,7 +23,7 @@ environment in `__main__.py`). It reports findings with evidence pointers; a per
   server's `STREAM_LOST`; while state says `desk_view_lost` / lists it in `streams_lost` the worker
   stays quiet, so one loss is reported once.
   A separate content check raises `STREAM_STALLED` with reason `dark` after 10 s of dark frames on
-  the laptop camera or the phone's back camera (#121), and on the laptop camera only `frozen` when
+  the laptop camera or the phone's desk view (#121), and on the laptop camera only `frozen` when
   the picture stays static for 20 s against both the previous sample and one from 5-10 s before
   (noise-robust: synthetic noise or a brightness blip on a still is still static; a gap between
   samples under 60 s counts as unchanged time, #133) and `looped` when the candidate's central area
@@ -45,7 +45,7 @@ environment in `__main__.py`). It reports findings with evidence pointers; a per
   `AI_WORKER_DESK_OBJECTS_S` (30 s) from the objects bucket even when nothing triggers Tier 1; a pass that
   sees a phone, a book, two people or an extra screen asks for closer samples for 20 s so the 3-of-5 rule
   decides in seconds. Its object episodes then end by that rule, not when a trigger ends. Never while the
-  desk view is muted (front-camera glances).
+  desk view is muted (room-view glances).
 * **Tier 1** (triggered and budgeted, `tier1.py`, #100): objects and people (`objects.py`),
   identity (`identity.py`), head pose (`headpose.py`), and the face mesh on every pose frame.
 * **Load** (`health.py`, #154): Tier 0 first. Each camera loop checks every watched frame against the
@@ -59,22 +59,26 @@ environment in `__main__.py`). It reports findings with evidence pointers; a per
 
 ## The phone's two cameras (#115)
 
-The phone app publishes two camera tracks, and the worker treats them as two views:
+The phone app publishes two camera tracks, named by role, and the worker treats them as two views.
+Since the 2026-12-11 product decision the phone stands beside the candidate with its screen facing
+them: the **front** camera is the main (desk) view, so the candidate sees the preview and can aim it,
+and the **back** camera looks away from them into the room. Older apps had it the other way round
+and named the tracks by lens (`phone-back`, `phone-front`); those names keep their old roles.
 
 | Track | Stream label | Tier 0 checks |
 | --- | --- | --- |
-| `phone-back` (or an unnamed camera track from an older app) | `phone:camera`, the desk view | screen code, placement against the back camera's reference, pre-exam phone checks; Tier 1 objects |
-| `phone-front` | `phone:front`, the room view | face count: the camera looks away from the candidate, so a face in ≥ 2 of the last 4 samples of one run is `SECOND_PERSON` (detector `room_faces`, `details.view = room`); placement against the front camera's own reference. No screen code, no pre-exam checks |
+| `phone-main` (front camera; `phone-back` or an unnamed camera track from an older app) | `phone:camera`, the desk view: candidate, desk, laptop screen | screen code, placement against the main view's reference, pre-exam phone checks (the room scan and desk sweep carry the back camera on this track while they run); Tier 1 objects |
+| `phone-room` (back camera; `phone-front` from an older app) | `phone:front` (a legacy key name), the room view | face count: the camera looks away from the candidate, so a face in ≥ 2 of the last 4 samples of one run is `SECOND_PERSON` (detector `room_faces`, `details.view = room`); placement against the room view's own reference. No screen code, no pre-exam checks |
 
-Most phones cannot stream both cameras at once: they show the front camera in glances of 3-5 s
-every 45-120 s and keep its track muted in between (and mute the back track during a glance).
-A muted track is not judged (the back camera's screen-code timer keeps running; 45 s covers a
+Most phones cannot stream both cameras at once: they show the room camera in glances of 3-5 s
+every 45-120 s and keep its track muted in between (and mute the main track during a glance).
+A muted track is not judged (the desk view's screen-code timer keeps running; 45 s covers a
 glance). `PHONE_VIEW_CHANGED` needs 10 s of observed change: gaps and mutes stop that clock
 without resetting it, and the first second after one is not judged. It is also raised when the view
 differed for more than 30 % of the last 2 minutes over at least 2 stretches (`details.reason =
 changed_often`, `changed_share`, #151): turned away and back again and again. A `SECOND_PERSON` run ends at
-a mute or gap, and an open episode then ends at the last observation. Each camera's reference is
-stored separately (`camera: back|front`, see below).
+a mute or gap, and an open episode then ends at the last observation. Each view's reference is
+stored separately (`camera: back|front`, see below: legacy slot names, `back` = main view, `front` = room view).
 
 ## Tier 1: when it runs
 

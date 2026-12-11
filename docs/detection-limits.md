@@ -204,7 +204,8 @@ and false flags more likely.
 
 ### The phone's desk view
 
-The phone's back camera should keep the view an invigilator accepted at setup. The worker flags a
+The phone's desk view (its front camera, facing the candidate from beside them, since 2026-12-11)
+should keep the view an invigilator accepted at setup. The worker flags a
 changed view ("Phone camera view changed") once it has differed for 10 s of observed time, or
 when it has differed for more than 30 % of the last 2 minutes over at least two stretches
 ("turned away from its accepted view again and again", with the share). The second rule catches a
@@ -218,6 +219,14 @@ counted as changed. Known misses:
   looks at a printed photo of the desk, or a view moved by less than about a tenth of the frame;
 - a hand reaching past, a knock or a change of light that briefly changes the view is not
   misconduct; reviewers should check the clip of any flag.
+
+Since the desk view moved to the phone's front camera (2026-12-11; the candidate can now see the
+preview and aim the phone), it inherits the front camera's limits: on most phones a narrower field of
+view and a weaker sensor than the main back camera, so the screen-code QR on a laptop screen seen at a
+steep angle from the side, or in a dim room, is harder to read (more "cannot see the screen code"
+flags with a badly placed phone). The placement check reads the QR from the same view before the exam,
+so a placement that passes is one the worker can read. The candidate's own face is now expected in this
+view; a face there is not a second person (people are counted on the room view, the back camera).
 
 ### The room scan
 

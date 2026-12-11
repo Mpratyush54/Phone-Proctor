@@ -29,7 +29,7 @@ import { clipsForItem, clipView } from "./clips.js";
 export const WORKER_FINDING_TYPES = ["FACE_ABSENT", "MULTIPLE_FACES", "SCREEN_CODE_MISSING", "SCREEN_CODE_MISMATCH", "PHONE_VIEW_CHANGED", "SPEECH_DETECTED",
   // Tier 1 (#100): triggered, budgeted detectors (ai_worker/tier1.py).
   "SECOND_PERSON", "PHONE_ON_DESK", "BOOK_OR_PAPER", "IDENTITY_MISMATCH", "LOOKING_AWAY_PATTERN",
-  // Media health (#119): a watched track (phone back camera, laptop camera, screen share) muted or frozen.
+  // Media health (#119): a watched track (phone desk view, laptop camera, screen share) muted or frozen.
   "STREAM_STALLED",
   // Master parity (docs/master-parity.md): speech while the lips stay still (ai_worker/lips.py), repeated
   // glances at one spot off the screen (headpose.py GlanceTargetMonitor), an extra laptop or monitor (objects.py).
@@ -617,7 +617,7 @@ const ID = z.string().regex(/^[A-Za-z0-9:_.-]{8,100}$/);
 const MS = z.number().int().positive();
 const evidenceSchema = z.strictObject({
   track_sid: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
-  // phone:camera is the phone's desk view (back camera), phone:front its room view (#115).
+  // phone:camera is the phone's desk view (front camera since 2026-12-11), phone:front its room view (back camera, #115).
   stream: z.enum(["laptop:camera", "laptop:screen_share", "laptop:microphone", "phone:camera", "phone:front"]),
   from: MS,
   to: MS,

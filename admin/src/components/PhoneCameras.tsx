@@ -15,7 +15,7 @@ function PhoneSlot({ desk, sessionId, slot }: { desk: LiveKitDesk; sessionId: st
   const label = SLOT_LABELS[slot];
   const health = slotHealth(slot, { room: desk.state, published: tile.published, layer: tile.layer, hasTrack: !!tile.track, muted: tile.muted });
   const shown = healthBadge[health];
-  // Phones without a usable front camera publish only the desk view.
+  // Phones without a usable second camera publish only the desk view.
   const message = slot === "phoneFront" && health === "waiting" ? "No room view from this phone yet" : shown.message;
   return <figure className="phone-camera-slot">
     <figcaption><span>{label}</span>{shown.badge && <span className={`wall-feed-badge ${shown.tone ? `is-${shown.tone}` : ""}`}>{shown.badge}</span>}</figcaption>
@@ -26,8 +26,8 @@ function PhoneSlot({ desk, sessionId, slot }: { desk: LiveKitDesk; sessionId: st
 }
 
 /**
- * The candidate's phone cameras live (#115): the desk view (back camera: screen and desk) and the
- * room view (front camera), each in its own slot. Most phones show the room view only in short
+ * The candidate's phone cameras live (#115): the desk view (front camera: the candidate, desk and
+ * laptop screen) and the room view (back camera), each in its own slot. Most phones show the room view only in short
  * glances; between them its slot reads "Room view: glances only". Shown only when the exam uses
  * live media and the viewer may watch; it connects only when asked to.
  */
