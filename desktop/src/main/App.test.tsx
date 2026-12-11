@@ -91,7 +91,7 @@ describe("app screens", () => {
       expect([...list.querySelectorAll("li b")].map((b) => b.textContent)).toEqual(["Untitled - Notepad", "Downloads", "Settings"]);
       expect(list.textContent).toContain("File Explorer");
       expect(screen.queryByText(/^Continue$/)).toBeNull();
-      expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual(["Close them for me"]);
+      expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual(["Close them for me", "I can't close them"]);
     });
 
     it("Close them for me asks Rust to close them and shows what happened", async () => {
@@ -121,6 +121,29 @@ describe("app screens", () => {
       render(<App/>);
       await act(async () => undefined);
       expect((screen.getByText("Close them for me") as HTMLButtonElement).disabled).toBe(true);
+      expect((screen.getByText("I can't close them") as HTMLButtonElement).disabled).toBe(true);
+    });
+
+    it("a background tool says how to quit it", async () => {
+      transport({ get_state: { ...closing, other_apps: [{ id: 4242, title: "Discord", app: "Discord", background: true }] } });
+      render(<App/>);
+      await act(async () => undefined);
+      expect(screen.getByRole("list", { name: "Apps to close" }).textContent).toContain("icon near the clock");
+    });
+
+    it("I can't close them asks first, then lets the exam go on and never traps the candidate", async () => {
+      const t = transport({ get_state: closing, cannot_close_apps: { screen: "waiting", busy: false, can_reconnect: false, waiting: { title: "Waiting for your invigilator", detail: "" } } });
+      render(<App/>);
+      await act(async () => undefined);
+      await act(async () => { fireEvent.click(screen.getByText("I can't close them")); });
+      expect(t.calls.filter(([c]) => c === "cannot_close_apps")).toEqual([]);
+      expect(screen.getByRole("alertdialog").textContent).toContain("Your invigilator will see which apps you left open");
+      await act(async () => { fireEvent.click(screen.getByText("Back")); });
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      await act(async () => { fireEvent.click(screen.getByText("I can't close them")); });
+      await act(async () => { fireEvent.click(screen.getByText("Continue with them open")); });
+      expect(t.calls.filter(([c]) => c === "cannot_close_apps")).toEqual([["cannot_close_apps", undefined]]);
+      expect(screen.getByText("Waiting for your invigilator")).toBeTruthy();
     });
   });
 

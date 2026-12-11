@@ -14,6 +14,7 @@
     "allow-back-to-sign-in",
     "allow-submit-consent",
     "allow-retry",
-    "allow-close-other-apps"
+    "allow-close-other-apps",
+    "allow-cannot-close-apps"
   ]
 }

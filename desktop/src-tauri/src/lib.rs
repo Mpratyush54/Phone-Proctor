@@ -221,6 +221,7 @@ pub fn run() {
             commands::submit_consent,
             commands::retry,
             commands::close_other_apps,
+            commands::cannot_close_apps,
             commands::candidate_call,
             commands::candidate_join,
             commands::candidate_sign_in_again,
