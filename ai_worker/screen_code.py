@@ -1,4 +1,4 @@
-"""Screen-code check on the phone's back camera (Tier 0).
+"""Screen-code check on the phone's main view, its front camera (Tier 0).
 
 The exam page shows a rotating code with a QR copy (``PPSC1:<code>``). The worker decodes
 it from the phone's view and asks the control plane whether it is the session's current
