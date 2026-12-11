@@ -12,23 +12,30 @@
 //! and the hook thread reads the last answer from an atomic.
 //!
 //! Moving needs the current desktop's id, which the documented interface has no call for. It is
-//! taken from a window known to be on the current desktop:
+//! taken from:
 //! 1. the foreground window, when there is one and explorer says it is on the current desktop;
-//! 2. otherwise (the usual case right after a swipe: no foreground window) a window of our own,
-//!    created for the purpose: Windows puts a newly shown window on the current desktop. It is
-//!    1x1, fully transparent, click-through and never activated, and destroyed at once.
+//! 2. otherwise (the usual case right after a swipe: no foreground window) the id explorer itself
+//!    keeps for the shell under HKCU (`...\Explorer\VirtualDesktops\CurrentVirtualDesktop`; on
+//!    Windows 10 under `...\Explorer\SessionInfo\<session>\VirtualDesktops`). Only read, never
+//!    written. If it is ever stale the move changes nothing, the check after it says so, and the
+//!    next tick tries again.
+//!
+//! A window of our own created to find the current desktop (Windows puts a new window there) does
+//! not work: explorer gives a desktop id only to windows it shows on the taskbar, so a hidden helper
+//! has none (found on Windows 11 26300).
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use windows::core::{w, GUID, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND};
+use windows::core::{GUID, HSTRING};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY};
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
-use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 use crate::enforcer::Enforcer;
 
@@ -39,8 +46,6 @@ const OFF: u8 = 2;
 /// A check or move still running after this long is stuck (explorer hung): abandoned, and the
 /// next tick's request runs on a fresh worker.
 const STUCK_AFTER: Duration = Duration::from_millis(1500);
-/// How long a just-shown helper window may take to be given a desktop by explorer.
-const HELPER_WAIT: Duration = Duration::from_millis(500);
 
 thread_local! {
     /// Per worker thread: COM initialised, and the manager (dropped after an error, e.g. explorer
@@ -71,6 +76,13 @@ fn forget_manager() {
     MANAGER.with(|cell| cell.borrow_mut().1 = None);
 }
 
+/// Before a process that used these calls on its main thread exits: leak this thread's manager, so
+/// no COM proxy is released while the process is torn down (test tool).
+#[doc(hidden)]
+pub fn leak_thread_manager() {
+    let _ = MANAGER.try_with(|cell| std::mem::forget(cell.borrow_mut().1.take()));
+}
+
 fn on_current(manager: &IVirtualDesktopManager, window: HWND) -> Option<bool> {
     unsafe { manager.IsWindowOnCurrentVirtualDesktop(window) }.ok().map(|b| b.as_bool())
 }
@@ -79,7 +91,7 @@ fn desktop_of(manager: &IVirtualDesktopManager, window: HWND) -> Option<GUID> {
     unsafe { manager.GetWindowDesktopId(window) }.ok().filter(|id| *id != GUID::zeroed())
 }
 
-/// Where the current desktop's id came from (support trace and the VM check).
+/// The current desktop's id, and where it came from (support trace and the test tool).
 pub fn current_desktop_id(manager: &IVirtualDesktopManager, exam: HWND) -> Option<(GUID, &'static str)> {
     unsafe {
         let foreground = GetForegroundWindow();
@@ -89,60 +101,39 @@ pub fn current_desktop_id(manager: &IVirtualDesktopManager, exam: HWND) -> Optio
             }
         }
     }
-    helper_desktop_id(manager).map(|id| (id, "helper window"))
+    registry_current_desktop().map(|id| (id, "explorer's registry value"))
 }
 
-unsafe extern "system" fn helper_proc(window: HWND, msg: u32, wparam: windows::Win32::Foundation::WPARAM, lparam: windows::Win32::Foundation::LPARAM) -> windows::Win32::Foundation::LRESULT {
-    if msg == WM_MOUSEACTIVATE {
-        return windows::Win32::Foundation::LRESULT(MA_NOACTIVATE as isize);
-    }
-    DefWindowProcW(window, msg, wparam, lparam)
-}
-
-const HELPER_CLASS: PCWSTR = w!("PhoneProctorDesktopProbe");
-
-/// Show a tiny invisible window of our own (it goes onto the current desktop), read its desktop,
-/// destroy it. Not a tool window: explorer does not track those on a desktop. WS_EX_NOACTIVATE
-/// keeps it off the taskbar and never takes the focus.
-fn helper_desktop_id(manager: &IVirtualDesktopManager) -> Option<GUID> {
-    unsafe {
-        let module = GetModuleHandleW(PCWSTR::null()).ok().map(|m| HINSTANCE(m.0));
-        let class = WNDCLASSW { lpfnWndProc: Some(helper_proc), hInstance: module.unwrap_or_default(), lpszClassName: HELPER_CLASS, ..Default::default() };
-        RegisterClassW(&class); // fails harmlessly when already registered
-        let window = CreateWindowExW(
-            WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
-            HELPER_CLASS,
-            w!("Phone-Proctor Exam"),
-            WS_POPUP,
-            0,
-            0,
-            1,
-            1,
-            None,
-            None,
-            module,
-            None,
-        )
-        .ok()?;
-        let _ = SetLayeredWindowAttributes(window, COLORREF(0), 0, LWA_ALPHA);
-        let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
-        let started = Instant::now();
-        let mut id = None;
-        while started.elapsed() < HELPER_WAIT {
-            let mut msg = MSG::default();
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            id = desktop_of(manager, window);
-            if id.is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(15));
+/// Explorer's own record of the desktop shown (read only).
+fn registry_current_desktop() -> Option<GUID> {
+    let read = |key: &str| -> Option<GUID> {
+        let mut data = [0u8; 16];
+        let mut size = data.len() as u32;
+        let status = unsafe {
+            RegGetValueW(HKEY_CURRENT_USER, &HSTRING::from(key), &HSTRING::from("CurrentVirtualDesktop"), RRF_RT_REG_BINARY, None, Some(data.as_mut_ptr().cast()), Some(&mut size))
+        };
+        if status.is_err() || size != 16 {
+            return None;
         }
-        let _ = DestroyWindow(window);
-        id
-    }
+        guid_from_bytes(&data).filter(|g| *g != GUID::zeroed())
+    };
+    const EXPLORER: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer";
+    read(&format!(r"{EXPLORER}\VirtualDesktops")).or_else(|| {
+        let mut session = 0u32;
+        unsafe { ProcessIdToSessionId(std::process::id(), &mut session) }.ok()?;
+        read(&format!(r"{EXPLORER}\SessionInfo\{session}\VirtualDesktops"))
+    })
+}
+
+/// A GUID as stored in binary (Data1..Data3 little-endian, Data4 as bytes).
+pub fn guid_from_bytes(bytes: &[u8]) -> Option<GUID> {
+    let b: &[u8; 16] = bytes.try_into().ok()?;
+    Some(GUID {
+        data1: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        data2: u16::from_le_bytes([b[4], b[5]]),
+        data3: u16::from_le_bytes([b[6], b[7]]),
+        data4: [b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]],
+    })
 }
 
 /// Worker: is `window` on the current desktop; if not and a move is wanted, move it there.
@@ -256,4 +247,39 @@ pub fn describe(window: u64) -> String {
         desktop_of(&manager, target),
         current_desktop_id(&manager, target)
     )
+}
+
+/// Test tool: how long each explorer call takes (ms), on this thread.
+#[doc(hidden)]
+pub fn bench(window: u64) -> String {
+    let t = Instant::now();
+    let Some(manager) = manager() else { return "IVirtualDesktopManager unavailable".into() };
+    let created = t.elapsed().as_millis();
+    let t = Instant::now();
+    let on = on_current(&manager, hwnd(window));
+    let check = t.elapsed().as_millis();
+    let t = Instant::now();
+    let on_again = on_current(&manager, hwnd(window));
+    let check_again = t.elapsed().as_millis();
+    let t = Instant::now();
+    let id = desktop_of(&manager, hwnd(window));
+    let desktop = t.elapsed().as_millis();
+    let t = Instant::now();
+    let registry = registry_current_desktop();
+    let reg = t.elapsed().as_millis();
+    format!("create={created}ms on_current={on:?} {check}ms again={on_again:?} {check_again}ms desktop={id:?} {desktop}ms registry={registry:?} {reg}ms")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explorers_binary_desktop_id_reads_as_the_guid_explorer_reports() {
+        // Read on Windows 11 26300: the registry bytes, and the id IVirtualDesktopManager gave for a
+        // window on that desktop.
+        let bytes = [0xE4, 0x67, 0x0C, 0x0B, 0x08, 0x94, 0x4B, 0x47, 0xAF, 0xF9, 0x73, 0xAD, 0x25, 0x8C, 0x63, 0x95];
+        assert_eq!(format!("{:?}", guid_from_bytes(&bytes).unwrap()), "0B0C67E4-9408-474B-AFF9-73AD258C6395");
+        assert!(guid_from_bytes(&bytes[..15]).is_none());
+    }
 }

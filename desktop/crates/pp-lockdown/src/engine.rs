@@ -84,6 +84,9 @@ const STUBBORN_AFTER_S: f64 = 0.5;
 /// No foreground window at all for this long, although the exam window is forced back every
 /// tick, is a leave (a switch in progress settles well within it).
 const NO_FOREGROUND_LEAVE_S: f64 = 1.0;
+/// A leave is counted when it ends, or after this long: time for the (asynchronous) virtual desktop
+/// check to say whether it was a switch to another desktop.
+const CLASSIFY_LEAVE_S: f64 = 0.5;
 const DISMISS_EVERY_S: f64 = 1.0;
 
 /// Support diagnostics: `PHONE_PROCTOR_LOCKDOWN_TRACE=<file>` (or an existing
@@ -357,6 +360,9 @@ struct TickCtx {
 fn tick_fn(ctx: TickCtx) -> TickFn {
     let TickCtx { shared, os, clock, window, own_pid, log_only, hung_after_s } = ctx;
     let mut lost_since: Option<f64> = None;
+    // The leave in progress: counted yet, and seen on another virtual desktop.
+    let mut leave_noted = false;
+    let mut leave_desktop = false;
     let mut no_foreground_since: Option<f64> = None;
     let mut secure = false;
     let mut next_topmost = 0.0;
@@ -399,8 +405,12 @@ fn tick_fn(ctx: TickCtx) -> TickFn {
                 } else {
                     no_foreground_since = None;
                 }
+                let leave_note = |desktop: bool| if desktop { Note::VirtualDesktop } else { Note::Returned };
                 if ours && !off_desktop {
                     // The exam window or one of the app's own dialogs (an invigilator warning).
+                    if lost_since.is_some() && !leave_noted {
+                        shared.note(leave_note(leave_desktop));
+                    }
                     lost_since = None;
                     if !log_only && now >= next_topmost {
                         next_topmost = now + TOPMOST_EVERY_S;
@@ -411,21 +421,22 @@ fn tick_fn(ctx: TickCtx) -> TickFn {
                         os.cover_other_monitors(window);
                     }
                 } else {
-                    if lost_since.is_none() {
-                        // Another virtual desktop, or another app in front, is a leave at once. No
-                        // foreground at all is a switch in progress, unless it lasts.
-                        let no_foreground_for = no_foreground_since.map_or(0.0, |since| now - since);
-                        let note = if off_desktop {
-                            Some(Note::VirtualDesktop)
-                        } else if fg != 0 || no_foreground_for >= NO_FOREGROUND_LEAVE_S {
-                            Some(Note::Returned)
-                        } else {
-                            None
-                        };
-                        if let Some(note) = note {
-                            lost_since = Some(now);
-                            shared.note(note);
-                            trace(&format!("foreground lost {now:.3} to {fg:#x} pid {} ({note:?})", if fg == 0 { 0 } else { os.window_pid(fg) }));
+                    // Another virtual desktop, or another app in front, is a leave at once. No
+                    // foreground at all is a switch in progress, unless it lasts.
+                    let no_foreground_for = no_foreground_since.map_or(0.0, |since| now - since);
+                    if lost_since.is_none() && (off_desktop || fg != 0 || no_foreground_for >= NO_FOREGROUND_LEAVE_S) {
+                        lost_since = Some(now);
+                        leave_noted = false;
+                        leave_desktop = false;
+                        trace(&format!("foreground lost {now:.3} to {fg:#x} pid {} (other desktop: {off_desktop})", if fg == 0 { 0 } else { os.window_pid(fg) }));
+                    }
+                    if let Some(since) = lost_since {
+                        // Counted once per leave: as a desktop switch if the check says so before
+                        // it is counted (it answers a tick or two late).
+                        leave_desktop |= off_desktop;
+                        if !leave_noted && (leave_desktop || now - since >= CLASSIFY_LEAVE_S) {
+                            leave_noted = true;
+                            shared.note(leave_note(leave_desktop));
                         }
                     }
                     if !log_only {
@@ -506,6 +517,8 @@ mod tests {
         /// The virtual desktop the exam window is on.
         exam_desktop: u32,
         moved: Vec<u64>,
+        /// The next this many desktop checks cannot tell yet (the worker answers a tick or two late).
+        unknown_checks: u32,
     }
 
     /// Stands in for user32: records every call; the hook loop blocks until stopped like the real one.
@@ -644,7 +657,11 @@ mod tests {
             self.st().covers += 1;
         }
         fn window_on_current_desktop(&self, window: u64) -> Option<bool> {
-            let st = self.st();
+            let mut st = self.st();
+            if st.unknown_checks > 0 {
+                st.unknown_checks -= 1;
+                return None;
+            }
             let current = st.current_desktop?;
             Some(window != EXAM || st.exam_desktop == current)
         }
@@ -951,10 +968,11 @@ mod tests {
         os.tick();
         assert_eq!(os.st().forced, vec![EXAM]);
         assert_eq!(os.st().foreground, EXAM);
+        os.tick(); // back in front: the loss is over, and counted
         clock.advance(2.0);
         assert_eq!(engine.drain(false), vec![serde_json::json!({"action": "returned", "count": 1})]);
-        os.tick(); // back in front: the loss is over
         os.st().foreground = OTHER;
+        os.tick();
         os.tick();
         clock.advance(2.0);
         assert_eq!(actions(&engine.drain(false)), vec!["returned"]);
@@ -965,11 +983,12 @@ mod tests {
         let (mut engine, os, clock) = make(false);
         engine.engage(EXAM, &policy(&[])).unwrap();
         os.st().forced.clear();
-        for _ in 0..5 {
+        for _ in 0..8 {
             os.st().foreground = OTHER; // e.g. an elevated Task Manager that refuses to yield
             os.tick();
+            clock.advance(0.1);
         }
-        assert_eq!(os.st().forced.len(), 5);
+        assert_eq!(os.st().forced.len(), 8);
         clock.advance(2.0);
         assert_eq!(engine.drain(false), vec![serde_json::json!({"action": "returned", "count": 1})]);
     }
@@ -1042,6 +1061,29 @@ mod tests {
             (st.exam_desktop, st.foreground)
         };
         assert_eq!((desktop, foreground), (2, EXAM));
+        clock.advance(2.0);
+        events.extend(engine.drain(true));
+        assert_eq!(events, vec![serde_json::json!({"action": "returned", "count": 1, "virtual_desktop": 1})]);
+    }
+
+    #[test]
+    fn a_desktop_check_that_answers_late_still_counts_the_switch_as_one() {
+        let (mut engine, os, clock) = make(false);
+        os.st().current_desktop = Some(1);
+        os.st().exam_desktop = 1;
+        engine.engage(EXAM, &policy(&[])).unwrap();
+        let mut events = engine.drain(true);
+        swipe_to_another_desktop(&os);
+        {
+            let mut st = os.st();
+            st.foreground = OTHER; // an app on desktop 2 is in front at once
+            st.unknown_checks = 2;
+        }
+        for _ in 0..6 {
+            os.tick();
+            clock.advance(0.1);
+        }
+        assert_eq!(os.st().exam_desktop, 2, "moved once the check answered");
         clock.advance(2.0);
         events.extend(engine.drain(true));
         assert_eq!(events, vec![serde_json::json!({"action": "returned", "count": 1, "virtual_desktop": 1})]);
