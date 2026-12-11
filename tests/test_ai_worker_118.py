@@ -433,7 +433,8 @@ def test_service_feeds_tier0_face_counts_to_the_identity_trigger(monkeypatch):
     worker = AiWorker(WorkerConfig(api="http://cp", token="t", exam_id="e"), control=FakeControl())
     seen = []
     tier1 = types.SimpleNamespace(frame=lambda frame, at, authorized, steps: ([], None),
-                                  note_faces=lambda at, count: seen.append((at, count)))
+                                  note_faces=lambda at, count: seen.append((at, count)),
+                                  tier0=lambda frame, at, rows, authorized: [])
     counter = types.SimpleNamespace(count=lambda frame: (0, 0.0))
     view = LaptopView(SESSION, "TR", types.SimpleNamespace(observe=lambda *a: []), counter, tier1)
     worker.in_exam = {SESSION}

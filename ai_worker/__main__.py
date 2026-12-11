@@ -19,6 +19,10 @@ Environment:
   AI_WORKER_TIER1_FPS      Tier 1 frames per second across all sessions (default 4)
   AI_WORKER_TIER1_RISK     risk score at which a session gets Tier 1 (default 4)
   AI_WORKER_AUDIT_RATE     share of sessions randomly audited every 5 minutes (default 0.05)
+  AI_WORKER_DESK_OBJECTS_S routine object pass on each phone desk view every N seconds (default 30; 0 = only
+                           when Tier 1 is triggered)
+  AI_WORKER_MESH           1 (default) runs the face mesh on the laptop camera (eyes for gaze, lips for
+                           SPEECH_NOT_CANDIDATE); 0 keeps head pose only
   AI_WORKER_OUTBOX         SQLite file keeping undelivered findings across crashes and restarts
                            (default .local/ai-worker/outbox-<exam id>.sqlite; "off" keeps them in memory only).
                            A sharded worker adds -shard<i>of<n> to the file name.
@@ -99,6 +103,8 @@ def config_from(argv: list[str] | None = None, env: dict[str, str] | None = None
                         tier1_pose_fps_max=max(0.1, float(env.get("AI_WORKER_POSE_FPS_MAX", "48"))),
                         tier1_risk=float(env.get("AI_WORKER_TIER1_RISK", "4")),
                         audit_rate=min(1.0, max(0.0, float(env.get("AI_WORKER_AUDIT_RATE", "0.05")))),
+                        desk_objects_s=max(0.0, float(env.get("AI_WORKER_DESK_OBJECTS_S", "30"))),
+                        mesh=env.get("AI_WORKER_MESH", "1").strip() not in ("0", "false", "off"),
                         outbox_path=outbox_path, shard_index=shard_index, shard_count=shard_count, cv_threads=cv_threads)
 
 

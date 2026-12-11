@@ -39,6 +39,19 @@ skipped, never queued, so a busy worker falls behind on coverage, not on latency
 Tier 0 first (#154 item 4): the worker's load governor (health.py) sets ``Tier1Scheduler.scale``
 from how well Tier 0 keeps its sampling rate. Both buckets refill at ``scale`` times their budget,
 and at 0 routine Tier 1 is off; an open pre-exam window is never shed.
+
+Continuous checks that live here because they need Tier 1's baselines and models:
+
+* Looking away on every Tier 0 sample of the laptop camera (``TrackTier1.tier0``): head pose from
+  the Tier 0 face count's YuNet landmarks (free), and, when the session's baseline has gaze angles
+  or speech was heard in the last seconds, the face mesh (facemesh.py, about 6 ms) for the eyes and
+  the mouth (lips.py). The mesh is the first thing shed after Tier 1: it stops while the governor
+  holds Tier 1 at 0, and the head-pose check goes on.
+* The phone's desk view gets a routine object pass every ``desk_objects_s`` (default 30 s) from the
+  objects bucket, also when nothing triggers Tier 1; a pass that sees something asks for a few
+  closer samples (``CONFIRM_MS``) so the 3-of-5 rule decides in seconds, not minutes. Its object
+  episodes then end through that rule, not when a trigger ends. A muted desk view (the phone shows
+  its front camera) gets no object pass.
 """
 
 from __future__ import annotations
@@ -54,11 +67,13 @@ from typing import Callable
 
 import numpy as np
 
+from ai_worker.facemesh import FaceMesh, GazeAngles, eye_gaze, gaze_angles, mouth_opening
 from ai_worker.findings import Finding
-from ai_worker.headpose import Baseline, LookingAwayMonitor, Pose, head_pose, landmarks_of
+from ai_worker.headpose import Baseline, GlanceTargetMonitor, LookingAwayMonitor, Pose, head_pose, landmarks_of
 from ai_worker.identity import (ID_FACE_AREA_RATIO, MAX_CHECK_FACES, MIN_LIVE_FRAMES, FaceAnalyzer, IdentityMonitor, IdVerdict,
                                 TemplateStore, card_regions, cosine, face_area, id_face_verdict, split_id_faces, template)
-from ai_worker.objects import ObjectDetector, ObjectMonitor, summarize
+from ai_worker.lips import MAX_YAW_DEG, WINDOW_MS as LIP_WINDOW_MS, LipSyncMonitor, SpeechTimeline
+from ai_worker.objects import Counts, ObjectDetector, ObjectMonitor, summarize
 
 log = logging.getLogger("ai_worker.tier1")
 
@@ -72,7 +87,8 @@ CALIBRATION_EXTEND_MS = 30_000
 BASELINE_RETRY_MS = 180_000
 #: ... once this many head poses are in.
 BASELINE_RETRY_SAMPLES = 20
-
+#: A routine desk-view object pass that sees something asks for closer samples this long.
+CONFIRM_MS = 20_000
 
 @dataclass
 class Tier1Config:
@@ -93,6 +109,10 @@ class Tier1Config:
     audit_duration_s: float = 60.0
     #: A track that has not asked for this long no longer counts for the fair share.
     active_window_s: float = 3.0
+    #: Routine object pass on the phone's desk view every this many seconds (0: only when triggered).
+    desk_objects_s: float = 30.0
+    #: Face mesh (mouth and eyes) on the laptop camera; off: head pose only.
+    mesh: bool = True
 
 
 POOL_OBJECTS = "objects"
@@ -274,8 +294,11 @@ class Tier1Runtime:
         self.templates = TemplateStore()
         self.baselines: dict[str, Baseline] = {}
         self.selfies: dict[str, deque[tuple[int, np.ndarray]]] = {}
-        self.poses: dict[str, deque[tuple[int, Pose]]] = {}
+        #: Head poses (and gaze angles when the eyes were read) for calibration windows.
+        self.poses: dict[str, deque[tuple[int, Pose, GazeAngles | None]]] = {}
         self.open_episodes: dict[str, set[str]] = {}
+        #: When each session's laptop microphone heard speech (lips.py), written by its SpeechMonitor.
+        self.timelines: dict[str, SpeechTimeline] = {}
         #: Models found missing (or altered): their detectors stay off.
         self.unavailable: set[str] = set()
         self._still_analyzer: FaceAnalyzer | None = None
@@ -286,6 +309,9 @@ class Tier1Runtime:
         self._models_lock = threading.Lock()
         self._shared_detector: SharedModel | None = None
         self._shared_analyzer: SharedModel | None = None
+        self._shared_mesh: SharedModel | None = None
+        if not self.scheduler.config.mesh:
+            self.unavailable.add("mesh")
 
     # ------------------------------------------------------------ state
 
@@ -304,7 +330,7 @@ class Tier1Runtime:
         self.scheduler.expected_tracks = len(listed)
         with self._lock:
             self.templates.keep_only(listed)
-            for store in (self.baselines, self.selfies, self.poses, self.open_episodes):
+            for store in (self.baselines, self.selfies, self.poses, self.open_episodes, self.timelines):
                 for session_id in [s for s in store if s not in listed]:
                     del store[session_id]
 
@@ -316,6 +342,21 @@ class Tier1Runtime:
             self.selfies.clear()
             self.poses.clear()
             self.open_episodes.clear()
+            self.timelines.clear()
+
+    def timeline(self, session_id: str, track_sid: str | None = None) -> SpeechTimeline:
+        """The session's speech timeline (created by its microphone track; `track_sid` names it)."""
+        with self._lock:
+            timeline = self.timelines.get(session_id)
+            if timeline is None:
+                timeline = self.timelines[session_id] = SpeechTimeline(track_sid or "")
+            elif track_sid:
+                timeline.track_sid = track_sid
+            return timeline
+
+    def mesh_allowed(self) -> bool:
+        """The face mesh runs on Tier 0 samples unless the governor has shed all of Tier 1 (#154)."""
+        return "mesh" not in self.unavailable and self.scheduler.scale > 0.0
 
     def reasons(self, session_id: str, precheck: bool = False) -> list[str]:
         return self.scheduler.reasons(session_id, self.clock(), bool(self.open_episodes.get(session_id)), precheck)
@@ -337,6 +378,20 @@ class Tier1Runtime:
                 analyzer = self._load_face_analyzer()
                 self._shared_analyzer = SharedModel(analyzer) if analyzer is not None else None
             return self._shared_analyzer  # type: ignore[return-value]
+
+    def face_mesh(self) -> FaceMesh | None:
+        """The worker's one face-mesh model (mouth and eyes), shared by every laptop track."""
+        with self._models_lock:
+            if self._shared_mesh is None and "mesh" not in self.unavailable:
+                try:
+                    self._shared_mesh = SharedModel(FaceMesh(self.model_dir))
+                except (FileNotFoundError, ValueError) as error:
+                    self.unavailable.add("mesh")
+                    log.warning("face mesh unavailable", extra={"error": str(error)})
+                except Exception as error:  # cv2.error: an OpenCV that cannot read the model
+                    self.unavailable.add("mesh")
+                    log.warning("face mesh unavailable", extra={"error": type(error).__name__})
+            return self._shared_mesh  # type: ignore[return-value]
 
     def _load_object_detector(self) -> ObjectDetector | None:
         if "objects" in self.unavailable:
@@ -370,15 +425,19 @@ class Tier1Runtime:
             rows = self.selfies.setdefault(session_id, deque(maxlen=KEEP_SAMPLES))
             rows.append((at, embedding))
 
-    def record_pose(self, session_id: str, at: int, pose: Pose) -> None:
+    def record_pose(self, session_id: str, at: int, pose: Pose, gaze: GazeAngles | None = None) -> None:
         with self._lock:
             rows = self.poses.setdefault(session_id, deque(maxlen=KEEP_SAMPLES))
-            rows.append((at, pose))
+            rows.append((at, pose, gaze))
 
     def window_poses(self, session_id: str, started_at: int, ended_at: int) -> list[Pose]:
         """Head poses recorded in a gaze_calibration window (worker clock), for its verdict."""
         with self._lock:
-            return [p for at, p in self.poses.get(session_id, ()) if started_at <= at <= ended_at]
+            return [p for at, p, _g in self.poses.get(session_id, ()) if started_at <= at <= ended_at]
+
+    def _window(self, session_id: str, started_at: int, ended_at: int) -> tuple[list[Pose], list[GazeAngles]]:
+        rows = [(p, g) for at, p, g in self.poses.get(session_id, ()) if started_at <= at <= ended_at]
+        return [p for p, _g in rows], [g for _p, g in rows if g is not None]
 
     def calibration_end(self, session_id: str, started_at: int, ended_at: int, now: int) -> int | None:
         """Effective end of a gaze_calibration window: its end when it holds MIN_BASELINE_SAMPLES head
@@ -386,7 +445,7 @@ class Tier1Runtime:
         later. None while still collecting."""
         from ai_worker.headpose import MIN_BASELINE_SAMPLES
         with self._lock:
-            times = sorted(at for at, _p in self.poses.get(session_id, ()) if started_at <= at <= ended_at + CALIBRATION_EXTEND_MS)
+            times = sorted(at for at, _p, _g in self.poses.get(session_id, ()) if started_at <= at <= ended_at + CALIBRATION_EXTEND_MS)
         if sum(1 for at in times if at <= ended_at) >= MIN_BASELINE_SAMPLES:
             return ended_at
         if len(times) >= MIN_BASELINE_SAMPLES:
@@ -402,10 +461,10 @@ class Tier1Runtime:
         with self._lock:
             if session_id in self.baselines:
                 return None
-            poses = [p for at, p in self.poses.get(session_id, ()) if started_at <= at <= now]
+            poses, gazes = self._window(session_id, started_at, now)
             if len(poses) < (MIN_BASELINE_SAMPLES if final else BASELINE_RETRY_SAMPLES):
                 return None
-            baseline = Baseline.from_poses(poses)
+            baseline = Baseline.from_poses(poses, gazes)
             if baseline is None:
                 return None
             self.baselines[session_id] = baseline
@@ -418,8 +477,8 @@ class Tier1Runtime:
     def calibrate(self, session_id: str, started_at: int, ended_at: int) -> Baseline | None:
         """Head-pose baseline from the gaze_calibration window (worker clock)."""
         with self._lock:
-            poses = [p for at, p in self.poses.get(session_id, ()) if started_at <= at <= ended_at]
-        baseline = Baseline.from_poses(poses)
+            poses, gazes = self._window(session_id, started_at, ended_at)
+        baseline = Baseline.from_poses(poses, gazes)
         if baseline is not None:
             self.baselines[session_id] = baseline
             self.counters["tier1.calibrated"] += 1
@@ -468,9 +527,18 @@ class TrackTier1:
         self.laptop = stream == "laptop:camera"
         self.objects = ObjectMonitor(session_id, track_sid, stream)
         self.gaze = LookingAwayMonitor(session_id, track_sid, stream) if self.laptop else None
+        self.targets = GlanceTargetMonitor(session_id, track_sid, stream) if self.laptop else None
+        self.lips = LipSyncMonitor(session_id, track_sid, stream) if self.laptop else None
         self.identity = IdentityMonitor(session_id, track_sid, stream, rng=runtime.scheduler.rng) if self.laptop else None
         self._detector: ObjectDetector | None = None
         self._analyzer: FaceAnalyzer | None = None
+        self._mesh: FaceMesh | None = None
+        #: Routine object passes (phone desk view): the last one, and closer samples asked for until then.
+        self.desk = stream == "phone:camera" and runtime.scheduler.config.desk_objects_s > 0
+        self.last_routine: int | None = None
+        self.confirm_until = 0
+        #: Tier 0's sampling interval (seconds), which bounds the gap between looking-away samples.
+        self.tier0_interval: float | None = None
         self._loaded: set[str] = set()
         #: id_face window: faces in the last analysed frame much smaller than the candidate's and not
         #: on a detected card. The card's photo with a faint outline, or someone far behind: review.
@@ -479,6 +547,8 @@ class TrackTier1:
         self.exam_since: int | None = None
         #: Seconds spent in frame() so far (#154): the worker charges them to Tier 1, not to the Tier 0 pacer.
         self.spent = 0.0
+        #: Seconds spent in tier0() (looking away, face mesh): Tier 0's, measured for the benchmark and stats.
+        self.tier0_spent = 0.0
 
     def note_faces(self, at: int, count: int) -> None:
         """Tier 0 face count of a sampled frame: a face reappearing after an absence, or the number
@@ -507,12 +577,20 @@ class TrackTier1:
         return (self.identity is not None and authorized and self.session_id in self.runtime.templates
                 and self.identity.due(at))
 
-    def wanted(self, authorized: bool, steps: set[str], at: int) -> bool:
+    def _routine_due(self, authorized: bool, at: int, muted: bool = False) -> bool:
+        """The desk view's routine object pass, or the closer samples one asked for, is due."""
+        if not (self.desk and authorized) or muted:
+            return False
+        if at < self.confirm_until:
+            return True
+        return self.last_routine is None or at - self.last_routine >= self.runtime.scheduler.config.desk_objects_s * 1000
+
+    def wanted(self, authorized: bool, steps: set[str], at: int, muted: bool = False) -> bool:
         """Should this track sample frames for Tier 1 now (before the budget decides)?"""
         if self._pre(steps):
             return True
         return authorized and (bool(self.runtime.reasons(self.session_id)) or self._identity_due(authorized, at)
-                               or self._calibrating(authorized, at))
+                               or self._calibrating(authorized, at) or self._routine_due(authorized, at, muted))
 
     def interval(self, steps: set[str] | None = None) -> float:
         return self.runtime.scheduler.interval(self.key, priority=bool(self._pre(steps or set())))
@@ -529,18 +607,102 @@ class TrackTier1:
             if self._analyzer is not None and self.gaze is not None and self.identity is not None:
                 self.gaze.episode.version = self._analyzer.pose_version
                 self.identity.episode.version = self._analyzer.version
+                if self.targets is not None:
+                    self.targets.episode.version = self._analyzer.pose_version
         return self._detector, self._analyzer
 
-    def frame(self, frame: np.ndarray, at: int, authorized: bool, steps: set[str]) -> tuple[list[Finding], int | None]:
+    def _face_mesh(self) -> FaceMesh | None:
+        if not self.laptop:
+            return None
+        if "mesh" not in self._loaded:
+            self._loaded.add("mesh")
+            self._mesh = self.runtime.face_mesh()
+            if self._mesh is not None and self.lips is not None:
+                self.lips.episode.version = self._mesh.version
+        return self._mesh
+
+    def mesh_features(self, frame: np.ndarray, row, pose: Pose | None) -> tuple[GazeAngles | None, float | None]:
+        """Gaze angles (head pose plus the eyes) and the mouth opening of the face in `row`, from the
+        face mesh. (None, None) when the mesh is unavailable or does not see a face."""
+        mesh = self._face_mesh()
+        if mesh is None or row is None:
+            return None, None
+        try:
+            result = mesh.landmarks(frame, row)
+        except Exception as error:  # a malformed row or an OpenCV error must not cost the frame's other checks
+            self.runtime.counters["tier1.mesh_errors"] += 1
+            log.debug("face mesh failed", extra={"error": type(error).__name__})
+            return None, None
+        self.runtime.counters["tier1.runs.mesh"] += 1
+        if result is None:
+            return None, None
+        eyes = eye_gaze(frame, result.points)
+        gaze = gaze_angles(pose.yaw, pose.pitch, eyes) if eyes is not None and pose is not None else None
+        # A face turned far from the camera has no reliable mouth reading.
+        mouth = mouth_opening(result.points) if pose is None or abs(pose.yaw) <= MAX_YAW_DEG else None
+        return gaze, mouth
+
+    def _set_gap(self, interval_s: float) -> None:
+        """Samples further apart break an excursion: Tier 0 and Tier 1 both feed the monitors, so the
+        closer of their sampling intervals sets the limit."""
+        if self.tier0_interval is not None:
+            interval_s = min(interval_s, self.tier0_interval)
+        if self.gaze is not None and self.targets is not None:
+            self.gaze.max_gap_ms = self.targets.max_gap_ms = self.gaze.max_gap_ms_for(interval_s)
+
+    def _look(self, at: int, pose: Pose | None, gaze: GazeAngles | None, interval_s: float) -> list[Finding]:
+        """One looking-away sample for both monitors (Tier 0 or Tier 1), against the session's baseline."""
+        if self.gaze is None or self.targets is None:
+            return []
+        self._set_gap(interval_s)
+        baseline = self.runtime.baselines.get(self.session_id)
+        self.gaze.baseline = self.targets.baseline = baseline
+        if baseline is None:
+            return []
+        self.runtime.counters["tier1.runs.head_pose"] += 1
+        return self.gaze.observe(at, pose, gaze) + self.targets.observe(at, pose, gaze)
+
+    def tier0(self, frame: np.ndarray, at: int, rows, authorized: bool, interval_s: float | None = None) -> list[Finding]:
+        """A Tier 0 sample of the laptop camera (in the exam, camera not muted): looking away from the
+        face count's YuNet landmarks (`rows`, source-frame pixels; None from the Haar fallback), and
+        the face mesh for the eyes and lips when the baseline uses the eyes or speech was heard.
+        The mesh is skipped while the load governor has shed all of Tier 1."""
+        if not self.laptop or not authorized or rows is None:
+            return []
+        started = time.perf_counter()
+        try:
+            interval_s = interval_s or self.tier0_interval or 1.0
+            self.tier0_interval = interval_s
+            runtime = self.runtime
+            height, width = frame.shape[:2]
+            main = max(rows, key=face_area) if len(rows) else None
+            pose = head_pose(landmarks_of(main), width, height) if main is not None else None
+            baseline = runtime.baselines.get(self.session_id)
+            timeline = runtime.timelines.get(self.session_id)
+            speech = timeline is not None and timeline.speech_ms(at - LIP_WINDOW_MS, at + 1_000) > 0
+            gaze = mouth = None
+            if main is not None and (speech or (baseline is not None and baseline.has_gaze)):
+                if runtime.mesh_allowed():
+                    gaze, mouth = self.mesh_features(frame, main, pose)
+                else:
+                    runtime.counters["tier0.mesh_shed"] += 1
+            out = self._look(at, pose, gaze, interval_s)
+            if self.lips is not None:
+                out += self.lips.observe(at, mouth, timeline)
+            return out
+        finally:
+            self.tier0_spent += time.perf_counter() - started
+
+    def frame(self, frame: np.ndarray, at: int, authorized: bool, steps: set[str], muted: bool = False) -> tuple[list[Finding], int | None]:
         """Run the Tier 1 detectors this frame calls for. Returns findings and, when the webcam
         faces were analysed, the number of live faces (the ID card's photo not counted)."""
         started = time.perf_counter()
         try:
-            return self._frame(frame, at, authorized, steps)
+            return self._frame(frame, at, authorized, steps, muted)
         finally:
             self.spent += time.perf_counter() - started
 
-    def _frame(self, frame: np.ndarray, at: int, authorized: bool, steps: set[str]) -> tuple[list[Finding], int | None]:
+    def _frame(self, frame: np.ndarray, at: int, authorized: bool, steps: set[str], muted: bool = False) -> tuple[list[Finding], int | None]:
         runtime = self.runtime
         counters = runtime.counters
         pre = self._pre(steps)
@@ -548,31 +710,35 @@ class TrackTier1:
         triggered = authorized and any(r != "precheck" for r in reasons)
         identity_due = self._identity_due(authorized, at)
         calibrating = self._calibrating(authorized, at)
+        routine = self._routine_due(authorized, at, muted)
         out: list[Finding] = []
-        if not triggered and self.objects.open:
+        if not triggered and not self.desk and self.objects.open:
             # The trigger is gone: we stop looking, so the episode ends at the last observation.
+            # (The desk view keeps its routine passes, so its episodes end by the 3-of-5 rule.)
             out += self.objects.close()
         if (self.exam_since is not None and not calibrating and self.session_id not in runtime.baselines
                 and at - self.exam_since > BASELINE_RETRY_MS):
             # The retry window is over: use what it collected, if at all usable.
             runtime.calibrate_in_exam(self.session_id, self.exam_since, at, final=True)
-        if not (triggered or pre or identity_due or calibrating):
+        if not (triggered or pre or identity_due or calibrating or routine):
             return out, None
         now = runtime.clock()
         # Laptop: faces / pose / identity from the pose bucket, objects only if the objects bucket
-        # also admits this frame. Phone: objects only. An open check window has priority.
+        # also admits this frame. Phone: objects only (triggered, or the desk view's routine pass;
+        # never while the desk view is muted). An open check window has priority.
         faces_ok = self.laptop and runtime.scheduler.admit(self.key, now, POOL_POSE, priority=bool(pre))
-        objects_ok = triggered and runtime.scheduler.admit(self.key, now, POOL_OBJECTS)
+        objects_ok = ((triggered and not muted) or routine) and runtime.scheduler.admit(self.key, now, POOL_OBJECTS)
         if not (faces_ok or objects_ok):
             counters["tier1.skipped"] += 1
             return out, None
         counters["tier1.frames"] += 1
         for reason in reasons:
             counters[f"tier1.trigger.{reason}"] += 1
+        if routine and not triggered:
+            counters["tier1.trigger.routine"] += 1
         detector, analyzer = self._models()
         live_count: int | None = None
-        if self.gaze is not None:
-            self.gaze.max_gap_ms = self.gaze.max_gap_ms_for(self.interval())
+        self._set_gap(self.interval())
         if analyzer is not None and faces_ok:
             height, width = frame.shape[:2]
             faces = analyzer.faces(frame)
@@ -595,15 +761,18 @@ class TrackTier1:
             if "id_face" in pre and main is not None and analyzer.can_embed:
                 runtime.record_selfie(self.session_id, at, analyzer.embed(frame, main))
                 counters["tier1.runs.identity"] += 1
+            # Eyes and lips from the face mesh: for the gaze baseline, and the in-exam checks.
+            gaze = mouth = None
+            if main is not None and ("gaze_calibration" in pre or calibrating or authorized):
+                gaze, mouth = self.mesh_features(frame, main, pose)
             if ("gaze_calibration" in pre or calibrating) and pose is not None:
-                runtime.record_pose(self.session_id, at, pose)
+                runtime.record_pose(self.session_id, at, pose, gaze)
                 if calibrating and self.exam_since is not None:
                     runtime.calibrate_in_exam(self.session_id, self.exam_since, at)
-            if triggered and self.gaze is not None:
-                self.gaze.baseline = runtime.baselines.get(self.session_id)
-                if self.gaze.baseline is not None:
-                    counters["tier1.runs.head_pose"] += 1
-                    out += self.gaze.observe(at, pose)
+            if triggered:
+                out += self._look(at, pose, gaze, self.interval())
+            if authorized and self.lips is not None:
+                out += self.lips.observe(at, mouth, runtime.timelines.get(self.session_id))
             if identity_due and self.identity is not None:
                 enrolled = runtime.templates.get(self.session_id)
                 similarity = main_similarity = None
@@ -623,13 +792,29 @@ class TrackTier1:
         if objects_ok and detector is not None:
             detections = detector.detect(frame)
             counters["tier1.runs.objects"] += 1
-            out += self.objects.observe(summarize(at, detections, self.stream, frame.shape[:2]))
+            counts = summarize(at, detections, self.stream, frame.shape[:2])
+            out += self.objects.observe(counts)
+            if routine and at >= self.confirm_until:
+                self.last_routine = at
+                if seen_anything(counts):
+                    # Something on the desk: a few closer samples let the 3-of-5 rule decide now.
+                    self.confirm_until = at + CONFIRM_MS
+                    counters["tier1.routine.confirm"] += 1
         return out, live_count
 
     def close(self, at: int) -> list[Finding]:
         out = self.objects.close(at)
         if self.gaze is not None:
             out += self.gaze.close(at)
+        if self.targets is not None:
+            out += self.targets.close(at)
+        if self.lips is not None:
+            out += self.lips.close(at, self.runtime.timelines.get(self.session_id))
         if self.identity is not None:
             out += self.identity.close(at)
         return out
+
+
+def seen_anything(counts: Counts) -> bool:
+    """A routine pass saw what one of the object rules looks for."""
+    return counts.persons >= 2 or counts.phone > 0 or counts.book > 0 or counts.extra_screens > 0

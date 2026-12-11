@@ -515,7 +515,8 @@ TWO = [det(PERSON, 0.9, (0, 0, 200, 400)), det(PERSON, 0.8, (300, 0, 500, 400))]
 
 def test_tier1_runs_only_while_triggered_and_closes_its_episodes_when_the_trigger_ends():
     clock = Clock()
-    runtime = Tier1Runtime(Tier1Config(audit_rate=0.0, fps_budget=100, track_fps=100), clock=clock)
+    # No routine desk-view pass here (tested in test_ai_worker_parity_detectors.py): trigger-only behaviour.
+    runtime = Tier1Runtime(Tier1Config(audit_rate=0.0, fps_budget=100, track_fps=100, desk_objects_s=0), clock=clock)
     t = track(runtime, detections=TWO)
     out = []
     for i in range(5):

@@ -1,10 +1,10 @@
-"""Object and person detection (Tier 1): SECOND_PERSON, PHONE_ON_DESK, BOOK_OR_PAPER.
+"""Object and person detection (Tier 1): SECOND_PERSON, PHONE_ON_DESK, BOOK_OR_PAPER, EXTRA_SCREEN.
 
 ``ObjectDetector`` runs a COCO-trained detector from opencv_zoo with cv2.dnn: NanoDet-Plus
 (416x416, int8, default, ~12 ms on a desktop CPU) or YOLOX-S (640x640, fp32, ~110 ms, more
 accurate). Frames are letterboxed (aspect ratio kept, padded), raw outputs are decoded to boxes
 in source-frame pixels and filtered with per-class NMS. Only the classes the monitors use are
-returned: person, cell phone, book, laptop.
+returned: person, cell phone, book, laptop, tv (a monitor or TV).
 
 ``ObjectMonitor`` is the per-(session, camera) hysteresis state machine:
 
@@ -16,6 +16,12 @@ returned: person, cell phone, book, laptop.
   (at least 1% of the frame) and overlaps the candidate's (enlarged) person box when one is seen.
 * BOOK_OR_PAPER opens when at least 3 of the last 5 samples show a book. Loose paper is not a
   COCO class: sheets of paper are not detected (a known limitation; staff review the desk sweep).
+* EXTRA_SCREEN (master object_detector.py ALLOWED_ONE) opens when at least 3 of the last 5 samples
+  show more screens (laptop or tv, score >= SCREEN_MIN, at least SCREEN_MIN_AREA of the frame) than
+  the view should: the phone's desk view films the candidate's own laptop, so a second one counts;
+  the laptop webcam sits on that laptop, so any screen in its view counts. A tablet is found only
+  when the detector calls it a laptop or tv (COCO has no tablet class); a remote is not flagged
+  (master did; on desks it is mostly a phone or a pen the detector misnames).
 
 Each episode closes, with its real end time, after 3 consecutive samples without the condition.
 """
@@ -29,7 +35,7 @@ from typing import NamedTuple, Sequence
 import numpy as np
 
 from ai_worker import DETECTOR_VERSION
-from ai_worker.findings import BOOK_OR_PAPER, PHONE_ON_DESK, SECOND_PERSON, Episode, Evidence, Finding
+from ai_worker.findings import BOOK_OR_PAPER, EXTRA_SCREEN, PHONE_ON_DESK, SECOND_PERSON, Episode, Evidence, Finding
 from ai_worker.models import MODELS, find
 
 log = logging.getLogger("ai_worker.objects")
@@ -43,8 +49,8 @@ COCO_CLASSES = (
     "potted plant", "bed", "dining table", "toilet", "tv", "laptop", "mouse", "remote", "keyboard", "cell phone", "microwave",
     "oven", "toaster", "sink", "refrigerator", "book", "clock", "vase", "scissors", "teddy bear", "hair drier", "toothbrush",
 )
-PERSON, LAPTOP, CELL_PHONE, BOOK = (COCO_CLASSES.index(name) for name in ("person", "laptop", "cell phone", "book"))
-WANTED = {PERSON: "person", LAPTOP: "laptop", CELL_PHONE: "cell phone", BOOK: "book"}
+PERSON, LAPTOP, CELL_PHONE, BOOK, TV = (COCO_CLASSES.index(name) for name in ("person", "laptop", "cell phone", "book", "tv"))
+WANTED = {PERSON: "person", LAPTOP: "laptop", CELL_PHONE: "cell phone", BOOK: "book", TV: "tv"}
 
 DETECTOR = "objects"
 SCORE_MIN = 0.35
@@ -52,6 +58,11 @@ NMS_IOU = 0.5
 PERSON_MIN = 0.5
 PHONE_MIN = 0.45
 BOOK_MIN = 0.45
+SCREEN_MIN = 0.5
+#: A screen smaller than this fraction of the frame is far away (another room, a reflection): not counted.
+SCREEN_MIN_AREA = 0.01
+#: Screens a view may show: the desk view films the candidate's own laptop; the webcam sits on it.
+SCREENS_ALLOWED = {"phone:camera": 1, "laptop:camera": 0}
 #: Hysteresis: the condition holds in at least HIT_MIN of the last WINDOW samples; CLEAR_RUN clean samples close it.
 WINDOW, HIT_MIN, CLEAR_RUN = 5, 3, 3
 #: On the laptop webcam a phone must cover at least this fraction of the frame to count.
@@ -235,6 +246,9 @@ class Counts(NamedTuple):
     persons: int
     phone: float  # best qualifying phone score, 0 if none
     book: float
+    #: Screens beyond the ones the view may show, and the best score among those extra ones (0 if none).
+    extra_screens: int = 0
+    screen: float = 0.0
 
 
 def summarize(at: int, detections: Sequence[Detection], stream: str, shape: tuple[int, int]) -> Counts:
@@ -246,7 +260,13 @@ def summarize(at: int, detections: Sequence[Detection], stream: str, shape: tupl
         phones = [p for p in phones if _area(p.box) / frame_area >= WEBCAM_PHONE_MIN_AREA
                   and (not persons or any(_overlaps(p.box, q.box) for q in persons))]
     books = [d for d in detections if d.cls == BOOK and d.score >= BOOK_MIN]
-    return Counts(at, len(persons), max((p.score for p in phones), default=0.0), max((b.score for b in books), default=0.0))
+    area = float(shape[0] * shape[1]) or 1.0
+    screens = sorted((d.score for d in detections if d.cls in (LAPTOP, TV) and d.score >= SCREEN_MIN
+                      and _area(d.box) / area >= SCREEN_MIN_AREA), reverse=True)
+    allowed = SCREENS_ALLOWED.get(stream, 1)
+    extra = screens[allowed:]
+    return Counts(at, len(persons), max((p.score for p in phones), default=0.0), max((b.score for b in books), default=0.0),
+                  len(extra), max(extra, default=0.0))
 
 
 class _Condition:
@@ -267,6 +287,7 @@ class ObjectMonitor:
             SECOND_PERSON: _Condition(Episode(session_id, SECOND_PERSON, DETECTOR, version), lambda c: c.persons >= 2),
             PHONE_ON_DESK: _Condition(Episode(session_id, PHONE_ON_DESK, DETECTOR, version), lambda c: c.phone > 0),
             BOOK_OR_PAPER: _Condition(Episode(session_id, BOOK_OR_PAPER, DETECTOR, version), lambda c: c.book > 0),
+            EXTRA_SCREEN: _Condition(Episode(session_id, EXTRA_SCREEN, DETECTOR, version), lambda c: c.extra_screens > 0),
         }
         self.last_at = 0
 
@@ -278,7 +299,7 @@ class ObjectMonitor:
         share = len(hits) / max(window, 1)
         if kind == SECOND_PERSON:
             return share * 0.9
-        scores = [c.phone if kind == PHONE_ON_DESK else c.book for c in hits]
+        scores = [c.phone if kind == PHONE_ON_DESK else c.screen if kind == EXTRA_SCREEN else c.book for c in hits]
         return share * (sum(scores) / len(scores))
 
     def observe(self, counts: Counts) -> list[Finding]:
@@ -292,6 +313,8 @@ class ObjectMonitor:
             if not episode.open:
                 if len(hits) >= HIT_MIN:
                     details = {"persons": max(c.persons for c in hits)} if kind == SECOND_PERSON else {"samples": len(hits)}
+                    if kind == EXTRA_SCREEN:
+                        details["screens"] = max(c.extra_screens for c in hits)
                     out.append(episode.start(hits[0].at, self._confidence(kind, hits, len(recent)),
                                              self._evidence(hits[0].at, counts.at), details=details))
             elif len(recent) >= CLEAR_RUN and not any(condition.hit(c) for c in recent[-CLEAR_RUN:]):
