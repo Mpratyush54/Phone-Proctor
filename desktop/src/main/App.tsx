@@ -10,7 +10,7 @@ export type PairingView = {
   code?: string | null; expires_in_s?: number | null; message?: string | null; exam_paused_for_phone: boolean;
 };
 export type AppState = {
-  screen: "sign_in" | "choose_exam" | "consent" | "pairing" | "checks" | "waiting" | "error" | "exam";
+  screen: "sign_in" | "choose_exam" | "consent" | "pairing" | "close_apps" | "checks" | "waiting" | "error" | "exam";
   busy: boolean;
   notice?: string | null;
   can_reconnect: boolean;
@@ -26,7 +26,10 @@ export type AppState = {
   /** Pre-exam checks (screen "checks"): the required steps on this laptop and on the phone. */
   checks?: ChecksView | null;
   microphone_allowed?: boolean;
+  /** Screen `close_apps`: other open apps to close before a locked exam (the list updates by itself). */
+  other_apps?: OpenApp[];
 };
+export type OpenApp = { id: number; title: string; app: string; background?: boolean };
 
 const INITIAL: AppState = { screen: "sign_in", busy: false, can_reconnect: false };
 
@@ -53,6 +56,7 @@ export function App({ initial }: { initial?: AppState }) {
       {state.screen === "consent" && <Consent state={state} apply={apply}/>}
       {state.screen === "pairing" && state.pairing && <Pairing view={state.pairing}/>}
       {state.screen === "checks" && state.checks && <Checks view={state.checks} media={state.media} microphoneAllowed={!!state.microphone_allowed}/>}
+      {state.screen === "close_apps" && <CloseApps state={state} apply={apply}/>}
       {state.screen === "waiting" && <Waiting state={state}/>}
       {state.screen === "exam" && <Waiting state={{ ...state, waiting: { title: "Your exam is open", detail: "Your exam is in its own full-screen window. Keep this app open until you have your receipt." } }}/>}
       {state.screen === "error" && <ErrorScreen state={state} apply={apply}/>}
@@ -177,6 +181,47 @@ export function Pairing({ view }: { view: PairingView }) {
       </div>
       {view.exam_paused_for_phone && <div className="notice notice-warning" role="status"><span>{copy.PAUSED_FOR_PHONE}</span></div>}
       {view.message && <div className="notice notice-warning" role="alert"><span>{view.message}</span></div>}
+    </section>
+  </>;
+}
+
+/**
+ * Before a locked exam: the other open apps, updated by Rust every second. The exam window opens by
+ * itself once the list is empty. "I can't close them" never traps the candidate: after a
+ * confirmation the exam goes on with them open, and the invigilator sees which apps were left open.
+ */
+export function CloseApps({ state, apply }: { state: AppState; apply: (s?: AppState) => void }) {
+  const apps = state.other_apps ?? [];
+  const [closing, setClosing] = React.useState(false);
+  const [confirming, setConfirming] = React.useState(false);
+  async function closeThem() {
+    setClosing(true);
+    try { apply(await run("close_other_apps")); } finally { setClosing(false); }
+  }
+  async function leaveOpen() {
+    setClosing(true);
+    try { apply(await run("cannot_close_apps")); } finally { setClosing(false); setConfirming(false); }
+  }
+  return <>
+    <section className="candidate-intro"><h1>{copy.CLOSE_APPS_TITLE}</h1><p>{copy.CLOSE_APPS_EXPLANATION}</p></section>
+    <section className="candidate-card">
+      <p className="status-dot" data-tone={apps.length ? "warn" : "good"} role="status" aria-live="polite">
+        {apps.length ? `${apps.length} ${apps.length === 1 ? "app is" : "apps are"} still open` : "Checking for other apps…"}</p>
+      <ul className="app-list" aria-label="Apps to close">{apps.map((app) => <li key={`${app.background ? "b" : "w"}${app.id}`}>
+        <b>{app.title}</b>
+        {app.background ? <span className="field-help">{copy.CLOSE_APPS_BACKGROUND}</span> : app.app && <span className="field-help">{app.app}</span>}</li>)}</ul>
+      <p className="field-help">{copy.CLOSE_APPS_HELP}</p>
+      {state.notice && <div className="notice" role="status"><span>{state.notice}</span></div>}
+      {confirming ? <div className="notice" role="alertdialog" aria-label={copy.CLOSE_APPS_CANT_TITLE}>
+        <span><b>{copy.CLOSE_APPS_CANT_TITLE}</b> {copy.CLOSE_APPS_CANT_DETAIL}</span>
+        <div className="app-actions">
+          <button className="button-primary" disabled={closing} onClick={() => void leaveOpen()}>{copy.CLOSE_APPS_CANT_CONFIRM}</button>
+          <button disabled={closing} onClick={() => setConfirming(false)}>{copy.CLOSE_APPS_CANT_BACK}</button>
+        </div>
+      </div> : <div className="app-actions">
+        <button className="button-primary" disabled={closing || !apps.length} onClick={() => void closeThem()}>{closing ? "Closing…" : copy.CLOSE_APPS_BUTTON}</button>
+        <button disabled={closing || !apps.length} onClick={() => setConfirming(true)}>{copy.CLOSE_APPS_CANT}</button>
+      </div>}
     </section>
   </>;
 }

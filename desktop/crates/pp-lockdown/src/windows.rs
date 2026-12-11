@@ -1,7 +1,7 @@
 //! Win32 calls for the hook lock ([`crate::engine`]): the WH_KEYBOARD_LL hook and its message
 //! loop, foreground forcing, topmost, secure-desktop detection, SendInput (assistive replays,
-//! Escape to stuck shell UI) on an enforcer thread, covering the other monitors, capture exclusion
-//! and keep-awake.
+//! Escape to stuck shell UI) on an enforcer thread, covering the other monitors, capture exclusion,
+//! keep-awake, and bringing the exam window onto the current virtual desktop (crate::vdesktop).
 //!
 //! No hook liveness check on Windows: an injected probe is never seen by the hook inside the real
 //! app, and registering raw keyboard input on the hook thread stops the low-level hook from being
@@ -388,11 +388,16 @@ fn run_job(job: Job) {
 pub struct Win32 {
     started: Instant,
     enforcer: Enforcer<Job>,
+    desktops: crate::vdesktop::VirtualDesktops,
 }
 
 impl Win32 {
     pub fn new() -> Self {
-        Win32 { started: Instant::now(), enforcer: Enforcer::new("exam-lockdown-enforcer", FORCE_STUCK_AFTER, run_job) }
+        Win32 {
+            started: Instant::now(),
+            enforcer: Enforcer::new("exam-lockdown-enforcer", FORCE_STUCK_AFTER, run_job),
+            desktops: crate::vdesktop::VirtualDesktops::new(),
+        }
     }
 
     fn clock(&self) -> f64 {
@@ -540,6 +545,17 @@ impl HookOs for Win32 {
 
     fn dismiss_shell_ui(&self, window: u64) -> bool {
         self.enforcer.submit(Job::Dismiss(window))
+    }
+
+    fn window_on_current_desktop(&self, window: u64) -> Option<bool> {
+        self.desktops.on_current(window)
+    }
+
+    fn move_to_current_desktop(&self, window: u64) -> bool {
+        // The black covers of the other monitors stayed on the old desktop too: the next cover
+        // tick creates them again, on the current one (hook thread: they are its own windows).
+        remove_covers();
+        self.desktops.request_move(window)
     }
 
     fn async_down(&self, vk: u32) -> bool {

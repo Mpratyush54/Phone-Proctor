@@ -137,6 +137,23 @@ pub fn check_microphone(webview: Webview, controller: C<'_>) -> Result<(), IpcEr
     Ok(())
 }
 
+/// "Close them for me" on the close-apps screen: asks each other app to close (never kills one).
+#[tauri::command]
+pub async fn close_other_apps(webview: Webview, controller: C<'_>) -> Result<AppState, IpcError> {
+    require(&webview, "main")?;
+    let controller = controller.inner().clone();
+    Ok(controller.close_other_apps().await)
+}
+
+/// "I can't close them" on the close-apps screen: the exam goes on, and staff see which apps were
+/// left open.
+#[tauri::command]
+pub async fn cannot_close_apps(webview: Webview, controller: C<'_>) -> Result<AppState, IpcError> {
+    require(&webview, "main")?;
+    let controller = controller.inner().clone();
+    Ok(controller.cannot_close_apps().await)
+}
+
 #[tauri::command]
 pub async fn candidate_call(webview: Webview, controller: C<'_>, call: Value) -> Result<Value, IpcError> {
     require(&webview, "exam")?;

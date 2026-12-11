@@ -25,6 +25,9 @@ input, textarea, [data-selectable] { user-select: text; -webkit-user-select: tex
 .status-dot[data-tone="warn"]::before { background: var(--warning); }
 .exam-list { display: grid; gap: var(--space-2); margin: var(--space-3) 0; padding: 0; list-style: none; }
 .exam-list button { width: 100%; justify-content: flex-start; min-height: 52px; text-align: left; }
+.app-list { display: grid; gap: var(--space-2); margin: var(--space-3) 0; padding: 0; list-style: none; }
+.app-list li { display: grid; gap: 2px; padding: var(--space-3) var(--space-4); border: 1px solid var(--border); border-radius: var(--radius-md); }
+.app-list li span { overflow-wrap: anywhere; }
 .candidate-blanks input { display: inline-block; width: auto; margin: 0 4px; }
 .candidate-ordering li { display: flex; gap: var(--space-2); align-items: center; margin: var(--space-2) 0; }
 .candidate-ordering li span { flex: 1; }

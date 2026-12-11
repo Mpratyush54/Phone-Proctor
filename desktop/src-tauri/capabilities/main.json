@@ -19,6 +19,8 @@
     "allow-check-photo",
     "allow-check-finish",
     "allow-check-cancel",
-    "allow-check-microphone"
+    "allow-check-microphone",
+    "allow-close-other-apps",
+    "allow-cannot-close-apps"
   ]
 }

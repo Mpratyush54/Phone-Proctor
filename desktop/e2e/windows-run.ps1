@@ -17,6 +17,10 @@ param(
   [switch]$Lockdown,
   # Start the app from this script (the logged-on session) and only attach WebDriver to it.
   [switch]$Attach,
+  # Instead of the full run: e2e/vdesktop-apps.mjs (close other apps before a locked exam, and
+  # virtual desktop switches during it). Needs app\desktop_tool.exe (pp-lockdown example). Safe on a
+  # machine in use: it only lists and closes its own Notepad window, and kills the app by a deadline.
+  [switch]$VdesktopApps,
   # A LiveKit server on another host (ws://host:7880), with its key and secret: live media then has to
   # cross the network (and the network lock) instead of staying on loopback.
   [string]$RemoteLiveKit = "",
@@ -101,14 +105,21 @@ $metricsArgs = @(); if ($RemoteLiveKitMetrics) { $metricsArgs = @("--livekit-met
 $netlockArgs = @()
 $netlock = Join-Path $Root "app\netlock-service.exe"
 if ((Test-Path $netlock) -and (Get-Service PhoneProctorNetLock -ErrorAction SilentlyContinue)) { $netlockArgs = @("--netlock-service", $netlock); Log "network lock phase on" }
-$lockdownArgs = if ($Lockdown) { @("--lockdown-attack", (Join-Path $Root "desktop\e2e\lockdown\attack-windows.ps1")) } else { @() }
-if ($Attach) { $lockdownArgs += @("--attach-port", "9222") }
-& (Join-Path $node "node.exe") (Join-Path $Root "desktop\e2e\run-e2e.mjs") --app (Join-Path $Root "app\phone-proctor-exam.exe") `
-  --driver (Join-Path $Root "tools\tauri-driver.exe") --native-driver (Join-Path $driverDir "msedgedriver.exe") `
-  --api "http://127.0.0.1:$ApiPort" --gateway "ws://127.0.0.1:$GatewayPort/agent" --dev-secret $secret --shots $shots `
-  --paper (Join-Path $Root "bundle\contracts\v1\examples\paper__all-types.json") `
-  --livekit-url $(if ($RemoteLiveKit) { $RemoteLiveKit } elseif ($lkProc) { "ws://127.0.0.1:$LiveKitPort" } else { "" }) --livekit-key $lkKey --livekit-secret $lkSecret `
-  @metricsArgs @netlockArgs @lockdownArgs 2>&1 | Tee-Object -FilePath (Join-Path $Root "e2e-run.log")
+if ($VdesktopApps) {
+  & (Join-Path $node "node.exe") (Join-Path $Root "desktop\e2e\vdesktop-apps.mjs") --app (Join-Path $Root "app\phone-proctor-exam.exe") `
+    --native-driver (Join-Path $driverDir "msedgedriver.exe") --tool (Join-Path $Root "app\desktop_tool.exe") `
+    --api "http://127.0.0.1:$ApiPort" --gateway "ws://127.0.0.1:$GatewayPort/agent" --dev-secret $secret --shots $shots `
+    --paper (Join-Path $Root "bundle\contracts\v1\examples\paper__all-types.json") 2>&1 | Tee-Object -FilePath (Join-Path $Root "e2e-run.log")
+} else {
+  $lockdownArgs = if ($Lockdown) { @("--lockdown-attack", (Join-Path $Root "desktop\e2e\lockdown\attack-windows.ps1")) } else { @() }
+  if ($Attach) { $lockdownArgs += @("--attach-port", "9222") }
+  & (Join-Path $node "node.exe") (Join-Path $Root "desktop\e2e\run-e2e.mjs") --app (Join-Path $Root "app\phone-proctor-exam.exe") `
+    --driver (Join-Path $Root "tools\tauri-driver.exe") --native-driver (Join-Path $driverDir "msedgedriver.exe") `
+    --api "http://127.0.0.1:$ApiPort" --gateway "ws://127.0.0.1:$GatewayPort/agent" --dev-secret $secret --shots $shots `
+    --paper (Join-Path $Root "bundle\contracts\v1\examples\paper__all-types.json") `
+    --livekit-url $(if ($RemoteLiveKit) { $RemoteLiveKit } elseif ($lkProc) { "ws://127.0.0.1:$LiveKitPort" } else { "" }) --livekit-key $lkKey --livekit-secret $lkSecret `
+    @metricsArgs @netlockArgs @lockdownArgs 2>&1 | Tee-Object -FilePath (Join-Path $Root "e2e-run.log")
+}
 $code = $LASTEXITCODE
 Log "e2e exit $code"
 Stop-Process -Id $serverProc.Id -Force -ErrorAction SilentlyContinue
