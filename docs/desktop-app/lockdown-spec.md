@@ -122,7 +122,16 @@ The foreground is fine if it is the exam window or any window of the app's own p
 If another process's window is in front:
 - Count `returned` once per loss.
 - Force the exam window back on every tick until it returns.
-- A NULL foreground means a switch is under way: force the window back, but don't count it.
+- A NULL foreground means a switch is under way: force the window back, but don't count it, unless it lasts 1 s although the window is forced back every tick; then count `returned` once.
+
+### Virtual desktops
+
+Win+Ctrl+Left/Right/D/F4 and Win+Tab are swallowed by the hook, but a four-finger touchpad swipe (and a three-finger swipe up into Task View) switches the virtual desktop without any key. The exam window stays behind on the old desktop, where `SetForegroundWindow` fails silently, and the foreground is often no window at all.
+
+- Every tick asks whether the exam window is on the current virtual desktop (the documented `IVirtualDesktopManager::IsWindowOnCurrentVirtualDesktop`). The call goes into explorer, so it runs on a worker (abandoned after 1.5 s if stuck) and the tick reads the last answer: the hook thread never blocks.
+- If it is not: count `returned` once with a `virtual_desktop` count of its own, then move the exam window onto the current desktop (`MoveWindowToDesktop`, allowed for the app's own windows) and force it to the front. The current desktop's id is read from the foreground window, or, right after a swipe when there is none, from a 1x1 transparent, never-activated window of the app's own, shown and destroyed at once (Windows places a new window on the current desktop).
+- The black covers of the other monitors are created again on the current desktop.
+- Touchpad gestures are not turned off: that is a registry setting (section 5: change no system setting), and a crash would leave it changed. Wherever the candidate swipes to, the exam window follows within a few ticks.
 
 ### Forcing the window back
 
@@ -185,13 +194,25 @@ Gather events from the hook thread and flush them at most every 2 s, and once mo
 | `engaged` | `assistive: [tools]` | timeline |
 | `released` | `reason` (any section 2 reason, or `not_responding`, `hook_removed`, `hook_failed`) | timeline |
 | `blocked` | `attempts: int`, `keys: [reasons]` | LOCKDOWN_ATTEMPT |
-| `returned` | `count: int` | LOCKDOWN_ATTEMPT |
+| `returned` | `count: int`, `virtual_desktop: int` (how many of them were a switch to another virtual desktop; absent when none) | LOCKDOWN_ATTEMPT |
 | `secure_desktop` | `count: int`, `ctrl_alt_del: int` | LOCKDOWN_ATTEMPT |
 | `unavailable` | `reason`: `hook_refused`, `hook_failed`, `hook_removed`, `unsupported_platform` or `not_responding` | LOCKDOWN_UNAVAILABLE |
 | `assistive` | `tools: [..]` | timeline |
 | `would_block` | `attempts`, `keys` (log-only test mode) | timeline |
+| `other_apps` | before the exam (section 8a): `outcome` (`none`, `closed`, `left_open`), `apps: [names]`, `left_open: [names]` | APPS_LEFT_OPEN once the exam is live, when `left_open` is not empty |
 
 Never send ordinary keystrokes.
+
+## 8a. Close other apps (before the exam)
+
+The original app showed "Unallowed Application Detected" with a live list until the candidate closed them (assets/dashboard.html and screen/proctor_thread.py on master). The desktop app does the same when the policy has the lock on:
+
+- After sign-in, consent, pairing and the server's checks, and before the exam window opens, the main window lists the other open apps: every window Alt+Tab would show, on any virtual desktop, except the exam app's own (its process tree), the shell (taskbar, Start, flyouts, input UI) and Windows' own processes; and the remote-access, chat and recording tools of the original blocklist (Discord, TeamViewer, AnyDesk, RustDesk, Zoom, Skype, WhatsApp, Telegram, OBS) still running in the candidate's session without a window.
+- The list updates every second. The exam window opens by itself as soon as it is empty. If an app opens while the exam window waits for the invigilator, the list comes forward again. While any app is listed the workspace is not ready, so the server refuses EXAM_START.
+- "Close them for me" asks exactly the listed windows to close (`WM_CLOSE`, like their close buttons). No process is killed; an app may ask to save first. Background tools are quit by the candidate from their icon.
+- "I can't close them", after a confirmation, lets the exam go on with those apps open (by app, so another window of the same app does not stop it again). The candidate is never trapped.
+- Each time the gate lets the exam go on, one LOCKDOWN `other_apps` event: `outcome`, the names of the apps that held it back, and the names left open. App names only; window titles never leave the laptop. The server raises APPS_LEFT_OPEN for the names left open once the exam is live.
+- Not on macOS or Linux (the list is empty there).
 
 ## 9. Candidate copy
 
@@ -287,6 +308,7 @@ The wire protocol is unchanged: every `action`, `reason` and `keys` value is one
 
 ### Known gaps
 
+- **Touchpad gestures.** A swipe to another virtual desktop or into Task View cannot be blocked without changing a system setting; it is undone instead (section 4, Virtual desktops) and reported.
 - **Cannot block.** Ctrl+Alt+Del, Win+L and UAC: reported as `secure_desktop`. On Linux, Ctrl+Alt+F*n* VT switches are made by the X server before any grab; they are detected as a leave by workspace presence. Touch and pen edge gestures are countered by forcing the window back.
 - **Elevated windows (Windows).** An elevated window over a non-elevated exam app may refuse to give the foreground back because of UIPI. It is still counted as `returned`. The test VM ran elevated.
 - **macOS.** Untested on a real Mac.
