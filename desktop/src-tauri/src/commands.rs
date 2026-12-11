@@ -130,6 +130,22 @@ pub async fn check_cancel(webview: Webview, controller: C<'_>, step: String) -> 
     Ok(controller.check_cancel(step.chars().take(40).collect()).await?)
 }
 
+/// The rotating screen code for the phone's `placement` step (the same code and QR payload the exam
+/// page shows): the phone must see it on this screen together with the candidate's face.
+#[tauri::command]
+pub async fn check_screen_code(webview: Webview, controller: C<'_>) -> Result<Value, IpcError> {
+    require(&webview, "main")?;
+    let controller = controller.inner().clone();
+    Ok(controller.check_screen_code().await?)
+}
+
+/// The voice sample's microphone level (frames captured, peak, open error): never the audio itself.
+#[tauri::command]
+pub fn check_microphone_level(webview: Webview, controller: C<'_>) -> Result<Value, IpcError> {
+    require(&webview, "main")?;
+    Ok(controller.check_microphone_level())
+}
+
 #[tauri::command]
 pub fn check_microphone(webview: Webview, controller: C<'_>) -> Result<(), IpcError> {
     require(&webview, "main")?;

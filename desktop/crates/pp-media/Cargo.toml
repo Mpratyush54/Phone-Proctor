@@ -36,3 +36,8 @@ required-features = ["livekit"]
 [[example]]
 name = "lk_subscribe"
 required-features = ["livekit"]
+
+# Real-device microphone probe (records through the app's capture path, writes a WAV).
+[[example]]
+name = "mic_probe"
+required-features = ["microphone"]

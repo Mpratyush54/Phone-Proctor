@@ -73,12 +73,17 @@ function useReservedSpace(width: number, height: number) {
 }
 
 /** Payload the AI worker decodes from the phone's back camera: `PPSC1:<code>`. */
-const QR_PREFIX = "PPSC1:";
+export const QR_PREFIX = "PPSC1:";
 const QR_QUIET_MODULES = 4;
 /** About 5 px per module (version 1, 29 modules with the quiet zone): readable from 1 to 1.5 m. */
 const QR_TARGET_PX = 145;
 
-function screenCodeQr(code: string) {
+/**
+ * The screen-code QR as an SVG path (`PPSC1:<code>`, error correction M, 4-module quiet zone) and
+ * its size in whole pixels per module near `targetPx`. The desktop app's checks screen draws the
+ * same QR, larger, for the phone's placement check.
+ */
+export function screenCodeQr(code: string, targetPx = QR_TARGET_PX) {
   const qr = qrcode(0, "M");
   qr.addData(QR_PREFIX + code, "Byte");
   qr.make();
@@ -89,6 +94,6 @@ function screenCodeQr(code: string) {
     if (qr.isDark(r, c)) path += `M${c + QR_QUIET_MODULES} ${r + QR_QUIET_MODULES}h1v1h-1z`;
   }
   // Whole pixels per module keep module edges sharp for the decoder.
-  const px = Math.max(4, Math.round(QR_TARGET_PX / total)) * total;
+  const px = Math.max(4, Math.round(targetPx / total)) * total;
   return { total, path, px };
 }

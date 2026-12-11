@@ -1,4 +1,5 @@
 import React from "react";
+import { screenCodeQr } from "@admin/components/ScreenCode";
 import { asIpcError, invoke } from "../shared/ipc";
 import { Icon } from "../shared/ui";
 import * as copy from "./copy";
@@ -19,7 +20,7 @@ export const VOICE_SECONDS = 8;
 export const FACE_SECONDS = 4;
 
 type Phase = "starting" | "ready" | "running" | "saving" | "error";
-type Active = { step: string; phase: Phase; count?: number; photo?: string; error?: string; slowMedia?: boolean };
+type Active = { step: string; phase: Phase; count?: number; photo?: string; error?: string; slowMedia?: boolean; live?: boolean };
 
 /** How a step's state reads to the candidate. */
 export function stateLabel(row: CheckStep): { text: string; tone?: "good" | "warn" | "bad" } {
@@ -50,6 +51,37 @@ export function overallStatus(view: ChecksView) {
   return copy.CHECKS_PENDING;
 }
 
+const title = (row: CheckStep) => copy.CHECK_TITLES[row.step] ?? row.step;
+/** A step the candidate can still do (not passed, not with an invigilator, attempts left). */
+const open = (row: CheckStep) => ["pending", "in_progress"].includes(row.state) || (row.state === "failed" && row.attempt < MAX_ATTEMPTS);
+/** A step only an invigilator can move on now. */
+const withInvigilator = (row: CheckStep) => row.state === "needs_review" || (row.state === "failed" && row.attempt >= MAX_ATTEMPTS);
+
+/**
+ * The one thing to do now on the checks screen: the next laptop step to start, else the next phone
+ * step, else wait (a verdict is on its way, or an invigilator has a step). Never a dead end: a step
+ * out of attempts says an invigilator helps and the app stays open.
+ */
+export function nextAction(view: ChecksView, microphoneAllowed: boolean): { text: string; tone: "info" | "warning" | "success"; placement?: boolean } {
+  if (view.ready) return { text: copy.CHECKS_READY, tone: "success" };
+  const laptop = view.laptop.find((r) => r.can_start && open(r));
+  if (laptop) {
+    if (laptop.step === "voice_sample" && !microphoneAllowed) return { text: copy.NEXT_MICROPHONE, tone: "info" };
+    return { text: copy.NEXT_LAPTOP(title(laptop)), tone: "info" };
+  }
+  const phone = view.phone.find(open);
+  if (phone) return phone.step === "placement" ? { text: copy.NEXT_PLACEMENT, tone: "info", placement: true } : { text: copy.NEXT_PHONE(title(phone)), tone: "info" };
+  if ([...view.laptop, ...view.phone].some((r) => r.state === "submitted")) return { text: copy.NEXT_CHECKING, tone: "info" };
+  const help = [...view.laptop, ...view.phone].find(withInvigilator);
+  if (help) return { text: copy.NEXT_HELP(title(help)), tone: "warning" };
+  return { text: copy.CHECKS_PENDING, tone: "info" };
+}
+
+/** The phone's placement check needs this screen's code: shown until that step has passed. */
+export function needsPlacementCode(view: ChecksView) {
+  return !view.ready && view.phone.some((r) => r.step === "placement" && r.state !== "passed");
+}
+
 export function Checks({ view, media, microphoneAllowed, sleep = (ms: number) => new Promise((r) => setTimeout(r, ms)) }:
   { view: ChecksView; media?: { state: string; published: string[] } | null; microphoneAllowed: boolean; sleep?: (ms: number) => Promise<unknown> }) {
   const [active, setActive] = React.useState<Active | null>(null);
@@ -67,7 +99,7 @@ export function Checks({ view, media, microphoneAllowed, sleep = (ms: number) =>
     try {
       const started = await invoke<{ media_live?: boolean; livekit?: boolean }>("check_begin", { step });
       if (!still(step)) return;
-      set({ step, phase: "ready", slowMedia: !!started?.livekit && started.media_live === false });
+      set({ step, phase: "ready", slowMedia: !!started?.livekit && started.media_live === false, live: !!started?.livekit });
     } catch (err) {
       if (!still(step)) return;
       set({ step, phase: "error", error: asIpcError(err).message || copy.CHECK_NOT_STARTED });
@@ -96,7 +128,7 @@ export function Checks({ view, media, microphoneAllowed, sleep = (ms: number) =>
   async function countdown(step: string, seconds: number, phase: Phase, photo?: string) {
     for (let left = seconds; left > 0; left--) {
       if (!still(step)) return false;
-      set({ step, phase, count: left, photo });
+      set({ ...activeRef.current, step, phase, count: left, photo });
       await sleep(1000);
     }
     return still(step);
@@ -130,9 +162,14 @@ export function Checks({ view, media, microphoneAllowed, sleep = (ms: number) =>
   }
 
   const voiceBlocked = !microphoneAllowed;
+  const next = nextAction(view, microphoneAllowed);
+  const placementCode = needsPlacementCode(view);
+  const code = placementCode && <PlacementCode/>;
   return <>
     <section className="candidate-intro"><h1>{copy.CHECKS_TITLE}</h1><p>{copy.CHECKS_EXPLANATION}</p></section>
+    <NowBox text={next.text} tone={next.tone}/>
     {notice && <div className={`notice notice-${notice.tone}`} role="status"><span>{notice.text}</span></div>}
+    {next.placement && code}
     {view.laptop.length > 0 && <section className="candidate-card checks-card" aria-labelledby="laptop-checks">
       <h2 id="laptop-checks" className="checks-heading"><Icon name="exams" size={18}/>{copy.CHECKS_LAPTOP}</h2>
       <ul className="checks-list">{view.laptop.map((row) => {
@@ -164,8 +201,68 @@ export function Checks({ view, media, microphoneAllowed, sleep = (ms: number) =>
         </li>;
       })}</ul>
     </section>}
+    {!next.placement && code}
     <p className="checks-overall" role="status" aria-live="polite">{overallStatus(view)}</p>
   </>;
+}
+
+/** The single "what to do now" line at the top of each screen. */
+export function NowBox({ text, tone = "info" }: { text: string; tone?: "info" | "warning" | "success" }) {
+  return <section className="now-box" data-tone={tone} aria-label={copy.NOW_LABEL}>
+    <b>{copy.NOW_LABEL}</b><p aria-live="polite">{text}</p>
+  </section>;
+}
+
+type ScreenCode = { code: string; valid_until: number; server_time: number };
+/**
+ * About 15 px per module (29 modules with the quiet zone), about 8 cm wide on a laptop screen. The
+ * worker's QR reader needs about 5 px per module in the phone's frame: at 60 cm a phone's 1280 px wide
+ * view takes in about 75 cm, so the code must be roughly this big (the exam page's corner badge is not).
+ */
+export const PLACEMENT_QR_PX = 440;
+
+/**
+ * The rotating screen code (the same code and `PPSC1:` QR as the exam page's corner badge) for the
+ * phone's placement check: the AI worker must read it in the phone's view together with a face.
+ * Refreshed just after each code window turns over, on the server's clock.
+ */
+export function PlacementCode({ sleep = (ms: number) => new Promise((r) => setTimeout(r, ms)) }: { sleep?: (ms: number) => Promise<unknown> }) {
+  const [code, setCode] = React.useState<string>();
+  const [failed, setFailed] = React.useState(false);
+  React.useEffect(() => {
+    let stopped = false;
+    void (async () => {
+      while (!stopped) {
+        let delay = 3_000;
+        try {
+          const next = await invoke<ScreenCode>("check_screen_code");
+          if (stopped) return;
+          setCode(next.code);
+          setFailed(false);
+          delay = Math.min(15_000, Math.max(500, next.valid_until - next.server_time + 250));
+        } catch {
+          if (stopped) return;
+          setCode(undefined);
+          setFailed(true);
+        }
+        await sleep(delay);
+      }
+    })();
+    return () => { stopped = true; };
+  }, []);
+  const qr = React.useMemo(() => code ? screenCodeQr(code, PLACEMENT_QR_PX) : undefined, [code]);
+  return <section className="candidate-card placement-code" aria-labelledby="placement-code-title">
+    <h2 id="placement-code-title" className="checks-heading"><Icon name="phone" size={18}/>{copy.PLACEMENT_TITLE}</h2>
+    <p className="placement-help">{copy.PLACEMENT_HELP}</p>
+    {qr && code
+      ? <div className="placement-qr" role="img" aria-label={`Screen code ${code.split("").join(" ")}`} data-code={code}>
+        <svg width={qr.px} height={qr.px} viewBox={`0 0 ${qr.total} ${qr.total}`} shapeRendering="crispEdges" aria-hidden="true">
+          <rect width={qr.total} height={qr.total} fill="#fff"/><path d={qr.path} fill="#000"/>
+        </svg>
+        <span className="placement-text">{code}</span>
+      </div>
+      : <p className="field-help" role="status">{failed ? copy.PLACEMENT_FAILED : copy.PLACEMENT_LOADING}</p>}
+  </section>;
 }
 
 /** The live preview from Rust (local only: the page never touches the camera). */
@@ -225,8 +322,10 @@ function ActiveStep({ active, media, onLeave, onRetry, onPhoto, onGaze, onVoice 
     <div className="app-actions"><button className="button-primary" onClick={onGaze}>{copy.GAZE_BEGIN}</button></div>
   </>;
   else if (active.step === "voice_sample") body = active.phase === "running"
-    ? <><blockquote className="checks-sentence">{copy.VOICE_SENTENCE}</blockquote><p className="checks-big" role="status">{copy.VOICE_READING} {active.count}</p></>
+    ? <><blockquote className="checks-sentence">{copy.VOICE_SENTENCE}</blockquote><p className="checks-big" role="status">{copy.VOICE_READING} {active.count}</p>
+      {active.live && <MicMeter/>}</>
     : <><p>{copy.VOICE_INTRO}</p><blockquote className="checks-sentence">{copy.VOICE_SENTENCE}</blockquote>
+      {active.live && <MicMeter/>}
       <div className="app-actions"><button className="button-primary" onClick={onVoice}>{copy.VOICE_BEGIN}</button></div></>;
   return <>
     <section className="candidate-intro"><h1>{title}</h1><p>{copy.CHECK_INTROS[active.step]}</p></section>
@@ -238,4 +337,44 @@ function ActiveStep({ active, media, onLeave, onRetry, onPhoto, onGaze, onVoice 
       <div className="checks-leave">{leave}</div>
     </section>
   </>;
+}
+
+type MicLevel = { published: boolean; frames: number; peak: number; error?: string | null };
+/** Peak (of 32767) above which the voice is clearly heard, and below which it is near silence. */
+export const MIC_HEARD_PEAK = 300;
+export const MIC_SILENT_PEAK = 60;
+
+/**
+ * The voice sample's level meter, from what the app captures before it goes to the media server: a
+ * published microphone with no sound from the device is still a published track (it carries digital
+ * silence), so the candidate is told at once when nothing arrives, instead of a "no speech" later.
+ */
+export function MicMeter({ sleep = (ms: number) => new Promise((r) => setTimeout(r, ms)) }: { sleep?: (ms: number) => Promise<unknown> }) {
+  const [level, setLevel] = React.useState<MicLevel & { polls: number; loud: number }>({ published: false, frames: 0, peak: 0, polls: 0, loud: 0 });
+  React.useEffect(() => {
+    let stopped = false;
+    void (async () => {
+      while (!stopped) {
+        try {
+          const reply = await invoke<MicLevel | null>("check_microphone_level");
+          if (stopped) return;
+          const next: MicLevel = { published: !!reply?.published, frames: Number(reply?.frames) || 0, peak: Number(reply?.peak) || 0, error: reply?.error ?? null };
+          setLevel((prev) => ({ ...next, polls: prev.polls + 1, loud: next.peak >= MIC_HEARD_PEAK ? prev.polls + 1 : prev.loud }));
+        } catch { /* keep the last reading */ }
+        await sleep(250);
+      }
+    })();
+    return () => { stopped = true; };
+  }, []);
+  const width = Math.min(100, Math.round(100 * Math.log10(1 + level.peak) / Math.log10(32768)));
+  let text = "", tone: "good" | "warn" | undefined;
+  if (level.error) { text = copy.MIC_FAILED; tone = "warn"; }
+  else if (level.polls >= 12 && level.frames === 0) { text = copy.MIC_NO_SOUND; tone = "warn"; }
+  else if (level.loud && level.polls - level.loud <= 8) { text = copy.MIC_HEARD; tone = "good"; }
+  else if (level.frames > 0 && level.peak < MIC_SILENT_PEAK && level.polls >= 12) { text = copy.MIC_QUIET; tone = "warn"; }
+  return <div className="mic-meter" data-tone={tone}>
+    <span className="field-help">{copy.MIC_LABEL}</span>
+    <div className="mic-bar" role="meter" aria-label={copy.MIC_LABEL} aria-valuemin={0} aria-valuemax={100} aria-valuenow={width}><span style={{ width: `${width}%` }}/></div>
+    {text && <p className={tone === "warn" ? "notice notice-warning" : "status-dot"} data-tone={tone} role="status">{text}</p>}
+  </div>;
 }

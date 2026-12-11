@@ -84,6 +84,24 @@ test("laptop screen code: same rotating code as the exam page, device credential
   } finally { await close(); }
 });
 
+test("laptop screen code during the pre-exam checks: the placement step's code is served before the exam window opens", async () => {
+  // Real run: placement failed 3/3 (screen_code_not_seen) because the laptop drew no code before the
+  // exam window. The desktop app's checks screen now draws this one; it must be served in READY.
+  const f = fixture({ camera: true, screen: true });
+  const { base, close } = await serve(f.store);
+  const url = `${base}/desktop/${f.session.id}/screen-code`;
+  try {
+    f.session.desired = f.session.observed = "READY";
+    const response = await fetch(url, { headers: device(f.laptop) });
+    assert.equal(response.status, 200, "pre-exam checks: the code is shown");
+    const body = await response.json();
+    assert.equal(verifyScreenCode(f.store, f.session.id, body.code, body.server_time), true);
+    assert.equal(verifyScreenCode(f.store, f.session.id, body.code, body.valid_until + 1_000), true, "a phone frame a moment after the turnover still counts");
+    assert.equal(body.window_ms, 6_000);
+    assert.ok(body.valid_until - body.server_time <= body.window_ms, "the app refreshes it within one window");
+  } finally { await close(); }
+});
+
 test("microphone readiness: a LiveKit policy with microphone needs the candidate's microphone consent", () => {
   const f = fixture({ camera: true, microphone: true, media_transport: "livekit" });
   f.store.assessments.set(f.exam.id, {} as never);

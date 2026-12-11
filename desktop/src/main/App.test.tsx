@@ -31,12 +31,12 @@ describe("app screens", () => {
   it("sign-in sends the trimmed User ID and asks for missing fields first", async () => {
     const t = transport({ get_state: { screen: "sign_in", busy: false, can_reconnect: false }, sign_in: { screen: "consent", busy: false, can_reconnect: false, notices } });
     render(<App/>);
-    await act(async () => { fireEvent.click(screen.getByText("Sign in")); });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Sign in" })); });
     expect(screen.getByRole("alert").textContent).toContain("Enter your User ID and password");
     expect(t.calls.some(([c]) => c === "sign_in")).toBe(false);
     fireEvent.change(screen.getByLabelText("User ID"), { target: { value: "  roll-42 " } });
     fireEvent.change(screen.getByLabelText("Password"), { target: { value: "K7QM-3XHP" } });
-    await act(async () => { fireEvent.click(screen.getByText("Sign in")); });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Sign in" })); });
     expect(t.calls.find(([c]) => c === "sign_in")![1]).toEqual({ userId: "roll-42", password: "K7QM-3XHP" });
     expect(screen.getByText("Before you start")).toBeTruthy();
   });
@@ -58,7 +58,7 @@ describe("app screens", () => {
     const t = transport({ get_state: { screen: "pairing", busy: false, can_reconnect: false, pairing: { mode: "pair_step", phone_state: "not_paired", qr_svg: "<svg data-testid='qr'></svg>", session_id: "s-1", code: "c-9", expires_in_s: 290, message: null, exam_paused_for_phone: false } } });
     render(<App/>);
     await act(async () => undefined);
-    expect(screen.getByText("Pair your phone")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Pair your phone" })).toBeTruthy();
     expect(screen.getByText("c-9")).toBeTruthy();
     expect(screen.getByTestId("qr")).toBeTruthy();
     await act(async () => t.push({ screen: "waiting", busy: false, can_reconnect: false, waiting: { title: "Waiting for your invigilator", detail: "Keep this app open." } }));

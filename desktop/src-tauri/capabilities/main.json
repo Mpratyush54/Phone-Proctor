@@ -20,6 +20,8 @@
     "allow-check-finish",
     "allow-check-cancel",
     "allow-check-microphone",
+    "allow-check-screen-code",
+    "allow-check-microphone-level",
     "allow-close-other-apps",
     "allow-cannot-close-apps"
   ]

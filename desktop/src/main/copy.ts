@@ -66,7 +66,7 @@ export const CHECK_STATE = {
   pending: "Not started", in_progress: "Not finished", submitted: "Checking…", passed: "Done",
   needs_review: "An invigilator will check this", failed: "Didn't work",
 };
-export const CHECK_NO_ATTEMPTS = "Didn't work. Your invigilator will help you";
+export const CHECK_NO_ATTEMPTS = "Didn't work. An invigilator will help you: keep this app open";
 export const CHECK_ON_PHONE = "Do this on your phone";
 export const CHECK_IN_PROGRESS_PHONE = "In progress on your phone";
 export const CHECK_START = "Start";
@@ -87,7 +87,7 @@ export const CHECK_PREVIEW_ALT = "Your camera (only you see this preview)";
 export const CHECK_MICROPHONE_FIRST = "Allow the microphone first, then read a sentence aloud.";
 export const CHECK_ALLOW_MICROPHONE = "Allow the microphone";
 export const CHECKS_READY = "All checks are done. Your exam opens in a moment.";
-export const CHECKS_REVIEW = "An invigilator is looking at one of your checks. You can do the others meanwhile; your exam opens once they approve it.";
+export const CHECKS_REVIEW = "An invigilator is looking at one of your checks. You can do the others meanwhile; your exam opens once they approve it. Keep this app open.";
 export const CHECKS_CHECKING = "The exam service is checking your last step. You can start the next one.";
 export const CHECKS_PENDING = "Your exam opens when every check has passed.";
 export const ID_STEPS = [
@@ -110,3 +110,39 @@ export const VOICE_INTRO = "Select Start reading, then read this sentence aloud 
 export const VOICE_SENTENCE = "I will do this exam on my own, without notes, other people or other devices.";
 export const VOICE_BEGIN = "Start reading";
 export const VOICE_READING = "Read it aloud now. Time left:";
+
+// --- where the candidate is in the journey, and what to do now (App.tsx Steps, NowBox) ----------
+export const STEPS = ["Sign in", "Agree to notices", "Pair your phone", "Close other apps", "Pre-exam checks", "Wait for the start"] as const;
+export const STEPS_LABEL = "Your steps to the exam";
+export const NOW_LABEL = "What to do now";
+export const NOW_SIGN_IN = "Enter your User ID and password, then select Sign in.";
+export const NOW_CHOOSE_EXAM = "Select the exam you are taking now.";
+export const NOW_CONSENT = "Read the notices, tick the boxes, then select Continue.";
+export const NOW_CONNECTING = "Nothing to do yet. The app is connecting; this takes a few seconds.";
+export const NOW_PAIRING = "Open the Phone-Proctor app on your phone and scan the code on this screen.";
+export const NOW_CLOSE_APPS = "Close the apps listed below, or select Close them for me. This screen moves on by itself.";
+export const NOW_ERROR = "Select Try again. If it keeps happening, tell your invigilator.";
+export const NOW_WAITING = "Nothing to do. Wait for your invigilator to start your exam. Keep this app open.";
+export const NOW_RUNNING = "Your exam is running in its full-screen window.";
+export const NOW_ENDED = "Get your receipt from the exam window, then you can close the app.";
+
+// --- checks: the single next action (Checks.tsx nextAction) -----------------------------------
+export const NEXT_LAPTOP = (title: string) => `${title}: select Start next to it below.`;
+export const NEXT_MICROPHONE = "Select Allow the microphone, then read a sentence aloud.";
+export const NEXT_PHONE = (title: string) => `${title}: do this in the Phone-Proctor app on your phone. This screen updates by itself.`;
+export const NEXT_PLACEMENT = "Place your phone: put it where it can see this screen and your face. The phone app tells you when it's right.";
+export const NEXT_CHECKING = "Wait a few seconds. Your last check is being checked; the result shows here by itself.";
+export const NEXT_HELP = (title: string) => `Wait for your invigilator. They will check "${title}" and help you if needed. You don't need to exit or restart anything: keep this app open.`;
+
+// --- the screen code for the phone's placement check (Checks.tsx PlacementCode) ----------------
+export const PLACEMENT_TITLE = "Code for your phone";
+export const PLACEMENT_HELP = "Place your phone so it can see this screen and your face. Keep this window open and in front until the phone check is done. The code changes every few seconds; that's normal.";
+export const PLACEMENT_LOADING = "Loading the code…";
+export const PLACEMENT_FAILED = "The code could not load. Trying again… If it doesn't appear, tell your invigilator.";
+
+// --- the voice sample's microphone meter (Checks.tsx MicMeter) ---------------------------------
+export const MIC_LABEL = "Your microphone";
+export const MIC_HEARD = "We can hear you.";
+export const MIC_QUIET = "Speak a little louder, or move closer to the laptop.";
+export const MIC_NO_SOUND = "Your microphone isn't sending any sound. Check it isn't muted (some laptops have a microphone key), and that Windows lets apps use the microphone: Settings > Privacy & security > Microphone. Then select Leave this check and start it again.";
+export const MIC_FAILED = "The microphone could not be opened. Close other apps that use it (video calls), check Settings > Privacy & security > Microphone, then start this check again.";
