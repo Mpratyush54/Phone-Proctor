@@ -1,6 +1,7 @@
-"""Pinned ONNX models for the Tier 1 detectors.
+"""Pinned models for the worker's detectors.
 
-Every model comes from the opencv/opencv_zoo repository at one pinned commit, is stored outside
+Every model comes from a pinned commit of its source repository (opencv/opencv_zoo for the ONNX
+models; google-ai-edge/mediapipe for the face-landmark TFLite model, Apache-2.0), is stored outside
 the repository (AI_WORKER_MODEL_DIR, else ``.local/models`` in this or a parent directory) and is
 used only when its SHA-256 matches the Git LFS object id pinned here. A missing or altered file
 disables the detector that needs it (it never falls back to an unverified file). See
@@ -19,6 +20,8 @@ from typing import NamedTuple
 log = logging.getLogger("ai_worker.models")
 
 ZOO_COMMIT = "f12e12798e8314f7c074a6656816c048dcc95b7a"
+#: google-ai-edge/mediapipe tag v0.8.9.
+MEDIAPIPE_COMMIT = "e6c19885c6d3c6f410c730952aeed2852790d306"
 
 
 class Model(NamedTuple):
@@ -28,6 +31,8 @@ class Model(NamedTuple):
     zoo_path: str
     #: Short tag reported with findings (detector version), e.g. "nanodet-int8".
     tag: str
+    #: Full download URL at a pinned commit when the model is not from opencv_zoo.
+    url: str | None = None
 
 
 MODELS: dict[str, Model] = {
@@ -40,6 +45,12 @@ MODELS: dict[str, Model] = {
     # The int8 YOLOX export loads in OpenCV 5.1 but returns all-zero scores: use the fp32 one.
     "yolox": Model("object_detection_yolox_2022nov.onnx", "c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063",
                    "models/object_detection_yolox", "yolox-s"),
+    # MediaPipe Face Mesh (468 landmarks, 192x192 input, Apache-2.0) at the v0.8.9 tag's commit, read with
+    # cv2.dnn.readNetFromTFLite: mouth opening (lips.py) and eye-region gaze (facemesh.py). The attention
+    # variant with refined iris points uses custom TFLite ops OpenCV cannot load.
+    "facemesh": Model("face_landmark.tflite", "c603fa6149219a3e9487dc9abd7a0c24474c77263273d24868378cdf40aa26d1",
+                      "mediapipe/modules/face_landmark", "facemesh-mp089",
+                      f"https://raw.githubusercontent.com/google-ai-edge/mediapipe/{MEDIAPIPE_COMMIT}/mediapipe/modules/face_landmark/face_landmark.tflite"),
 }
 
 _verified: dict[tuple[str, int, int], bool] = {}
@@ -48,6 +59,8 @@ _lock = threading.Lock()
 
 def download_url(name: str) -> str:
     model = MODELS[name]
+    if model.url:
+        return model.url
     return f"https://media.githubusercontent.com/media/opencv/opencv_zoo/{ZOO_COMMIT}/{model.zoo_path}/{model.file}"
 
 

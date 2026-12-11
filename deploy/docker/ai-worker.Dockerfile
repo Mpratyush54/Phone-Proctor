@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-# Phone-Proctor AI worker (python -m ai_worker), with OpenCV and the pinned ONNX models baked in.
+# Phone-Proctor AI worker (python -m ai_worker), with OpenCV and the pinned models (ONNX, one TFLite) baked in.
 # Build from the repository root:
 #
 #   docker build -f deploy/docker/ai-worker.Dockerfile --build-arg VERSION=$(cat VERSION) -t phone-proctor/ai-worker .
@@ -20,7 +20,7 @@ ARG PYTHON_VERSION=3.12
 
 # ---- models ------------------------------------------------------------------------------------
 FROM python:${PYTHON_VERSION}-slim-bookworm AS models
-ARG MODELS=yunet,sface,nanodet,yolox
+ARG MODELS=yunet,sface,nanodet,yolox,facemesh
 ARG MODEL_BASE_URL=
 WORKDIR /src
 COPY ai_worker/__init__.py ai_worker/models.py ai_worker/
