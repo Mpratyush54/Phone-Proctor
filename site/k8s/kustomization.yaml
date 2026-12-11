@@ -1,0 +1,12 @@
+# The public site (invigil.tech). Argo CD on our k3s server syncs this folder
+# into the namespace invigil-site (Application "invigil-site"; see site/README.md).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - deployment.yaml
+  - service.yaml
+images:
+  # .github/workflows/site.yml pushes ghcr.io/mpratyush54/invigil-site:<git sha> and pins newTag here.
+  - name: invigil-site
+    newName: ghcr.io/mpratyush54/invigil-site
+    newTag: 26122f8dbfe32baa8a4f30459040f095a502729b
