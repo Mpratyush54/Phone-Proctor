@@ -586,13 +586,15 @@ function excludedWindows(value: unknown) {
 /** Signature states the laptop reports for an app outside the trusted publishers. */
 export const APP_SIGNATURE_STATUSES = ["unsigned", "invalid", "untrusted_signer"] as const;
 /** Block-list categories the laptop reports (audit.rs BLOCKLIST; script engines come as `script_engines`). */
-export const BLOCKED_APP_CATEGORIES = ["browser", "chat", "remote", "recorder"] as const;
+export const BLOCKED_APP_CATEGORIES = ["browser", "chat", "ai", "remote", "recorder", "vm"] as const;
+/** The kind of folder an untrusted app runs from (pp-sysaudit Location); the path itself is never sent. */
+export const APP_LOCATIONS = ["system", "program_files", "packaged", "temp", "user_profile", "removable", "network", "other", "unknown"] as const;
 export const AUDIO_KINDS = ["bluetooth", "virtual", "loopback"] as const;
 export const REMOTE_PROTOCOLS = ["rdp", "vnc", "teamviewer", "anydesk"] as const;
 /** Rows of a list field the server keeps (the laptop sends at most 20). */
 const MAX_AUDIT_ROWS = 20;
 
-type UntrustedApp = { name: string; status: typeof APP_SIGNATURE_STATUSES[number]; signer?: string };
+type UntrustedApp = { name: string; status: typeof APP_SIGNATURE_STATUSES[number]; signer?: string; location?: typeof APP_LOCATIONS[number] };
 type BlockedApp = { name: string; category: typeof BLOCKED_APP_CATEGORIES[number]; has_window: boolean; connections?: number };
 type RemoteConnection = { process: string; port: number; protocol: string; direction: "inbound" | "outbound" };
 type AudioDevice = { name: string; kind: typeof AUDIO_KINDS[number] };
@@ -616,7 +618,9 @@ function rows<T>(value: unknown, row: (r: Record<string, unknown>) => T | undefi
 const untrustedRow = (r: Record<string, unknown>): UntrustedApp | undefined => {
   const status = oneOf(APP_SIGNATURE_STATUSES, r.status);
   if (typeof r.name !== "string" || !status || (r.signer !== undefined && typeof r.signer !== "string")) return undefined;
-  return { name: text(r.name, 60), status, ...(typeof r.signer === "string" ? { signer: text(r.signer) } : {}) };
+  // An unknown folder kind (a newer app) is kept as "other" rather than refusing the row.
+  const location = r.location === undefined ? undefined : oneOf(APP_LOCATIONS, r.location) ?? "other";
+  return { name: text(r.name, 60), status, ...(typeof r.signer === "string" ? { signer: text(r.signer) } : {}), ...(location ? { location } : {}) };
 };
 const blockedRow = (r: Record<string, unknown>): BlockedApp | undefined => {
   const category = oneOf(BLOCKED_APP_CATEGORIES, r.category);
@@ -657,7 +661,7 @@ function parseField(field: HintField, value: unknown) {
 
 /** Only the known keys of each row of an audit field (rows the server cannot read are kept as they are, and flagged as conflicting). */
 function minimalAudit(field: typeof AUDIT_HINT_FIELDS[number], value: unknown) {
-  const keep = { untrusted_processes: ["name", "status", "signer"], blocked_apps: ["name", "category", "has_window", "connections"],
+  const keep = { untrusted_processes: ["name", "status", "signer", "location"], blocked_apps: ["name", "category", "has_window", "connections"],
     remote_connections: ["process", "port", "protocol", "direction"], audio_devices: ["name", "kind"] } as Record<string, string[]>;
   const keys = keep[field];
   if (!keys || !Array.isArray(value)) return value;
@@ -712,10 +716,11 @@ export function prepareIntegrityHint(store: Store, sessionId: string, payload: R
  * Which blocked apps count (BLOCKED_APP). Chat, meeting and recording apps count whenever they run:
  * one minimised to the tray still shows messages or records. A browser counts when it shows a window
  * (on any virtual desktop): Edge and Chrome keep window-less background processes on many laptops.
- * Remote-access apps are REMOTE_CONTROL.
+ * AI assistants count whenever they run (a local model works behind the network lock). Remote-access
+ * apps are REMOTE_CONTROL, virtual-machine guest tools VM.
  */
 export function blockedAppsThatCount(list: readonly BlockedApp[]): BlockedApp[] {
-  return list.filter((a) => a.category === "chat" || a.category === "recorder" || (a.category === "browser" && a.has_window));
+  return list.filter((a) => a.category === "chat" || a.category === "ai" || a.category === "recorder" || (a.category === "browser" && a.has_window));
 }
 
 /**
@@ -772,7 +777,12 @@ export function noteIntegrityHint(store: Store, sessionId: string, seq: number, 
     hold(store, s, "MULTI_MONITOR", at, { ...(monitors !== undefined ? { monitors } : {}), ...((targets ?? 0) >= 2 && targets !== monitors ? { display_targets: targets! } : {}) }, now);
   } else if (monitors !== undefined || targets !== undefined) release(store, s, "MULTI_MONITOR", at);
 
-  flag("VM", "hypervisor", (v: boolean) => v, () => ({}));
+  // A virtual machine: the firmware says so, or its guest tools run. Either sign holds it; it is
+  // released when the firmware sign is known and clear and no guest tool is seen.
+  const hypervisor = known("hypervisor") ? values.hypervisor as boolean : undefined;
+  const guestTools = known("blocked_apps") ? distinct((values.blocked_apps as BlockedApp[]).filter((a) => a.category === "vm").map((a) => a.name)) : [];
+  if (hypervisor === true || guestTools.length) hold(store, s, "VM", at, guestTools.length ? { guest_tools: guestTools } : {}, now);
+  else if (hypervisor === false) release(store, s, "VM", at);
   flag("VIRTUAL_CAMERA", "virtual_cameras", (list: string[]) => list.length > 0, (list: string[]) => ({ cameras: list }));
   flag("HIDDEN_OVERLAY", "capture_excluded_windows", (list: string[]) => list.length > 0,
     (list: string[]) => ({ windows: list, ...(impersonated.has(list) ? { impersonation: true } : {}) }));
@@ -781,7 +791,10 @@ export function noteIntegrityHint(store: Store, sessionId: string, seq: number, 
   flag("UNSIGNED_APP", "untrusted_processes", (list: UntrustedApp[]) => list.some((a) => a.status !== "untrusted_signer"), (list: UntrustedApp[]) => {
     const unsigned = distinct(list.filter((a) => a.status === "unsigned").map((a) => a.name));
     const invalid = distinct(list.filter((a) => a.status === "invalid").map((a) => a.name));
-    return { ...(unsigned.length ? { unsigned } : {}), ...(invalid.length ? { invalid } : {}) };
+    // One line per app for the reviewer: name, signature state, publisher, folder kind (never a path).
+    const apps = distinct(list.filter((a) => a.status !== "untrusted_signer")
+      .map((a) => `${a.name}: ${a.status === "invalid" ? "broken signature" : "unsigned"}${a.signer ? ` (${a.signer})` : ""}${a.location ? `, ${a.location}` : ""}`));
+    return { ...(unsigned.length ? { unsigned } : {}), ...(invalid.length ? { invalid } : {}), apps };
   });
   flag("BLOCKED_APP", "blocked_apps", (list: BlockedApp[]) => blockedAppsThatCount(list).length > 0, (list: BlockedApp[]) => {
     const counted = blockedAppsThatCount(list);

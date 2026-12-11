@@ -88,10 +88,10 @@ export type TriageLevel = "high" | "medium" | "low";
  * | MULTI_MONITOR         | 2        | no             | laptop: more than one display, or one mirrored to a second screen |
  * | VIRTUAL_CAMERA        | 2        | no             | laptop: a virtual camera device is present      |
  * | VM                    | 2        | no             | laptop: looks like a virtual machine            |
- * | BLOCKED_APP           | 2        | no             | laptop: a chat, meeting or recording app runs, or a browser shows a window |
+ * | BLOCKED_APP           | 2        | medium, at once | laptop: a chat, meeting, AI or recording app runs, or a browser shows a window |
  * | CAPTURE_DEVICE        | 2        | no             | laptop: a capture card or HDMI grabber is connected |
- * | UNSIGNED_APP          | 1.5      | no             | laptop: an app without a valid code signature runs |
- * | SCRIPT_ENGINE         | 1.5      | no             | laptop: a command prompt, PowerShell or script host runs (not the one that started the app) |
+ * | UNSIGNED_APP          | 1.5      | medium, at once | laptop: an app without a valid code signature runs |
+ * | SCRIPT_ENGINE         | 1.5      | medium, at once | laptop: a command prompt, PowerShell or script host runs (not the shell that started the app) |
  * | AUDIO_DEVICE          | 1.5      | no             | laptop: a Bluetooth, virtual or loopback audio device is in use |
  * | USB_STORAGE           | 1        | no             | laptop: a USB or removable drive is connected   |
  * | EXAM_WINDOW_LEFT      | 2        | no             | exam page hidden, out of full screen or unfocused > 5 s, often or long in total in short bursts (#128), or > 10 leaves or > 60 s away over the exam (#133) |
@@ -116,7 +116,9 @@ export type TriageLevel = "high" | "medium" | "low";
  * Laptop and exam-page findings are reported by the candidate's own device, so they are review
  * signals: confidence is below 1, none queues at once on its own, and a missing or contradictory
  * hint stream is itself a finding (signals.ts). SPEECH_DETECTED open for 2 minutes or more queues
- * on its own (`queueAfterMs`), whatever its score.
+ * on its own (`queueAfterMs`), whatever its score. An unsigned app, a blocked app or a script engine
+ * running in the exam queues a medium item at once (the old app logged each as a violation): a
+ * reason for staff to look, never an automatic result.
  *
  * Tier 1 findings come from generic COCO / face models that make mistakes on real desks, so only
  * the two with a strong, specific signal (a second person, a different face) queue at once; the
@@ -197,7 +199,9 @@ export const RISK = {
     PHONE_SENSORS_UNAVAILABLE: { weight: 1, immediate: false },
   } satisfies Record<FindingType, { weight: number; immediate: boolean }>,
   /** An episode of this type open (or lasting) at least this long queues a medium item on its own. */
-  queueAfterMs: { SPEECH_DETECTED: 2 * 60_000, LAPTOP_DEGRADED: 0, CONSENT_WITHDRAWN: 0, NETWORK_LOCK_OFF: 0, NOT_ON_HOTSPOT: 0 } as Partial<Record<FindingType, number>>,
+  queueAfterMs: { SPEECH_DETECTED: 2 * 60_000, LAPTOP_DEGRADED: 0, CONSENT_WITHDRAWN: 0, NETWORK_LOCK_OFF: 0, NOT_ON_HOTSPOT: 0,
+    // The running-app audit (master's process audit): an unsigned or blocked app running in the exam is always worth a look.
+    UNSIGNED_APP: 0, BLOCKED_APP: 0, SCRIPT_ENGINE: 0 } as Partial<Record<FindingType, number>>,
   duration: { floor: 0.5, perMinute: 1, cap: 3 },
   halfLifeMs: 10 * 60_000,
   /** Episodes that touch within this gap count as overlapping (instant findings have no length). */
@@ -247,7 +251,7 @@ export const FINDING_LABELS: Record<FindingType, string> = {
   VIRTUAL_CAMERA: "Laptop reports a virtual camera",
   VM: "Laptop reports a virtual machine",
   UNSIGNED_APP: "Laptop reports an app without a valid signature",
-  BLOCKED_APP: "Laptop reports a browser, chat or recording app running",
+  BLOCKED_APP: "Laptop reports a browser, chat, AI or recording app running",
   SCRIPT_ENGINE: "Laptop reports a command prompt or script running",
   AUDIO_DEVICE: "Laptop reports a Bluetooth or virtual audio device",
   CAPTURE_DEVICE: "Laptop reports a video capture device",

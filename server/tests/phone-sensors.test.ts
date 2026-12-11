@@ -93,7 +93,7 @@ test("the sensor notice is a new notice in a new file; older files keep their te
   const published = notices();
   const sensors = published.notices.find((n) => n.id === "phone.sensors.v1")!;
   assert.ok(sensors, "phone.sensors.v1 is published");
-  assert.equal(published.version, "v4");
+  assert.equal(published.version, "v5");
   assert.deepEqual(sensors.capabilities, ["sensors"]);
   assert.equal(sensors.device, "phone");
   const text = sensors.text.en;

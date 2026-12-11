@@ -32,17 +32,17 @@ const answer = (id: string, granted = true) => {
 };
 
 test("notice files: v1 is unchanged, the newest file is published, and an id never changes its text", () => {
-  // v4 (phone lockdown mode) is the published file; tests/privacy-123.test.ts pins the v2 texts the same way.
-  assert.equal(NOTICE_FILES.length, 4);
+  // v5 (the running-app and device audit) is the published file; tests/privacy-123.test.ts pins the v2 texts the same way.
+  assert.equal(NOTICE_FILES.length, 5);
   const v1 = noticeFiles()[0];
   assert.equal(v1.version, "v1");
   // Pin: editing v1 in place would orphan the records that name its texts.
   assert.deepEqual(Object.fromEntries(v1.notices.map((n) => [n.id, noticeHash(n.text.en)])), V1_TEXTS);
   assert.ok(readFileSync(NOTICE_FILES[0], "utf8").includes("short clips around a moment the system flags"), "v1 keeps its original wording");
-  assert.equal(notices().version, "v4");
+  assert.equal(notices().version, "v5");
   const published = publishedNotices();
-  assert.equal(published.version, "v4");
-  assert.deepEqual(published.notices.map((n) => n.id), ["laptop.camera.v3", "laptop.screen.v1", "laptop.microphone.v2", "laptop.integrity.v1", "phone.snapshot.v1", "phone.live_video.v3", "phone.sensors.v1"]);
+  assert.equal(published.version, "v5");
+  assert.deepEqual(published.notices.map((n) => n.id), ["laptop.camera.v3", "laptop.screen.v1", "laptop.microphone.v2", "laptop.integrity.v2", "phone.snapshot.v1", "phone.live_video.v3", "phone.sensors.v1"]);
   // Each capability is described by exactly one published notice per device (the phone app picks one per capability).
   const keys = published.notices.flatMap((n) => n.capabilities.map((c) => `${n.device}:${c}`));
   assert.equal(new Set(keys).size, keys.length);
@@ -84,6 +84,6 @@ test("a replaced notice is refused for new consent but accepted again from a ses
   assert.throws(() => recordConsent(store, a.session_id, a.device_credential_id, { consents: [answer("laptop.microphone.v1")] }),
     (error: ApiError) => error.code === "NOTICE_RETIRED");
   // Unchanged notices keep their id and stay current.
-  assert.equal(recordConsent(store, a.session_id, a.device_credential_id, { consents: [answer("laptop.screen.v1")] })[0].notice_version, "v4");
+  assert.equal(recordConsent(store, a.session_id, a.device_credential_id, { consents: [answer("laptop.screen.v1")] })[0].notice_version, "v5");
   assert.equal(findNotice("laptop.camera.v9"), undefined);
 });

@@ -1,0 +1,77 @@
+{
+  "version": "v5",
+  "default_locale": "en",
+  "description": "Consent notices shown to candidates. The device sends the notice id and the SHA-256 (hex) of the exact UTF-8 text it displayed; the server stores both. A changed text needs a new notice id and a new file version: earlier files stay in place, unchanged, so records made under them can still be verified (server/src/consent.ts). v5 (the running-app and device audit, docs/desktop-app/integrity-audit-spec.md) replaces laptop.integrity.v1 with laptop.integrity.v2, which also names the apps that are not signed by a trusted publisher (app name, publisher, signature state, folder kind), the running apps of the kinds the exam asks to close, remote-desktop connections, mirrored displays and Bluetooth, virtual and loopback audio, capture cards and USB drives; every other v4 notice is unchanged. v4 (phone lockdown mode, SDD §12.6) adds phone.sensors.v1: the phone's motion, orientation, proximity, light and magnetic sensors, reduced on the phone to a few numbers per second; every v3 notice is unchanged. v3 (#123) names the face template and its re-matching, the head-pose and phone placement baselines, the laptop integrity checks (a new notice, laptop.integrity.v1) and both phone cameras. The server enforces these answers: media, snapshots, recorded checks, clips and integrity hints need the latest answer for that capability to be a yes. Institutions may add translations under `translations` (same id, a new locale).",
+  "notices": [
+    {
+      "id": "laptop.camera.v3",
+      "device": "laptop",
+      "capabilities": [
+        "camera"
+      ],
+      "text": {
+        "en": "I agree to camera analysis and live camera viewing while the exam is active. What is recorded: when an automatic check flags a moment, the camera frame that raised the flag is kept as a still photo, and the camera is recorded in a short clip (usually 30 seconds, at most 2 minutes) that starts at the flag. Nothing before the flag is recorded. The ID card and face check before the exam is recorded on video. Face template: from your check-in photo the system makes a face template, a list of 128 numbers that describes your face. It is compared with your ID card photo and, every 10 to 20 minutes during the exam, with your face on the camera, to check that the same person is taking the exam. The system also notes how you normally hold your head during the eye calibration (a head-pose baseline), to tell when you look away. The face template and the head-pose baseline are kept encrypted, are never shown to anyone, and are deleted when your exam session ends or the exam closes. Evidence of an exam with a flag that was not cleared is kept for one year after the exam closes; other evidence is deleted about 90 days after the exam closes. These are the default periods: your institution may set others, and may keep evidence longer for an appeal or a legal reason."
+      }
+    },
+    {
+      "id": "laptop.screen.v1",
+      "device": "laptop",
+      "capabilities": [
+        "screen"
+      ],
+      "text": {
+        "en": "I agree to share the whole display with authorized invigilators while the exam is active."
+      }
+    },
+    {
+      "id": "laptop.microphone.v2",
+      "device": "laptop",
+      "capabilities": [
+        "microphone"
+      ],
+      "text": {
+        "en": "This exam uses your microphone\n\nYour exam asks to hear the room through this laptop's microphone while the exam is running.\n\nWho hears it: only the invigilators assigned to this exam, live, while they watch your exam.\nWhat is kept: sound is not recorded, except when the system flags speech: then the microphone is recorded in a short clip (usually 30 seconds, at most 2 minutes) that starts at the flag. Nothing before the flag is recorded. Evidence of an exam with a flag that was not cleared is kept for one year after the exam closes; other evidence is deleted about 90 days after the exam closes. These are the default periods: your institution may set others, and may keep evidence longer for an appeal or a legal reason.\nWhen it stops: as soon as your exam ends, is paused or you close this app."
+      }
+    },
+    {
+      "id": "laptop.integrity.v2",
+      "device": "laptop",
+      "capabilities": [
+        "integrity"
+      ],
+      "text": {
+        "en": "I agree to integrity checks on this laptop while the exam is running. What is checked: about every 15 seconds the app looks at this laptop and reports to the exam service when something changes, and at least once a minute: how many displays are connected, including a display mirrored to a second screen; whether this is a remote session, the names of remote-access and keyboard-sharing apps that are running (for example AnyDesk or TeamViewer) and whether a connection uses a remote-desktop port; whether the laptop seems to be a virtual machine; the names of virtual camera apps that are installed (for example OBS Virtual Camera); the app names of windows that are hidden from screen capture; the running apps that are not signed by a publisher the exam service trusts: each one's app name, its publisher, whether its signature is missing or broken, and the kind of folder it runs from (for example Program Files, Downloads or a USB drive), never the folder's full path; the names of running apps of the kinds the exam asks you to close (browsers, chat and meeting apps, AI assistants, remote-access, recording and script apps), whether each shows a window and how many internet connections it holds; and the names of Bluetooth, virtual or loopback audio devices in use, of video capture cards and of USB or removable drives that are connected. Window titles, what is inside windows and files, and the addresses apps connect to are not collected. Close the apps you do not need before the exam starts. On a computer your institution manages, the fingerprint of the institution's certificate on this computer is also stored with your enrollment, so the exam only runs on that computer. Why: these are signs that someone else could see or control your exam, or that the camera or screen could be faked. They are reasons for an invigilator to look, never proof of cheating. Who sees them: the exam staff assigned to your exam. How long: they are kept with your exam evidence: for one year after the exam closes if a flag was not cleared, otherwise about 90 days after the exam closes. The certificate fingerprint is deleted at the same time. These are the default periods: your institution may set others, and may keep evidence longer for an appeal or a legal reason."
+      }
+    },
+    {
+      "id": "phone.snapshot.v1",
+      "device": "phone",
+      "capabilities": [
+        "snapshot"
+      ],
+      "text": {
+        "en": "This phone will take still photos of your desk and screen while your exam is running and send them to your institution's exam service. Invigilators assigned to your exam can see them. Photos linked to a flag are kept for review for up to one year after the exam closes; other photos are deleted about 90 days after the exam closes, unless your institution must keep them longer for an appeal or a legal reason."
+      }
+    },
+    {
+      "id": "phone.live_video.v3",
+      "device": "phone",
+      "capabilities": [
+        "live_video"
+      ],
+      "text": {
+        "en": "This phone streams live video from both of its cameras to the invigilators assigned to your exam while it is running. The back camera shows your desk and laptop. The front camera shows the room and you, and invigilators may look through it at random moments during the exam. Live video is watched as it happens. What is recorded: the room scan, desk check, ear check and phone placement before the exam are recorded on video. When an automatic check flags a moment, the camera frame that raised the flag is kept as a still photo, and the cameras are recorded in a short clip (usually 30 seconds, at most 2 minutes) that starts when the flag is raised; nothing before the flag is recorded. Phone placement reference: when an invigilator accepts where your phone is placed, the system keeps a small grey picture of what each camera sees, to notice if the phone is moved later. It is kept encrypted, is never shown to anyone, and is deleted when your exam session ends or the exam closes. Evidence of an exam with a flag that was not cleared is kept for one year after the exam closes; other evidence is deleted about 90 days after the exam closes. These are the default periods: your institution may set others, and may keep evidence longer for an appeal or a legal reason."
+      }
+    },
+    {
+      "id": "phone.sensors.v1",
+      "device": "phone",
+      "capabilities": [
+        "sensors"
+      ],
+      "text": {
+        "en": "While your exam is running, this phone also uses its motion, orientation, proximity, light and magnetic sensors (phone lockdown mode). Why: to notice if the phone is picked up or moved from the place an invigilator accepted, held to your ear, covered or put in a pocket, or brought near another device. What is collected: the phone reads these sensors a few times a second (never more than 50 times a second) and every second works out a few numbers: how much it moved, how many degrees it turned since the exam started, whether something is close to the screen, a rough light level, and how much the magnetic field changed since the exam started. Only these numbers are sent to your institution's exam service, every few seconds; the sensor readings themselves are not sent or kept. No location, sound, pictures or other data is collected by this. These numbers are reasons for an invigilator to look, never proof of cheating: a person reviews every flag. Who sees them: the exam staff assigned to your exam see whether the phone was moved, covered, held to the ear or near a magnet or device. How long: the recent numbers are deleted when your exam session ends; flags raised from them are kept with your exam evidence, for one year after the exam closes if a flag was not cleared, otherwise about 90 days after the exam closes. These are the default periods: your institution may set others, and may keep evidence longer for an appeal or a legal reason. When it stops: as soon as your exam is paused or ends, or you stop sharing or leave the app."
+      }
+    }
+  ]
+}

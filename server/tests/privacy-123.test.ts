@@ -85,18 +85,19 @@ async function snapshotBody() {
 
 // ---------------------------------------------------------------- notices v3
 
-test("notice files: v4 is published (v3 plus the phone sensor notice), v1 and v2 stay byte-for-byte, and each capability has one current notice", () => {
-  assert.equal(NOTICE_FILES.length, 4);
+test("notice files: v5 is published (v4 with laptop.integrity.v2), v1 and v2 stay byte-for-byte, and each capability has one current notice", () => {
+  assert.equal(NOTICE_FILES.length, 5);
   const [v1, v2] = noticeFiles();
   assert.deepEqual(Object.fromEntries(v1.notices.map((n) => [n.id, noticeHash(n.text.en)])), V1_HASHES);
   assert.deepEqual(Object.fromEntries(v2.notices.map((n) => [n.id, noticeHash(n.text.en)])), V2_HASHES);
-  assert.equal(notices().version, "v4");
+  assert.equal(notices().version, "v5");
   const published = publishedNotices();
   assert.deepEqual(published.notices.map((n) => n.id),
-    ["laptop.camera.v3", "laptop.screen.v1", "laptop.microphone.v2", "laptop.integrity.v1", "phone.snapshot.v1", "phone.live_video.v3", "phone.sensors.v1"]);
+    ["laptop.camera.v3", "laptop.screen.v1", "laptop.microphone.v2", "laptop.integrity.v2", "phone.snapshot.v1", "phone.live_video.v3", "phone.sensors.v1"]);
   const keys = published.notices.flatMap((n) => n.capabilities.map((c) => `${n.device}:${c}`));
   assert.equal(new Set(keys).size, keys.length);
-  assert.deepEqual(findNotice("laptop.integrity.v1")!.notice.capabilities, ["integrity"]);
+  assert.deepEqual(findNotice("laptop.integrity.v2")!.notice.capabilities, ["integrity"]);
+  assert.equal(findNotice("laptop.integrity.v1")!.retired, true);
   assert.equal(findNotice("laptop.camera.v2")!.retired, true);
   assert.equal(findNotice("phone.live_video.v2")!.retired, true);
 });
