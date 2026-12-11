@@ -781,7 +781,11 @@ impl Controller {
         self.end_precheck_capture(&session);
         let step = open.filter(|s| *s == step).or_else(|| prechecks::LAPTOP_STEPS.iter().copied().find(|s| *s == step));
         let Some(step) = step else { return Err(Self::check_error(400, "VALIDATION", "not a step done on this laptop")) };
-        let answer = self.api.check_cancel(&session.credential, step).await?;
+        // A 409 means the step had already moved on (submitted or decided): nothing to abandon.
+        let answer = match self.api.check_cancel(&session.credential, step).await {
+            Err(error) if error.status == 409 => json!({"state": Value::Null}),
+            other => other?,
+        };
         if let Ok(body) = self.api.checks(&session.credential).await {
             self.show_checks(&session, prechecks::view(&body));
         }
