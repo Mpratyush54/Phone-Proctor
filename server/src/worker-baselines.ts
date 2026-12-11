@@ -14,7 +14,7 @@ import { streamConsented } from "./consent-gate.js";
  * | kind                  | derived from                         | content                                    |
  * | --------------------- | ------------------------------------ | ------------------------------------------ |
  * | `identity_template`   | id_face selfie window (SFace)        | 128 float32, L2-normalised (biometric)     |
- * | `head_pose`           | gaze_calibration window (YuNet+PnP)  | median yaw/pitch and their spread          |
+ * | `head_pose`           | gaze_calibration window (YuNet+PnP)  | median yaw/pitch and their spread, and of the gaze angles (head + eyes) when read |
  * | `placement_reference` | first in-exam phone frame, and again | 160 px wide grayscale PNG of the phone's   |
  * |                       | after staff accept a new placement   | view, plus the screen-code badge box       |
  * |                       | (one per phone camera, `camera`)     | (back camera only)                         |
@@ -90,7 +90,10 @@ const identityData = base64.max(Math.ceil(IDENTITY_BYTES / 3) * 4).superRefine((
 });
 const angle = z.number().finite().min(-180).max(180);
 const spread = z.number().finite().positive().max(90);
-const headPoseData = z.strictObject({ yaw: angle, pitch: angle, yaw_std: spread, pitch_std: spread, samples: z.number().int().min(1).max(100_000) });
+const headPoseData = z.strictObject({ yaw: angle, pitch: angle, yaw_std: spread, pitch_std: spread, samples: z.number().int().min(1).max(100_000),
+  // Gaze angles (head pose plus the eyes, ai_worker/facemesh.py) over the same window, when the worker read the eyes.
+  gaze_yaw: angle.optional(), gaze_pitch: angle.optional(), gaze_yaw_std: spread.optional(), gaze_pitch_std: spread.optional(),
+  gaze_samples: z.number().int().min(0).max(100_000).optional() });
 const coordinate = z.number().int().min(0).max(16_384);
 const placementData = z.strictObject({
   png_base64: base64.max(Math.ceil(PNG_MAX_BYTES / 3) * 4).refine((value) => Buffer.from(value, "base64").subarray(0, 8).equals(PNG_MAGIC), "must be a PNG"),

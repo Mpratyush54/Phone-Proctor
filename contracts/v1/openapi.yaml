@@ -3444,6 +3444,38 @@ components:
           type: array
           items: { type: object }
         health: { type: object }
+        ai_summary:
+          type: object
+          description: |
+            The session's automatic-check summary (master analysis/session_analyzer.py FINAL_REPORT),
+            derived from its AI episodes: per finding type the number of episodes (and how many are
+            still open), total time flagged (an open episode up to now, an instant none), the highest
+            confidence, first and last time; and the current risk score and level. What was flagged,
+            never a verdict (server/src/triage.ts aiSummary).
+          required: [generated_at, risk, episodes, findings]
+          properties:
+            generated_at: { type: integer }
+            risk:
+              type: object
+              properties:
+                score: { type: number }
+                level: { type: [string, "null"], enum: [high, medium, low, null] }
+            episodes: { type: integer }
+            findings:
+              type: array
+              items:
+                type: object
+                required: [type, label, episodes, open, total_ms, max_confidence, first_at, last_at, weight]
+                properties:
+                  type: { $ref: "#/components/schemas/FindingType" }
+                  label: { type: string }
+                  episodes: { type: integer }
+                  open: { type: integer }
+                  total_ms: { type: integer }
+                  max_confidence: { type: number }
+                  first_at: { type: integer }
+                  last_at: { type: integer }
+                  weight: { type: number }
     AcceptedCommand:
       type: object
       additionalProperties: true
@@ -3692,7 +3724,9 @@ components:
       type: string
       description: |
         Triage finding types (server/src/triage.ts). The AI worker reports FACE_ABSENT through
-        LOOKING_AWAY_PATTERN. The control plane derives the rest: laptop integrity hints
+        STREAM_STALLED, and SPEECH_NOT_CANDIDATE (speech on the laptop microphone while the candidate's
+        lips stay still), GLANCE_TARGET_PATTERN (repeated glances at one spot off the screen) and
+        EXTRA_SCREEN (another laptop, monitor or TV in a camera's view). The control plane derives the rest: laptop integrity hints
         (MULTI_MONITOR, REMOTE_CONTROL, VM, VIRTUAL_CAMERA, HIDDEN_OVERLAY), exam-page signals
         (EXAM_WINDOW_LEFT, CLIPBOARD_ATTEMPT), the hint stream itself (HINTS_UNAVAILABLE,
         HINTS_INCONSISTENT), and stream and device loss (PHONE_LOST, PHONE_UNPAIRED,
@@ -3714,7 +3748,7 @@ components:
         docs/desktop-app/integrity-audit-spec.md). REMOTE_CONTROL also covers a connection on a
         remote-desktop port or a keyboard/mouse sharing app, VM a virtual-machine guest tool, and MULTI_MONITOR a display
         mirrored to a second screen.
-      enum: [FACE_ABSENT, MULTIPLE_FACES, SCREEN_CODE_MISSING, SCREEN_CODE_MISMATCH, PHONE_VIEW_CHANGED, SPEECH_DETECTED, SECOND_PERSON, PHONE_ON_DESK, BOOK_OR_PAPER, IDENTITY_MISMATCH, LOOKING_AWAY_PATTERN, STREAM_STALLED, MULTI_MONITOR, REMOTE_CONTROL, VM, VIRTUAL_CAMERA, HIDDEN_OVERLAY, EXAM_WINDOW_LEFT, CLIPBOARD_ATTEMPT, HINTS_UNAVAILABLE, HINTS_INCONSISTENT, PHONE_LOST, PHONE_UNPAIRED, LAPTOP_DISCONNECTED, STREAM_LOST, LAPTOP_DEGRADED, CONSENT_WITHDRAWN, NETWORK_LOCK_OFF, NETWORK_LOCK_TAMPERED, NETWORK_LOCK_UNAVAILABLE, NOT_ON_HOTSPOT, HOTSPOT_EXTRA_DEVICES, NETWORK_DATA_SPIKE, PHONE_MOVED, PHONE_TO_EAR, PHONE_COVERED, MAGNETIC_ANOMALY, PHONE_SENSORS_UNAVAILABLE, LOCKDOWN_ATTEMPT, LOCKDOWN_UNAVAILABLE, APPS_LEFT_OPEN, UNSIGNED_APP, BLOCKED_APP, SCRIPT_ENGINE, AUDIO_DEVICE, CAPTURE_DEVICE, USB_STORAGE]
+      enum: [FACE_ABSENT, MULTIPLE_FACES, SCREEN_CODE_MISSING, SCREEN_CODE_MISMATCH, PHONE_VIEW_CHANGED, SPEECH_DETECTED, SECOND_PERSON, PHONE_ON_DESK, BOOK_OR_PAPER, IDENTITY_MISMATCH, LOOKING_AWAY_PATTERN, STREAM_STALLED, SPEECH_NOT_CANDIDATE, GLANCE_TARGET_PATTERN, EXTRA_SCREEN, MULTI_MONITOR, REMOTE_CONTROL, VM, VIRTUAL_CAMERA, HIDDEN_OVERLAY, EXAM_WINDOW_LEFT, CLIPBOARD_ATTEMPT, HINTS_UNAVAILABLE, HINTS_INCONSISTENT, PHONE_LOST, PHONE_UNPAIRED, LAPTOP_DISCONNECTED, STREAM_LOST, LAPTOP_DEGRADED, CONSENT_WITHDRAWN, NETWORK_LOCK_OFF, NETWORK_LOCK_TAMPERED, NETWORK_LOCK_UNAVAILABLE, NOT_ON_HOTSPOT, HOTSPOT_EXTRA_DEVICES, NETWORK_DATA_SPIKE, PHONE_MOVED, PHONE_TO_EAR, PHONE_COVERED, MAGNETIC_ANOMALY, PHONE_SENSORS_UNAVAILABLE, LOCKDOWN_ATTEMPT, LOCKDOWN_UNAVAILABLE, APPS_LEFT_OPEN, UNSIGNED_APP, BLOCKED_APP, SCRIPT_ENGINE, AUDIO_DEVICE, CAPTURE_DEVICE, USB_STORAGE]
     TriageFinding:
       type: object
       required: [type, source, started_at, ended_at]
