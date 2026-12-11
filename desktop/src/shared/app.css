@@ -34,3 +34,27 @@ input, textarea, [data-selectable] { user-select: text; -webkit-user-select: tex
 .candidate-code { font-family: var(--font-mono); font-size: 14px; }
 .candidate-passage blockquote { margin: 0 0 var(--space-4); padding: var(--space-3) var(--space-4); border-left: 3px solid var(--border-strong); white-space: pre-wrap; }
 @media (max-width: 640px) { .pairing { grid-template-columns: 1fr; } }
+/* Pre-exam checks (src/main/Checks.tsx). */
+.checks-heading { display: flex; align-items: center; gap: var(--space-2); font-size: 18px !important; margin: 0 !important; }
+.checks-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-2); }
+.checks-row { display: flex; gap: var(--space-4); align-items: center; justify-content: space-between; padding: var(--space-3) var(--space-4); border: 1px solid var(--border); border-radius: var(--radius-md); }
+.checks-row[data-state="passed"] { background: var(--success-soft); border-color: var(--success-border); }
+.checks-row[data-state="needs_review"], .checks-row[data-state="failed"] { background: var(--warning-soft); border-color: var(--warning-border); }
+.checks-row-text { display: grid; gap: 2px; min-width: 0; }
+.checks-row > button { flex-shrink: 0; min-height: 44px; }
+.checks-overall { color: var(--text-muted); margin-top: var(--space-4); }
+.checks-card + .checks-card { margin-top: var(--space-4); }
+.checks-preview { position: relative; aspect-ratio: 4 / 3; max-height: 46vh; margin: 0 auto; background: #101418; border-radius: var(--radius-md); overflow: hidden; display: grid; place-items: center; }
+.checks-preview img { width: 100%; height: 100%; object-fit: contain; }
+.checks-preview[data-mirrored="true"] img { transform: scaleX(-1); }
+.checks-preview .field-help { color: #c9ced6; }
+.checks-big { font-size: 20px; font-weight: var(--weight-semibold); color: var(--text) !important; }
+.checks-sentence { margin: 0; padding: var(--space-4); border-left: 3px solid var(--accent); background: var(--surface-subtle); font-size: 22px; line-height: 1.5; font-weight: var(--weight-semibold); }
+.checks-photo { margin: 0; display: grid; gap: var(--space-1); justify-items: start; }
+.checks-photo img { width: 160px; border-radius: var(--radius-md); border: 1px solid var(--border); }
+.checks-leave { display: flex; justify-content: flex-end; }
+.gaze-stage { position: fixed; inset: 0; z-index: 50; background: #101418; color: #fff; }
+.gaze-dot { position: absolute; width: 28px; height: 28px; margin: -14px 0 0 -14px; border-radius: 50%; background: #fff; box-shadow: 0 0 0 6px rgba(255, 255, 255, 0.15); }
+.gaze-dot::after { content: ""; position: absolute; inset: 9px; border-radius: 50%; background: #d14343; }
+.gaze-hint { position: absolute; left: 0; right: 0; bottom: 24px; margin: 0; text-align: center; color: #c9ced6; }
+@media (max-width: 640px) { .checks-row { flex-direction: column; align-items: stretch; } }

@@ -20,6 +20,8 @@ use pp_core::journal::Journal;
 use pp_core::keystore::SecretStore;
 use pp_core::lifecycle::{State, Supervisor};
 use pp_core::pairing::{self, Mode, Pairing, PhoneState};
+use pp_core::platform::Platform;
+use pp_core::prechecks::{self, Capture, ChecksView};
 use pp_core::signin::{self, SignInOutcome};
 use pp_core::workspace::WorkspacePresence;
 use pp_core::{clock, integrity, rustls};
@@ -75,13 +77,18 @@ pub struct AppState {
     pub exam_title: Option<String>,
     /// Live media (LiveKit) publishing state: what is shared with the invigilator right now.
     pub media: Option<Value>,
+    /// The pre-exam checks screen ("checks"): the server's required steps for this laptop and phone.
+    pub checks: Option<ChecksView>,
+    /// The microphone may be used for the voice sample (the candidate allowed it).
+    pub microphone_allowed: bool,
     /// Screen `close_apps`: the other open apps the candidate must close before a locked exam.
     pub other_apps: Vec<pp_lockdown::apps::OpenApp>,
 }
 
 impl Default for AppState {
     fn default() -> Self {
-        AppState { screen: "sign_in", busy: false, notice: None, can_reconnect: false, choices: vec![], notices: vec![], screen_policy: None, pairing: None, waiting: None, error: None, exam_title: None, media: None, other_apps: vec![] }
+        AppState { screen: "sign_in", busy: false, notice: None, can_reconnect: false, choices: vec![], notices: vec![], screen_policy: None, pairing: None, waiting: None, error: None, exam_title: None, media: None,
+            checks: None, microphone_allowed: false, other_apps: vec![] }
     }
 }
 
@@ -110,6 +117,12 @@ pub struct ExamSession {
     pub microphone_asked: AtomicBool,
     /// Ask the agent to send agent-status again (a consent answer changed what it reports).
     pub refresh_status: Mutex<Option<Arc<AtomicBool>>>,
+    /// A laptop pre-exam check window is open: what live media publishes for it (media.rs).
+    pub precheck: Arc<Mutex<Option<Capture>>>,
+    /// The open check step, if any (one at a time).
+    pub precheck_step: Mutex<Option<&'static str>>,
+    /// The ID photo for `id_face`, in memory only until the step completes or is left.
+    pub precheck_still: Mutex<Option<Vec<u8>>>,
     /// The server's checks passed: the exam window opens once no other app is left (crate::apps).
     pub checks_ready: AtomicBool,
     /// Other open apps the candidate must close first (crate::apps), and whether there are none.
@@ -406,6 +419,9 @@ impl Controller {
             media: Mutex::new(None),
             microphone_asked: AtomicBool::new(false),
             refresh_status: Mutex::new(None),
+            precheck: Arc::new(Mutex::new(None)),
+            precheck_step: Mutex::new(None),
+            precheck_still: Mutex::new(None),
             checks_ready: AtomicBool::new(false),
             other_apps: Mutex::new(Vec::new()),
             apps_clear: AtomicBool::new(true),
@@ -425,6 +441,9 @@ impl Controller {
     pub fn close_session(&self) {
         if let Some(session) = self.session.lock().unwrap().take() {
             session.closed.store(true, Ordering::SeqCst);
+            // An open check window is left: the server keeps it until the next start abandons it.
+            *session.precheck.lock().unwrap() = None;
+            *session.precheck_still.lock().unwrap() = None;
             if let Some(stop) = session.stop.lock().unwrap().take() {
                 stop.stop();
             }
@@ -507,7 +526,7 @@ impl Controller {
         *session.stop.lock().unwrap() = Some(agent.stop_handle());
         // Live media: publishes from Rust while the exam runs, if the policy selects LiveKit.
         let host = crate::media::MediaHost::new(self.api.clone(), session.credential.clone(), agent.view.clone(), session.supervisor.clone(),
-            session.workspace.clone(), session.platform.clone(), session.journal.clone(), self.workspace_ready.clone());
+            session.workspace.clone(), session.platform.clone(), session.journal.clone(), self.workspace_ready.clone(), session.precheck.clone());
         agent.microphone.store(host.microphone_device, Ordering::Relaxed);
         *host.lock.lock().unwrap() = session.netlock.lock().unwrap().as_ref().map(|n| n.handle());
         *session.refresh_status.lock().unwrap() = Some(agent.refresh_status.clone());
@@ -568,30 +587,17 @@ impl Controller {
                     // Still closing other apps (or back from the pairing screen): try again.
                     self.open_exam_when_clear(&session).await;
                 }
+                // Other apps are closed before the pre-exam checks (pairing → close apps → checks → exam).
+                _ if !exam_open && !self.apps_clear_for_checks(&session).await => {}
                 _ if !exam_open => {
                     match self.api.checks(&session.credential).await {
-                        Ok(body) if body["ready"] == true => checks_ready = true,
-                        Ok(body) => {
-                            let pending: Vec<String> = body["steps"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter(|s| s["required"] == true && s["state"] != "passed")
-                                .map(|s| format!("{} ({})", s["step"].as_str().unwrap_or("check").replace('_', " "), if s["performed_on"] == "phone" { "on your phone" } else { "on this laptop" }))
-                                .collect();
-                            self.update(|s| {
-                                s.screen = "waiting";
-                                s.pairing = None;
-                                s.waiting = Some(Waiting {
-                                    title: "Before your exam".into(),
-                                    detail: format!("Finish these checks: {}. Your invigilator can help you with each one.", pending.join(", ")),
-                                    tone: "info",
-                                });
-                            });
-                        }
+                        // A step still open here (the server passed everything else) is closed first.
+                        Ok(body) if body["ready"] == true && session.precheck_step.lock().unwrap().is_none() => checks_ready = true,
+                        Ok(body) => self.show_checks(&session, prechecks::view(&body)),
                         Err(_) => {}
                     }
                     if checks_ready {
+                        self.end_precheck_capture(&session);
                         session.checks_ready.store(true, Ordering::SeqCst);
                         self.open_exam_when_clear(&session).await;
                     }
@@ -613,7 +619,11 @@ impl Controller {
                 }
             }
             self.ask_microphone(&session);
-            let interval = session.pairing.lock().unwrap().poll_interval_ms();
+            let mut interval = session.pairing.lock().unwrap().poll_interval_ms();
+            if !exam_open && matches!(self.state().screen, "checks" | "close_apps") {
+                // Verdicts arrive a few seconds after a step: show them promptly.
+                interval = interval.min(2_000);
+            }
             tokio::time::sleep(Duration::from_millis(interval)).await;
         }
     }
@@ -647,10 +657,204 @@ impl Controller {
         // Only an answer the server recorded may turn the microphone on; a "no" always applies.
         let effective = granted && stored;
         session.supervisor.lock().unwrap().consent.microphone = effective;
+        self.update(|s| s.microphone_allowed = effective);
         session.append("CONSENT_CHANGED", json!({"capability": "microphone", "granted": effective, "stored": stored, "observed_at": clock::now_s()}));
         if let Some(refresh) = session.refresh_status.lock().unwrap().as_ref() {
             refresh.store(true, Ordering::SeqCst);
         }
+    }
+
+    // --- pre-exam checks on this laptop (docs/prechecks-contract.md) ----------------------------
+
+    fn show_checks(&self, session: &Arc<ExamSession>, view: ChecksView) {
+        let media = session.media.lock().unwrap().as_ref().map(|m| crate::media::health_json(&m.health.lock().unwrap()));
+        // The voice sample needs the microphone answer only when the exam uses the microphone.
+        let wanted = session.agent_view().and_then(|v| v.server).is_some_and(|s| pp_core::gateway::microphone_policy(&s));
+        let microphone = !wanted || session.supervisor.lock().unwrap().consent.microphone;
+        self.update(|s| {
+            s.screen = "checks";
+            s.pairing = None;
+            s.waiting = None;
+            s.checks = Some(view);
+            s.media = media;
+            s.microphone_allowed = microphone;
+        });
+    }
+
+    fn check_error(status: u16, code: &str, message: &str) -> ApiError {
+        ApiError { status, code: code.into(), message: message.into(), retry_after_s: None }
+    }
+
+    fn checks_session(&self) -> Result<Arc<ExamSession>, ApiError> {
+        let session = self.session().ok_or_else(|| Self::check_error(401, "AUTH_DENIED", ""))?;
+        if session.exam_open.load(Ordering::SeqCst) {
+            return Err(Self::check_error(409, "CONFLICT", "Your exam has already opened."));
+        }
+        Ok(session)
+    }
+
+    /// Whether live media is configured for this exam (the policy uses LiveKit).
+    fn livekit(session: &ExamSession) -> bool {
+        session.agent_view().and_then(|v| v.server).is_some_and(|s| s["media_transport"] == "livekit")
+    }
+
+    /// Start a laptop step: open the webcam, publish what the step needs while its window is open,
+    /// then open the server's evidence window. Any window left open by an earlier attempt (the app
+    /// closed mid-step) is abandoned first, so this one starts fresh.
+    pub async fn check_begin(self: &Arc<Self>, step: String) -> Result<Value, ApiError> {
+        let session = self.checks_session()?;
+        let step = prechecks::LAPTOP_STEPS.iter().copied().find(|s| *s == step).ok_or_else(|| Self::check_error(400, "VALIDATION", "not a step done on this laptop"))?;
+        let capture = prechecks::capture_for(step).expect("laptop step");
+        let previous = session.precheck_step.lock().unwrap().take();
+        if let Some(open) = previous {
+            let _ = self.api.check_cancel(&session.credential, open).await;
+        }
+        let microphone_wanted = session.agent_view().and_then(|v| v.server).is_some_and(|s| pp_core::gateway::microphone_policy(&s));
+        if capture.microphone && microphone_wanted && !session.supervisor.lock().unwrap().consent.microphone {
+            return Err(Self::check_error(409, "MICROPHONE_NOT_ALLOWED", "Allow the microphone first, then read the sentence aloud."));
+        }
+        *session.precheck_still.lock().unwrap() = None;
+        *session.precheck.lock().unwrap() = Some(capture);
+        let platform = session.platform.clone();
+        let opened = tauri::async_runtime::spawn_blocking(move || platform.start_camera()).await.unwrap_or_else(|_| Err("camera thread stopped".into()));
+        if let Err(error) = opened {
+            self.end_precheck_capture(&session);
+            log::warn!("precheck camera: {error}");
+            return Err(Self::check_error(503, "CAMERA_UNAVAILABLE", "The camera could not be opened. Close other apps that use the camera (video calls, camera apps), then try again."));
+        }
+        // Publishing first, then the window: the worker should see the track for the whole window.
+        let media_live = if Self::livekit(&session) { self.wait_published(&session, capture, Duration::from_secs(12)).await } else { false };
+        let _ = self.api.check_cancel(&session.credential, step).await;
+        match self.api.check_start(&session.credential, step).await {
+            Ok(body) => {
+                *session.precheck_step.lock().unwrap() = Some(step);
+                Ok(json!({"step": step, "state": body["state"], "started_at": body["started_at"], "media_live": media_live, "livekit": Self::livekit(&session)}))
+            }
+            Err(error) => {
+                self.end_precheck_capture(&session);
+                Err(error)
+            }
+        }
+    }
+
+    /// Wait until live media publishes what the step needs (or give up: the step still runs, and a
+    /// window without media goes to staff review on the server).
+    async fn wait_published(&self, session: &Arc<ExamSession>, capture: Capture, limit: Duration) -> bool {
+        let microphone = capture.microphone && session.supervisor.lock().unwrap().consent.microphone && crate::media::microphone_available();
+        let deadline = Instant::now() + limit;
+        loop {
+            let published: Vec<&'static str> = session.media.lock().unwrap().as_ref()
+                .map(|m| m.health.lock().unwrap().published.iter().map(|s| s.capability()).collect()).unwrap_or_default();
+            let camera_ok = !capture.camera || published.contains(&"camera");
+            let microphone_ok = !microphone || published.contains(&"microphone");
+            if camera_ok && microphone_ok {
+                // A moment for the media server to forward the first frames.
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                return true;
+            }
+            if Instant::now() >= deadline {
+                log::warn!("precheck media not published in time: {published:?}");
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    /// The live camera picture for the check screen's preview (local only).
+    pub fn check_preview(&self) -> Option<String> {
+        let session = self.session()?;
+        session.precheck.lock().unwrap().as_ref()?;
+        session.platform.camera_preview(true).map(|jpeg| prechecks::data_url(&jpeg))
+    }
+
+    /// id_face: keep the current camera picture as the ID photo (memory only) and show it.
+    pub fn check_photo(&self) -> Result<String, ApiError> {
+        let session = self.checks_session()?;
+        if *session.precheck_step.lock().unwrap() != Some("id_face") {
+            return Err(Self::check_error(409, "CONFLICT", "Start the ID check first."));
+        }
+        let image = session.platform.camera_rgb().ok_or_else(|| Self::check_error(503, "CAMERA_UNAVAILABLE", "The camera is not ready yet. Wait a moment, then take the photo again."))?;
+        let jpeg = crate::platform::still_jpeg(&image, prechecks::MAX_STILL_BYTES).ok_or_else(|| Self::check_error(500, "PHOTO_FAILED", "The photo could not be taken. Take it again."))?;
+        let url = prechecks::data_url(&jpeg);
+        *session.precheck_still.lock().unwrap() = Some(jpeg);
+        Ok(url)
+    }
+
+    /// Close the step's window (with the ID photo for id_face) and stop publishing for it.
+    pub async fn check_finish(self: &Arc<Self>, step: String) -> Result<Value, ApiError> {
+        let session = self.checks_session()?;
+        let open = *session.precheck_step.lock().unwrap();
+        let Some(step) = open.filter(|s| *s == step) else {
+            return Err(Self::check_error(409, "CONFLICT", "Start this check first."));
+        };
+        let still = session.precheck_still.lock().unwrap().clone();
+        if step == "id_face" && still.is_none() {
+            return Err(Self::check_error(409, "PHOTO_MISSING", "Take the photo of your ID card first."));
+        }
+        let body = prechecks::complete_body(step, clock::now_ms() as i64, still.as_deref()).map_err(|m| Self::check_error(400, "VALIDATION", m))?;
+        // A failed request keeps the window and the capture: the candidate can try again or leave.
+        let answer = self.api.check_complete(&session.credential, step, &body).await?;
+        self.end_precheck_capture(&session);
+        if let Ok(body) = self.api.checks(&session.credential).await {
+            self.show_checks(&session, prechecks::view(&body));
+        }
+        Ok(json!({"step": step, "state": answer["state"]}))
+    }
+
+    /// The candidate left the step: tell the server (a later start opens a fresh window) and stop.
+    pub async fn check_cancel(self: &Arc<Self>, step: String) -> Result<Value, ApiError> {
+        let session = self.session().ok_or_else(|| Self::check_error(401, "AUTH_DENIED", ""))?;
+        let open = session.precheck_step.lock().unwrap().take();
+        self.end_precheck_capture(&session);
+        let step = open.filter(|s| *s == step).or_else(|| prechecks::LAPTOP_STEPS.iter().copied().find(|s| *s == step));
+        let Some(step) = step else { return Err(Self::check_error(400, "VALIDATION", "not a step done on this laptop")) };
+        // A 409 means the step had already moved on (submitted or decided): nothing to abandon.
+        let answer = match self.api.check_cancel(&session.credential, step).await {
+            Err(error) if error.status == 409 => json!({"state": Value::Null}),
+            other => other?,
+        };
+        if let Ok(body) = self.api.checks(&session.credential).await {
+            self.show_checks(&session, prechecks::view(&body));
+        }
+        Ok(json!({"step": step, "state": answer["state"]}))
+    }
+
+    /// Ask for the microphone again (the candidate said no, or closed the question).
+    pub fn check_microphone(self: &Arc<Self>) {
+        if let Some(session) = self.session() {
+            session.microphone_asked.store(false, Ordering::SeqCst);
+            self.ask_microphone(&session);
+        }
+    }
+
+    /// Stop publishing for checks; the webcam closes unless the exam itself uses it.
+    fn end_precheck_capture(&self, session: &Arc<ExamSession>) {
+        let had = session.precheck.lock().unwrap().take().is_some();
+        *session.precheck_step.lock().unwrap() = None;
+        *session.precheck_still.lock().unwrap() = None;
+        if had && !session.supervisor.lock().unwrap().ai_started {
+            session.platform.stop_camera();
+        }
+    }
+
+    /// Before the pre-exam checks: a locked exam asks the candidate to close every other app first
+    /// (the checks then run with only the exam app open). An open check step is never interrupted.
+    /// The gate is asked again before the exam window opens (open_exam_when_clear).
+    async fn apps_clear_for_checks(self: &Arc<Self>, session: &Arc<ExamSession>) -> bool {
+        if !crate::apps::gate_wanted(session) || session.precheck_step.lock().unwrap().is_some() {
+            return true;
+        }
+        let scanning = session.clone();
+        let apps = tauri::async_runtime::spawn_blocking(move || crate::apps::scan(&scanning)).await.unwrap_or_default();
+        crate::apps::store(session, apps);
+        if session.apps_clear.load(Ordering::SeqCst) {
+            if self.state().screen == "close_apps" {
+                self.update(|s| { s.notice = None; s.other_apps = vec![]; });
+            }
+            return true;
+        }
+        self.show_close_apps(session);
+        false
     }
 
     /// A locked exam opens only once the candidate has closed every other app (crate::apps).

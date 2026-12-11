@@ -33,7 +33,7 @@ const SERVER_TITLES: Record<string, string> = {
   STREAM_LOST: "Live stream stopped", STREAM_RESTORED: "Live stream restored",
   AI_FLAG: "Automatic flag", PLACEMENT_ACCEPTED: "Phone placement accepted", LAPTOP_AUTO_RESUMED: "Exam resumed automatically",
   CHECK_STARTED: "Check started", CHECK_SUBMITTED: "Check sent", CHECK_PASSED: "Check passed", CHECK_NEEDS_REVIEW: "Check needs review",
-  CHECK_FAILED: "Check not passed", CHECK_APPROVED: "Check approved", CHECK_REDO: "Asked to redo a check",
+  CHECK_FAILED: "Check not passed", CHECK_APPROVED: "Check approved", CHECK_REDO: "Asked to redo a check", CHECK_CANCELLED: "Check left before it finished",
 };
 const STREAMS: Record<string, string> = { "laptop:camera": "Webcam", "laptop:screen_share": "Screen share", "laptop:microphone": "Microphone",
   "phone:camera": "Phone – desk view", "phone:front": "Phone – room view" };

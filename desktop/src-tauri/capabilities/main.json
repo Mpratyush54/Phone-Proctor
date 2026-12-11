@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main-window",
-  "description": "Sign-in, consent, pairing and waiting screens: their commands and app-state events only.",
+  "description": "Sign-in, consent, pairing, pre-exam checks and waiting screens: their commands and app-state events only.",
   "windows": ["main"],
   "permissions": [
     "core:event:allow-listen",
@@ -14,6 +14,12 @@
     "allow-back-to-sign-in",
     "allow-submit-consent",
     "allow-retry",
+    "allow-check-begin",
+    "allow-check-preview",
+    "allow-check-photo",
+    "allow-check-finish",
+    "allow-check-cancel",
+    "allow-check-microphone",
     "allow-close-other-apps",
     "allow-cannot-close-apps"
   ]

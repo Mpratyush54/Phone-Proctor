@@ -291,6 +291,26 @@ export function cancelClips(store: Store, sessionIds: Set<string>) {
   return count;
 }
 
+/**
+ * A check window was abandoned (prechecks.ts `cancelCheck`): discard its recordings. Jobs not started
+ * are dropped, running ones are cancelled so the processor stops the egress and deletes its output
+ * (an abandoned window is not evidence), and the planning marks of that window are cleared so the
+ * fresh window the next start opens (same attempt number) is recorded again. Returns how many jobs changed.
+ */
+export function discardCheckClips(store: Store, sessionId: string, step: CheckStep, attempt: number) {
+  let count = 0;
+  for (const job of jobs(store)) {
+    if (job.sessionId !== sessionId || job.reason !== "check" || job.step !== step || job.attempt !== attempt) continue;
+    if (TERMINAL.includes(job.status) || job.status === "cancelled") continue;
+    count += 1;
+    if (job.status === "requested" && !job.egressId) { delete store.clips.jobs[job.id]; continue; }
+    job.status = "cancelled"; job.purge = true; job.itemIds = []; job.nextAt = 0;
+  }
+  const prefix = `check:${sessionId}:${step}:${attempt}:`;
+  for (const key of Object.keys(store.clips.planned)) if (key.startsWith(prefix)) delete store.clips.planned[key];
+  return count;
+}
+
 // ---------------------------------------------------------------- LiveKit egress (Twirp over HTTP)
 
 export type EgressResult = { ok: true; info: EgressInfo } | { ok: false; error: string; gone?: boolean };

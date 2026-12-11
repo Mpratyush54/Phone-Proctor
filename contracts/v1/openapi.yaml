@@ -2867,6 +2867,42 @@ paths:
           description: OK
         default:
           $ref: "#/components/responses/Error"
+  /api/v1/sessions/{id}/checks/{step}/cancel:
+    post:
+      tags: [Sessions]
+      summary: Phone abandons an open pre-exam check window (back to pending, same attempt)
+      operationId: phoneCheckCancel
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Step"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                reason: { type: string, maxLength: 200, description: Why the device left the step (journaled) }
+      responses:
+        "200":
+          description: The step is pending (it was in_progress, or already pending). Any other state is a 409.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [step, state, attempt]
+                properties:
+                  step: { type: string }
+                  state: { type: string, enum: [pending] }
+                  attempt: { type: integer }
+        "409":
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
   /api/v1/desktop/{id}/checks:
     get:
       tags: [Sessions]
@@ -2912,6 +2948,42 @@ paths:
       responses:
         "200":
           description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/desktop/{id}/checks/{step}/cancel:
+    post:
+      tags: [Sessions]
+      summary: Laptop abandons an open pre-exam check window (back to pending, same attempt)
+      operationId: desktopCheckCancel
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Step"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                reason: { type: string, maxLength: 200, description: Why the device left the step (journaled) }
+      responses:
+        "200":
+          description: The step is pending (it was in_progress, or already pending). Any other state is a 409.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [step, state, attempt]
+                properties:
+                  step: { type: string }
+                  state: { type: string, enum: [pending] }
+                  attempt: { type: integer }
+        "409":
+          $ref: "#/components/responses/Error"
         default:
           $ref: "#/components/responses/Error"
   /api/v1/exams/{id}/checks:

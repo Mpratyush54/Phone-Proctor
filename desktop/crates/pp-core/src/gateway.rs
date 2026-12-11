@@ -59,6 +59,23 @@ pub fn allowed_capabilities(s: &Supervisor, workspace_present: bool, screen_read
     allowed
 }
 
+/// What a pre-exam check may publish (prechecks.rs): the webcam with the candidate's camera consent
+/// and a policy that lets the laptop observe with it; the microphone only when the step needs it,
+/// the device and policy have it and the candidate allowed it, and never alone. Unlike the exam's
+/// capabilities, no exam window is needed: the checks happen before it opens.
+pub fn precheck_capabilities(s: &Supervisor, capture: crate::prechecks::Capture, microphone_ready: bool) -> Vec<&'static str> {
+    let decision = s.decision.as_ref();
+    let mut allowed: Vec<&'static str> = Vec::new();
+    let camera_ok = decision.is_some_and(|d| d.readiness != crate::consent::Readiness::Blocked && d.may_start(Capability::Camera)) && s.consent.granted(Capability::Camera);
+    if capture.camera && camera_ok {
+        allowed.push("camera");
+    }
+    if capture.microphone && !allowed.is_empty() && microphone_ready && s.consent.granted(Capability::Microphone) {
+        allowed.push("microphone");
+    }
+    allowed
+}
+
 /// The exam's policy (the `resumed` payload) asks for the laptop microphone over LiveKit.
 pub fn microphone_policy(server: &Value) -> bool {
     server["microphone_enabled"] == true && server["media_transport"] == "livekit"
@@ -925,6 +942,21 @@ mod tests {
         s.apply_consent(Some(&[Capability::Camera, Capability::Screen]));
         assert!(!allowed_capabilities(&s, true, false, true).contains(&"microphone"), "never the microphone alone");
         assert!(microphone_policy(&json!({"microphone_enabled": true, "media_transport": "livekit"})));
+        // Pre-exam checks (no exam window yet): the camera with consent; the microphone only for the voice sample.
+        use crate::prechecks::Capture;
+        let (journal, _) = Journal::open(&dir.path().join("p.sqlite"), [7; 32]).unwrap();
+        let mut s = Supervisor::new(Arc::new(journal), Arc::new(FakePlatform::default()), ConsentRecord { camera: true, ..Default::default() });
+        s.apply_consent(Some(&[Capability::Camera, Capability::Screen]));
+        let camera = Capture { camera: true, microphone: false };
+        let voice = Capture { camera: true, microphone: true };
+        assert_eq!(precheck_capabilities(&s, camera, true), vec!["camera"]);
+        assert_eq!(precheck_capabilities(&s, voice, true), vec!["camera"], "no microphone consent: no microphone");
+        s.consent.microphone = true;
+        assert_eq!(precheck_capabilities(&s, voice, true), vec!["camera", "microphone"]);
+        assert_eq!(precheck_capabilities(&s, camera, true), vec!["camera"], "the microphone only when the step needs it");
+        assert_eq!(precheck_capabilities(&s, voice, false), vec!["camera"], "no device or no policy: no microphone");
+        s.consent.camera = false;
+        assert!(precheck_capabilities(&s, voice, true).is_empty(), "no camera consent: nothing, never the microphone alone");
         assert!(!microphone_policy(&json!({"microphone_enabled": true, "media_transport": "preview"})));
         assert!(!microphone_policy(&json!({"microphone_enabled": false, "media_transport": "livekit"})));
     }
