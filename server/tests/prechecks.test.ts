@@ -191,9 +191,25 @@ test("cancel: an abandoned window goes back to pending (same attempt) and the ne
     const { workerChecks } = await import("../src/prechecks.js");
     assert.equal(workerChecks(a.session).length, 1);
     checkRecord(a.session, "voice_sample").startedAt! -= 60_000; // the candidate left the step a minute ago
-    const cancelled = await call("POST", `/desktop/${a.session.id}/checks/voice_sample/cancel`, a.laptop);
+    // A recording of the abandoned window (check clip) is discarded, and its planning mark cleared.
+    const job = (id: string, status: string) => ({ id, sessionId: a.session.id, reason: "check", step: "voice_sample", attempt: 1, status, itemIds: [] as string[] });
+    f.store.clips.jobs["c-running"] = { ...job("c-running", "recording"), egressId: "EG_1" } as never;
+    f.store.clips.jobs["c-queued"] = job("c-queued", "requested") as never;
+    f.store.clips.jobs["c-other"] = { ...job("c-other", "recording"), step: "id_face" } as never;
+    f.store.clips.planned[`check:${a.session.id}:voice_sample:1:TR_1`] = Date.now();
+    assert.equal((await call("POST", `/desktop/${a.session.id}/checks/voice_sample/cancel`, a.laptop, { reason: "x".repeat(201) })).status, 400, "reason at most 200 chars");
+    assert.equal((await call("POST", `/desktop/${a.session.id}/checks/voice_sample/cancel`, a.laptop, { other: 1 })).status, 400, "unknown fields refused");
+    const cancelled = await call("POST", `/desktop/${a.session.id}/checks/voice_sample/cancel`, a.laptop, { reason: "left the step" });
     assert.deepEqual(cancelled.body, { step: "voice_sample", state: "pending", attempt: 1 });
     assert.equal(workerChecks(a.session).length, 0);
+    assert.equal((f.store.clips.jobs["c-running"] as { status: string; purge?: boolean }).status, "cancelled");
+    assert.equal((f.store.clips.jobs["c-running"] as { purge?: boolean }).purge, true);
+    assert.equal(f.store.clips.jobs["c-queued"], undefined, "a recording not started yet is dropped");
+    assert.equal((f.store.clips.jobs["c-other"] as { status: string }).status, "recording", "other steps keep recording");
+    assert.deepEqual(Object.keys(f.store.clips.planned).filter((k) => k.startsWith(`check:${a.session.id}:voice_sample:`)), []);
+    delete f.store.clips.jobs["c-other"];
+    const event = (f.store.sessions.get(a.session.id)!.timeline ?? []).find((e) => e.event_type === "CHECK_CANCELLED") as unknown as Record<string, unknown> | undefined;
+    assert.match(JSON.stringify(event), /left the step/); assert.match(JSON.stringify(event), /"clips_discarded":2/);
     assert.equal((await call("POST", `/desktop/${a.session.id}/checks/voice_sample/complete`, a.laptop)).status, 409, "a cancelled window cannot be completed");
     // Idempotent: a second cancel (a retried request) changes nothing.
     assert.equal((await call("POST", `/desktop/${a.session.id}/checks/voice_sample/cancel`, a.laptop)).body.state, "pending");
@@ -212,10 +228,11 @@ test("cancel: an abandoned window goes back to pending (same attempt) and the ne
     assert.equal((await call("POST", `/desktop/${a.session.id}/checks/room_scan/cancel`, a.laptop)).status, 403);
     assert.equal((await call("POST", `/desktop/${a.session.id}/checks/voice_sample/cancel`, b.laptop)).status, 401);
     assert.equal((await call("POST", `/desktop/${a.session.id}/checks/nonsense/cancel`, a.laptop)).status, 404);
-    // A submitted step is not cancelled (it waits for its verdict).
+    // A submitted step cannot be cancelled (it waits for its verdict): 409, the step is left as it is.
     checkRecord(a.session, "voice_sample").startedAt! -= MIN_WINDOW_MS.voice_sample!;
     assert.equal((await call("POST", `/desktop/${a.session.id}/checks/voice_sample/complete`, a.laptop)).body.state, "submitted");
-    assert.equal((await call("POST", `/desktop/${a.session.id}/checks/voice_sample/cancel`, a.laptop)).body.state, "submitted");
+    assert.equal((await call("POST", `/desktop/${a.session.id}/checks/voice_sample/cancel`, a.laptop)).status, 409);
+    assert.equal(checkRecord(a.session, "voice_sample").state, "submitted");
   } finally { await close(); }
 });
 

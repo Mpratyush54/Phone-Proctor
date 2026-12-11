@@ -10,6 +10,7 @@ import { workerCredentialFor } from "./triage.js";
 import { dropBaselines } from "./worker-baselines.js";
 import { CHECK_STEPS, parseBody, type CheckStep } from "./validation.js";
 import { requireConsent, type ConsentCapability } from "./consent-gate.js";
+import { discardCheckClips } from "./clips.js";
 
 /**
  * Pre-exam checks (#101), implementing docs/prechecks-contract.md exactly.
@@ -301,19 +302,25 @@ export function startCheck(store: Store, session: SessionRow, step: CheckStep, k
  * A device abandons a step's open window (the candidate left the step or cancelled it): the step
  * goes back to `pending` with the same attempt number, so the next `start` opens a fresh window
  * with its own server start time instead of reusing the abandoned one (whose dead time would sit in
- * the worker's evidence). An abandoned window never counts as an attempt and never decides anything.
- * Idempotent: a step that is not `in_progress` is left as it is and returned.
+ * the worker's evidence). An abandoned window never counts as an attempt and never decides anything,
+ * and its recordings (check clips) are discarded. Idempotent: cancelling a step that is already
+ * `pending` returns it unchanged; any other state (submitted, decided) is a 409.
  */
-export function cancelCheck(store: Store, session: SessionRow, step: CheckStep, kind: DeviceKind, now = Date.now()) {
+export function cancelCheck(store: Store, session: SessionRow, step: CheckStep, kind: DeviceKind, now = Date.now(), reason?: string) {
   assertOpen(store, session);
   const info = STEP_INFO[step];
   if (info.on !== kind) throw new ApiError("WRONG_DEVICE", `This step is done on your ${info.on}.`, 403);
   const record = checkRecord(session, step);
-  if (record.state !== "in_progress") return record;
+  if (record.state === "pending") return record;
+  if (record.state !== "in_progress") throw new ApiError("CONFLICT", "This step is not in progress.", 409);
   const next: CheckRecord = { state: "pending", attempt: record.attempt, updatedAt: now };
-  save(store, session, step, next, "CHECK_CANCELLED", { performed_on: kind, started_at: record.startedAt, cancelled_at: now }, now);
+  const clips = store.clips ? discardCheckClips(store, session.id, step, record.attempt) : 0;
+  save(store, session, step, next, "CHECK_CANCELLED", { performed_on: kind, started_at: record.startedAt, cancelled_at: now,
+    ...(reason ? { reason } : {}), ...(clips ? { clips_discarded: clips } : {}) }, now);
   return next;
 }
+
+export const cancelSchema = z.strictObject({ reason: z.string().trim().max(200).optional() });
 
 export const completeSchema = z.strictObject({
   ended_at: z.number().finite().optional(),
@@ -599,7 +606,8 @@ export function installPrechecks(app: Express, store: Store, cfg: AppConfig, sta
     app.post(`${prefix}/:id/checks/:step/cancel`, handle((req, res) => {
       const session = device(req, kind);
       const step = stepParam(req.params.step);
-      const record = cancelCheck(store, session, step, kind);
+      const body = parseBody(cancelSchema, req.body ?? {}, "cancel");
+      const record = cancelCheck(store, session, step, kind, Date.now(), body.reason || undefined);
       res.json({ step, state: record.state, attempt: record.attempt });
     }));
     app.post(`${prefix}/:id/checks/:step/complete`, handle(async (req, res) => {
