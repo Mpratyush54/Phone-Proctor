@@ -9,4 +9,4 @@ images:
   # .github/workflows/site.yml pushes ghcr.io/mpratyush54/invigil-site:<git sha> and pins newTag here.
   - name: invigil-site
     newName: ghcr.io/mpratyush54/invigil-site
-    newTag: f65e6599631a10299ca70e5e308347d813d1beae
+    newTag: 97a3b4385186260b0910afa66e403c8e784b1a38
