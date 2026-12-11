@@ -87,6 +87,10 @@ class WorkerConfig:
     tier1_pose_fps_per_track: float = 0.75
     tier1_pose_fps_max: float = 48.0
     tier1_risk: float = 4.0
+    #: Routine object pass on each phone desk view every this many seconds (0: only when Tier 1 is triggered).
+    desk_objects_s: float = 30.0
+    #: Face mesh on the laptop camera (eyes for gaze, lips for SPEECH_NOT_CANDIDATE).
+    mesh: bool = True
     audit_rate: float = 0.05
     audit_period_s: float = 300.0
     audit_duration_s: float = 60.0

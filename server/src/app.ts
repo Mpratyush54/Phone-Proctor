@@ -23,7 +23,7 @@ import { AttemptLimiter } from "./rate-limit.js";
 import { credentialPrework, installCandidateLogin, SIGN_IN_PATH, signInGuard, signInStatus } from "./candidate-login.js";
 import { installLiveDesk, LiveDesk } from "./live-desk.js";
 import { installMedia } from "./media.js";
-import { installTriage } from "./triage.js";
+import { aiSummary, installTriage } from "./triage.js";
 import { installPrivacy } from "./privacy.js";
 import { installPrechecks } from "./prechecks.js";
 import { installConsoleViews } from "./console-views.js";
@@ -759,6 +759,8 @@ export function createApp(cfg: AppConfig, store: Store, live = new LiveDesk(stor
       candidate: { display_name: enrollment?.displayName, student_external_id: enrollment?.studentExternalId },
       phone_evidence_enabled: policy.open && policy.camera && policy.phoneEvidence,
       network: networkSummary(store, s.id),
+      // The session's automatic-check summary (master FINAL_REPORT): per finding type, counts, time and confidence.
+      ai_summary: aiSummary(s.ai?.episodes ?? [], Date.now()),
       health:{ connectivity: s.connectivity, attention: s.attention } });
   });
 

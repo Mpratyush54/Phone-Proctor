@@ -159,6 +159,8 @@ class SpeechMonitor:
         self.run_gap = 0
         #: End of the previous episode: a new one never starts before it (no overlap, no backdating).
         self.floor_at: int | None = None
+        #: When speech was heard, for the laptop camera's lip check (lips.SpeechTimeline), if any.
+        self.timeline = None
 
     def _evidence(self, start: int, end: int) -> list[Evidence]:
         return [Evidence(self.track_sid, self.stream, start, end)] if self.track_sid else []
@@ -190,6 +192,8 @@ class SpeechMonitor:
         if speech:
             self.silent = 0
             self.last_speech = at + FRAME_MS
+            if self.timeline is not None:
+                self.timeline.speech(at, FRAME_MS)
         else:
             self.silent += 1
         if not self.episode.open:

@@ -82,8 +82,14 @@ def decode_template(data: Any) -> np.ndarray | None:
 
 
 def encode_pose(baseline: Baseline) -> dict[str, Any]:
-    return {"yaw": float(baseline.yaw), "pitch": float(baseline.pitch), "yaw_std": float(baseline.yaw_std),
-            "pitch_std": float(baseline.pitch_std), "samples": int(baseline.samples)}
+    out = {"yaw": float(baseline.yaw), "pitch": float(baseline.pitch), "yaw_std": float(baseline.yaw_std),
+           "pitch_std": float(baseline.pitch_std), "samples": int(baseline.samples)}
+    if baseline.has_gaze:
+        # Gaze angles (head plus eyes, facemesh.py) from the same window, when the eyes were read.
+        out.update({"gaze_yaw": float(baseline.gaze_yaw), "gaze_pitch": float(baseline.gaze_pitch),  # type: ignore[arg-type]
+                    "gaze_yaw_std": float(baseline.gaze_yaw_std), "gaze_pitch_std": float(baseline.gaze_pitch_std),  # type: ignore[arg-type]
+                    "gaze_samples": int(baseline.gaze_samples)})
+    return out
 
 
 def decode_pose(data: Any) -> Baseline | None:
@@ -94,6 +100,14 @@ def decode_pose(data: Any) -> Baseline | None:
         return None
     if not all(np.isfinite(baseline[:4])) or baseline.yaw_std <= 0 or baseline.pitch_std <= 0:
         return None
+    try:
+        gaze = (float(data["gaze_yaw"]), float(data["gaze_pitch"]), float(data["gaze_yaw_std"]), float(data["gaze_pitch_std"]))
+        samples = int(data.get("gaze_samples", 0))
+    except (KeyError, TypeError, ValueError):
+        return baseline  # stored before gaze (or without an eye reading): head pose only
+    if all(np.isfinite(gaze)) and gaze[2] > 0 and gaze[3] > 0:
+        baseline = baseline._replace(gaze_yaw=gaze[0], gaze_pitch=gaze[1], gaze_yaw_std=gaze[2], gaze_pitch_std=gaze[3],
+                                     gaze_samples=samples)
     return baseline
 
 

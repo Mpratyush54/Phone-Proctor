@@ -21,6 +21,8 @@ from collections import deque
 from pathlib import Path
 from typing import NamedTuple
 
+import numpy as np
+
 from ai_worker.findings import FACE_ABSENT, MULTIPLE_FACES, SECOND_PERSON, Episode, Evidence, Finding
 
 log = logging.getLogger("ai_worker.faces")
@@ -72,6 +74,12 @@ class FaceCounter:
 
     def count(self, frame) -> tuple[int, float]:
         """(number of faces, mean detector confidence or a fixed 0.6 for Haar)."""
+        count, score, _rows = self.detect(frame)
+        return count, score
+
+    def detect(self, frame) -> tuple[int, float, list | None]:
+        """count() plus YuNet's rows (box, five landmarks, score) in source-frame pixels, for head
+        pose and the face mesh (headpose.py, facemesh.py); None from the Haar fallback."""
         cv2 = self._cv2
         height, width = frame.shape[:2]
         scale = 320 / max(width, 1) if width > 320 else 1.0
@@ -84,12 +92,18 @@ class FaceCounter:
                 self._size = (w, h)
             _, faces = self._yunet.detect(frame)
             if faces is None or len(faces) == 0:
-                return 0, 1.0
+                return 0, 1.0, []
             scores = [float(f[-1]) for f in faces]
-            return len(scores), sum(scores) / len(scores)
+            rows = []
+            for face in faces:
+                row = face.astype(np.float64).copy()
+                if scale != 1.0:
+                    row[:14] /= scale  # box and landmarks back to source pixels
+                rows.append(row)
+            return len(scores), sum(scores) / len(scores), rows
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         faces = self._haar.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(24, 24))
-        return len(faces), 0.6
+        return len(faces), 0.6, None
 
 
 class Sample(NamedTuple):

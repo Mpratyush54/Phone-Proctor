@@ -26,6 +26,12 @@ PHONE_ON_DESK = "PHONE_ON_DESK"
 BOOK_OR_PAPER = "BOOK_OR_PAPER"
 IDENTITY_MISMATCH = "IDENTITY_MISMATCH"
 LOOKING_AWAY_PATTERN = "LOOKING_AWAY_PATTERN"
+# Repeated glances at one spot away from the screen over minutes (headpose.GlanceTargetMonitor).
+GLANCE_TARGET_PATTERN = "GLANCE_TARGET_PATTERN"
+# Speech on the laptop microphone while the candidate's lips stay still (lips.py).
+SPEECH_NOT_CANDIDATE = "SPEECH_NOT_CANDIDATE"
+# A laptop, monitor or TV beyond the candidate's own in a camera's view (objects.py).
+EXTRA_SCREEN = "EXTRA_SCREEN"
 # Media health: a watched track stopped delivering frames or was muted (stall.py).
 STREAM_STALLED = "STREAM_STALLED"
 

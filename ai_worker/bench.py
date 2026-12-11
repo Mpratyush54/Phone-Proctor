@@ -64,6 +64,29 @@ def run(seconds: float = 2.0, threads: int | None = None) -> dict[str, dict[str,
             out["sface_embed"] = _time(lambda: analyzer.embed(frame, faces[0]), seconds)
             landmarks = landmarks_of(faces[0])
             out["head_pose_solvepnp"] = _time(lambda: head_pose(landmarks, 640, 480), seconds)
+    if find("facemesh") and counter.backend == "yunet":
+        from ai_worker.facemesh import FaceMesh, eye_gaze, mouth_opening
+        mesh = FaceMesh()
+        _count, _score, rows = counter.detect(frame)
+        if rows:
+            row = rows[0]
+            out["facemesh_192"] = _time(lambda: mesh.landmarks(frame, row), seconds)
+            result = mesh.landmarks(frame, row)
+            if result is not None:
+                out["eyes_and_mouth"] = _time(lambda: (eye_gaze(frame, result.points), mouth_opening(result.points)), seconds)
+            height, width = frame.shape[:2]
+
+            def tier0(with_mesh: bool):
+                _c, _s, found = counter.detect(frame)
+                pose = head_pose(landmarks_of(found[0]), width, height) if found else None
+                if with_mesh and found and pose is not None:
+                    landmarks = mesh.landmarks(frame, found[0])
+                    if landmarks is not None:
+                        eye_gaze(frame, landmarks.points)
+                        mouth_opening(landmarks.points)
+            # A whole Tier 0 laptop-camera sample: face count + head pose, and with the mesh (eyes, lips).
+            out["tier0_laptop_sample_head_pose"] = _time(lambda: tier0(False), seconds)
+            out["tier0_laptop_sample_with_mesh"] = _time(lambda: tier0(True), seconds)
     for kind in ("nanodet", "yolox"):
         if find(kind):
             detector = ObjectDetector(kind)

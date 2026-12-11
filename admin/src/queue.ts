@@ -50,6 +50,12 @@ export const FINDING_LABELS: Record<string, string> = {
   SCREEN_CODE_MISMATCH: "Phone camera shows a wrong or old screen code", PHONE_VIEW_CHANGED: "Phone camera view changed", SPEECH_DETECTED: "Speech detected",
   IDENTITY_MISMATCH: "Face does not match the candidate's check-in photo", SECOND_PERSON: "Another person in view", PHONE_ON_DESK: "A phone in view",
   BOOK_OR_PAPER: "A book in view", LOOKING_AWAY_PATTERN: "Repeatedly looking away the same way",
+  SPEECH_NOT_CANDIDATE: "Voice heard while the candidate's lips were still", GLANCE_TARGET_PATTERN: "Keeps glancing at the same spot off the screen",
+  EXTRA_SCREEN: "Another laptop, monitor or TV in view",
+  // The laptop's running-app and device audit (server: signals.ts noteIntegrityHint).
+  UNSIGNED_APP: "Laptop reports an app without a valid signature", BLOCKED_APP: "Laptop reports a browser, chat, AI or recording app running",
+  SCRIPT_ENGINE: "Laptop reports a command prompt or script running", AUDIO_DEVICE: "Laptop reports a Bluetooth or virtual audio device",
+  CAPTURE_DEVICE: "Laptop reports a video capture device", USB_STORAGE: "Laptop reports a removable drive (memory stick)",
   PHONE_UNPAIRED: "Phone unpaired during the exam", PHONE_LOST: "Phone stopped responding", STREAM_LOST: "Live webcam, screen or phone desk view stream stopped",
   LAPTOP_DISCONNECTED: "Laptop disconnected", LAPTOP_DEGRADED: "Laptop reported a problem with its exam app", HIDDEN_OVERLAY: "Laptop reports a window hidden from screen capture", REMOTE_CONTROL: "Laptop reports remote access",
   MULTI_MONITOR: "Laptop reports more than one display", VIRTUAL_CAMERA: "Laptop reports a virtual camera", VM: "Laptop reports a virtual machine",
@@ -297,7 +303,11 @@ export function describeFindingDetails(type: string, details: Record<string, Fin
     case "MAGNETIC_ANOMALY": return typeof details.change_ut === "number" ? `magnetic field changed by ${details.change_ut} µT` : "";
     case "PHONE_SENSORS_UNAVAILABLE": return SENSOR_GAPS[String(details.reason)] ?? "";
     case "LOOKING_AWAY_PATTERN": return details.direction
-      ? `${Number(details.excursions || 0)} times ${LOOK_DIRECTIONS[String(details.direction)] || String(details.direction)} within 2 minutes` : "";
+      ? `${Number(details.excursions || 0)} times ${LOOK_DIRECTIONS[String(details.direction)] || String(details.direction)} within 2 minutes${details.cue === "eyes" ? ", with the eyes only" : ""}` : "";
+    case "GLANCE_TARGET_PATTERN": return details.direction
+      ? `${Number(details.glances || 0)} glances ${LOOK_DIRECTIONS[String(details.direction)] || String(details.direction)} at the same spot${typeof details.span_s === "number" ? ` over ${formatDuration(details.span_s * 1000)}` : ""}` : "";
+    case "SPEECH_NOT_CANDIDATE": return typeof details.speech_ms === "number" ? `${formatDuration(details.speech_ms)} of speech in 10 s, lips still in ${Number(details.samples || 0)} frames` : "";
+    case "EXTRA_SCREEN": return typeof details.screens === "number" ? `${details.screens} extra ${details.screens === 1 ? "screen" : "screens"}` : "";
     default: return "";
   }
 }

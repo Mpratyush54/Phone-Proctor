@@ -24,10 +24,15 @@
     { "source": "ai_worker/faces.py room view", "type": "SECOND_PERSON", "details": { "faces": 2, "view": "room" } },
     { "source": "ai_worker/headpose.py", "type": "LOOKING_AWAY_PATTERN", "details": { "direction": "left", "excursions": 4, "total_ms": 12000 } },
     { "source": "ai_worker/headpose.py", "type": "LOOKING_AWAY_PATTERN", "details": { "direction": "down", "excursions": 3, "total_ms": 9100 } },
+    { "source": "ai_worker/headpose.py, gaze with the eyes", "type": "LOOKING_AWAY_PATTERN", "details": { "direction": "right", "excursions": 4, "total_ms": 8000, "cue": "eyes" } },
+    { "source": "ai_worker/headpose.py, gaze with the eyes", "type": "LOOKING_AWAY_PATTERN", "details": { "direction": "left", "excursions": 5, "total_ms": 9000, "cue": "head" } },
+    { "source": "ai_worker/headpose.py GlanceTargetMonitor", "type": "GLANCE_TARGET_PATTERN", "details": { "direction": "down", "glances": 6, "yaw_deg": -3.5, "pitch_deg": 18.2, "span_s": 240 } },
+    { "source": "ai_worker/lips.py", "type": "SPEECH_NOT_CANDIDATE", "details": { "samples": 6, "speech_ms": 4200 } },
     { "source": "ai_worker/identity.py", "type": "IDENTITY_MISMATCH", "details": { "rechecks": 2, "confirmed": 0, "main_face": 1, "similarity": 0.214 } },
     { "source": "ai_worker/identity.py", "type": "IDENTITY_MISMATCH", "details": { "rechecks": 2, "confirmed": 1, "similarity": 0.3 } },
     { "source": "ai_worker/identity.py", "type": "IDENTITY_MISMATCH", "details": { "similarity": 0.41 } },
     { "source": "ai_worker/objects.py", "type": "SECOND_PERSON", "details": { "persons": 2 } },
-    { "source": "ai_worker/objects.py", "type": "PHONE_ON_DESK", "details": { "samples": 3 } }
+    { "source": "ai_worker/objects.py", "type": "PHONE_ON_DESK", "details": { "samples": 3 } },
+    { "source": "ai_worker/objects.py", "type": "EXTRA_SCREEN", "details": { "samples": 3, "screens": 1 } }
   ]
 }

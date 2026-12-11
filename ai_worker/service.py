@@ -268,7 +268,7 @@ class AiWorker:
                 Tier1Config(fps_budget=config.tier1_fps, risk_threshold=config.tier1_risk, audit_rate=config.audit_rate,
                             audit_period_s=config.audit_period_s, audit_duration_s=config.audit_duration_s,
                             pose_fps_budget=config.tier1_pose_fps, pose_fps_per_track=config.tier1_pose_fps_per_track,
-                            pose_fps_max=config.tier1_pose_fps_max),
+                            pose_fps_max=config.tier1_pose_fps_max, desk_objects_s=config.desk_objects_s, mesh=config.mesh),
                 model_dir=config.model_dir, object_model=config.object_model, counters=self.counters)
             # A head-pose baseline derived in the exam (no usable calibration) is stored like the others.
             self.tier1.on_baseline = lambda session_id, baseline: self.baselines.queue(
@@ -773,6 +773,9 @@ class AiWorker:
             self._watch(work, publication)
         elif kind == "laptop" and source == rtc.TrackSource.SOURCE_MICROPHONE:
             monitor = SpeechMonitor(session_id, AUDIO_RATE, publication.sid)
+            if self.tier1 is not None:
+                # The laptop camera's lip check reads when this microphone heard speech (lips.py).
+                monitor.timeline = self.tier1.timeline(session_id, publication.sid)
             # Digital silence (OS mute, hardware switch) on a published, unmuted mic (#128).
             silence = SilenceMonitor(session_id, publication.sid)
             log.debug("listening to laptop microphone", extra={"session_id": session_id})
@@ -802,7 +805,8 @@ class AiWorker:
             # not on a detected card is unverified (review, never fail).
             self.prechecks.record(session_id, "laptop:camera", Observation(at, live, unverified=view.tier1.unverified_faces))
         if tier0:
-            count, score = view.counter.count(frame)
+            detect = getattr(view.counter, "detect", None)
+            count, score, rows = detect(frame) if detect is not None else (*view.counter.count(frame), None)
             if view.tier1 is not None:
                 view.tier1.note_faces(at, count)  # a face back or a new face: identity re-check at once
             if watching and not id_face:
@@ -811,6 +815,9 @@ class AiWorker:
             if authorized and not view.muted():
                 # A frame that still arrives while the camera is muted is not the camera's view (#154).
                 out = view.monitor.observe(at, count, score) + out
+                if view.tier1 is not None:
+                    # Looking away, eyes and lips on every Tier 0 sample (tier1.TrackTier1.tier0).
+                    out += view.tier1.tier0(frame, at, rows, authorized)
         return out
 
     def phone_frame(self, view: PhoneView, frame: np.ndarray, at: int, tier0: bool = True) -> list[Finding]:
@@ -820,7 +827,7 @@ class AiWorker:
         if tier0 and self.prechecks.watching(view.session_id, "phone:camera"):
             self.phone_check_sample(view, frame, at)
         if view.tier1 is not None:
-            out += view.tier1.frame(frame, at, authorized, set())[0]
+            out += view.tier1.frame(frame, at, authorized, set(), muted=view.muted())[0]
         return out
 
     def phone_check_sample(self, view: PhoneView, frame: np.ndarray, at: int) -> None:
@@ -1182,7 +1189,8 @@ class AiWorker:
         if work.tier1 is None:
             return False
         steps = self.prechecks.open_steps(work.session_id, work.kind)
-        if not work.tier1.wanted(self.authorized(work.session_id), steps, now_ms()):
+        muted = work.kind == "phone:camera" and bool(getattr(work.publication, "muted", False))
+        if not work.tier1.wanted(self.authorized(work.session_id), steps, now_ms(), muted):
             return False
         return started - last >= work.tier1.interval(steps)
 
@@ -1222,6 +1230,8 @@ class AiWorker:
                 bgr = frame_to_bgr(event.frame, kinds)
                 self.counters["samples" if tier0 else "tier1_samples"] += 1
                 spent = work.tier1.spent if work.tier1 is not None else 0.0
+                if tier0 and work.tier1 is not None:
+                    work.tier1.tier0_interval = pacer.interval  # bounds the gap between looking-away samples
                 await self._process(work, process, bgr, now_ms(), tier0)
                 busy = time.monotonic() - started
                 if tier0:

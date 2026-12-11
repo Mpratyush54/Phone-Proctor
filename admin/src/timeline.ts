@@ -66,7 +66,7 @@ export function describeServerEvent(event: ServerEvent): string {
       // The server dates these flags when their threshold was crossed, with the first leave as a detail (#139).
       const detail = describeFindingDetails(String(d.type), flagDetails, stream, "by_then");
       const from = SOURCES[String(d.source)] ?? "";
-      if (d.type === "LOOKING_AWAY_PATTERN" && detail) return `${label}: ${detail}.`;
+      if ((d.type === "LOOKING_AWAY_PATTERN" || d.type === "GLANCE_TARGET_PATTERN") && detail) return `${label}: ${detail}.`;
       const name = detail ? `${label} (${detail})` : label;
       return (d.phase === "end" ? `${name}: ended after ${ms(d.duration_ms)}.` : d.phase === "instant" ? `${name}.` : `${name}: started.`) + from;
     }

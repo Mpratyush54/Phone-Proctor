@@ -33,8 +33,21 @@ environment in `__main__.py`). It reports findings with evidence pointers; a per
   Black frames from a camera privacy toggle also raise `FACE_ABSENT` / `SCREEN_CODE_MISSING`.
   Sessions whose laptop reports itself DEGRADED stay in the exam for the worker (`in_exam`).
   Flag stills persist with the SQLite outbox, so findings restored after a restart keep them.
+* **Tier 0, laptop camera, continuous looking away, eyes and lips** (`tier1.TrackTier1.tier0`): every
+  Tier 0 sample of a session in the exam (camera not muted) feeds the looking-away monitors with the head
+  pose from the face count's own YuNet landmarks (free), so `LOOKING_AWAY_PATTERN` and
+  `GLANCE_TARGET_PATTERN` no longer wait for a Tier 1 trigger. When the session's baseline has gaze
+  angles, or the laptop microphone heard speech in the last 10 s, the sample also runs the face mesh
+  (`facemesh.py`, ~6 ms): the eyes for gaze, the lips for `SPEECH_NOT_CANDIDATE` (`lips.py`). The mesh
+  is shed first: it stops while the load governor holds Tier 1 at 0 (`tier0.mesh_shed`), and the head
+  pose goes on. `AI_WORKER_MESH=0` keeps head pose only.
+* **Desk view routine object pass** (`tier1.py`): each phone desk view gets an object pass every
+  `AI_WORKER_DESK_OBJECTS_S` (30 s) from the objects bucket even when nothing triggers Tier 1; a pass that
+  sees a phone, a book, two people or an extra screen asks for closer samples for 20 s so the 3-of-5 rule
+  decides in seconds. Its object episodes then end by that rule, not when a trigger ends. Never while the
+  desk view is muted (front-camera glances).
 * **Tier 1** (triggered and budgeted, `tier1.py`, #100): objects and people (`objects.py`),
-  identity (`identity.py`), head pose (`headpose.py`).
+  identity (`identity.py`), head pose (`headpose.py`), and the face mesh on every pose frame.
 * **Load** (`health.py`, #154): Tier 0 first. Each camera loop checks every watched frame against the
   base sampling schedule; when Tier 0 falls short (or its loop is held up), the governor halves Tier 1's
   budget share each second, down to off (open pre-exam windows excepted), and raises it again by 0.1 a
@@ -96,7 +109,10 @@ check verdict says `no_pose_baseline`). Frames over budget are skipped, never qu
 | `PHONE_ON_DESK` | phone, webcam | a cell phone (score ≥ 0.45) in ≥ 3 of 5. The companion phone films the scene, so on the phone camera any phone counts. On the webcam the companion phone can stand behind the candidate: a phone counts only if it covers ≥ 1 % of the frame and overlaps the candidate's (enlarged) person box |
 | `BOOK_OR_PAPER` | phone, webcam | a book (score ≥ 0.45) in ≥ 3 of 5. **Loose paper is not a COCO class and is not detected**; staff review the desk sweep |
 | `IDENTITY_MISMATCH` | webcam | 3 consecutive random re-checks with cosine similarity < 0.363 to the enrolled selfie; a later match ends it. No face: retried after a minute, nothing counted |
-| `LOOKING_AWAY_PATTERN` | webcam | ≥ 4 excursions towards the same side (left, right, down) within 2 min, each ≥ 1.5 s beyond baseline + 2.5 σ (σ ≥ 4°). A turn that loses the face counts if it was sustained first and the face returns within 10 s. Samples further apart than 2.5 sampling intervals (≥ 3 s) break an excursion. Single glances never flag. No calibration baseline: never flags |
+| `LOOKING_AWAY_PATTERN` | webcam | ≥ 4 excursions towards the same side (left, right, down) within 2 min, each ≥ 1.5 s beyond baseline + 2.5 σ (σ ≥ 4°). A turn that loses the face counts if it was sustained first and the face returns within 10 s. Samples further apart than 2.5 sampling intervals (≥ 3 s) break an excursion. Single glances never flag. No calibration baseline: never flags. Fed by Tier 0 (every sample) and Tier 1. With an eye reading and a baseline that has gaze angles, the gaze (head pose + the iris's place in the eye, `facemesh.gaze_angles`, σ ≥ 5°) is judged instead of the head: eyes-only glances count (`details.cue = eyes`), a head turned while the eyes stay on the screen does not |
+| `GLANCE_TARGET_PATTERN` | webcam | ≥ 6 glances (one sample beyond the baseline is enough) within 10 min whose peak offsets lie within 12° of each other, spread over ≥ 3 min: the candidate keeps looking at one spot off the screen (a phone beside the laptop, notes). Details: direction, glances, mean offset (`yaw_deg`, `pitch_deg`), `span_s`. No baseline: never |
+| `SPEECH_NOT_CANDIDATE` | webcam + laptop mic | in the last 10 s: ≥ 3 s of speech on the laptop microphone (`vad.py`), ≥ 5 mouth samples taken during it (face yaw ≤ 35°), and their mouth opening (inner-lip gap / mouth width, face mesh) spread < 0.05: speech while the candidate's lips stay still (someone off camera, audio playing). Ends when the lips move with the speech (spread ≥ 0.08 over the last 5 speech samples), 3 s after the last speech, or 5 s without a face. Evidence: camera and microphone tracks. Lips moving without sound is **not** flagged (master had no such rule; chewing and mouthing words cannot be told from it) |
+| `EXTRA_SCREEN` | phone desk view, webcam | ≥ 3 of 5 samples show more laptops/TVs (score ≥ 0.5, ≥ 1 % of the frame) than the view should: the desk view films the candidate's own laptop (one allowed), the webcam sits on it (none allowed). COCO has no tablet class: a tablet counts only when called a laptop or TV. A remote is not flagged |
 
 When the trigger ends, open Tier 1 object episodes close at the last observation (the worker
 stopped looking, so it cannot say more). Findings carry `detector.version` = worker version +
@@ -147,6 +163,12 @@ pinned in `models.py`; a missing or altered file switches its detector off (logg
 | `face_recognition_sface_2021dec.onnx` | `0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79` | identity (128-d features) |
 | `object_detection_nanodet_2022nov_int8.onnx` | `8dd32b85f2d273e9047f1d6b59e0b2fd008b1076338107bb547ac28942cdf90b` | objects (default) |
 | `object_detection_yolox_2022nov.onnx` | `c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063` | objects (`AI_WORKER_OBJECT_MODEL=yolox`) |
+| `face_landmark.tflite` | `c603fa6149219a3e9487dc9abd7a0c24474c77263273d24868378cdf40aa26d1` | face mesh (468 points): lips and eyes (`facemesh.py`). MediaPipe (Apache-2.0), google-ai-edge/mediapipe commit `e6c19885c6d3c6f410c730952aeed2852790d306` (tag v0.8.9), read with `cv2.dnn.readNetFromTFLite` |
+
+The face mesh is not from opencv_zoo (it has no face-landmark model): `tools/fetch-worker-models.py`
+downloads it from the pinned MediaPipe commit (`models.MODELS["facemesh"].url`). MediaPipe's attention
+variant, which adds iris points, uses custom TFLite ops OpenCV cannot load, so the iris is found as the
+darkest part of the eye opening the mesh outlines.
 
 The int8 YOLOX export loads in OpenCV 5.1 but returns all-zero scores, so the fp32 file is
 pinned. Download (bash):
@@ -159,6 +181,7 @@ curl -fsSLO "$Z/face_detection_yunet/face_detection_yunet_2023mar.onnx"
 curl -fsSLO "$Z/face_recognition_sface/face_recognition_sface_2021dec.onnx"
 curl -fsSLO "$Z/object_detection_nanodet/object_detection_nanodet_2022nov_int8.onnx"
 curl -fsSLO "$Z/object_detection_yolox/object_detection_yolox_2022nov.onnx"   # optional
+curl -fsSLO "https://raw.githubusercontent.com/google-ai-edge/mediapipe/e6c19885c6d3c6f410c730952aeed2852790d306/mediapipe/modules/face_landmark/face_landmark.tflite"
 sha256sum *.onnx   # compare with the table
 ```
 
@@ -177,6 +200,18 @@ Intel Core 11th gen (Tiger Lake, 4 cores / 8 threads), OpenCV 5.1.0:
 | Head pose (solvePnP) | 0.09 ms | 0.09 ms |
 | NanoDet-Plus int8 (416) | 22.6 ms (44 fps) | 31.5 ms (32 fps) |
 | YOLOX-S fp32 (640) | 125 ms (8 fps) | 340 ms (2.9 fps) |
+| Face mesh (192 px TFLite, rotated crop) | 3.0 ms | 3.5 ms |
+| Eyes + mouth from the mesh | 0.75 ms | 0.35 ms |
+| Tier 0 laptop sample: face count + head pose | 4.5 ms | 5.8 ms |
+| Tier 0 laptop sample: + face mesh, eyes, lips | 8.4 ms | 15.9 ms |
+
+Tier 0 looking away adds about 1 ms per laptop-camera sample (head pose from YuNet's own points):
+for 50 sessions at one sample a second, about 50 ms of one core per second. The face mesh adds about
+10 ms per sample on one core, only for sessions whose baseline has gaze angles or whose microphone
+heard speech in the last 10 s; for all 50 at once that is half a core, which is why the load governor
+sheds it first (`tier0.mesh_shed`). On a real 640x480 webcam (20 s, one thread, `cv2.CAP_DSHOW`) the
+medians were: face count 6.7 ms, head pose 0.3 ms, mesh 5.0 ms, eyes and mouth 0.9 ms, the whole Tier 0
+sample 10.2 ms (p90 21 ms), NanoDet 50 ms.
 
 A webcam Tier 1 frame (NanoDet + YuNet + pose) costs about 30-50 ms on one core, so the default
 budget of 4 frames/s uses roughly 15-20 % of one core whatever the number of candidates.

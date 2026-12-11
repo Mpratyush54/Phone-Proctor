@@ -30,7 +30,10 @@ export const WORKER_FINDING_TYPES = ["FACE_ABSENT", "MULTIPLE_FACES", "SCREEN_CO
   // Tier 1 (#100): triggered, budgeted detectors (ai_worker/tier1.py).
   "SECOND_PERSON", "PHONE_ON_DESK", "BOOK_OR_PAPER", "IDENTITY_MISMATCH", "LOOKING_AWAY_PATTERN",
   // Media health (#119): a watched track (phone back camera, laptop camera, screen share) muted or frozen.
-  "STREAM_STALLED"] as const;
+  "STREAM_STALLED",
+  // Master parity (docs/master-parity.md): speech while the lips stay still (ai_worker/lips.py), repeated
+  // glances at one spot off the screen (headpose.py GlanceTargetMonitor), an extra laptop or monitor (objects.py).
+  "SPEECH_NOT_CANDIDATE", "GLANCE_TARGET_PATTERN", "EXTRA_SCREEN"] as const;
 /**
  * Findings the control plane derives itself (signals.ts): laptop integrity hints and exam-page
  * signals, which the candidate's own device reports (#115), and stream and device loss the
@@ -77,6 +80,9 @@ export type TriageLevel = "high" | "medium" | "low";
  * | PHONE_ON_DESK         | 3        | no             | a (second) phone in view                        |
  * | BOOK_OR_PAPER         | 2        | no             | a book in view (loose paper is not detectable)  |
  * | LOOKING_AWAY_PATTERN  | 1.5      | no             | ≥ 4 long glances the same way within 2 min; weak alone |
+ * | SPEECH_NOT_CANDIDATE  | 2.5      | no             | speech on the laptop mic while the candidate's lips stay still (someone else, or audio playing) |
+ * | GLANCE_TARGET_PATTERN | 1.5      | no             | ≥ 6 glances at the same spot off the screen over ≥ 3 min; weak alone |
+ * | EXTRA_SCREEN          | 2.5      | no             | another laptop, monitor or TV in view (desk view: beyond the candidate's own) |
  * | PHONE_UNPAIRED        | 4        | yes (high)     | the phone was unpaired during the exam (server) |
  * | PHONE_LOST            | 3.5      | yes (high)     | the paired phone stopped responding (server)    |
  * | STREAM_LOST           | 2.5      | no; desk view: yes (high) | webcam, screen, microphone or phone desk view gone > 15 s, or toggled under that (intermittent, #128); a shorter loss is a low-confidence instant (server) |
@@ -137,6 +143,10 @@ export type TriageLevel = "high" | "medium" | "low";
  * | LOOKING_AWAY_PATTERN + BOOK_OR_PAPER       | 3     |
  * | SECOND_PERSON + SPEECH_DETECTED            | 3     |
  * | SPEECH_DETECTED + LOOKING_AWAY_PATTERN     | 3, queues |
+ * | SPEECH_NOT_CANDIDATE + SECOND_PERSON       | 3, queues |
+ * | GLANCE_TARGET_PATTERN + PHONE_ON_DESK      | 3     |
+ * | GLANCE_TARGET_PATTERN + BOOK_OR_PAPER      | 3     |
+ * | LOOKING_AWAY_PATTERN + EXTRA_SCREEN        | 3     |
  * | SPEECH_DETECTED + FACE_ABSENT              | 2, queues |
  * | EXAM_WINDOW_LEFT + MULTI_MONITOR           | 2     |
  * | EXAM_WINDOW_LEFT + REMOTE_CONTROL          | 2     |
@@ -162,6 +172,9 @@ export const RISK = {
     PHONE_ON_DESK: { weight: 3, immediate: false },
     BOOK_OR_PAPER: { weight: 2, immediate: false },
     LOOKING_AWAY_PATTERN: { weight: 1.5, immediate: false },
+    SPEECH_NOT_CANDIDATE: { weight: 2.5, immediate: false },
+    GLANCE_TARGET_PATTERN: { weight: 1.5, immediate: false },
+    EXTRA_SCREEN: { weight: 2.5, immediate: false },
     PHONE_UNPAIRED: { weight: 4, immediate: true },
     PHONE_LOST: { weight: 3.5, immediate: true },
     STREAM_LOST: { weight: 2.5, immediate: false },
@@ -216,6 +229,11 @@ export const RISK = {
     { a: "LOOKING_AWAY_PATTERN", b: "BOOK_OR_PAPER", boost: 3 },
     { a: "SECOND_PERSON", b: "SPEECH_DETECTED", boost: 3 },
     { a: "SPEECH_DETECTED", b: "LOOKING_AWAY_PATTERN", boost: 3, queues: true },
+    // Someone the camera does not show is talking while another person is seen in the room.
+    { a: "SPEECH_NOT_CANDIDATE", b: "SECOND_PERSON", boost: 3, queues: true },
+    { a: "GLANCE_TARGET_PATTERN", b: "PHONE_ON_DESK", boost: 3 },
+    { a: "GLANCE_TARGET_PATTERN", b: "BOOK_OR_PAPER", boost: 3 },
+    { a: "LOOKING_AWAY_PATTERN", b: "EXTRA_SCREEN", boost: 3 },
     { a: "SPEECH_DETECTED", b: "FACE_ABSENT", boost: 2, queues: true },
     { a: "EXAM_WINDOW_LEFT", b: "MULTI_MONITOR", boost: 2 },
     { a: "EXAM_WINDOW_LEFT", b: "REMOTE_CONTROL", boost: 2 },
@@ -241,6 +259,9 @@ export const FINDING_LABELS: Record<FindingType, string> = {
   PHONE_ON_DESK: "A phone in view",
   BOOK_OR_PAPER: "A book in view",
   LOOKING_AWAY_PATTERN: "Repeatedly looking away the same way",
+  SPEECH_NOT_CANDIDATE: "Voice heard while the candidate's lips were still",
+  GLANCE_TARGET_PATTERN: "Keeps glancing at the same spot off the screen",
+  EXTRA_SCREEN: "Another laptop, monitor or TV in view",
   PHONE_UNPAIRED: "Phone unpaired during the exam",
   PHONE_LOST: "Phone stopped responding",
   STREAM_LOST: "Live webcam, screen or phone desk view stream stopped",
@@ -382,6 +403,35 @@ export function riskScore(episodes: readonly Episode[], now: number): { score: n
 
 export function riskLevel(score: number): TriageLevel | undefined {
   return score >= RISK.thresholds.high ? "high" : score >= RISK.thresholds.medium ? "medium" : undefined;
+}
+
+/** One finding type in a session's AI summary. */
+export type AiSummaryRow = { type: FindingType; label: string; episodes: number; open: number; total_ms: number; max_confidence: number;
+  first_at: number; last_at: number; weight: number };
+/**
+ * A session's automatic-check summary (master analysis/session_analyzer.py, its FINAL_REPORT), for the
+ * candidate drawer and the evidence pack: per finding type, how many episodes, how long in total (an
+ * open one up to `now`, an instant none), the highest confidence and when; the current risk score.
+ * Ordered by weight × episodes, then by type. Derived from the episodes the server already keeps; it
+ * says what was flagged, never a verdict.
+ */
+export function aiSummary(episodes: readonly Episode[], now: number): { generated_at: number; risk: { score: number; level: TriageLevel | null };
+  episodes: number; findings: AiSummaryRow[] } {
+  const rows = new Map<FindingType, AiSummaryRow>();
+  for (const e of episodes) {
+    const row = rows.get(e.type) ?? { type: e.type, label: FINDING_LABELS[e.type] ?? e.type, episodes: 0, open: 0, total_ms: 0, max_confidence: 0,
+      first_at: e.startedAt, last_at: e.endedAt ?? e.startedAt, weight: RISK.severity[e.type]?.weight ?? 0 };
+    row.episodes += 1;
+    if (e.endedAt === undefined) row.open += 1;
+    row.total_ms += Math.max(0, (e.endedAt ?? now) - e.startedAt);
+    row.max_confidence = Math.max(row.max_confidence, Math.round(e.confidence * 1000) / 1000);
+    row.first_at = Math.min(row.first_at, e.startedAt);
+    row.last_at = Math.max(row.last_at, e.endedAt ?? now);
+    rows.set(e.type, row);
+  }
+  const score = riskScore(episodes, now).score;
+  const findings = [...rows.values()].sort((a, b) => b.weight * b.episodes - a.weight * a.episodes || (a.type < b.type ? -1 : 1));
+  return { generated_at: now, risk: { score: Math.round(score * 100) / 100, level: riskLevel(score) ?? null }, episodes: episodes.length, findings };
 }
 
 /**
