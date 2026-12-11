@@ -2867,6 +2867,22 @@ paths:
           description: OK
         default:
           $ref: "#/components/responses/Error"
+  /api/v1/sessions/{id}/checks/{step}/cancel:
+    post:
+      tags: [Sessions]
+      summary: Phone abandons an open pre-exam check window (back to pending, same attempt)
+      operationId: phoneCheckCancel
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Step"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
   /api/v1/desktop/{id}/checks:
     get:
       tags: [Sessions]
@@ -2903,6 +2919,22 @@ paths:
       tags: [Sessions]
       summary: Laptop completes a pre-exam check step
       operationId: desktopCheckComplete
+      security:
+        - deviceCredential: []
+          deviceCredentialId: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Step"
+      responses:
+        "200":
+          description: OK
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/desktop/{id}/checks/{step}/cancel:
+    post:
+      tags: [Sessions]
+      summary: Laptop abandons an open pre-exam check window (back to pending, same attempt)
+      operationId: desktopCheckCancel
       security:
         - deviceCredential: []
           deviceCredentialId: []

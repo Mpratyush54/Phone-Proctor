@@ -180,6 +180,45 @@ test("transitions: window steps wait for the worker, staff steps need review, se
   } finally { await close(); }
 });
 
+test("cancel: an abandoned window goes back to pending (same attempt) and the next start opens a fresh window", async () => {
+  const f = fixture();
+  const [a, b] = f.candidates;
+  const { call, close } = await serve(f.store);
+  try {
+    const first = await call("POST", `/desktop/${a.session.id}/checks/voice_sample/start`, a.laptop);
+    assert.equal(first.body.state, "in_progress");
+    // The worker sees the open window; once cancelled it must not (no verdict for an abandoned window).
+    const { workerChecks } = await import("../src/prechecks.js");
+    assert.equal(workerChecks(a.session).length, 1);
+    checkRecord(a.session, "voice_sample").startedAt! -= 60_000; // the candidate left the step a minute ago
+    const cancelled = await call("POST", `/desktop/${a.session.id}/checks/voice_sample/cancel`, a.laptop);
+    assert.deepEqual(cancelled.body, { step: "voice_sample", state: "pending", attempt: 1 });
+    assert.equal(workerChecks(a.session).length, 0);
+    assert.equal((await call("POST", `/desktop/${a.session.id}/checks/voice_sample/complete`, a.laptop)).status, 409, "a cancelled window cannot be completed");
+    // Idempotent: a second cancel (a retried request) changes nothing.
+    assert.equal((await call("POST", `/desktop/${a.session.id}/checks/voice_sample/cancel`, a.laptop)).body.state, "pending");
+    const before = Date.now();
+    const second = await call("POST", `/desktop/${a.session.id}/checks/voice_sample/start`, a.laptop);
+    assert.equal(second.body.state, "in_progress");
+    assert.ok(second.body.started_at >= before, "a fresh window, not the abandoned one");
+    assert.equal(checkRecord(a.session, "voice_sample").attempt, 1, "an abandoned window is not an attempt");
+    assert.deepEqual(types(f.store, a.session.id), ["CHECK_STARTED", "CHECK_CANCELLED", "CHECK_STARTED"]);
+
+    // The phone has the same route for its own steps (finding 5: Cancel/Back on the phone).
+    await call("POST", `/sessions/${a.session.id}/checks/room_scan/start`, a.phone);
+    assert.equal((await call("POST", `/sessions/${a.session.id}/checks/room_scan/cancel`, a.phone)).body.state, "pending");
+    // Only the device that does the step, only the session's own credential.
+    assert.equal((await call("POST", `/sessions/${a.session.id}/checks/id_face/cancel`, a.phone)).status, 403);
+    assert.equal((await call("POST", `/desktop/${a.session.id}/checks/room_scan/cancel`, a.laptop)).status, 403);
+    assert.equal((await call("POST", `/desktop/${a.session.id}/checks/voice_sample/cancel`, b.laptop)).status, 401);
+    assert.equal((await call("POST", `/desktop/${a.session.id}/checks/nonsense/cancel`, a.laptop)).status, 404);
+    // A submitted step is not cancelled (it waits for its verdict).
+    checkRecord(a.session, "voice_sample").startedAt! -= MIN_WINDOW_MS.voice_sample!;
+    assert.equal((await call("POST", `/desktop/${a.session.id}/checks/voice_sample/complete`, a.laptop)).body.state, "submitted");
+    assert.equal((await call("POST", `/desktop/${a.session.id}/checks/voice_sample/cancel`, a.laptop)).body.state, "submitted");
+  } finally { await close(); }
+});
+
 test("pair_phone: verified by the server (paired phone; on LiveKit its camera must be live)", async () => {
   const f = fixture({ ...FULL, media_transport: "livekit" }, 1);
   const [a] = f.candidates;

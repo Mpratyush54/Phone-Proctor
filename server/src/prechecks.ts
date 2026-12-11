@@ -297,6 +297,24 @@ export function startCheck(store: Store, session: SessionRow, step: CheckStep, k
   return next;
 }
 
+/**
+ * A device abandons a step's open window (the candidate left the step or cancelled it): the step
+ * goes back to `pending` with the same attempt number, so the next `start` opens a fresh window
+ * with its own server start time instead of reusing the abandoned one (whose dead time would sit in
+ * the worker's evidence). An abandoned window never counts as an attempt and never decides anything.
+ * Idempotent: a step that is not `in_progress` is left as it is and returned.
+ */
+export function cancelCheck(store: Store, session: SessionRow, step: CheckStep, kind: DeviceKind, now = Date.now()) {
+  assertOpen(store, session);
+  const info = STEP_INFO[step];
+  if (info.on !== kind) throw new ApiError("WRONG_DEVICE", `This step is done on your ${info.on}.`, 403);
+  const record = checkRecord(session, step);
+  if (record.state !== "in_progress") return record;
+  const next: CheckRecord = { state: "pending", attempt: record.attempt, updatedAt: now };
+  save(store, session, step, next, "CHECK_CANCELLED", { performed_on: kind, started_at: record.startedAt, cancelled_at: now }, now);
+  return next;
+}
+
 export const completeSchema = z.strictObject({
   ended_at: z.number().finite().optional(),
   still_base64: z.string().min(1).max(Math.ceil(300_000 / 3) * 4 + 4).optional(),
@@ -577,6 +595,12 @@ export function installPrechecks(app: Express, store: Store, cfg: AppConfig, sta
       const step = stepParam(req.params.step);
       const record = startCheck(store, session, step, kind);
       res.json({ step, state: record.state, started_at: record.startedAt });
+    }));
+    app.post(`${prefix}/:id/checks/:step/cancel`, handle((req, res) => {
+      const session = device(req, kind);
+      const step = stepParam(req.params.step);
+      const record = cancelCheck(store, session, step, kind);
+      res.json({ step, state: record.state, attempt: record.attempt });
     }));
     app.post(`${prefix}/:id/checks/:step/complete`, handle(async (req, res) => {
       const session = device(req, kind);
