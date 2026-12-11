@@ -218,7 +218,7 @@ export interface StaffContext {
 
 /** One published track as LiveKit webhooks report it (keyed by track SID; removed tracks stay as tombstones). */
 export type MediaTrack = { identity: string; participant?: string; kind: "laptop" | "phone"; source: string; live: boolean; at: number; real: boolean; removedAt?: number;
-  /** `front`: the phone's room-view camera track (`phone-front`, stream `phone:front`, #115). */
+  /** `front`: the phone's room-view camera track (`phone-room`, or `phone-front` from older apps; stream `phone:front`, #115). A legacy value name: the room view is the back camera since 2026-12-11. */
   view?: "front" };
 export type SessionMedia = {
   /** Logical stream health per `${kind}:${source}` (the phone's room view: `phone:front`), derived from `tracks`. */

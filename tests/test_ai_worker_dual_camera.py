@@ -1,4 +1,8 @@
-"""#115: the phone's two cameras are two views.
+"""#115: the phone's two cameras are two views, named by role.
+
+Since 2026-12-11 the phone publishes `phone-main` (its FRONT camera, facing the candidate: the desk
+view) and `phone-room` (its BACK camera: the room view). Older apps published `phone-back` (desk view)
+and `phone-front` (room view); those names keep their roles.
 
 `phone-back` (and an unnamed camera track from older apps) is the desk view: screen code and
 placement, as before. `phone-front` is the room view: a Tier 0 face count that raises
@@ -20,7 +24,7 @@ from ai_worker.control import WorkerConfig
 from ai_worker.faces import RoomPeopleMonitor
 from ai_worker.findings import PHONE_VIEW_CHANGED, SCREEN_CODE_MISSING, SCREEN_CODE_MISMATCH, SECOND_PERSON
 from ai_worker.placement import GAP_MS, SUSTAIN_MS, PlacementMonitor
-from ai_worker.service import AiWorker, camera_for
+from ai_worker.service import AiWorker, camera_for, view_for
 from tests.synthetic_face import face_frame
 from tests.test_ai_worker_baselines import FakeControlPlane, textured
 
@@ -71,6 +75,31 @@ def test_track_names_pick_the_camera():
     assert camera_for("phone-front") == "front"
     for name in ("phone-back", "", None, "camera"):
         assert camera_for(name) == "back", name
+
+
+def test_role_named_tracks_pick_the_view_and_keep_the_reference_slots():
+    """The 2026-12-11 app names tracks by role: the front camera is `phone-main`, the back camera `phone-room`."""
+    for name in ("phone-main", "phone-back", "", None, "camera"):
+        assert view_for(name) == "main", name
+        assert camera_for(name) == "back", f"{name}: the main view keeps the default reference slot"
+    for name in ("phone-room", "phone-front"):
+        assert view_for(name) == "room", name
+        assert camera_for(name) == "front", f"{name}: the room view keeps its own reference slot"
+
+
+def test_new_app_main_track_is_the_desk_view_and_room_track_the_room_view():
+    worker, started = make_worker()
+    main, _ = subscribe(worker, started, "TR_main", "phone-main")
+    room, _ = subscribe(worker, started, "TR_room", "phone-room")
+    assert main.kind == "phone:camera", "the front camera's main view: screen code, placement, checks"
+    assert room.kind == "phone:front", "the back camera's room view"
+    out = feed(main, [textured(1)] * 47, T0)
+    assert (SCREEN_CODE_MISSING, "start") in kinds(out)
+    face = cv2.resize(face_frame(), (320, 240))
+    people = feed(room, [face] * 60, T0)
+    assert (SECOND_PERSON, "start") in kinds(people), "a face on the room view is someone else"
+    assert next(f for f in people if f.type == SECOND_PERSON).evidence[0].stream == "phone:front"
+    assert not {SCREEN_CODE_MISSING, SCREEN_CODE_MISMATCH} & {f.type for f in people}
 
 
 def test_front_camera_is_a_room_view_people_without_screen_code():

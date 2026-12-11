@@ -93,7 +93,7 @@ test("the sensor notice is a new notice in a new file; older files keep their te
   const published = notices();
   const sensors = published.notices.find((n) => n.id === "phone.sensors.v1")!;
   assert.ok(sensors, "phone.sensors.v1 is published");
-  assert.equal(published.version, "v5");
+  assert.equal(published.version, "v6");
   assert.deepEqual(sensors.capabilities, ["sensors"]);
   assert.equal(sensors.device, "phone");
   const text = sensors.text.en;
@@ -304,7 +304,7 @@ test("missing telemetry from a phone that should send it is a signal, not a pass
   // A phone app that never shows the sensor notice (answered the current phone notices without it).
   const h = fixture(undefined, false);
   const answer = (id: string) => ({ notice_id: id, notice_sha256: noticeHash(notices().notices.find((n) => n.id === id)!.text.en), granted: true });
-  recordConsent(h.store, h.session.id, h.phone.device_credential_id, { consents: [answer("phone.snapshot.v1"), answer("phone.live_video.v3")] }, t);
+  recordConsent(h.store, h.session.id, h.phone.device_credential_id, { consents: [answer("phone.snapshot.v1"), answer("phone.live_video.v4")] }, t);
   h.session.phoneSeenAt = t;
   triageTick(h.store, t);
   triageTick(h.store, t + P.firstMs + 1);

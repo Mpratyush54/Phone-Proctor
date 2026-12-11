@@ -8,8 +8,8 @@ every frame on watched tracks and ticks each ``StallMonitor`` about once a secon
 STREAM_STALLED opens when, while the session is in the exam:
 
 - the track has been muted in LiveKit for its mute grace period (it then starts when the mute
-  began): MUTE_GRACE_MS (12 s) on the phone's desk camera only, where a phone in switching mode
-  mutes it for every front-camera glance (#126); LAPTOP_MUTE_GRACE_MS (2 s) on the laptop camera,
+  began): MUTE_GRACE_MS (12 s) on the phone's desk view (main view) only, where a phone in switching
+  mode mutes it for every room-view glance (#126); LAPTOP_MUTE_GRACE_MS (2 s) on the laptop camera,
   screen share and microphone, which have no innocent reason to mute (#128);
 - the track was muted for more than MUTE_SHARE of the last MUTE_SHARE_WINDOW_MS over at least two
   mutes (`reason: muted_often`, #128): repeated mutes each under the grace period. A phone's glances
@@ -35,8 +35,8 @@ The monitor belongs to the session and stream, not to one LiveKit track (#128): 
 across a republish (a new track SID), so unpublishing and publishing again does not reset the mute
 history or end the episode (service.py, REPUBLISH_KEEP_MS).
 
-Watched streams (WATCHED): the phone's back camera, the laptop camera, screen share and
-microphone. The phone-front "glance" track (muted by design) is never watched. Missing frames are
+Watched streams (WATCHED): the phone's main view (`phone:camera`), the laptop camera, screen share and
+microphone. The phone's room-view "glance" track (`phone:front`, muted by design) is never watched. Missing frames are
 this watchdog's finding only (#154 item 1): they are not fed to the track's detectors, so a stalled
 or muted camera, a media outage or a track starting or ending is never FACE_ABSENT or
 SCREEN_CODE_MISSING. A face every few seconds (#133) is a low frame rate here (`low_rate`).
@@ -65,12 +65,12 @@ LOW_RATE_WINDOW_MS = 10_000
 LOW_RATE_MIN = {"laptop:camera": 8, "phone:camera": 5, "laptop:screen_share": 3, "laptop:microphone": 2_500}
 #: The window is judged only when at least this much of it was observable (in the exam, attached, unmuted, worker not busy).
 LOW_RATE_MIN_SPAN_MS = 5_000
-#: After an unmute, frames take a moment to resume (a phone switching back from its front camera).
+#: After an unmute, frames take a moment to resume (a phone switching back from its room camera).
 UNMUTE_SLACK_MS = 500
 #: Arrival buckets (ms) for the rate count.
 RATE_BUCKET_MS = 100
-#: Muted for this long: stalled, on the phone's desk camera. A phone in switching mode mutes its back
-#: camera for every front-camera glance (3-5 s every 45-120 s); only a mute that lasts is a stall (#126).
+#: Muted for this long: stalled, on the phone's desk view (main view). A phone in switching mode mutes it
+#: for every room-view glance (3-5 s every 45-120 s); only a mute that lasts is a stall (#126).
 MUTE_GRACE_MS = 12_000
 #: Muted for this long: stalled, on every other watched stream (laptop camera, screen share,
 #: microphone): nothing mutes them on its own, so only a brief toggle of the publication is spared (#128).

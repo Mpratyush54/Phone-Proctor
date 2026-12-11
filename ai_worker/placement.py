@@ -1,6 +1,6 @@
 """Phone placement check (Tier 0).
 
-The phone's back camera should keep the view accepted at setup. ``ViewComparator`` compares
+The phone's main view (its front camera, facing the candidate) should keep the view accepted at setup. ``ViewComparator`` compares
 a grayscale, downscaled frame with a reference: ORB features and a RANSAC homography when
 the scene has texture (robust to lighting), structural similarity otherwise.
 ``PlacementMonitor`` flags PHONE_VIEW_CHANGED once the view has differed for 10 s, or for more than
@@ -9,9 +9,10 @@ back for 3 s, over and over, never reached 10 s), and takes a new reference afte
 accepts the new placement. A changed_often episode stays open across short returns, until the view is
 back and the share has fallen.
 
-The phone's two cameras (#115) each have a monitor and a reference: the back camera's desk view
-and the front camera's room view. The front camera is often muted between glances of a few
-seconds, and the back camera while a glance is shown: the 10 s count only observed time. A mute
+The phone's two views (#115) each have a monitor and a reference: the main view (front camera:
+candidate, desk, laptop screen) and the room view (back camera). The room view is often muted
+between glances of a few seconds, and the main view while a glance is shown: the 10 s count only
+observed time. A mute
 (``pause``) or a gap without frames stops the clock without resetting it, and the first second
 after one is not judged (the camera is still adjusting its exposure), so single odd frames a
 minute apart never add up to a "sustained" change.

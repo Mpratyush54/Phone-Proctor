@@ -36,7 +36,7 @@ export type WallSeat = {
   screen: WallFeed;
   webcam: WallFeed;
   phone: WallFeed;
-  /** The phone's room view (front camera, #115), when it publishes one. */
+  /** The phone's room view (back camera, #115), when it publishes one. */
   phoneFront?: WallFeed;
   observations?: Observation[];
   details?: string;

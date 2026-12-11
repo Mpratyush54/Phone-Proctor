@@ -14,9 +14,12 @@ feed check verdicts, never findings.
 Restarts (#113): the baselines a session's pre-exam checks produced (enrolled identity template,
 head-pose baseline, each phone camera's placement reference) are stored by the control plane (baselines.py).
 
-Phone cameras (#115): `phone-back` (or an unnamed camera track) is the desk view (PhoneView: screen
-code and placement, stream `phone:camera`); `phone-front` is the room view (RoomView: people and its
-own placement reference, stream `phone:front`). A muted track (glances) is not judged.
+Phone cameras (#115): track names carry the view's role. `phone-main` (`phone-back` from older apps,
+or an unnamed camera track) is the main view (PhoneView: screen code and placement, stream
+`phone:camera`): since the 2026-12-11 product decision it is the phone's FRONT camera, facing the
+candidate from beside them (candidate, desk, laptop screen). `phone-room` (`phone-front` from older
+apps) is the room view, the back camera (RoomView: people and its own placement reference, stream
+`phone:front`, a legacy key name). A muted track (glances) is not judged.
 The worker uploads each one when it derives it, and fetches what it lacks for the sessions the
 state lists, before it joins the room, so a restarted worker keeps checking against the same
 references instead of re-baselining on whatever the cameras show after the restart.
@@ -66,8 +69,10 @@ MAX_INTERVAL_S = 5.0
 MAX_RESTARTS = 5
 RESTART_BASE_S = 1.0
 RESTART_MAX_S = 30.0
-#: The phone's camera tracks (#115): the back camera's desk view and the front camera's room view.
-PHONE_BACK_TRACK, PHONE_FRONT_TRACK = "phone-back", "phone-front"
+#: The phone's camera tracks (#115), named by role: the main view (front camera since 2026-12-11;
+#: `phone-back` from older apps) and the room view (back camera; `phone-front` from older apps).
+PHONE_MAIN_TRACK, PHONE_ROOM_TRACK = "phone-main", "phone-room"
+PHONE_ROOM_TRACKS = frozenset({PHONE_ROOM_TRACK, "phone-front"})
 
 
 def parse_identity(identity: str) -> tuple[str, str] | None:
@@ -76,9 +81,17 @@ def parse_identity(identity: str) -> tuple[str, str] | None:
     return (match.group(1).lower(), match.group(3).lower()) if match else None
 
 
+def view_for(track_name: str | None) -> str:
+    """Which view a phone camera track carries: `room` for `phone-room` (or `phone-front` from older apps),
+    else `main` (`phone-main`, `phone-back` from older apps, or an unnamed track)."""
+    return "room" if track_name in PHONE_ROOM_TRACKS else "main"
+
+
 def camera_for(track_name: str | None) -> str:
-    """Which phone camera a camera track carries: `front` for `phone-front`, else `back` (also an unnamed track from older apps)."""
-    return "front" if track_name == PHONE_FRONT_TRACK else "back"
+    """The placement-reference slot of a phone camera track, as the control plane names it (#115): `front`
+    for the room view, `back` for the main view. The names predate the 2026-12-11 role swap (the main view
+    is now the front camera): they name the slot, not the lens, so references stored before still match."""
+    return "front" if view_for(track_name) == "room" else "back"
 
 
 def not_muted() -> bool:
@@ -136,7 +149,8 @@ class Pacer:
 
 @dataclass
 class PhoneView:
-    """Everything the worker keeps for one session's phone back camera (desk view: screen code and placement)."""
+    """Everything the worker keeps for one session's phone main view (front camera on the candidate, desk and
+    laptop screen: screen code and placement)."""
     session_id: str
     track_sid: str
     code: ScreenCodeMonitor
@@ -149,14 +163,15 @@ class PhoneView:
     faces: Any = None
     #: Tier 1 detectors for this track (None when Tier 1 is off).
     tier1: TrackTier1 | None = None
+    #: Placement-reference slot (camera_for): "back" names the main view's slot.
     camera: str = "back"
-    #: True while the phone has muted this track (it shows its front camera for a moment).
+    #: True while the phone has muted this track (it shows its room camera for a moment).
     muted: Callable[[], bool] = not_muted
 
 
 @dataclass
 class RoomView:
-    """Everything the worker keeps for one session's phone front camera (room view, #115): people
+    """Everything the worker keeps for one session's phone room view (back camera, #115): people
     in the room and its own placement reference. It never sees the screen code."""
     session_id: str
     track_sid: str
@@ -164,6 +179,7 @@ class RoomView:
     placement: PlacementMonitor
     counter: FaceCounter
     comparator: ViewComparator = field(default_factory=ViewComparator)
+    #: Placement-reference slot (camera_for): "front" names the room view's slot.
     camera: str = "front"
     #: True between glances: most phones show this camera for 3-5 s every 45-120 s.
     muted: Callable[[], bool] = not_muted
@@ -738,7 +754,7 @@ class AiWorker:
                                lambda at: laptop.monitor.close(at) + (laptop.tier1.close(at) if laptop.tier1 else []), laptop.tier1)
             # No frames is a stall, not "no face" (#154 item 1): FACE_ABSENT needs frames seen without one.
             self._watch(work, publication)
-        elif kind == "phone" and source == rtc.TrackSource.SOURCE_CAMERA and camera_for(getattr(publication, "name", None)) == "front":
+        elif kind == "phone" and source == rtc.TrackSource.SOURCE_CAMERA and view_for(getattr(publication, "name", None)) == "room":
             # The room view (#115): people and its own placement reference; no screen code, no pre-exam checks.
             room = RoomView(session_id, publication.sid, RoomPeopleMonitor(session_id, publication.sid),
                             PlacementMonitor(session_id, publication.sid, stream="phone:front"), FaceCounter(self.config.model_dir),
@@ -884,7 +900,7 @@ class AiWorker:
                     log.debug("screen code check failed", extra={"error": type(error).__name__})
         out += view.code.observe(at, code, check, unavailable=unavailable)
         if view.muted():
-            # The phone is showing its front camera for a moment: this track's frames are not the desk view.
+            # The phone is showing its room camera for a moment: this track's frames are not the main view.
             # The screen-code timer above keeps running (45 s covers a glance); placement waits.
             view.placement.pause()
             return out
@@ -897,7 +913,7 @@ class AiWorker:
         return out
 
     def room_frame(self, view: RoomView, frame: np.ndarray, at: int, tier0: bool = True) -> list[Finding]:
-        """One frame of the phone's room view (front camera, #115): people in the room, then its
+        """One frame of the phone's room view (back camera, #115): people in the room, then its
         placement. Only in the exam, and nothing while the phone has the camera muted between glances
         (whatever frames still arrive then are not the room). A covered but unmuted camera is judged:
         its view changed."""

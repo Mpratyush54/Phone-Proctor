@@ -129,6 +129,9 @@ test("reconcile: one publication per tile (newest device wins) and the cap count
 test("phone-back and phone-front fill separate, labelled slots; an unnamed phone camera is the desk view", () => {
   assert.equal(slotFor("phone", "camera", "phone-back"), "phone");
   assert.equal(slotFor("phone", "camera", "phone-front"), "phoneFront");
+  // Role-named tracks (2026-12-11): the front camera is the desk view, the back camera the room view.
+  assert.equal(slotFor("phone", "camera", "phone-main"), "phone");
+  assert.equal(slotFor("phone", "camera", "phone-room"), "phoneFront");
   assert.equal(slotFor("phone", "camera"), "phone", "older apps publish one unnamed camera track");
   assert.equal(slotFor("laptop", "camera", "phone-front"), "webcam", "only a phone has a room view");
   assert.equal(streamKey("phoneFront"), "phone:front");

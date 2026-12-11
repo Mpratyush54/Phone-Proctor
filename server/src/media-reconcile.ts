@@ -1,4 +1,4 @@
-import { applyWebhook, IDENTITY, mediaPolicy, roomName } from "./media.js";
+import { applyWebhook, IDENTITY, mediaPolicy, PHONE_ROOM_TRACK, roomName } from "./media.js";
 import { listedParticipantDue, noteListedParticipant, type ListedParticipant, type RoomService } from "./media-revoke.js";
 import { sessionErased, type Store } from "./store.js";
 import { noteMediaFault } from "./signals.js";
@@ -119,7 +119,7 @@ export function reconcileRoom(store: Store, examId: string, participants: Listed
       }
       for (const [sid, track] of rows) {
         const applied = applyWebhook(store, { event: "track_unpublished", createdAt, room, participant: { identity: track.identity, sid: track.participant },
-          track: { source: track.source.toUpperCase(), sid, ...(track.view === "front" ? { name: "phone-front" } : {}) } }, listedAt, { synthetic: true });
+          track: { source: track.source.toUpperCase(), sid, ...(track.view === "front" ? { name: PHONE_ROOM_TRACK } : {}) } }, listedAt, { synthetic: true });
         if (applied.applied) result.unpublished++;
       }
     }

@@ -159,7 +159,7 @@ const PHONE_MESSAGES: Record<PhoneFeed["state"], string> = { disabled: "Disabled
   waiting: "Waiting for snapshot", snapshot: "Waiting for snapshot", stale: "Snapshot stale" };
 
 /**
- * The phone's tile without live video: its latest snapshot is the desk view (back camera), so the tile
+ * The phone's tile without live video: its latest snapshot is the desk view (front camera), so the tile
  * says "Phone – desk view" like the live one, and the snapshot's age goes through formatDuration (#145).
  */
 export function phoneSnapshot(feed: PhoneFeed | undefined, now?: number): { image?: string; message: string; badge?: string; tone?: "attention"; label: string } {

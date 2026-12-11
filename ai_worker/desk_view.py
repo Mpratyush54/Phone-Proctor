@@ -1,7 +1,8 @@
-"""Expected desk-view track missing (#124): the phone's back camera is required but not in the room.
+"""Expected desk-view track missing (#124): the phone's main view (the desk view: candidate, desk and
+laptop screen, the front camera since 2026-12-11) is required but not in the room.
 
 The frame watchdog (stall.py) only watches tracks the worker is subscribed to: a phone that stops
-publishing its desk view, never publishes it, or publishes only its front (room-view) camera left
+publishing its desk view, never publishes it, or publishes only its room view (back camera) left
 nothing to watch, so nothing was reported. ``DeskViewWatch`` keeps, per session, how long the
 desk view (stream ``phone:camera``) has been absent from the worker's room while the session is
 in the exam and the exam requires phone evidence (worker state ``phone_camera``). Absent for
@@ -12,7 +13,8 @@ One source of truth: the server reports a desk view that was live and then went 
 (STREAM_LOST from the media webhook, server/src/signals.ts), with or without a worker. While the
 worker state says ``desk_view_lost`` for the session, this check stays quiet (and closes its own
 episode), so the same loss is never reported twice. The worker covers what the server cannot see:
-a desk view that never reached the room (never published, only ``phone-front``, or not
+a desk view that never reached the room (never published, only the room view ``phone-room`` or
+``phone-front``, or not
 subscribable).
 
 #128: ``TrackPresenceWatch`` does the same for the laptop camera, screen share and microphone

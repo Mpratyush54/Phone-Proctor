@@ -51,7 +51,7 @@ Continuous checks that live here because they need Tier 1's baselines and models
   objects bucket, also when nothing triggers Tier 1; a pass that sees something asks for a few
   closer samples (``CONFIRM_MS``) so the 3-of-5 rule decides in seconds, not minutes. Its object
   episodes then end through that rule, not when a trigger ends. A muted desk view (the phone shows
-  its front camera) gets no object pass.
+  its room camera for a moment) gets no object pass.
 """
 
 from __future__ import annotations

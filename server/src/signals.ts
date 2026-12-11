@@ -1384,7 +1384,7 @@ export function noteExamWindowSignal(store: Store, sessionId: string, kind: Exam
  * phone's desk view (#124): its loss mid-exam queues a high item at once (triage.ts `urgentEpisode`).
  * Source of truth: the server reports a desk view that was live and then went away (it sees the
  * media webhook, with or without an AI worker); the AI worker reports a desk view that is expected
- * but never reached its room (never published, only the front camera, or not subscribable), and
+ * but never reached its room (never published, only the room view, or not subscribable), and
  * stays quiet while worker state says `desk_view_lost` (ai_worker/desk_view.py).
  *
  * The same split holds for the laptop camera, screen share and microphone (#128): the server reports

@@ -34,7 +34,7 @@ Under India's Digital Personal Data Protection Act, 2023 (DPDP Act):
 | Laptop / browser | Answers, every saved revision (as hashes) and the submission receipt | Yes | Exam staff, reviewers |
 | Staff | Marks and marking comments (every version), released results, withdrawn (reopened) results with the reason | Yes | Exam staff, reviewers; the candidate sees the released score |
 | Phone (paired) | Still photos of the desk and screen (with consent) | Yes, encrypted (AES-256-GCM) | Invigilators, reviewers |
-| Phone | Live video from both cameras (with consent, `phone.live_video.v3`): the back camera shows the desk and laptop, the front camera the room and the candidate, viewed live including at random moments | Not recorded, except: video of the room scan, desk check, ear check and phone placement; a clip that starts at a flag (usually 30 s, at most 2 min); the frame that raised a flag | Invigilators assigned to the exam |
+| Phone | Live video from both cameras (with consent, `phone.live_video.v4`; `phone.live_video.v3` from earlier sessions): the phone stands beside the candidate with its screen facing them, so the front camera shows the candidate, the desk and the laptop screen, and the back camera, facing away from the candidate, shows the room and is viewed live including at random moments. (Before 2026-12-11 the roles were the other way round: the back camera on the desk and laptop, the front camera on the room and the candidate; that is what `phone.live_video.v3` says.) | Not recorded, except: video of the room scan, desk check, ear check and phone placement; a clip that starts at a flag (usually 30 s, at most 2 min); the frame that raised a flag | Invigilators assigned to the exam |
 | Phone | Sensor features while the exam runs (phone lockdown mode, with consent, `phone.sensors.v1`): the accelerometer, gyroscope, proximity, light and magnetometer are read on the phone at 25 Hz and reduced there to a few numbers per second: motion (m/s²) and its variance, turn rate (°/s), degrees turned since the exam started, proximity near or far, a light bucket (0-4), magnetic field change (µT). Raw readings and location are never sent | The latest 30 seconds of features and the batch counts, in the session's signal state; the samples are deleted when the session ends (the counts stay). Flags derived from them (phone moved, held to the ear, covered, magnetic anomaly, telemetry missing) are triage findings | Exam staff (the tile shows only the conclusion: moved, at the ear, covered, magnetic, not reporting) |
 | Server (AI worker) | AI findings: type, confidence, time, pointers to the media moment, and the frame that raised each finding (downscaled JPEG, encrypted) | Yes | Exam staff (findings are reasons to look, never decisions) |
 | Staff | Triage queue items, review findings, appeals and their notes | Yes | Exam staff, reviewers |
@@ -69,11 +69,14 @@ same region. It is recorded only for evidence clips and the recorded checks (see
 
 Each device shows a notice before it starts collecting, and the server keeps a consent record:
 notice id and version, the SHA-256 of the exact text shown, the capabilities it covers, the answer,
-the time and the device. The texts live in versioned files: `server/consent/notices.v5.json` is
-published (English); `notices.v1.json` to `notices.v4.json` stay unchanged so
+the time and the device. The texts live in versioned files: `server/consent/notices.v6.json` is
+published (English); `notices.v1.json` to `notices.v5.json` stay unchanged so
 records made under them still verify. v4 adds `phone.sensors.v1` (phone lockdown mode). v5 replaces
 `laptop.integrity.v1` with `laptop.integrity.v2`, which also names the running-app and device audit;
-every other v4 notice is carried over unchanged, so a session that answered v3 or v4 keeps its records. Translations can be added under the same notice id with a new locale; changing a
+every other v4 notice is carried over unchanged, so a session that answered v3 or v4 keeps its records.
+v6 replaces `phone.live_video.v3` with `phone.live_video.v4` for the swapped phone camera roles
+(2026-12-11): the front camera now shows the candidate, the desk and the laptop screen, and the back
+camera the room; every other v5 notice is carried over unchanged. Translations can be added under the same notice id with a new locale; changing a
 text needs a new notice id in a new file version. The server refuses a notice text it did not
 publish. A replaced notice (for example `laptop.microphone.v1`, which wrongly promised "short clips
 around a moment the system flags", or `laptop.camera.v2`, which did not mention the face template)
@@ -89,7 +92,7 @@ Published notices (v4: the v3 notices of #123 plus the phone sensor notice):
 | `laptop.microphone.v2` | Laptop | Live microphone; clips at speech flags |
 | `laptop.integrity.v2` | Laptop | Everything `laptop.integrity.v1` named (display count, remote session and remote-access app names, VM sign, virtual camera names, app names of capture-hidden windows (no titles), the managed-computer certificate fingerprint; purpose and retention), plus the running-app and device audit: apps not signed by a trusted publisher (app name, publisher, signature state, folder kind, never the path), running apps of the kinds the exam asks to close, remote-desktop connections, mirrored displays, Bluetooth/virtual/loopback audio, capture cards, USB drives. Replaces `laptop.integrity.v1` in v5; v1 is still accepted from older laptop apps, whose sessions then keep only the original hints |
 | `phone.snapshot.v1` | Phone | Still photos |
-| `phone.live_video.v3` | Phone | Live video from **both** cameras (back: desk and laptop; front: room and candidate, viewed live including at random moments); recorded checks; flag stills and clips; the **phone placement reference** |
+| `phone.live_video.v4` | Phone | Live video from **both** cameras (front: the candidate, desk and laptop screen, with the phone beside the candidate and its screen facing them so they can aim it; back: the room, viewed live including at random moments); recorded checks; flag stills and clips; the **phone placement reference**. Replaces `phone.live_video.v3` (same, with the camera roles the other way round) in v6 |
 | `phone.sensors.v1` | Phone | Phone lockdown mode: motion, orientation, proximity, light and magnetic sensors, read at most 50 times a second and reduced on the phone to a few numbers per second; why (picked up or moved, held to the ear, covered or put away, near another device); no location, sound or raw readings; reasons to look, never proof; who sees it; recent numbers deleted when the session ends, flags kept with the evidence; stops at pause and end |
 
 **The server enforces the answers** (`server/src/consent-gate.ts`). For each session, device and
@@ -146,7 +149,7 @@ Authorization: Bearer <phone refresh token>
 X-Device-Credential-Id: <phone device credential id>
 Content-Type: application/json
 
-{ "consents": [ { "notice_id": "phone.live_video.v3", "notice_sha256": "<hex sha256 of the text shown>",
+{ "consents": [ { "notice_id": "phone.live_video.v4", "notice_sha256": "<hex sha256 of the text shown>",
                   "granted": true, "locale": "en", "answered_at": 1764300000000 } ] }
 ```
 
@@ -307,7 +310,8 @@ The institution's notice should name the sub-processors in use for its deploymen
 
 ## Needs legal review
 
-- The consent notice texts in `server/consent/notices.v3.json`, their translations, and whether
+- The consent notice texts in `server/consent/notices.v6.json` (`phone.live_video.v4` is new: the
+  swapped phone camera roles), their translations, and whether
   consent or another lawful use applies to each processing purpose.
 - Retention defaults (365 / 90 days, access log 7 years) against the institution's statutory and
   examination-board record-keeping duties.

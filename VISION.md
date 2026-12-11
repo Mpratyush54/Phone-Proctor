@@ -17,7 +17,7 @@ The system enforces:
 
 ### 📱 Phone (Control & Monitor)
 - **Role**: Trusted Anchor, Internet Source.
-- **Sensors**: Rear Cam (Desk/Hands), Front Cam (Room), Network (Hotspot telemetry).
+- **Sensors**: Front Cam (candidate, desk, hands and laptop screen; the phone stands beside the candidate, screen facing them), Rear Cam (Room), Network (Hotspot telemetry).
 - **Tasks**: Stream video segments to laptop, report network status.
 
 ## 3️⃣ CAMERA ARCHITECTURE

@@ -6,7 +6,7 @@ type Code = { code: string; valid_until: number; server_time: number };
 
 /**
  * Rotating screen code (#96). The server derives it from the session and a 12 s window, so a
- * recording of this corner (phone back camera, screen stream) proves when and where it was taken.
+ * recording of this corner (the phone's desk view, its front camera; screen stream) proves when and where it was taken.
  * Polling stops quietly on errors; the exam never depends on it.
  */
 export function ScreenCodeBadge() {
@@ -72,7 +72,7 @@ function useReservedSpace(width: number, height: number) {
   }, [width, height]);
 }
 
-/** Payload the AI worker decodes from the phone's back camera: `PPSC1:<code>`. */
+/** Payload the AI worker decodes from the phone's main view (its front camera): `PPSC1:<code>`. */
 export const QR_PREFIX = "PPSC1:";
 const QR_QUIET_MODULES = 4;
 /** About 5 px per module (version 1, 29 modules with the quiet zone): readable from 1 to 1.5 m. */

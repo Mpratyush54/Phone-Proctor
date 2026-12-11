@@ -57,7 +57,7 @@ export function describeServerEvent(event: ServerEvent): string {
     // #134: the interrupted time is not added back by the resume; it waits for an invigilator in the queue.
     case "LAPTOP_AUTO_RESUMED": return `The laptop reconnected cleanly and the exam resumed without an invigilator. The ${ms(d.degraded_ms)} it was interrupted is added back only if an invigilator approves it in the queue.`;
     case "AI_FLAG": {
-      // The phone's front camera (#115) reports its flags with details.view = room.
+      // The phone's room view (back camera, #115) reports its flags with details.view = room.
       const flagDetails = (d.details || {}) as Record<string, FindingDetailValue>;
       const stream = typeof d.stream === "string" ? d.stream : undefined;
       // findingLabel adds "(Phone – room view)" itself, so the queue and the timeline agree (#145).
