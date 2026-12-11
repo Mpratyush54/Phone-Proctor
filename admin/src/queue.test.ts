@@ -88,6 +88,9 @@ test("findings read as plain sentences with their details, never raw JSON", () =
   assert.equal(describeFindingDetails("LOCKDOWN_ATTEMPT", { attempts: 1, keys: [], returns: 0, secure_desktop: 0, ctrl_alt_del: 0 }), "1 shortcut blocked");
   assert.equal(describeFindingDetails("LOCKDOWN_UNAVAILABLE", { reason: "hook_refused" }), "Windows refused the keyboard lock");
   assert.equal(describeFindingDetails("LOCKDOWN_UNAVAILABLE", { reason: "other" }), "");
+  assert.equal(describeFindingDetails("LOCKDOWN_ATTEMPT", { attempts: 0, keys: [], returns: 2, secure_desktop: 0, ctrl_alt_del: 0, virtual_desktop: 1 }),
+    "another app brought forward 2 times, exam window brought back; switched to another virtual desktop 1 time, exam window moved there");
+  assert.equal(describeFindingDetails("APPS_LEFT_OPEN", { apps: ["Teams", "tool"] }), "still open: Teams, tool");
   assert.equal(describeFindingDetails("HINTS_UNAVAILABLE", { reason: "stopped" }), "reports stopped arriving while the laptop was online");
   assert.equal(describeFindingDetails("HINTS_INCONSISTENT", { fields: ["monitor_count", "remote_tools"] }), "about number of displays, remote-access apps");
   assert.equal(describeFindingDetails("STREAM_LOST", { stream: "laptop:screen_share" }), "Screen share");

@@ -71,7 +71,9 @@ test("the policy contract and the OpenAPI finding types list lockdown", () => {
     assert.equal(schema.properties.capabilities.properties.lockdown.type, "boolean");
     assert.deepEqual(schema.properties.capabilities.properties.lockdown_assistive.items.enum, ["narrator", "magnifier", "on_screen_keyboard"]);
   }
-  for (const type of ["LOCKDOWN_ATTEMPT", "LOCKDOWN_UNAVAILABLE"]) {
+  const openapi = readFileSync(new URL("../../contracts/v1/openapi.yaml", import.meta.url), "utf8");
+  for (const type of ["LOCKDOWN_ATTEMPT", "LOCKDOWN_UNAVAILABLE", "APPS_LEFT_OPEN"]) {
+    assert.match(openapi, new RegExp(`enum: \\[[^\\]]*\\b${type}\\b`));
     assert.ok((FINDING_TYPES as readonly string[]).includes(type));
     assert.ok(!(WORKER_FINDING_TYPES as readonly string[]).includes(type), "the AI worker cannot report it");
     assert.ok(RISK.severity[type as "LOCKDOWN_ATTEMPT"].weight > 0 && !RISK.severity[type as "LOCKDOWN_ATTEMPT"].immediate);
@@ -140,6 +142,46 @@ test("the server keeps only known fields and values, and nothing without integri
   ingest(without, { action: "blocked", attempts: 2, keys: ["alt_tab"] });
   assert.deepEqual(storedPayloads(without).at(-1), { event_type: "LOCKDOWN", withheld: "no_consent" });
   assert.equal(episodes(without, "LOCKDOWN_ATTEMPT").length, 0);
+});
+
+// ---------------------------------------------------------------- virtual desktops and other apps
+
+test("switches to another virtual desktop are counted on the LOCKDOWN_ATTEMPT episode", () => {
+  const f = fixture();
+  ingest(f, { action: "returned", count: 3, virtual_desktop: 2 });
+  ingest(f, { action: "returned", count: 1, virtual_desktop: 9 });
+  const kept = storedPayloads(f).at(-1)!;
+  assert.equal(kept.virtual_desktop, 1, "never more than the returns it is part of");
+  const [episode] = episodes(f, "LOCKDOWN_ATTEMPT");
+  assert.deepEqual(episode.details, { attempts: 0, keys: [], returns: 4, secure_desktop: 0, ctrl_alt_del: 0, virtual_desktop: 3 });
+  ingest(f, { action: "returned", count: 1 });
+  assert.equal(storedPayloads(f).at(-1)!.virtual_desktop, undefined, "an older app's event is unchanged");
+});
+
+test("other_apps keeps app names only, and apps left open before the exam are a finding once it is live", () => {
+  const f = fixture();
+  f.session.desired = "READY";
+  ingest(f, { action: "other_apps", outcome: "closed", apps: ["notepad", "File Explorer"], left_open: [], titles: ["secret.docx"] });
+  assert.deepEqual({ ...storedPayloads(f).at(-1)!, observed_at: 0 },
+    { event_type: "LOCKDOWN", capability: "workspace", action: "other_apps", outcome: "closed", apps: ["File Explorer", "notepad"], left_open: [], observed_at: 0 });
+  assert.equal(episodes(f, "APPS_LEFT_OPEN").length, 0, "closed: nothing for staff to look at");
+
+  ingest(f, { action: "other_apps", outcome: "left_open", apps: ["tool", "x\u0000y"], left_open: ["tool", 42, "tool"] });
+  assert.deepEqual(storedPayloads(f).at(-1)!.left_open, ["tool"]);
+  assert.equal(episodes(f, "APPS_LEFT_OPEN").length, 0, "not live yet: kept for the start");
+  f.session.desired = "IN_EXAM";
+  ingest(f, { action: "engaged", assistive: [] });
+  const [episode, ...rest] = episodes(f, "APPS_LEFT_OPEN");
+  assert.equal(rest.length, 0);
+  assert.deepEqual(episode.details, { apps: ["tool"] });
+  assert.equal(episode.source, "laptop");
+  ingest(f, { action: "engaged", assistive: [] });
+  assert.equal(episodes(f, "APPS_LEFT_OPEN").length, 1, "raised once");
+  // A new app left open (the exam window waited, the candidate answered again) is raised again.
+  ingest(f, { action: "other_apps", outcome: "left_open", apps: ["chat"], left_open: ["chat", "tool"] });
+  assert.deepEqual(episodes(f, "APPS_LEFT_OPEN").at(-1)!.details, { apps: ["chat", "tool"] });
+  assert.equal(prepareLockdownEvent(f.store, f.session.id, { event_type: "LOCKDOWN", action: "other_apps", outcome: "bogus" }).payload.outcome, "unknown");
+  assert.match(FINDING_LABELS.APPS_LEFT_OPEN, /left other apps open/);
 });
 
 // ---------------------------------------------------------------- gateway
