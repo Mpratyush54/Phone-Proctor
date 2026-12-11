@@ -2,6 +2,7 @@ import React from "react";
 import { Icon } from "../shared/ui";
 import { invoke, listen } from "../shared/ipc";
 import * as copy from "./copy";
+import { Checks, type ChecksView } from "./Checks";
 
 export type Notice = { id: string; text: string; sha256: string; agreement: string; details: string };
 export type PairingView = {
@@ -9,7 +10,7 @@ export type PairingView = {
   code?: string | null; expires_in_s?: number | null; message?: string | null; exam_paused_for_phone: boolean;
 };
 export type AppState = {
-  screen: "sign_in" | "choose_exam" | "consent" | "pairing" | "waiting" | "error" | "exam";
+  screen: "sign_in" | "choose_exam" | "consent" | "pairing" | "checks" | "waiting" | "error" | "exam";
   busy: boolean;
   notice?: string | null;
   can_reconnect: boolean;
@@ -22,6 +23,9 @@ export type AppState = {
   exam_title?: string | null;
   /** Live media from Rust (LiveKit): what is shared with the invigilator right now. */
   media?: { state: string; published: string[]; failures: number; frames?: Record<string, number> } | null;
+  /** Pre-exam checks (screen "checks"): the required steps on this laptop and on the phone. */
+  checks?: ChecksView | null;
+  microphone_allowed?: boolean;
 };
 
 const INITIAL: AppState = { screen: "sign_in", busy: false, can_reconnect: false };
@@ -48,6 +52,7 @@ export function App({ initial }: { initial?: AppState }) {
       {state.screen === "choose_exam" && <ChooseExam state={state} apply={apply}/>}
       {state.screen === "consent" && <Consent state={state} apply={apply}/>}
       {state.screen === "pairing" && state.pairing && <Pairing view={state.pairing}/>}
+      {state.screen === "checks" && state.checks && <Checks view={state.checks} media={state.media} microphoneAllowed={!!state.microphone_allowed}/>}
       {state.screen === "waiting" && <Waiting state={state}/>}
       {state.screen === "exam" && <Waiting state={{ ...state, waiting: { title: "Your exam is open", detail: "Your exam is in its own full-screen window. Keep this app open until you have your receipt." } }}/>}
       {state.screen === "error" && <ErrorScreen state={state} apply={apply}/>}

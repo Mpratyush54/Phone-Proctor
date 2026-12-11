@@ -31,3 +31,72 @@ export const PAIR_MANUAL = "Can't scan? Enter these in the phone app instead:";
 export const REPAIR_BANNER = "Your phone lost its connection. Scan this code with the Phone-Proctor app on your phone to reconnect it.";
 export const PAUSED_FOR_PHONE = "Your exam is paused until your invigilator accepts your phone's position again.";
 export const EXIT_CONFIRM = "Exiting disconnects your exam and stops live sharing. You may need your invigilator to reconnect.";
+
+// --- pre-exam checks (docs/prechecks-contract.md; wording from agent/prechecks.py) ---------------
+export const CHECKS_TITLE = "Before your exam";
+export const CHECKS_EXPLANATION = "Do these checks before your invigilator starts the exam. Your exam opens when every check has passed.";
+export const CHECKS_LAPTOP = "On this laptop";
+export const CHECKS_PHONE = "On your phone";
+export const CHECKS_PHONE_HELP = "Do these in the Phone-Proctor app on your phone. This list updates by itself.";
+export const CHECK_TITLES: Record<string, string> = {
+  pair_phone: "Pair your phone", id_face: "Show your ID card and face", room_scan: "Show your room", desk_sweep: "Show your desk",
+  ear_check: "Show your ears", placement: "Place your phone", gaze_calibration: "Look at the dots", voice_sample: "Read a sentence aloud",
+};
+export const CHECK_SUMMARIES: Record<string, string> = {
+  id_face: "Hold your ID card next to your face for a photo, then look at the camera for a few seconds.",
+  gaze_calibration: "Look at 9 dots on this screen, one after another. Takes about 15 seconds.",
+  voice_sample: "Read one sentence aloud in your normal voice. Takes about 10 seconds.",
+};
+export const CHECK_INTROS: Record<string, string> = {
+  id_face: "Your camera is shared live with the exam service while you do this check. An invigilator compares your ID with your face.",
+  gaze_calibration: "Your camera is shared live with the exam service while you do this check. It learns how you normally sit and look at the screen.",
+  voice_sample: "Your camera and microphone are shared live with the exam service while you do this check.",
+};
+export const CHECK_STATE = {
+  pending: "Not started", in_progress: "Not finished", submitted: "Checking…", passed: "Done",
+  needs_review: "An invigilator will check this", failed: "Didn't work",
+};
+export const CHECK_NO_ATTEMPTS = "Didn't work. Your invigilator will help you";
+export const CHECK_ON_PHONE = "Do this on your phone";
+export const CHECK_IN_PROGRESS_PHONE = "In progress on your phone";
+export const CHECK_START = "Start";
+export const CHECK_START_AGAIN = "Start again";
+export const CHECK_TRY_AGAIN = "Try again";
+export const CHECK_LEAVE = "Leave this check";
+export const CHECK_STARTING = "Starting your camera and live video. This takes a few seconds…";
+export const CHECK_CAMERA_STARTING = "Starting the camera…";
+export const CHECK_SAVING = "Saving…";
+export const CHECK_SAVED = "Saved. The exam service is checking it now; this list shows the result in a few seconds.";
+export const CHECK_LEFT = "You left the check. Start it again when you are ready.";
+export const CHECK_NOT_STARTED = "The check could not start. Check your internet connection and try again.";
+export const CHECK_NOT_SAVED = "The check could not be saved. Check your internet connection and try again.";
+export const CHECK_PHOTO_FAILED = "The photo could not be taken. Try again.";
+export const CHECK_SLOW_MEDIA = "Live video is slow to connect. Carry on: if the exam service can't check this step, your invigilator will.";
+export const CHECK_SHARED_LIVE = "Shared live with the exam service";
+export const CHECK_PREVIEW_ALT = "Your camera (only you see this preview)";
+export const CHECK_MICROPHONE_FIRST = "Allow the microphone first, then read a sentence aloud.";
+export const CHECK_ALLOW_MICROPHONE = "Allow the microphone";
+export const CHECKS_READY = "All checks are done. Your exam opens in a moment.";
+export const CHECKS_REVIEW = "An invigilator is looking at one of your checks. You can do the others meanwhile; your exam opens once they approve it.";
+export const CHECKS_CHECKING = "The exam service is checking your last step. You can start the next one.";
+export const CHECKS_PENDING = "Your exam opens when every check has passed.";
+export const ID_STEPS = [
+  "Hold your ID card next to your face, with its photo facing the camera.",
+  "Keep your face and the card inside the picture, and hold still.",
+  "Select Take photo.",
+];
+export const ID_TAKE_PHOTO = "Take photo";
+export const ID_LOOK = "Photo taken. Put the card down and look at the camera:";
+export const ID_PHOTO_ALT = "The photo of your ID card and face";
+export const ID_PHOTO_CAPTION = "This photo goes to your invigilator with this check.";
+export const GAZE_STEPS = [
+  "Sit as you will during the exam.",
+  "A dot appears on this screen and moves 9 times.",
+  "Look at each dot until it moves. Turning your head a little towards it is fine.",
+];
+export const GAZE_BEGIN = "Start the dots";
+export const GAZE_RUNNING = "Look at the dot";
+export const VOICE_INTRO = "Select Start reading, then read this sentence aloud in your normal voice:";
+export const VOICE_SENTENCE = "I will do this exam on my own, without notes, other people or other devices.";
+export const VOICE_BEGIN = "Start reading";
+export const VOICE_READING = "Read it aloud now. Time left:";
