@@ -86,28 +86,11 @@ pub fn exe_of(pid: u32) -> Option<PathBuf> {
     }
 }
 
-/// Whether a file carries a valid Authenticode signature (WinVerifyTrust, no UI, no revocation
-/// fetch: the lock may already be blocking the CRL servers).
+/// Whether a file carries a valid Authenticode signature (embedded or by a Windows catalog; no UI,
+/// no revocation fetch: the lock may already be blocking the CRL servers). The same verifier as the
+/// running-app audit (pp-sysaudit).
 pub fn signed(path: &Path) -> bool {
-    use windows_sys::Win32::Security::WinTrust::*;
-    let file = wide(&path.to_string_lossy());
-    unsafe {
-        let mut info: WINTRUST_FILE_INFO = std::mem::zeroed();
-        info.cbStruct = std::mem::size_of::<WINTRUST_FILE_INFO>() as u32;
-        info.pcwszFilePath = file.as_ptr();
-        let mut data: WINTRUST_DATA = std::mem::zeroed();
-        data.cbStruct = std::mem::size_of::<WINTRUST_DATA>() as u32;
-        data.dwUIChoice = WTD_UI_NONE;
-        data.fdwRevocationChecks = WTD_REVOKE_NONE;
-        data.dwUnionChoice = WTD_CHOICE_FILE;
-        data.Anonymous.pFile = &mut info;
-        data.dwStateAction = WTD_STATEACTION_VERIFY;
-        let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-        let result = WinVerifyTrust(INVALID_HANDLE_VALUE as _, &mut action, &mut data as *mut _ as *mut c_void);
-        data.dwStateAction = WTD_STATEACTION_CLOSE;
-        WinVerifyTrust(INVALID_HANDLE_VALUE as _, &mut action, &mut data as *mut _ as *mut c_void);
-        result == 0
-    }
+    pp_sysaudit::verify_signature(path).status == pp_sysaudit::SignatureStatus::Valid
 }
 
 // ----------------------------------------------------------------------------------- the pipe

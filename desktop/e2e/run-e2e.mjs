@@ -24,6 +24,7 @@ import { createHmac } from "node:crypto";
 import { mkdirSync, writeFileSync, existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { lockedPhase, releasedPhase } from "./lockdown-phase.mjs";
+import { auditPhase, prepareProbes, startProbe, stopProbes } from "./audit-phase.mjs";
 
 // An option followed by another option is empty (Windows PowerShell drops "" arguments).
 const args = Object.fromEntries(process.argv.slice(2).reduce((acc, v, i, all) => (v.startsWith("--") ? [...acc, [v.slice(2), all[i + 1]?.startsWith("--") ? "" : all[i + 1]]] : acc), []));
@@ -33,6 +34,13 @@ const SHOTS = args.shots ?? "e2e-shots";
 const DRIVER_PORT = 4444;
 /** --netlock-service <path>: the exam requires the network lock; the app must engage it and tampering must reach the server. */
 const NETLOCK = args["netlock-service"];
+/**
+ * --audit-probe <exe>: the running-app audit phase (e2e/audit-phase.mjs): an unsigned app running
+ * before the exam and a block-listed one started during it must reach the staff queue.
+ * --audit-only: after that phase, submit at once (no question walk-through): a short run.
+ */
+const AUDIT_PROBE = args["audit-probe"];
+const AUDIT_ONLY = "audit-only" in args;
 mkdirSync(SHOTS, { recursive: true });
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -213,6 +221,10 @@ async function main() {
   const candidate = creds.items[0];
   check("sign-in details issued", !!candidate?.password, candidate?.user_id);
 
+  // 1b. The audit phase's unsigned app runs before the candidate opens the exam app.
+  const probes = AUDIT_PROBE ? prepareProbes(AUDIT_PROBE) : undefined;
+  if (probes) startProbe(probes, probes.unsigned);
+
   // 2. Deployment file beside the app, then the app through tauri-driver.
   writeFileSync(join(dirname(args.app), "desktop-deployment.json"), JSON.stringify({ api: API, gateway: GATEWAY, development: true }, null, 2));
   // --attach-port N: this script starts the app itself (as a candidate would, in the logged-on
@@ -383,6 +395,22 @@ async function main() {
       check("server raised NETWORK_LOCK_TAMPERED", !(episode instanceof Error), episode instanceof Error ? JSON.stringify(detail.session.signals?.conditions) : episode.map((e) => `${e.id} ${JSON.stringify(e.details ?? {})}`).join("; "));
     }
 
+    // 7c (audit). The running-app audit reaches the staff queue.
+    if (probes) await auditPhase({ probes, sessionId, examId, staff, until, check, sleep });
+    if (AUDIT_ONLY) {
+      await click("//button[normalize-space()='Submit exam']");
+      await click("//dialog//button[normalize-space()='Submit exam']");
+      await find("//*[contains(@class,'candidate-done')]", 60_000);
+      await shot("audit-submitted");
+      const ended = await until("session ENDED", async () => { const s = await staff("GET", `/api/v1/sessions/${sessionId}`); return s.session.desired === "ENDED" ? s : undefined; }, 30_000, 1000);
+      check("session ended after submit", ended.session.desired === "ENDED");
+      const queue = await staff("GET", `/api/v1/exams/${examId}/queue`);
+      writeFileSync(join(SHOTS, "audit-queue.json"), JSON.stringify(queue.items.filter((i) => i.session_id === sessionId), null, 1));
+      phoneAlive = false;
+      writeFileSync(join(SHOTS, "result.json"), JSON.stringify({ ok: true, seconds: Math.round((Date.now() - started) / 1000), results, examId, sessionId }, null, 2));
+      return;
+    }
+
     // 7c. Every question type: photograph it, answer the interesting ones.
     const total = await js("return Number(((document.querySelector('.candidate-question-head span') || {}).textContent || '').match(/of ([0-9]+)/)?.[1] || 0)");
     check("v2 paper with every question type", total >= 15, String(total));
@@ -532,6 +560,7 @@ async function main() {
     }
     throw error;
   } finally {
+    stopProbes(probes);
     try { if (session) await wd("DELETE", `/session/${session}`); } catch { /* app may have exited */ }
     driver.kill();
     appProcess?.kill();

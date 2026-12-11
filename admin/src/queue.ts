@@ -66,6 +66,10 @@ export const FINDING_LABELS: Record<string, string> = {
   MAGNETIC_ANOMALY: "Phone senses a magnet or device nearby", PHONE_SENSORS_UNAVAILABLE: "Phone sensors not reporting",
   LOCKDOWN_ATTEMPT: "Tried to leave the locked exam window (blocked)", LOCKDOWN_UNAVAILABLE: "Laptop lock could not be turned on",
   APPS_LEFT_OPEN: "Candidate left other apps open before the exam",
+  // The laptop's running-app and device audit (laptop.integrity.v2).
+  UNSIGNED_APP: "App without a valid code signature running on the laptop", BLOCKED_APP: "Chat, AI, recording or other blocked app running",
+  SCRIPT_ENGINE: "Command prompt or script running on the laptop", AUDIO_DEVICE: "Bluetooth, virtual or loopback audio device in use",
+  CAPTURE_DEVICE: "Video capture card connected to the laptop", USB_STORAGE: "Removable drive, such as a memory stick, connected to the laptop",
 };
 
 const LOOK_DIRECTIONS: Record<string, string> = { left: "to their left", right: "to their right", down: "down" };
@@ -275,6 +279,10 @@ export function describeFindingDetails(type: string, details: Record<string, Fin
     case "LOCKDOWN_ATTEMPT": return lockdownDetail(details);
     case "LOCKDOWN_UNAVAILABLE": return LOCKDOWN_UNAVAILABLE[String(details.reason)] ?? "";
     case "APPS_LEFT_OPEN": return list(details.apps).length ? `still open: ${list(details.apps).join(", ")}` : "";
+    case "UNSIGNED_APP": return list(details.apps).join("; ");
+    case "BLOCKED_APP": return [list(details.apps).join(", "), list(details.connected).length ? `online: ${list(details.connected).join(", ")}` : ""].filter(Boolean).join("; ");
+    case "SCRIPT_ENGINE": return list(details.engines).join(", ");
+    case "AUDIO_DEVICE": case "CAPTURE_DEVICE": case "USB_STORAGE": return list(details.devices).join(", ");
     case "CONSENT_WITHDRAWN": return [CAPABILITIES[String(details.capability)] ?? "", details.device === "phone" ? "on the phone" : ""].filter(Boolean).join(" ");
     // The label is the sentence (findingLabel); the details add the worker's quality facts (#136).
     case "STREAM_STALLED": return stallQuality(details, stream);

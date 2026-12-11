@@ -281,6 +281,11 @@ function noteExamSpan(session: { desired: string; observed: string; examSpans?: 
   if (spans.length > EXAM_SPANS_KEPT) spans.splice(0, spans.length - EXAM_SPANS_KEPT);
 }
 
+/** A policy's list of short strings (validated on save; anything else reads as empty). */
+const stringList = (value: unknown) => Array.isArray(value) ? value.filter((v): v is string => typeof v === "string").map((v) => v.trim()).filter(Boolean).slice(0, 20) : [];
+/** A policy's non-negative whole number, or undefined (the caller's default). */
+const wholeNumber = (value: unknown) => typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : undefined;
+
 export class Store {
   pepper: string;
   /**
@@ -1066,6 +1071,11 @@ export class Store {
       networkLockRequired: capabilities?.network_lock_required === true,
       /** The laptop must be on the paired phone's Wi-Fi hotspot (network.ts). */
       hotspotRequired: capabilities?.hotspot_required === true,
+      /** Hotspot exams: allowed network names (empty: any verified hotspot), devices allowed, data spike thresholds (network.ts applies the defaults). */
+      hotspotAllowedSsids: stringList(capabilities?.hotspot_allowed_ssids ?? body?.hotspot_allowed_ssids),
+      hotspotMaxDevices: wholeNumber(capabilities?.hotspot_max_devices ?? body?.hotspot_max_devices),
+      dataSpikeTxKbps: wholeNumber(capabilities?.data_spike_tx_kbps ?? body?.data_spike_tx_kbps),
+      dataSpikeRxKbps: wholeNumber(capabilities?.data_spike_rx_kbps ?? body?.data_spike_rx_kbps),
       livekit: body?.media_transport === "livekit",
       /** Windows exam lockdown in the desktop app, and the assistive tools it leaves available (absent: all). */
       lockdown: capabilities?.lockdown === true,

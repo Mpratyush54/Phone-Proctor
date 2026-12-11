@@ -10,6 +10,7 @@
 pub use rustls;
 
 pub mod api;
+pub mod audit;
 pub mod canonical;
 pub mod clock;
 pub mod config;

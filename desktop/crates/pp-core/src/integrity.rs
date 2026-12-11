@@ -8,7 +8,24 @@
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-pub const FIELDS: [&str; 6] = ["monitor_count", "remote_session", "remote_tools", "hypervisor", "virtual_cameras", "capture_excluded_windows"];
+/// Every hint field. The first six are the original hints (agent/integrity.py); the rest are the
+/// running-app and device audit (crate::audit, docs/desktop-app/integrity-audit-spec.md).
+pub const FIELDS: [&str; 14] = [
+    "monitor_count",
+    "remote_session",
+    "remote_tools",
+    "hypervisor",
+    "virtual_cameras",
+    "capture_excluded_windows",
+    "display_targets",
+    "untrusted_processes",
+    "blocked_apps",
+    "script_engines",
+    "remote_connections",
+    "audio_devices",
+    "capture_devices",
+    "usb_storage",
+];
 pub const UNKNOWN: &str = "unknown";
 pub const MAX_ENTRIES: usize = 20;
 pub const MAX_STRING: usize = 120;
@@ -54,8 +71,9 @@ pub fn hypervisor_hint(manufacturer: &str, product: &str) -> bool {
         || (text.contains("microsoft corporation") && text.contains("virtual machine"))
 }
 
-/// The six hint fields. `monitor_count` comes from the GUI (it knows the displays); every probe
-/// that fails reports "unknown" and the error, never a guessed clean value.
+/// Every hint field. `monitor_count` comes from the GUI (it knows the displays); every probe
+/// that fails reports "unknown" and the error, never a guessed clean value. The audit fields
+/// (crate::audit) add `process_summary`: counts sent with each hint, not compared for changes.
 pub fn snapshot(monitor_count: Option<u32>) -> Value {
     let mut out = serde_json::Map::new();
     let mut errors = Vec::new();
@@ -75,10 +93,20 @@ pub fn snapshot(monitor_count: Option<u32>) -> Value {
     put("hypervisor", os::bios().map(|(m, p)| json!(hypervisor_hint(&m, &p))));
     put("virtual_cameras", os::camera_names().map(|names| json!(match_virtual_cameras(&names))));
     put("capture_excluded_windows", os::capture_excluded_windows());
+    let (audit, audit_errors) = crate::audit::hint_fields(&crate::audit::collect());
+    out.extend(audit);
+    errors.extend(audit_errors);
     if !errors.is_empty() {
         out.insert("errors".into(), json!(errors));
     }
     Value::Object(out)
+}
+
+/// Blocked apps running now (browsers, chat and meeting apps, remote access, recorders, script
+/// engines), one row per process, never this app or what started it. For the candidate's "close
+/// other apps" screen; see crate::audit::blocked_apps and docs/desktop-app/integrity-audit-spec.md.
+pub fn blocked_apps() -> Result<Vec<crate::audit::BlockedApp>, String> {
+    crate::audit::blocked_apps()
 }
 
 pub fn unknown_snapshot(error: &str) -> Value {

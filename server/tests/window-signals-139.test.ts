@@ -303,7 +303,7 @@ function gatedSetup(store: Store) {
   session.connectivity = "online";
   store.agentCapabilities.set(session.id, { allowed: ["camera", "screen", "microphone"], observationMode: "desktop-v1", deviceId: laptop.device_credential_id } as never);
   store.candidateAccess.set(enrollment.id, { deviceId: laptop.device_credential_id, browserHash: "x", browserExpires: Date.now() + 3600_000 } as never);
-  recordConsent(store, session.id, laptop.device_credential_id, { consents: ["laptop.camera.v3", "laptop.screen.v1", "laptop.microphone.v2", "laptop.integrity.v1"]
+  recordConsent(store, session.id, laptop.device_credential_id, { consents: ["laptop.camera.v3", "laptop.screen.v1", "laptop.microphone.v2", "laptop.integrity.v2"]
     .map((id) => ({ notice_id: id, notice_sha256: sha(id), granted: true })) });
   session.desired = "IN_EXAM"; session.observed = "IN_EXAM";
   startAssessmentForSession(store, session.id, true);
