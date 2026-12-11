@@ -1096,19 +1096,33 @@ export class Store {
   }
 
   assessmentReady(sessionId: string) {
+    return this.assessmentBlocker(sessionId) === undefined;
+  }
+
+  /**
+   * Why a session with a paper cannot start or resume yet, in words staff can act on; undefined when it can.
+   * Same conditions as before, checked in order so the first missing one is named.
+   */
+  assessmentBlocker(sessionId: string): string | undefined {
     const session = this.sessions.get(sessionId);
-    if (!session) return false;
-    if (!this.assessments.has(session.examId)) return true;
+    if (!session) return "The candidate's session was not found.";
+    if (!this.assessments.has(session.examId)) return undefined;
     const capabilities = this.agentCapabilities.get(sessionId);
     const policy = this.capturePolicy(session.examId);
     const access = this.candidateAccess.get(session.enrollmentId);
-    if (!policy.open || !policy.camera || session.connectivity !== "online" || capabilities?.observationMode !== "desktop-v1" ||
-        !capabilities.allowed.includes("camera") || (policy.screen && !capabilities.allowed.includes("screen")) ||
-        // Live microphone travels only over LiveKit; when the policy asks for it, the candidate's consent is required.
-        (policy.microphone && policy.livekit && !capabilities.allowed.includes("microphone")) ||
-        !access?.deviceId || access.deviceId !== capabilities.deviceId || !access.browserHash || (access.browserExpires ?? 0) <= Date.now()) return false;
+    if (!policy.open) return "Enrollment for this exam is not open yet. Open the exam first.";
+    if (!policy.camera) return "This exam's policy has the laptop camera turned off, which a paper exam requires.";
+    if (session.connectivity !== "online") return "The candidate's laptop app is not connected right now.";
+    if (capabilities?.observationMode !== "desktop-v1") return "The candidate has not joined from the installed exam app yet.";
+    if (!capabilities.allowed.includes("camera")) return "The candidate has not allowed the laptop camera.";
+    if (policy.screen && !capabilities.allowed.includes("screen")) return "The candidate has not allowed screen sharing.";
+    // Live microphone travels only over LiveKit; when the policy asks for it, the candidate's consent is required.
+    if (policy.microphone && policy.livekit && !capabilities.allowed.includes("microphone")) return "The candidate has not allowed the laptop microphone.";
+    if (!access?.deviceId || access.deviceId !== capabilities.deviceId) return "The candidate's laptop has not finished signing in to this exam.";
+    if (!access.browserHash || (access.browserExpires ?? 0) <= Date.now()) return "The candidate's exam window sign-in has expired. Ask them to reopen the exam app.";
     const device = this.devices.get(access.deviceId);
-    return device?.kind === "laptop" && !device.revoked && device.enrollmentId === session.enrollmentId;
+    if (!(device?.kind === "laptop" && !device.revoked && device.enrollmentId === session.enrollmentId)) return "The candidate's laptop is no longer registered for this exam.";
+    return undefined;
   }
 
   /** Enrollment a live (unrevoked, unexpired) token belongs to; used only to scope rate limits. */
@@ -1464,8 +1478,9 @@ export class Store {
       throw new ApiError("CONFLICT", "This exam is closed.", 409);
     }
     if (["EXAM_START", "START"].includes(type)) this.requireGuardianConsent(session.enrollmentId);
-    if (["EXAM_START", "START", "EXAM_RESUME", "RESUME"].includes(type) && !this.assessmentReady(sessionId)) {
-      throw new ApiError("CONFLICT", "Verify that enrollment is open and the candidate has joined in the installed app with the required observation permissions.", 409);
+    if (["EXAM_START", "START", "EXAM_RESUME", "RESUME"].includes(type)) {
+      const blocker = this.assessmentBlocker(sessionId);
+      if (blocker) throw new ApiError("CONFLICT", blocker, 409);
     }
     if (session.desired === "ENDED" || session.observed === "ENDED") throw new ApiError("CONFLICT", "ended sessions cannot be changed", 409);
     const lifecycleTypes = ["EXAM_START", "START", "EXAM_PAUSE", "PAUSE", "EXAM_RESUME", "RESUME", "EXAM_END", "END", "KICK"];
