@@ -22,6 +22,7 @@ pub mod keystore;
 pub mod lifecycle;
 pub mod pairing;
 pub mod platform;
+pub mod prechecks;
 pub mod protocol;
 pub mod signin;
 pub mod terminal;

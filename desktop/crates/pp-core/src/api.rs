@@ -148,6 +148,25 @@ impl Api {
         ok(self.device(Method::GET, format!("/api/v1/desktop/{}/checks", credential.session_id), credential, None).await?, 200)
     }
 
+    /// Open a laptop step's evidence window (docs/prechecks-contract.md). Only laptop steps.
+    pub async fn check_start(&self, credential: &DeviceCredential, step: &str) -> ApiResult<Value> {
+        let step = laptop_step(step)?;
+        ok(self.device(Method::POST, format!("/api/v1/desktop/{}/checks/{step}/start", credential.session_id), credential, Some(&json!({}))).await?, 200)
+    }
+
+    /// Close the window (`body` from `prechecks::complete_body`). The still upload can take a moment.
+    pub async fn check_complete(&self, credential: &DeviceCredential, step: &str, body: &Value) -> ApiResult<Value> {
+        let step = laptop_step(step)?;
+        let path = format!("/api/v1/desktop/{}/checks/{step}/complete", credential.session_id);
+        ok(self.call(Method::POST, &path, &Self::device_headers(credential), Some(body), Duration::from_secs(30)).await?, 200)
+    }
+
+    /// Abandon an open window (the candidate left the step): the next start opens a fresh one.
+    pub async fn check_cancel(&self, credential: &DeviceCredential, step: &str) -> ApiResult<Value> {
+        let step = laptop_step(step)?;
+        ok(self.device(Method::POST, format!("/api/v1/desktop/{}/checks/{step}/cancel", credential.session_id), credential, Some(&json!({}))).await?, 200)
+    }
+
     pub async fn screen_code(&self, credential: &DeviceCredential) -> ApiResult<Value> {
         ok(self.device(Method::GET, format!("/api/v1/desktop/{}/screen-code", credential.session_id), credential, None).await?, 200)
     }
@@ -155,6 +174,16 @@ impl Api {
     pub async fn media_token(&self, credential: &DeviceCredential) -> ApiResult<Value> {
         ok(self.device(Method::POST, format!("/api/v1/desktop/{}/media/token", credential.session_id), credential, None).await?, 200)
     }
+}
+
+/// Only the laptop's own steps go into a URL (never a string from the page as given).
+fn laptop_step(step: &str) -> ApiResult<&'static str> {
+    crate::prechecks::LAPTOP_STEPS.iter().copied().find(|s| *s == step).ok_or_else(|| ApiError {
+        status: 400,
+        code: "VALIDATION".into(),
+        message: "not a step done on this laptop".into(),
+        retry_after_s: None,
+    })
 }
 
 async fn call(http: &reqwest::Client, origin: &str, method: Method, path: &str, headers: &[(&str, String)], body: Option<&Value>, timeout: Duration) -> ApiResult<Response> {
@@ -415,6 +444,27 @@ mod tests {
         };
         assert!(Api::new(&deployment, None).is_ok());
         assert!(build_client(&deployment, None, true).is_ok());
+    }
+
+    #[tokio::test]
+    async fn check_calls_only_name_laptop_steps() {
+        let deployment = Deployment {
+            api: "http://127.0.0.1:9".into(),
+            gateway: "ws://127.0.0.1:9/agent".into(),
+            development: true,
+            cert_dir: None,
+            spki_sha256: vec![],
+            trust_os_roots: false,
+            require_client_certificate: false,
+        };
+        let api = Api::new(&deployment, None).unwrap();
+        let credential = DeviceCredential::new("s", "c", "r");
+        for step in ["room_scan", "../open", "id_face/../../x", ""] {
+            assert_eq!(api.check_start(&credential, step).await.unwrap_err().status, 400, "{step}");
+            assert_eq!(api.check_cancel(&credential, step).await.unwrap_err().status, 400, "{step}");
+        }
+        // A laptop step reaches the network (nothing listens on port 9: a network error, not a refusal).
+        assert!(api.check_start(&credential, "voice_sample").await.unwrap_err().is_network());
     }
 
     #[test]
