@@ -101,6 +101,8 @@ class Observation(NamedTuple):
     unverified: int = 0
     #: room_scan: a small grayscale thumbnail of the frame (view_signature) for loop closure (#151).
     view: np.ndarray | None = None
+    #: Laptop microphone only: the frame's peak sample (int16 scale), for the voice_sample reasons.
+    peak: int | None = None
 
 
 class PanEstimator:
@@ -290,9 +292,10 @@ def evaluate(step: str, observations: list[Observation]) -> tuple[str, list[str]
         if not heard:
             return "review", ["no_audio"]
         spoken = sum(o.speech_ms or 0 for o in heard)
+        level = voice_level(heard)
         if spoken >= VOICE_MIN_SPEECH_MS:
-            return "pass", ["speech_present", f"speech_ms:{spoken}"]
-        return "review", ["no_speech", f"speech_ms:{spoken}"]
+            return "pass", ["speech_present", f"speech_ms:{spoken}", *level]
+        return "review", ["no_speech", f"speech_ms:{spoken}", *level]
     if step == "gaze_calibration":
         return evaluate_gaze(observations, None)
     if not observations:
@@ -337,6 +340,24 @@ def evaluate(step: str, observations: list[Observation]) -> tuple[str, list[str]
             return "review", ["not_in_same_frame"]
         return "fail", ["screen_code_not_seen" if not seen_code else "no_face"]
     return "review", ["unsupported_step"]
+
+
+#: voice_sample: a window whose loudest sample is at most this (int16) carried digital silence only.
+VOICE_SILENT_PEAK = 2
+
+
+def voice_level(heard: list[Observation]) -> list[str]:
+    """Why a voice sample heard what it heard, for staff and support: ``mic_silent`` when the track
+    carried only digital silence (the laptop sent no sound: device muted, blocked by the OS privacy
+    setting, or not opened; a published track is then filled with zeros), else the loudest frame's
+    peak in dBFS (a raw laptop microphone with a quiet voice sits far below a headset's level)."""
+    peaks = [o.peak for o in heard if o.peak is not None]
+    if not peaks:
+        return []
+    loudest = max(peaks)
+    if loudest <= VOICE_SILENT_PEAK:
+        return ["mic_silent"]
+    return [f"peak_dbfs:{round(20 * math.log10(loudest / 32768))}"]
 
 
 def _number(value: Any) -> bool:

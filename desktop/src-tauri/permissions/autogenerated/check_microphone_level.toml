@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-check-microphone-level"
+description = "Enables the check_microphone_level command without any pre-configured scope."
+commands.allow = ["check_microphone_level"]
+
+[[permission]]
+identifier = "deny-check-microphone-level"
+description = "Denies the check_microphone_level command without any pre-configured scope."
+commands.deny = ["check_microphone_level"]

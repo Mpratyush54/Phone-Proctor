@@ -190,18 +190,21 @@ pub fn run() {
                 }
                 if window.label() == "main" && !ended {
                     api.prevent_close();
+                    let screen = controller.state().screen;
                     std::thread::spawn(move || {
                         use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-                        let confirmed = app
+                        // "Stay" is the first (default) button: Enter, Escape and closing the box all keep
+                        // the app open. Only selecting "Exit the app" exits (exit_confirmed).
+                        let answer = app
                             .dialog()
-                            .message("Exiting disconnects your exam and stops live sharing. You may need your invigilator to reconnect.")
+                            .message(exit_message(screen))
                             .title("Exit Phone-Proctor?")
                             .kind(MessageDialogKind::Warning)
-                            .buttons(MessageDialogButtons::OkCancelCustom("Exit".into(), "Stay in my exam".into()))
-                            .blocking_show();
-                        if confirmed {
+                            .buttons(MessageDialogButtons::OkCancelCustom(STAY_LABEL.into(), EXIT_LABEL.into()))
+                            .blocking_show_with_result();
+                        if exit_confirmed(&answer) {
                             if let Some(session) = controller.session() {
-                                session.append("APP_EXIT", serde_json::json!({"capability": "workspace", "reason": "candidate_closed", "observed_at": pp_core::clock::now_s()}));
+                                session.append("APP_EXIT", serde_json::json!({"capability": "workspace", "reason": "candidate_closed", "screen": screen, "observed_at": pp_core::clock::now_s()}));
                             }
                             std::thread::sleep(std::time::Duration::from_millis(1500));
                             controller.close_session();
@@ -226,6 +229,8 @@ pub fn run() {
             commands::check_finish,
             commands::check_cancel,
             commands::check_microphone,
+            commands::check_screen_code,
+            commands::check_microphone_level,
             commands::close_other_apps,
             commands::cannot_close_apps,
             commands::candidate_call,
@@ -249,8 +254,47 @@ pub fn run() {
     });
 }
 
+pub const STAY_LABEL: &str = "Stay in my exam";
+pub const EXIT_LABEL: &str = "Exit the app";
+
+/// The exit question. Before the exam starts it says plainly that a check that didn't work is no
+/// reason to exit: an invigilator helps while the app stays open.
+pub fn exit_message(screen: &str) -> &'static str {
+    match screen {
+        "checks" | "close_apps" | "pairing" | "waiting" => "You don't need to exit. If a check didn't work, an invigilator will help you while this app stays open. Exiting disconnects your exam and stops live sharing; you may need your invigilator to reconnect you.",
+        _ => "Exiting disconnects your exam and stops live sharing. You may need your invigilator to reconnect.",
+    }
+}
+
+/// Only the explicit "Exit the app" button exits; anything else (Stay, Escape, closing the box) stays.
+pub fn exit_confirmed(answer: &tauri_plugin_dialog::MessageDialogResult) -> bool {
+    matches!(answer, tauri_plugin_dialog::MessageDialogResult::Custom(label) if label == EXIT_LABEL)
+}
+
 fn fail(app: &tauri::AppHandle, message: String) -> Result<(), Box<dyn std::error::Error>> {
     fatal_box(&message);
     app.exit(1);
     Ok(())
+}
+
+#[cfg(test)]
+mod exit_tests {
+    use super::*;
+    use tauri_plugin_dialog::MessageDialogResult;
+
+    #[test]
+    fn only_the_explicit_exit_button_exits() {
+        assert!(exit_confirmed(&MessageDialogResult::Custom(EXIT_LABEL.into())));
+        for stay in [MessageDialogResult::Custom(STAY_LABEL.into()), MessageDialogResult::Cancel, MessageDialogResult::Ok, MessageDialogResult::Yes, MessageDialogResult::No] {
+            assert!(!exit_confirmed(&stay), "{stay:?} keeps the app open");
+        }
+    }
+
+    #[test]
+    fn before_the_exam_the_exit_question_says_an_invigilator_helps() {
+        for screen in ["checks", "close_apps", "pairing", "waiting"] {
+            assert!(exit_message(screen).starts_with("You don't need to exit."), "{screen}");
+        }
+        assert!(!exit_message("sign_in").contains("check"));
+    }
 }

@@ -58,3 +58,26 @@ input, textarea, [data-selectable] { user-select: text; -webkit-user-select: tex
 .gaze-dot::after { content: ""; position: absolute; inset: 9px; border-radius: 50%; background: #d14343; }
 .gaze-hint { position: absolute; left: 0; right: 0; bottom: 24px; margin: 0; text-align: center; color: #c9ced6; }
 @media (max-width: 640px) { .checks-row { flex-direction: column; align-items: stretch; } }
+/* The journey (App.tsx Steps) and the single "what to do now" line (Checks.tsx NowBox). */
+.journey ol { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-4); list-style: none; margin: 0 0 var(--space-4); padding: 0; }
+.journey li { display: inline-flex; align-items: center; gap: 6px; color: var(--text-muted); font-size: var(--text-sm); }
+.journey-dot { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; border: 1px solid var(--border-strong); font-size: 12px; font-weight: var(--weight-semibold); }
+.journey li[data-status="done"] .journey-dot { background: var(--success); border-color: var(--success); color: #fff; }
+.journey li[data-status="current"] { color: var(--text); font-weight: var(--weight-semibold); }
+.journey li[data-status="current"] .journey-dot { background: var(--accent); border-color: var(--accent); color: #fff; }
+.now-box { margin: 0 0 var(--space-4); padding: var(--space-3) var(--space-4); border-radius: var(--radius-md); border: 1px solid var(--accent); background: var(--surface-subtle); }
+.now-box b { display: block; font-size: var(--text-sm); text-transform: uppercase; letter-spacing: 0.04em; color: var(--accent-text); }
+.now-box p { margin: 4px 0 0; font-size: 18px; font-weight: var(--weight-semibold); color: var(--text); }
+.now-box[data-tone="warning"] { border-color: var(--warning-border); background: var(--warning-soft); }
+.now-box[data-tone="warning"] b { color: var(--text); }
+.now-box[data-tone="success"] { border-color: var(--success-border); background: var(--success-soft); }
+.now-box[data-tone="success"] b { color: var(--text); }
+/* The screen code for the phone's placement check: pure black on white, large, never scaled. */
+.placement-code { margin-bottom: var(--space-4); display: grid; gap: var(--space-3); justify-items: center; text-align: center; }
+.placement-help { margin: 0; max-width: 60ch; }
+.placement-qr { display: grid; justify-items: center; background: #fff; border: 2px solid #000; border-radius: var(--radius-md); overflow: hidden; }
+.placement-qr svg { display: block; width: min(440px, 58vh, 100%); height: auto; }
+.placement-text { display: block; width: 100%; padding: 6px 10px; background: #000; color: #fff; font: 700 24px/1.2 var(--font-mono); letter-spacing: 0.18em; }
+.mic-meter { display: grid; gap: var(--space-1); margin-top: var(--space-3); }
+.mic-bar { height: 10px; border-radius: 5px; background: var(--surface-subtle); border: 1px solid var(--border); overflow: hidden; }
+.mic-bar span { display: block; height: 100%; background: var(--success); transition: width 120ms linear; }

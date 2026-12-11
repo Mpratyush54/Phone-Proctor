@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-check-screen-code"
+description = "Enables the check_screen_code command without any pre-configured scope."
+commands.allow = ["check_screen_code"]
+
+[[permission]]
+identifier = "deny-check-screen-code"
+description = "Denies the check_screen_code command without any pre-configured scope."
+commands.deny = ["check_screen_code"]

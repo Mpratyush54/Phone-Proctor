@@ -39,9 +39,14 @@ DETECTOR = "voice_activity"
 FRAME_MS = 30
 OPEN_WINDOW, OPEN_MIN = 15, 10
 HANGOVER_FRAMES = 30
-MIN_RMS = 0.004  # about -48 dBFS
+#: Absolute floor for a speech frame (about -60 dBFS). A laptop's built-in microphone, captured raw (no
+#: browser-style automatic gain: the desktop app publishes what the device gives), puts a voice at a desk
+#: around -45 to -55 dBFS (measured through pp_media's capture path); at the former -48 dBFS floor a
+#: candidate reading aloud scored no speech at all. The adaptive noise floor (SNR) and the level
+#: variation still keep steady fans, hum and hiss out.
+MIN_RMS = 0.001
 #: Whispers are quieter; their spectral shape carries the decision.
-MIN_WHISPER_RMS = 0.002
+MIN_WHISPER_RMS = 0.0005
 SNR = 3.0
 MAX_ZCR = 0.30
 #: Whisper band and its share of the frame's energy; flatness of the spectrum inside the band.
@@ -246,7 +251,7 @@ class VoiceSampler:
     def __init__(self, sample_rate: int = 16_000) -> None:
         self.sample_rate = sample_rate
         self.frame = sample_rate * FRAME_MS // 1000
-        self.vad = VoiceActivity()
+        self.vad = VoiceActivity(sample_rate)
         self.pending = np.zeros(0, dtype=np.float32)
         self.clock: int | None = None
 
@@ -261,6 +266,7 @@ class VoiceSampler:
         out = []
         while self.pending.size >= self.frame:
             chunk, self.pending = self.pending[:self.frame], self.pending[self.frame:]
-            out.append(Observation(self.clock, 0, speech_ms=FRAME_MS if self.vad.is_speech(chunk) else 0))
+            peak = int(min(32767, round(float(np.abs(chunk).max()) * 32768))) if chunk.size else 0
+            out.append(Observation(self.clock, 0, speech_ms=FRAME_MS if self.vad.is_speech(chunk) else 0, peak=peak))
             self.clock += FRAME_MS
         return out

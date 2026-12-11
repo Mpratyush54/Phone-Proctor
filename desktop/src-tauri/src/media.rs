@@ -6,7 +6,7 @@
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,48 @@ pub const SCREEN_MAX: (u32, u32) = (1280, 720);
 pub struct Media {
     pub stop: pp_media::Stop,
     pub health: Arc<Mutex<Health>>,
+    /// What the microphone captures (the voice sample's level meter on the checks screen).
+    pub microphone: Arc<MicLevel>,
+}
+
+/// The microphone as the app captured it, before it goes to the media server. A published microphone
+/// track carries digital silence whenever the app has no audio for it (libwebrtc fills every 10 ms), so
+/// "published" alone does not mean the candidate can be heard: this says whether sound arrives at all.
+#[derive(Debug, Default)]
+pub struct MicLevel {
+    /// 10 ms frames captured since the last reset.
+    pub frames: AtomicU64,
+    /// Loudest sample (0..=32767) since the level was last read.
+    pub peak: AtomicU32,
+    /// Why the device could not be opened, if it could not.
+    pub error: Mutex<Option<String>>,
+}
+
+impl MicLevel {
+    pub fn record(&self, samples: &[i16]) {
+        let peak = samples.iter().map(|s| s.unsigned_abs() as u32).max().unwrap_or(0);
+        self.frames.fetch_add((samples.len() / pp_media::frame::AUDIO_CHUNK) as u64, Ordering::Relaxed);
+        self.peak.fetch_max(peak, Ordering::Relaxed);
+    }
+
+    pub fn failed(&self, error: String) {
+        *self.error.lock().unwrap() = Some(error);
+    }
+
+    pub fn reset(&self) {
+        self.frames.store(0, Ordering::Relaxed);
+        self.peak.store(0, Ordering::Relaxed);
+        *self.error.lock().unwrap() = None;
+    }
+
+    /// Frames so far, the peak since the last read (then cleared), and the open error.
+    pub fn read(&self) -> Value {
+        json!({
+            "frames": self.frames.load(Ordering::Relaxed),
+            "peak": self.peak.swap(0, Ordering::Relaxed),
+            "error": self.error.lock().unwrap().clone(),
+        })
+    }
 }
 
 pub struct MediaHost {
@@ -43,6 +85,7 @@ pub struct MediaHost {
     pub microphone_device: bool,
     #[cfg(feature = "livekit")]
     pub microphone: Mutex<Option<pp_media::microphone::Microphone>>,
+    pub mic_level: Arc<MicLevel>,
     screen_ready: Mutex<(Option<Instant>, bool)>,
     /// The network lock: told where the media goes so exactly that stays reachable (no wildcards).
     pub lock: Mutex<Option<pp_netlock::client::Handle>>,
@@ -59,6 +102,7 @@ impl MediaHost {
             microphone_device: microphone_available(),
             #[cfg(feature = "livekit")]
             microphone: Mutex::new(None),
+            mic_level: Arc::new(MicLevel::default()),
             screen_ready: Mutex::new((None, false)),
             lock: Mutex::new(None),
         }
@@ -166,11 +210,16 @@ impl Host for MediaHost {
                 let mic = pp_media::microphone::Microphone::new();
                 if let Err(error) = mic.start() {
                     log::warn!("microphone: {error}");
+                    self.mic_level.failed(error);
                     return None;
                 }
                 *slot = Some(mic);
             }
-            slot.as_ref().and_then(|m| m.read())
+            let chunk = slot.as_ref().and_then(|m| m.read());
+            if let Some(chunk) = &chunk {
+                self.mic_level.record(&chunk.samples);
+            }
+            chunk
         }
         #[cfg(not(feature = "livekit"))]
         {
@@ -206,19 +255,20 @@ impl Host for MediaHost {
 /// Start publishing for a session (LiveKit builds); the publisher idles until the exam is active.
 #[cfg(feature = "livekit")]
 pub fn start(host: MediaHost, development: bool) -> Media {
+    let microphone = host.mic_level.clone();
     let cfg = pp_media::Config { development, ..pp_media::Config::default() };
     let mut publisher = pp_media::Publisher::new(cfg, Arc::new(host), Arc::new(pp_media::livekit_room::LiveKitConnector));
     let health = publisher.health.clone();
     let stop = pp_media::Stop::default();
     let s = stop.clone();
     tauri::async_runtime::spawn(async move { publisher.run(s).await });
-    Media { stop, health }
+    Media { stop, health, microphone }
 }
 
 /// Builds without the LiveKit SDK publish nothing (the legacy preview path stays available).
 #[cfg(not(feature = "livekit"))]
-pub fn start(_host: MediaHost, _development: bool) -> Media {
-    Media { stop: pp_media::Stop::default(), health: Arc::new(Mutex::new(Health { state: "unavailable", ..Health::default() })) }
+pub fn start(host: MediaHost, _development: bool) -> Media {
+    Media { stop: pp_media::Stop::default(), health: Arc::new(Mutex::new(Health { state: "unavailable", ..Health::default() })), microphone: host.mic_level.clone() }
 }
 
 /// The publisher's state for the main window and support logs.
@@ -231,4 +281,24 @@ pub fn health_json(health: &Health) -> Value {
         "sessions": health.sessions,
         "last_error": health.last_error,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_mic_level_counts_frames_and_keeps_the_peak_until_read() {
+        let level = MicLevel::default();
+        assert_eq!(level.read(), json!({"frames": 0, "peak": 0, "error": null}), "nothing captured: the meter can say so");
+        level.record(&[0i16; 480]);
+        level.record(&[100, -2_000, 30].iter().copied().cycle().take(960).collect::<Vec<i16>>());
+        level.record(&[i16::MIN; 480]);
+        assert_eq!(level.read(), json!({"frames": 4, "peak": 32_768, "error": null}));
+        assert_eq!(level.read()["peak"], 0, "the peak is since the last read");
+        level.failed("access denied".into());
+        assert_eq!(level.read()["error"], "access denied");
+        level.reset();
+        assert_eq!(level.read(), json!({"frames": 0, "peak": 0, "error": null}));
+    }
 }

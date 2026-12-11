@@ -36,6 +36,8 @@ pub const CLOSE_APPS_ASKED_TEXT: &str = "Your other apps were asked to close. If
 pub const CLOSE_APPS_REFUSED_TEXT: &str = "Some apps can't be closed for you, because they run as administrator. Close them yourself.";
 pub const CLOSE_APPS_YOURSELF_TEXT: &str = "Apps running in the background can't be closed for you. Quit each one from its icon near the clock (right-click it, then choose Quit or Exit).";
 pub const HOTSPOT_TEXT: &str = "This exam needs your laptop connected to your phone's hotspot over Wi-Fi. Turn on your phone's hotspot, connect this laptop to it, then tell your invigilator.";
+pub const WAITING_FOR_START_TITLE: &str = "You're ready. Waiting for your invigilator to start the exam";
+pub const WAITING_FOR_START_TEXT: &str = "Every check is done. You don't need to do anything now: your invigilator starts the exam, and it appears in the full-screen exam window. Keep this app open.";
 const PROOF_REFRESH: Duration = Duration::from_secs(17 * 60);
 const SIGN_IN_AGAIN_MIN: Duration = Duration::from_secs(30);
 const LAST_ENROLLMENT: &str = "last-enrollment";
@@ -83,12 +85,14 @@ pub struct AppState {
     pub microphone_allowed: bool,
     /// Screen `close_apps`: the other open apps the candidate must close before a locked exam.
     pub other_apps: Vec<pp_lockdown::apps::OpenApp>,
+    /// The exam window is open (screen `waiting` then means "waiting for the start", not "connecting").
+    pub exam_open: bool,
 }
 
 impl Default for AppState {
     fn default() -> Self {
         AppState { screen: "sign_in", busy: false, notice: None, can_reconnect: false, choices: vec![], notices: vec![], screen_policy: None, pairing: None, waiting: None, error: None, exam_title: None, media: None,
-            checks: None, microphone_allowed: false, other_apps: vec![] }
+            checks: None, microphone_allowed: false, other_apps: vec![], exam_open: false }
     }
 }
 
@@ -506,6 +510,7 @@ impl Controller {
         self.update(|s| {
             s.busy = false;
             s.screen = "waiting";
+            s.exam_open = false;
             s.waiting = Some(Waiting { title: "Connecting to your institution…".into(), detail: "Checking your phone and your exam. This takes a few seconds.".into(), tone: "info" });
         })
     }
@@ -714,6 +719,11 @@ impl Controller {
             return Err(Self::check_error(409, "MICROPHONE_NOT_ALLOWED", "Allow the microphone first, then read the sentence aloud."));
         }
         *session.precheck_still.lock().unwrap() = None;
+        if capture.microphone {
+            if let Some(media) = session.media.lock().unwrap().as_ref() {
+                media.microphone.reset();
+            }
+        }
         *session.precheck.lock().unwrap() = Some(capture);
         let platform = session.platform.clone();
         let opened = tauri::async_runtime::spawn_blocking(move || platform.start_camera()).await.unwrap_or_else(|_| Err("camera thread stopped".into()));
@@ -747,7 +757,10 @@ impl Controller {
                 .map(|m| m.health.lock().unwrap().published.iter().map(|s| s.capability()).collect()).unwrap_or_default();
             let camera_ok = !capture.camera || published.contains(&"camera");
             let microphone_ok = !microphone || published.contains(&"microphone");
-            if camera_ok && microphone_ok {
+            // A published microphone with no captured audio sends digital silence (libwebrtc fills the
+            // gaps): wait for sound to actually arrive from the device too.
+            let heard = !microphone || Self::microphone_frames(session) > 0;
+            if camera_ok && microphone_ok && heard {
                 // A moment for the media server to forward the first frames.
                 tokio::time::sleep(Duration::from_millis(800)).await;
                 return true;
@@ -758,6 +771,23 @@ impl Controller {
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
+    }
+
+    fn microphone_frames(session: &ExamSession) -> u64 {
+        session.media.lock().unwrap().as_ref().map(|m| m.microphone.frames.load(Ordering::Relaxed)).unwrap_or(0)
+    }
+
+    /// The voice sample's level meter: whether the microphone track is published, how many 10 ms
+    /// frames the device has given, the loudest sample since the last call, and why it could not
+    /// open (if it could not). Nothing of the audio itself reaches the page.
+    pub fn check_microphone_level(&self) -> Value {
+        let Some(session) = self.session() else { return json!({"published": false, "frames": 0, "peak": 0, "error": null}) };
+        let media = session.media.lock().unwrap();
+        let Some(media) = media.as_ref() else { return json!({"published": false, "frames": 0, "peak": 0, "error": null}) };
+        let published = media.health.lock().unwrap().published.contains(&pp_media::Source::Microphone);
+        let mut level = media.microphone.read();
+        level["published"] = json!(published);
+        level
     }
 
     /// The live camera picture for the check screen's preview (local only).
@@ -817,6 +847,17 @@ impl Controller {
             self.show_checks(&session, prechecks::view(&body));
         }
         Ok(json!({"step": step, "state": answer["state"]}))
+    }
+
+    /// The screen code for the phone's `placement` check (server media.ts screenCode, the same code and
+    /// `PPSC1:` QR the exam page shows): during the checks the exam window is not open yet, so the
+    /// checks screen draws it. Only `code`, `valid_until`, `server_time` and `window_ms` reach the page.
+    pub async fn check_screen_code(&self) -> Result<Value, ApiError> {
+        let session = self.checks_session()?;
+        let body = self.api.screen_code(&session.credential).await?;
+        let code = body["code"].as_str().filter(|c| !c.is_empty() && c.len() <= 16 && c.chars().all(|ch| ch.is_ascii_alphanumeric()))
+            .ok_or_else(|| Self::check_error(502, "UPSTREAM", "The screen code could not be loaded."))?;
+        Ok(json!({"code": code, "valid_until": body["valid_until"], "server_time": body["server_time"], "window_ms": body["window_ms"]}))
     }
 
     /// Ask for the microphone again (the candidate said no, or closed the question).
@@ -1006,11 +1047,12 @@ impl Controller {
             (State::InExam, true) if observed == State::InExam => ("Your exam is running", "Your exam is in its own full-screen window."),
             (State::InExam, true) => ("Checking exam access", "Your invigilator may need to resume your exam."),
             (State::Paused, true) => ("Your exam is paused", "Your invigilator will resume your exam."),
-            _ => ("Waiting for your invigilator", "Your exam is in its own full-screen window and starts there when your invigilator starts it."),
+            _ => (WAITING_FOR_START_TITLE, WAITING_FOR_START_TEXT),
         };
         let media = session.media.lock().unwrap().as_ref().map(|m| crate::media::health_json(&m.health.lock().unwrap()));
         self.update(|s| {
             s.screen = "waiting";
+            s.exam_open = true;
             s.waiting = Some(Waiting { title: title.into(), detail: detail.into(), tone: "info" });
             s.media = media;
         });

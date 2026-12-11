@@ -2,7 +2,7 @@ import React from "react";
 import { Icon } from "../shared/ui";
 import { invoke, listen } from "../shared/ipc";
 import * as copy from "./copy";
-import { Checks, type ChecksView } from "./Checks";
+import { Checks, NowBox, type ChecksView } from "./Checks";
 
 export type Notice = { id: string; text: string; sha256: string; agreement: string; details: string };
 export type PairingView = {
@@ -28,10 +28,50 @@ export type AppState = {
   microphone_allowed?: boolean;
   /** Screen `close_apps`: other open apps to close before a locked exam (the list updates by itself). */
   other_apps?: OpenApp[];
+  /** The exam window is open: `waiting` then means waiting for the invigilator to start. */
+  exam_open?: boolean;
 };
 export type OpenApp = { id: number; title: string; app: string; background?: boolean };
 
 const INITIAL: AppState = { screen: "sign_in", busy: false, can_reconnect: false };
+
+/** Which of copy.STEPS a screen belongs to (-1: none, e.g. an error). */
+export function stepIndex(state: AppState): number {
+  switch (state.screen) {
+    case "sign_in": case "choose_exam": return 0;
+    case "consent": return 1;
+    case "pairing": return 2;
+    case "close_apps": return 3;
+    case "checks": return 4;
+    case "waiting": return state.exam_open ? 5 : 2;
+    case "exam": return 5;
+    default: return -1;
+  }
+}
+
+/** The journey at the top of every screen: done, current, still to come. */
+export function Steps({ state }: { state: AppState }) {
+  const current = stepIndex(state);
+  if (current < 0) return null;
+  return <nav className="journey" aria-label={copy.STEPS_LABEL}>
+    <ol>{copy.STEPS.map((label, i) => {
+      const status = i < current ? "done" : i === current ? "current" : "todo";
+      return <li key={label} data-status={status} aria-current={status === "current" ? "step" : undefined}>
+        <span className="journey-dot" aria-hidden="true">{status === "done" ? "✓" : i + 1}</span>
+        <span>{label}</span>{status === "done" && <span className="sr-only"> (done)</span>}
+      </li>;
+    })}</ol>
+  </nav>;
+}
+
+/** The waiting screen's single "what to do now". */
+export function waitingNow(state: AppState): string {
+  if (!state.exam_open) return copy.NOW_CONNECTING;
+  const title = state.waiting?.title ?? "";
+  if (/ended/i.test(title)) return copy.NOW_ENDED;
+  if (/running/i.test(title)) return copy.NOW_RUNNING;
+  return copy.NOW_WAITING;
+}
 
 /** Runs a command; the new state arrives through the `app-state` event (and the reply). */
 async function run(command: string, args?: Record<string, unknown>) {
@@ -51,6 +91,7 @@ export function App({ initial }: { initial?: AppState }) {
     <header className="candidate-header"><span><span className="brand-mark"><Icon name="shield" size={16}/></span><b>Phone-Proctor</b></span>
       {state.exam_title && <span className="field-help">{state.exam_title}</span>}</header>
     <main className="candidate-main" id="main-content">
+      <Steps state={state}/>
       {state.screen === "sign_in" && <SignIn state={state} apply={apply}/>}
       {state.screen === "choose_exam" && <ChooseExam state={state} apply={apply}/>}
       {state.screen === "consent" && <Consent state={state} apply={apply}/>}
@@ -58,7 +99,7 @@ export function App({ initial }: { initial?: AppState }) {
       {state.screen === "checks" && state.checks && <Checks view={state.checks} media={state.media} microphoneAllowed={!!state.microphone_allowed}/>}
       {state.screen === "close_apps" && <CloseApps state={state} apply={apply}/>}
       {state.screen === "waiting" && <Waiting state={state}/>}
-      {state.screen === "exam" && <Waiting state={{ ...state, waiting: { title: "Your exam is open", detail: "Your exam is in its own full-screen window. Keep this app open until you have your receipt." } }}/>}
+      {state.screen === "exam" && <Waiting state={{ ...state, exam_open: true, waiting: { title: "Your exam is open", detail: "Your exam is in its own full-screen window. Keep this app open until you have your receipt." } }}/>}
       {state.screen === "error" && <ErrorScreen state={state} apply={apply}/>}
     </main>
   </div>;
@@ -92,6 +133,7 @@ export function SignIn({ state, apply }: { state: AppState; apply: (s?: AppState
   const message = local || state.notice;
   return <>
     <section className="candidate-intro"><h1>{copy.SIGN_IN_TITLE}</h1><p>{copy.SIGN_IN_EXPLANATION}</p></section>
+    <NowBox text={copy.NOW_SIGN_IN}/>
     <form className="candidate-card app-form" onSubmit={signIn} aria-busy={state.busy}>
       <Field id="user-id" label={copy.USER_ID_LABEL} help={copy.USER_ID_HELP}>
         <input id="user-id" value={userId} maxLength={200} autoComplete="username" autoFocus aria-describedby="user-id-help" disabled={state.busy}
@@ -124,6 +166,7 @@ export function SignIn({ state, apply }: { state: AppState; apply: (s?: AppState
 function ChooseExam({ state, apply }: { state: AppState; apply: (s?: AppState) => void }) {
   return <>
     <section className="candidate-intro"><h1>{copy.CHOOSE_EXAM_TITLE}</h1><p>{copy.CHOOSE_EXAM_PROMPT}</p></section>
+    <NowBox text={copy.NOW_CHOOSE_EXAM}/>
     <section className="candidate-card">
       <ul className="exam-list">{(state.choices ?? []).map((choice) => <li key={choice.exam_id}>
         <button disabled={state.busy} onClick={async () => apply(await run("choose_exam", { examId: choice.exam_id }))}>{choice.title} ({choice.code})</button></li>)}</ul>
@@ -151,6 +194,7 @@ export function Consent({ state, apply }: { state: AppState; apply: (s?: AppStat
   const message = local || state.notice;
   return <>
     <section className="candidate-intro"><h1>{copy.CONSENT_TITLE}</h1><p>{copy.CONSENT_EXPLANATION}</p></section>
+    <NowBox text={copy.NOW_CONSENT}/>
     <section className="candidate-card app-form">
       {item("camera", camera)}
       {item("integrity", integrity)}
@@ -163,11 +207,12 @@ export function Consent({ state, apply }: { state: AppState; apply: (s?: AppStat
   </>;
 }
 
-export function Pairing({ view }: { view: PairingView }) {
+export function Pairing({ view, banner = false }: { view: PairingView; banner?: boolean }) {
   const tone = view.phone_state === "connected" ? "good" : view.phone_state === "lost" ? "warn" : undefined;
   const state = { connected: "Phone connected", lost: "Phone connection lost", paired: "Phone paired, waiting for it to connect", not_paired: "Phone not paired yet" }[view.phone_state] ?? "Checking your phone…";
   return <>
     <section className="candidate-intro"><h1>{copy.PAIR_TITLE}</h1><p>{copy.PAIR_EXPLANATION}</p></section>
+    {!banner && <NowBox text={copy.NOW_PAIRING}/>}
     <section className="candidate-card">
       <p className="status-dot" data-tone={tone} role="status" aria-live="polite">{state}</p>
       <div className="pairing">
@@ -204,6 +249,7 @@ export function CloseApps({ state, apply }: { state: AppState; apply: (s?: AppSt
   }
   return <>
     <section className="candidate-intro"><h1>{copy.CLOSE_APPS_TITLE}</h1><p>{copy.CLOSE_APPS_EXPLANATION}</p></section>
+    <NowBox text={copy.NOW_CLOSE_APPS}/>
     <section className="candidate-card">
       <p className="status-dot" data-tone={apps.length ? "warn" : "good"} role="status" aria-live="polite">
         {apps.length ? `${apps.length} ${apps.length === 1 ? "app is" : "apps are"} still open` : "Checking for other apps…"}</p>
@@ -230,11 +276,12 @@ function Waiting({ state }: { state: AppState }) {
   const waiting = state.waiting ?? { title: "Connecting to your institution…", detail: "" };
   return <>
     <section className="candidate-intro"><h1>{waiting.title}</h1></section>
+    <NowBox text={waitingNow(state)} tone={waiting.tone === "warning" ? "warning" : "info"}/>
     <section className="candidate-card">
       <p role="status" aria-live="polite">{waiting.detail}</p>
       <LiveSharing media={state.media}/>
       {state.notice && <div className={`notice ${waiting.tone === "warning" ? "notice-warning" : ""}`} role="alert"><span>{state.notice}</span></div>}
-      {state.pairing?.mode === "banner" && <Pairing view={state.pairing}/>}
+      {state.pairing?.mode === "banner" && <Pairing view={state.pairing} banner/>}
     </section>
   </>;
 }
@@ -256,6 +303,7 @@ function ErrorScreen({ state, apply }: { state: AppState; apply: (s?: AppState) 
   const error = state.error ?? { title: "Something went wrong", detail: "", retry: true };
   return <>
     <section className="candidate-intro"><h1>{error.title}</h1></section>
+    <NowBox text={copy.NOW_ERROR} tone="warning"/>
     <section className="candidate-card">
       <p>{error.detail}</p>
       <div className="app-actions">
