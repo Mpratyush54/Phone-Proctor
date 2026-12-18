@@ -136,6 +136,8 @@ ol.steps { padding: 0; margin: 0; }
 .hero-sub { max-width: 60ch; margin: 24px auto 0; color: var(--muted); font-size: clamp(17px, 1.6vw, 19px); line-height: 1.6; }
 .hero-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin-top: 36px; }
 .hero-note { margin-top: 18px; color: var(--faint); font-size: 14px; }
+.hero-status { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 6px 10px; max-width: 60ch; margin: 18px auto 0; color: var(--ink-2); font-size: 15px; line-height: 1.5; }
+.hero-status-tag { padding: 2px 10px; border: 1px solid var(--line-strong); border-radius: 999px; background: #fff; color: var(--ink); font-size: 12.5px; font-weight: 600; letter-spacing: .02em; text-transform: uppercase; }
 .hero-shot { position: relative; margin: 56px auto 0; max-width: 1240px; padding: 0 var(--gutter) 96px; }
 /* The grey band starts behind the product shot, so the screenshot sits across the seam. */
 .hero-shot::before { content: ""; position: absolute; left: -100vw; right: -100vw; top: 28%; bottom: 0; background: var(--band); border-top: 1px solid var(--line); z-index: -1; }
@@ -221,6 +223,7 @@ ol.steps { padding: 0; margin: 0; }
 .cta-box ul { display: grid; gap: 8px; margin-bottom: 8px; list-style: none; }
 .cta-box li { display: flex; align-items: center; gap: 10px; color: var(--ink-2); font-size: 15px; }
 .cta-email { color: var(--muted); font-size: 14px; text-align: center; }
+.cta-pilot { color: var(--muted); font-size: 14px; line-height: 1.5; text-align: center; }
 
 /* Footer */
 .site-footer { padding: 40px 0 48px; border-top: 1px solid var(--line); color: var(--muted); font-size: 14px; }
