@@ -133,12 +133,29 @@ def _minimal_validate(schema: dict[str, Any], instance: Any, path: str = "$") ->
             _minimal_validate(item_schema, item, f"{path}[{i}]")
 
 
+_REGISTRY = None
+
+
+def _local_registry():
+    """Every contract schema by its $id, so $refs between schemas resolve offline (never fetched)."""
+    global _REGISTRY
+    if _REGISTRY is None:
+        from referencing import Registry, Resource
+        resources = []
+        for path in CONTRACTS_V1.rglob("*.schema.json"):
+            schema = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(schema, dict) and schema.get("$id"):
+                resources.append((schema["$id"], Resource.from_contents(schema)))
+        _REGISTRY = Registry().with_resources(resources)
+    return _REGISTRY
+
+
 def validate_contract_instance(stem: str, data: Any) -> None:
     """Validate `data` against the named v1 schema. Rejects unknown majors."""
     reject_unknown_major(data)
     schema = load_schema(stem)
     if _HAS_JSONSCHEMA:
-        validator = Draft202012Validator(schema)
+        validator = Draft202012Validator(schema, registry=_local_registry())
         errors = sorted(validator.iter_errors(data), key=lambda e: list(e.path))
         if errors:
             first = errors[0]

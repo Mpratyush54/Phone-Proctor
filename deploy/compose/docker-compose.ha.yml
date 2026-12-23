@@ -1,0 +1,49 @@
+# Two control-plane instances behind HAProxy (hot standby). Example only: supply your own
+# image, secrets and a managed PostgreSQL. See docs/runbooks/high-availability.md.
+#
+#   docker compose -f deploy/compose/docker-compose.ha.yml up -d
+#
+# Both instances run with CONTROL_PLANE_STANDBY=true. The first to take the PostgreSQL advisory
+# lock is active; the other answers /health/live 200 and /health/ready 503 until it takes over.
+# A process that loses PostgreSQL for longer than DATABASE_RECONNECT_MS exits non-zero and
+# `restart: unless-stopped` brings it back as the new standby.
+
+x-control-plane: &control-plane
+  image: phone-proctor/server:latest
+  restart: unless-stopped
+  stop_grace_period: 20s
+  env_file: ./control-plane.env # DATABASE_URL, keys, ORIGIN_ALLOWLIST, TRUST_PROXY, ...
+  environment:
+    NODE_ENV: production
+    CONTROL_PLANE_STANDBY: "true"
+    DATABASE_RECONNECT_MS: "30000"
+    API_HOST: 0.0.0.0
+    GATEWAY_HOST: 0.0.0.0
+    WORKER_HOST: 0.0.0.0
+    # Evidence files must be on storage both instances share, or a takeover loses access to them.
+    EVIDENCE_DIR: /var/lib/phone-proctor/evidence
+  volumes:
+    - evidence:/var/lib/phone-proctor/evidence
+  healthcheck:
+    # Liveness: 503 once the active instance lost PostgreSQL (a waiting standby stays 200).
+    test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health/live').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+    interval: 10s
+    timeout: 3s
+    retries: 3
+
+services:
+  control-a:
+    <<: *control-plane
+  control-b:
+    <<: *control-plane
+
+  lb:
+    image: haproxy:2.9
+    restart: unless-stopped
+    depends_on: [control-a, control-b]
+    ports: ["443:8443", "8081:8081"]
+    volumes:
+      - ../haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+
+volumes:
+  evidence:

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-check-cancel"
+description = "Enables the check_cancel command without any pre-configured scope."
+commands.allow = ["check_cancel"]
+
+[[permission]]
+identifier = "deny-check-cancel"
+description = "Denies the check_cancel command without any pre-configured scope."
+commands.deny = ["check_cancel"]

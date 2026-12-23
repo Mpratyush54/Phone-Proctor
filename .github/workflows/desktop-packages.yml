@@ -1,0 +1,74 @@
+name: Candidate desktop packages
+on:
+  workflow_dispatch:
+    inputs:
+      api:
+        description: Institution HTTPS origin
+        required: true
+        type: string
+      gateway:
+        description: Institution WSS /agent endpoint
+        required: true
+        type: string
+      cert_dir_windows:
+        description: Windows managed certificate directory
+        required: true
+        type: string
+      cert_dir_macos:
+        description: macOS managed certificate directory
+        required: true
+        type: string
+      version:
+        description: Version stamped into the installers (X.Y.Z[-pre]); empty keeps the default
+        required: false
+        type: string
+        default: ""
+  # Reused by release.yml (same inputs). The caller downloads the phone-proctor-*-unsigned artifacts.
+  workflow_call:
+    inputs:
+      api: { required: true, type: string }
+      gateway: { required: true, type: string }
+      cert_dir_windows: { required: true, type: string }
+      cert_dir_macos: { required: true, type: string }
+      version: { required: false, type: string, default: "" }
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    env:
+      PROCTOR_BUILD_API: ${{ inputs.api }}
+      PROCTOR_BUILD_GATEWAY: ${{ inputs.gateway }}
+      PROCTOR_BUILD_CERT_WINDOWS: ${{ inputs.cert_dir_windows }}
+      PROCTOR_BUILD_CERT_MACOS: ${{ inputs.cert_dir_macos }}
+      PROCTOR_BUILD_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: python -m pip install -r requirements-desktop.txt pytest
+      - run: python -m pytest tests/test_desktop_build.py tests/test_packaging.py -q
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path -LiteralPath $compiler)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $version = @()
+          if ($env:PROCTOR_BUILD_VERSION) { $version = @('--app-version', $env:PROCTOR_BUILD_VERSION) }
+          python tools/build-desktop.py --api $env:PROCTOR_BUILD_API --gateway $env:PROCTOR_BUILD_GATEWAY --cert-dir $env:PROCTOR_BUILD_CERT_WINDOWS --inno $compiler @version
+      - if: runner.os == 'macOS'
+        shell: bash
+        run: python tools/build-desktop.py --api "$PROCTOR_BUILD_API" --gateway "$PROCTOR_BUILD_GATEWAY" --cert-dir "$PROCTOR_BUILD_CERT_MACOS" ${PROCTOR_BUILD_VERSION:+--app-version "$PROCTOR_BUILD_VERSION"}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phone-proctor-${{ matrix.os }}-unsigned
+          path: |
+            artifacts/desktop/*-Setup.exe
+            artifacts/desktop/*.dmg
+          if-no-files-found: error

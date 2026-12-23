@@ -1,0 +1,197 @@
+/* Exam workspace, Review and Settings tabs, Candidates, Flags and Setup (console redesign). Tokens only, see DESIGN.md. */
+
+/* ---------- Header in the top bar: exam name, code, status ---------- */
+.breadcrumb li.crumb-exam.crumb-workspace { flex-shrink: 1; min-width: 0; max-width: none; gap: var(--space-2); }
+.crumb-workspace .workspace-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-weight: var(--weight-semibold); }
+.crumb-workspace .workspace-code { flex-shrink: 0; color: var(--text-muted); font-size: var(--text-xs); }
+.crumb-workspace .status { flex-shrink: 0; }
+
+/* ---------- Tabs that are routes ---------- */
+.workspace-content.is-exam-workspace, .workspace-content:has(> .workspace-tabs) { padding: 0; }
+.workspace-tabs {
+  position: sticky;
+  top: var(--topbar-height);
+  z-index: 15;
+  display: flex;
+  align-items: stretch;
+  gap: var(--space-1);
+  height: 40px;
+  padding: 0 var(--space-4);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  overflow-x: auto;
+}
+.workspace-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 var(--space-3);
+  border-bottom: 2px solid transparent;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+}
+.workspace-tab:hover { color: var(--text); }
+.workspace-tab.active { border-bottom-color: var(--accent); color: var(--text); }
+.workspace-tab .count.is-attention, .tabs .count.is-attention { background: var(--warning-soft); color: var(--warning); }
+.workspace-tab-content { padding: 0 var(--space-5); }
+.workspace-tab-content > main { padding-top: var(--space-4); }
+.workspace-notice { margin: var(--space-3) var(--space-5) 0; }
+.workspace-notice .icon-button { margin-left: auto; min-width: 24px; min-height: 24px; padding: 2px; }
+.tab-toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); margin-bottom: var(--space-4); }
+.button-quiet, button.button-quiet { background: transparent; border-color: transparent; color: var(--text-muted); }
+.button-quiet:hover:not(:disabled) { background: var(--surface-hover); border-color: transparent; color: var(--text); }
+.text-warning { color: var(--warning); }
+.num { text-align: right; font-variant-numeric: tabular-nums; }
+th.num { text-align: right; }
+.cell-stack { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.cell-stack > .status { align-self: flex-start; }
+.cell-stack small { color: var(--text-muted); font-size: var(--text-xs); }
+tr.is-clickable { cursor: pointer; }
+tr.is-selected td { background: var(--accent-soft); }
+.link-button, button.link-button {
+  display: inline; min-height: 0; padding: 0; border: 0; background: none; color: var(--text); font-weight: var(--weight-medium); text-align: left;
+}
+.link-button:hover:not(:disabled), button.link-button:hover:not(:disabled) { background: none; color: var(--accent-text); }
+
+/* Filter chips with counts (Exams, Candidates) */
+.filter-chips { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); }
+button.filter-chip {
+  min-height: 28px;
+  padding: 2px 6px 2px 10px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+}
+button.filter-chip:hover:not(:disabled) { background: var(--surface-hover); border-color: transparent; color: var(--text); }
+button.filter-chip.active { background: var(--surface-active); color: var(--text); }
+.filter-chip .count { background: transparent; }
+
+/* ---------- Exams list ---------- */
+.exams-page .page-heading { margin-bottom: var(--space-4); }
+.exams-table td { padding-top: 10px; padding-bottom: 10px; }
+.exams-table td .status + .status { margin-left: var(--space-1); }
+.exams-table .record-title-text { max-width: min(560px, 40vw); }
+
+/* ---------- Candidates tab ---------- */
+.tab-split { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); align-items: start; }
+.tab-split.has-panel { grid-template-columns: minmax(0, 1fr) clamp(380px, 34vw, 560px); }
+.tab-split-main { min-width: 0; border: 1px solid var(--border); border-radius: var(--radius-lg); overflow: hidden; }
+.tab-split-side { position: sticky; top: calc(var(--topbar-height) + 40px + var(--space-3)); height: calc(100dvh - var(--topbar-height) - 40px - var(--space-6)); min-width: 0; }
+.candidates-table th, .candidates-table td { padding-left: var(--space-3); padding-right: var(--space-3); }
+.candidates-table td { padding-top: var(--space-2); padding-bottom: var(--space-2); vertical-align: middle; }
+.check-cell { width: 36px; }
+.check-cell input { width: 16px; height: 16px; margin: 0; }
+.bulk-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--info-border);
+  background: var(--info-soft);
+  font-size: var(--text-sm);
+}
+.bulk-bar .muted { font-size: var(--text-xs); }
+.candidates-tab .notice { margin: var(--space-3); }
+
+/* ---------- Flags tab ---------- */
+.flags-toolbar { margin-bottom: var(--space-3); padding: 0; border-bottom: 0; min-height: 40px; }
+.flags-tab > .notice, .flags-tab > .alarm { margin-bottom: var(--space-3); }
+.flags-split { display: grid; grid-template-columns: minmax(320px, 2fr) minmax(0, 3fr); gap: var(--space-4); align-items: start; }
+.flag-groups { list-style: none; margin: 0; padding: 0; border: 1px solid var(--border); border-radius: var(--radius-lg); overflow: hidden; }
+.flag-group + .flag-group { border-top: 1px solid var(--border); }
+.flag-group-heading { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); background: var(--surface-subtle); font-size: var(--text-sm); }
+.flag-group-heading strong { font-weight: var(--weight-semibold); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.flag-group-heading .text-link { margin-left: auto; font-size: var(--text-xs); }
+.flag-groups .queue-list > li { padding: 0; }
+button.flag-row {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  min-height: 52px;
+  padding: var(--space-2) var(--space-3);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  text-align: left;
+}
+button.flag-row:hover:not(:disabled) { background: var(--surface-hover); border: 0; }
+.flag-thumb { display: grid; place-items: center; width: 52px; height: 36px; border-radius: var(--radius-sm); background: var(--feed-bg); color: var(--feed-muted); overflow: hidden; }
+.flag-thumb img { width: 100%; height: 100%; object-fit: cover; }
+.flag-row-text { display: flex; flex-direction: column; min-width: 0; }
+.flag-row-text strong { font-weight: var(--weight-medium); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.flag-row-text small { color: var(--text-muted); font-size: var(--text-xs); }
+.flag-detail { position: sticky; top: calc(var(--topbar-height) + 40px + var(--space-3)); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); max-height: calc(100dvh - var(--topbar-height) - 40px - var(--space-6)); overflow: auto; }
+.flag-detail-header { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-3) var(--space-4); border-bottom: 1px solid var(--border); }
+.flag-detail-header h2 { flex: 1; min-width: 0; font-size: var(--text-md); font-weight: var(--weight-semibold); }
+.flag-detail-body { padding: var(--space-4); }
+.flag-detail-body > * + * { margin-top: var(--space-3); }
+.flag-headline { font-weight: var(--weight-medium); font-size: var(--text-md); }
+.flag-meta { font-size: var(--text-xs); }
+.flag-detail-actions { display: flex; flex-direction: column; gap: var(--space-1); padding: var(--space-3) var(--space-4); border-top: 1px solid var(--border); background: var(--surface-subtle); font-size: var(--text-sm); }
+.flag-detail-actions .control-actions { padding: 0; }
+main.is-embedded { padding-top: 0; }
+.workspace-tab-content > main.results-page.is-embedded { padding-top: var(--space-4); }
+
+/* ---------- Setup tab: stepper ---------- */
+.setup-tab { max-width: 1280px; }
+.stepper { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-2); margin: 0 0 var(--space-4); padding: 0; list-style: none; }
+button.stepper-step {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: var(--space-3);
+  width: 100%;
+  min-height: 56px;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  text-align: left;
+}
+button.stepper-step.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.stepper-index { display: grid; place-items: center; flex-shrink: 0; width: 24px; height: 24px; border-radius: 50%; background: var(--surface-active); color: var(--text-muted); font-size: var(--text-xs); font-weight: var(--weight-semibold); }
+.stepper-step.is-done .stepper-index { background: var(--success-soft); color: var(--success); }
+.stepper-step.active .stepper-index { background: var(--accent); color: var(--text-on-accent); }
+.stepper-text { display: flex; flex-direction: column; min-width: 0; }
+.stepper-text strong { font-weight: var(--weight-semibold); }
+.stepper-text small { overflow: hidden; color: var(--text-muted); font-size: var(--text-xs); font-weight: var(--weight-regular); text-overflow: ellipsis; white-space: nowrap; }
+.stepper-step:not(.is-done) .stepper-text small { color: var(--warning); }
+.stepper-step[aria-current="step"]:not(.is-done) .stepper-text small { color: var(--text-muted); }
+.stepper-nav { display: flex; justify-content: space-between; gap: var(--space-3); margin-top: var(--space-2); }
+.setup-roster { max-height: 520px; overflow: auto; }
+.setup-checklist { list-style: none; margin: 0; padding: var(--space-2) var(--space-5); }
+.setup-checklist li { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-2) 0; }
+.setup-checklist li + li { border-top: 1px solid var(--border); }
+.setup-checklist li > span:nth-child(2) { display: flex; flex-direction: column; flex: 1; }
+.setup-checklist small { color: var(--text-muted); font-size: var(--text-xs); }
+.setup-check { display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; }
+.is-done .setup-check { background: var(--success-soft); color: var(--success); }
+.is-missing .setup-check { background: var(--warning-soft); color: var(--warning); }
+.setup-checklist + .panel-caption { padding-top: 0; }
+/* Step 1 wraps the question paper editor as it is: its own back link and page title are not needed here. */
+.setup-paper > main { padding: 0; }
+.setup-paper > main > .back-link, .setup-paper > main > .page-heading { display: none; }
+
+/* ---------- Candidate record ---------- */
+.record-heading { display: flex; align-items: flex-end; justify-content: space-between; gap: var(--space-4); margin-bottom: var(--space-4); }
+.record-heading h1 { font-size: var(--text-xl); font-weight: var(--weight-semibold); }
+.record-heading .page-description { margin-top: 2px; }
+.record-columns { display: grid; grid-template-columns: minmax(0, 3fr) minmax(320px, 2fr); gap: var(--space-4); align-items: start; margin-top: var(--space-4); }
+.record-side { position: sticky; top: calc(var(--topbar-height) + 40px + var(--space-3)); }
+.record-side .panel { max-height: calc(100dvh - var(--topbar-height) - 40px - 120px); overflow: auto; }
+.candidate-record .exam-state-rail { margin-bottom: var(--space-3); }
+
+@media (max-width: 1100px) {
+  .tab-split.has-panel, .flags-split, .record-columns { grid-template-columns: minmax(0, 1fr); }
+  .tab-split-side, .flag-detail, .record-side { position: static; height: auto; max-height: none; }
+  .stepper { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 650px) {
+  .workspace-tab-content { padding: 0 var(--space-4); }
+  .stepper { grid-template-columns: minmax(0, 1fr); }
+  .crumb-workspace .workspace-code { display: none; }
+}

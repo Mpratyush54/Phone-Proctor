@@ -1,0 +1,8 @@
+out/
+clips/
+scratch/
+node_modules/
+fixture*.json
+inject*.json
+*.pem
+aws/state/

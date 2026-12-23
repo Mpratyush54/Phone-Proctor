@@ -1,0 +1,74 @@
+{
+ "exam": "38b03261-b10f-4458-9290-ef574a2b3ba1",
+ "at": 1795944425779,
+ "sessions": 1000,
+ "attempts": 999,
+ "submitted": 672,
+ "credited": {
+  "sessions": 0,
+  "total_ms": 0,
+  "by_reason": {}
+ },
+ "pending": {},
+ "open_holds": {
+  "device_offline": 327
+ },
+ "gates": {},
+ "observed": {
+  "IN_EXAM": 791,
+  "ENDED": 208,
+  "READY": 1
+ },
+ "queue": {
+  "by_kind_status": {
+   "alert:open": 233,
+   "system:open": 1,
+   "spot_check:open": 2
+  },
+  "types": {
+   "STREAM_STALLED": 193,
+   "HINTS_UNAVAILABLE": 233,
+   "STREAM_LOST": 48,
+   "SCREEN_CODE_MISSING": 16,
+   "MULTIPLE_FACES": 1,
+   "LOOKING_AWAY_PATTERN": 1
+  },
+  "system": [
+   {
+    "id": "190153f1-a488-41a4-b827-f718db8e94f9",
+    "types": [],
+    "severity": "high",
+    "status": "open",
+    "reason": "Automatic checks have stopped. Watch candidates directly until this clears.",
+    "alarm": {
+     "kind": "worker_silent",
+     "since": 1795943636725
+    },
+    "created_at": 1795943666809,
+    "updated_at": 1795943666809
+   }
+  ],
+  "clock_reviews": []
+ },
+ "findings": {
+  "by_type": {
+   "STREAM_STALLED": 811,
+   "HINTS_UNAVAILABLE": 999,
+   "MULTIPLE_FACES": 1,
+   "LOOKING_AWAY_PATTERN": 1,
+   "STREAM_LOST": 155,
+   "SCREEN_CODE_MISSING": 16,
+   "LAPTOP_DISCONNECTED": 1
+  }
+ },
+ "timeline": {
+  "by_type": {
+   "DISCONNECTED:heartbeat_timeout": 312,
+   "EXAM_CLOCK_STOPPED:device_offline": 327,
+   "EXAM_OUTAGE_CONFIRMED:device_offline": 327,
+   "STREAM_LOST:track_unpublished": 43,
+   "STREAM_LOST:participant_left": 113,
+   "DISCONNECTED:laptop connection closed": 16
+  }
+ }
+}

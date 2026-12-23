@@ -1,0 +1,33 @@
+{
+  "description": "Finding details the AI worker sends (POST /api/v1/exams/{id}/worker/findings, #134). Shared by server/tests/findings-contract-134.test.ts (each shape must pass the server's findingSchema; every details key and literal string value in ai_worker/*.py must appear here) and the worker's tests (every details dict it emits should match one of these keys and value shapes). Add a row here when a detector gains a details field.",
+  "details": [
+    { "source": "ai_worker/desk_view.py TrackPresenceWatch", "type": "STREAM_STALLED", "details": { "reason": "missing", "stream": "laptop:camera" } },
+    { "source": "ai_worker/desk_view.py TrackPresenceWatch", "type": "STREAM_STALLED", "details": { "reason": "missing", "stream": "laptop:screen_share" } },
+    { "source": "ai_worker/desk_view.py TrackPresenceWatch", "type": "STREAM_STALLED", "details": { "reason": "missing", "stream": "laptop:microphone" } },
+    { "source": "ai_worker/desk_view.py DeskViewWatch", "type": "STREAM_STALLED", "details": { "reason": "missing", "view": "desk" } },
+    { "source": "ai_worker/stall.py", "type": "STREAM_STALLED", "details": { "reason": "muted" } },
+    { "source": "ai_worker/stall.py", "type": "STREAM_STALLED", "details": { "reason": "muted_often", "muted_share": 0.42 } },
+    { "source": "ai_worker/stall.py", "type": "STREAM_STALLED", "details": { "reason": "no_frames" } },
+    { "source": "ai_worker/stall.py", "type": "STREAM_STALLED", "details": { "reason": "silent" } },
+    { "source": "ai_worker/stall.py", "type": "STREAM_STALLED", "details": { "reason": "dark" } },
+    { "source": "ai_worker/stall.py", "type": "STREAM_STALLED", "details": { "reason": "frozen", "stream": "phone:camera" } },
+    { "source": "ai_worker/stall.py", "type": "STREAM_STALLED", "details": { "reason": "looped", "stream": "phone:front" } },
+    { "source": "ai_worker/stall.py StallMonitor (#133)", "type": "STREAM_STALLED", "details": { "reason": "low_rate", "received": 2, "expected_min": 8 } },
+    { "source": "ai_worker/stall.py ContentMonitor", "type": "STREAM_STALLED", "details": { "reason": "frozen" } },
+    { "source": "ai_worker/stall.py ContentMonitor", "type": "STREAM_STALLED", "details": { "reason": "looped" } },
+    { "source": "ai_worker/stall.py ContentMonitor, still central area (#136)", "type": "STREAM_STALLED", "details": { "reason": "frozen", "region": "centre" } },
+    { "source": "ai_worker/stall.py ContentMonitor, still central area on sparse samples (#136)", "type": "STREAM_STALLED", "details": { "reason": "frozen", "region": "centre", "sample_gap_ms": 5100 } },
+    { "source": "ai_worker/stall.py ContentMonitor, sparse samples (#134)", "type": "STREAM_STALLED", "details": { "reason": "frozen", "sample_gap_ms": 5100 } },
+    { "source": "ai_worker/stall.py ContentMonitor, sparse samples (#134)", "type": "STREAM_STALLED", "details": { "reason": "looped", "sample_gap_ms": 5000 } },
+    { "source": "ai_worker/stall.py ContentMonitor, sparse samples (#134)", "type": "STREAM_STALLED", "details": { "reason": "dark", "sample_gap_ms": 3375 } },
+    { "source": "ai_worker/placement.py PlacementMonitor, view changed much of the last 2 minutes (#151)", "type": "PHONE_VIEW_CHANGED", "details": { "reason": "changed_often", "changed_share": 0.75 } },
+    { "source": "ai_worker/faces.py room view", "type": "SECOND_PERSON", "details": { "faces": 2, "view": "room" } },
+    { "source": "ai_worker/headpose.py", "type": "LOOKING_AWAY_PATTERN", "details": { "direction": "left", "excursions": 4, "total_ms": 12000 } },
+    { "source": "ai_worker/headpose.py", "type": "LOOKING_AWAY_PATTERN", "details": { "direction": "down", "excursions": 3, "total_ms": 9100 } },
+    { "source": "ai_worker/identity.py", "type": "IDENTITY_MISMATCH", "details": { "rechecks": 2, "confirmed": 0, "main_face": 1, "similarity": 0.214 } },
+    { "source": "ai_worker/identity.py", "type": "IDENTITY_MISMATCH", "details": { "rechecks": 2, "confirmed": 1, "similarity": 0.3 } },
+    { "source": "ai_worker/identity.py", "type": "IDENTITY_MISMATCH", "details": { "similarity": 0.41 } },
+    { "source": "ai_worker/objects.py", "type": "SECOND_PERSON", "details": { "persons": 2 } },
+    { "source": "ai_worker/objects.py", "type": "PHONE_ON_DESK", "details": { "samples": 3 } }
+  ]
+}

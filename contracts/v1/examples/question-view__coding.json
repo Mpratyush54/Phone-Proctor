@@ -1,0 +1,4 @@
+{ "number": 11, "type": "coding", "prompt": "Return the indices of the two numbers that add up to target.", "points": 4, "mode": "function", "languages": ["python", "cpp"],
+  "limits": { "timeMs": 2000, "memoryMb": 256 }, "starter": { "python": "class Solution:\n    def twoSum(self, nums, target):\n        pass\n" },
+  "function": { "name": "twoSum", "params": [{ "name": "nums", "type": "int[]" }, { "name": "target", "type": "int" }], "returns": "int[]" },
+  "samples": [{ "id": "s1", "input": "[[2,7,11,15],9]", "output": "[0,1]" }], "terminal": true, "answer": null }

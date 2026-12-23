@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-exam-context"
+description = "Enables the exam_context command without any pre-configured scope."
+commands.allow = ["exam_context"]
+
+[[permission]]
+identifier = "deny-exam-context"
+description = "Denies the exam_context command without any pre-configured scope."
+commands.deny = ["exam_context"]

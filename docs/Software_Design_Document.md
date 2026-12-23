@@ -1030,6 +1030,14 @@ Continuous Authentication Pipeline:
 
 ### 12.6 Phone Lockdown Mode
 
+> Status (2026-11-29): restored on the owner's decision after a privacy pass had removed the phone's
+> sensors. The phone app reads the accelerometer, gyroscope, proximity, light and magnetometer while
+> the exam runs and sends per-second features (`POST /sessions/{id}/phone-sensors`); the server
+> derives PHONE_MOVED, PHONE_TO_EAR, PHONE_COVERED, MAGNETIC_ANOMALY and PHONE_SENSORS_UNAVAILABLE as
+> review signals (server/src/signals.ts `PHONE_SENSORS`, docs/detection-limits.md). Leaving the app is
+> detected by the app itself (sharing ends), not by sensors; the phone receives no LOCKDOWN command:
+> it follows the exam state from `phone-status`.
+
 ```
 ┌────────────────────────────────────────────────┐
 │  PHONE LOCKDOWN (Implemented)                   │

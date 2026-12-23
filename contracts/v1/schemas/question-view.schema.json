@@ -1,0 +1,67 @@
+{
+  "$id": "https://phone-proctor.local/contracts/v1/question-view.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Question as delivered to a candidate (`question` of GET /api/v1/candidate/assessment)",
+  "description": "What the exam page and the desktop renderer receive: one question of the current section. Closed shapes (no extra properties): correct answers, accepted answers, tolerances, hidden tests, expected SQL, hidden data variants, rubrics and criteria can never appear. Option, item and pair ids are opaque per candidate. `answer` is the candidate's saved answer in answer.schema.json form (null when unanswered); legacy questions keep their v1 shape (string answers).",
+  "oneOf": [
+    { "$ref": "#/$defs/legacyChoice" }, { "$ref": "#/$defs/legacyWritten" },
+    { "$ref": "#/$defs/mcq" }, { "$ref": "#/$defs/numeric" }, { "$ref": "#/$defs/short_text" }, { "$ref": "#/$defs/long_text" },
+    { "$ref": "#/$defs/coding" }, { "$ref": "#/$defs/sql" }, { "$ref": "#/$defs/math" }, { "$ref": "#/$defs/match" }, { "$ref": "#/$defs/ordering" },
+    { "$ref": "#/$defs/fill_blanks" }, { "$ref": "#/$defs/handwritten" }, { "$ref": "#/$defs/system_design" }
+  ],
+  "$defs": {
+    "choiceItem": { "type": "object", "additionalProperties": false, "required": ["id", "text"], "properties": { "id": { "type": "string", "pattern": "^[0-9a-f]{24,32}$" }, "text": { "type": "string" } } },
+    "items": { "type": "array", "items": { "$ref": "#/$defs/choiceItem" } },
+    "base": {
+      "type": "object", "required": ["number", "type", "prompt", "points", "answer"],
+      "properties": {
+        "number": { "type": "integer", "minimum": 0 },
+        "prompt": { "type": "string" },
+        "content": { "$ref": "question.schema.json#/$defs/content" },
+        "points": { "type": "number" },
+        "passage": { "type": "object", "additionalProperties": false, "required": ["id", "content"], "properties": {
+          "id": { "type": "string" }, "title": { "type": "string" }, "content": { "$ref": "question.schema.json#/$defs/content" } } },
+        "answer": {}
+      }
+    },
+    "legacyChoice": { "type": "object", "additionalProperties": false, "required": ["number", "type", "prompt", "options", "answer"], "properties": {
+      "number": { "type": "integer" }, "type": { "const": "choice" }, "prompt": { "type": "string" }, "options": { "$ref": "#/$defs/items" }, "answer": { "type": "string" } } },
+    "legacyWritten": { "type": "object", "additionalProperties": false, "required": ["number", "type", "prompt", "answer"], "properties": {
+      "number": { "type": "integer" }, "type": { "const": "written" }, "prompt": { "type": "string" }, "answer": { "type": "string" } } },
+    "selection": { "oneOf": [{ "type": "null" }, { "type": "object", "additionalProperties": false, "required": ["selected"], "properties": { "selected": { "type": "array", "items": { "type": "string" } } } }] },
+    "mcq": { "allOf": [{ "$ref": "#/$defs/base" }], "unevaluatedProperties": false, "required": ["options", "multiple"], "properties": {
+      "type": { "const": "mcq" }, "multiple": { "type": "boolean" }, "options": { "$ref": "#/$defs/items" }, "answer": { "$ref": "#/$defs/selection" } } },
+    "numeric": { "allOf": [{ "$ref": "#/$defs/base" }], "unevaluatedProperties": false, "properties": { "type": { "const": "numeric" }, "unit": { "type": "string" } } },
+    "short_text": { "allOf": [{ "$ref": "#/$defs/base" }], "unevaluatedProperties": false, "required": ["maxLength"], "properties": { "type": { "const": "short_text" }, "maxLength": { "type": "integer" } } },
+    "long_text": { "allOf": [{ "$ref": "#/$defs/base" }], "unevaluatedProperties": false, "properties": { "type": { "const": "long_text" }, "wordLimit": { "type": "integer" } } },
+    "math": { "allOf": [{ "$ref": "#/$defs/base" }], "unevaluatedProperties": false, "required": ["mode"], "properties": {
+      "type": { "const": "math" }, "mode": { "enum": ["expression", "numeric", "mcq", "manual"] }, "variables": { "type": "array", "items": { "type": "string" } },
+      "unit": { "type": "string" }, "multiple": { "type": "boolean" }, "options": { "$ref": "#/$defs/items" } } },
+    "publicTest": { "type": "object", "additionalProperties": false, "required": ["id", "input", "output"], "properties": { "id": { "type": "string" }, "input": { "type": "string" }, "output": { "type": "string" } } },
+    "coding": { "allOf": [{ "$ref": "#/$defs/base" }], "unevaluatedProperties": false, "required": ["mode", "languages", "limits", "samples", "terminal"], "properties": {
+      "type": { "const": "coding" }, "mode": { "enum": ["stdio", "function", "project"] },
+      "languages": { "type": "array", "items": { "$ref": "question.schema.json#/$defs/language" } },
+      "limits": { "type": "object", "additionalProperties": false, "properties": { "timeMs": { "type": "integer" }, "memoryMb": { "type": "integer" }, "perLanguage": { "type": "object" } } },
+      "starter": { "type": "object", "additionalProperties": { "type": "string" } },
+      "project": { "type": "object", "additionalProperties": { "type": "object", "additionalProperties": false, "required": ["entry", "files"], "properties": {
+        "entry": { "type": "string" }, "files": { "type": "array", "items": { "$ref": "question.schema.json#/$defs/projectFile" } } } } },
+      "function": { "$ref": "question.schema.json#/$defs/coding/properties/function" },
+      "constraints": { "type": "string" }, "complexity": { "type": "string" },
+      "examples": { "$ref": "question.schema.json#/$defs/coding/properties/examples" },
+      "samples": { "type": "array", "items": { "$ref": "#/$defs/publicTest" } }, "terminal": { "type": "boolean" } } },
+    "sql": { "allOf": [{ "$ref": "#/$defs/base" }], "unevaluatedProperties": false, "required": ["dialect", "task", "schema", "seed", "terminal"], "properties": {
+      "type": { "const": "sql" }, "dialect": { "enum": ["postgres", "sqlite"] }, "task": { "enum": ["select", "dml"] },
+      "schema": { "type": "string" }, "seed": { "type": "string" }, "terminal": { "type": "boolean" } } },
+    "match": { "allOf": [{ "$ref": "#/$defs/base" }], "unevaluatedProperties": false, "required": ["left", "right"], "properties": {
+      "type": { "const": "match" }, "left": { "$ref": "#/$defs/items" }, "right": { "$ref": "#/$defs/items" } } },
+    "ordering": { "allOf": [{ "$ref": "#/$defs/base" }], "unevaluatedProperties": false, "required": ["items"], "properties": { "type": { "const": "ordering" }, "items": { "$ref": "#/$defs/items" } } },
+    "fill_blanks": { "allOf": [{ "$ref": "#/$defs/base" }], "unevaluatedProperties": false, "required": ["segments"], "properties": {
+      "type": { "const": "fill_blanks" }, "segments": { "type": "array", "items": { "oneOf": [{ "type": "string" },
+        { "type": "object", "additionalProperties": false, "required": ["blank"], "properties": { "blank": { "type": "integer", "minimum": 0 } } }] } } } },
+    "handwritten": { "allOf": [{ "$ref": "#/$defs/base" }], "unevaluatedProperties": false, "required": ["maxImages", "images"], "properties": {
+      "type": { "const": "handwritten" }, "maxImages": { "type": "integer" }, "images": { "type": "integer", "minimum": 0 } } },
+    "system_design": { "allOf": [{ "$ref": "#/$defs/base" }], "unevaluatedProperties": false, "required": ["componentTypes", "sections", "estimates"], "properties": {
+      "type": { "const": "system_design" }, "requirements": { "type": "array", "items": { "type": "string" } },
+      "componentTypes": { "type": "array", "items": { "type": "string" } }, "sections": { "type": "array", "items": { "type": "string" } }, "estimates": { "type": "boolean" } } }
+  }
+}

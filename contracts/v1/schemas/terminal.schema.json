@@ -1,0 +1,31 @@
+{
+  "$id": "https://phone-proctor.local/contracts/v1/terminal.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Coding terminal messages (WebSocket /api/v1/candidate/terminal?ticket=…)",
+  "description": "JSON text frames, one message each. Get the one-time ticket with POST /api/v1/candidate/terminal. The client's first message is `start`; then `stdin` chunks (≤ 4,000 characters; SQL consoles take whole lines), `eof`, `resize` and `kill`. The server sends `ready`, then `compile` (compiled languages), `stdout` / `stderr` chunks (raw terminal data, xterm.js compatible) and finally `exit` or `killed`. Programs run in the isolated runner (never on the laptop); sessions are limited in length, input and output, count against the attempt's run limit, and are logged for staff.",
+  "oneOf": [{ "$ref": "#/$defs/client" }, { "$ref": "#/$defs/server" }],
+  "$defs": {
+    "client": {
+      "oneOf": [
+        { "type": "object", "additionalProperties": false, "required": ["type"], "properties": {
+          "type": { "const": "start" }, "language": { "enum": ["python", "c", "cpp", "java", "javascript"] }, "code": { "type": "string", "maxLength": 64000 },
+          "files": { "type": "array", "maxItems": 30, "items": { "type": "object", "additionalProperties": false, "required": ["path", "content"], "properties": { "path": { "type": "string" }, "content": { "type": "string" } } } } } },
+        { "type": "object", "additionalProperties": false, "required": ["type", "data"], "properties": { "type": { "const": "stdin" }, "data": { "type": "string", "maxLength": 4000 } } },
+        { "type": "object", "additionalProperties": false, "required": ["type"], "properties": { "type": { "const": "eof" } } },
+        { "type": "object", "additionalProperties": false, "required": ["type"], "properties": { "type": { "const": "kill" } } },
+        { "type": "object", "additionalProperties": false, "required": ["type", "cols", "rows"], "properties": { "type": { "const": "resize" }, "cols": { "type": "integer" }, "rows": { "type": "integer" } } }
+      ]
+    },
+    "server": {
+      "oneOf": [
+        { "type": "object", "additionalProperties": false, "required": ["type", "session", "limits"], "properties": { "type": { "const": "ready" }, "session": { "type": "string" }, "limits": { "type": "object" } } },
+        { "type": "object", "additionalProperties": false, "required": ["type", "ok", "output"], "properties": { "type": { "const": "compile" }, "ok": { "type": "boolean" }, "output": { "type": "string" } } },
+        { "type": "object", "additionalProperties": false, "required": ["type", "data"], "properties": { "type": { "enum": ["stdout", "stderr"] }, "data": { "type": "string" } } },
+        { "type": "object", "additionalProperties": false, "required": ["type", "code", "timeMs", "memoryKb"], "properties": { "type": { "const": "exit" }, "code": { "type": ["integer", "null"] }, "timeMs": { "type": "number" }, "memoryKb": { "type": "number" } } },
+        { "type": "object", "additionalProperties": false, "required": ["type", "reason"], "properties": { "type": { "const": "killed" },
+          "reason": { "enum": ["time_limit", "memory_limit", "output_limit", "input_limit", "session_limit", "candidate", "exam_paused", "no_start", "refused", "internal"] } } },
+        { "type": "object", "additionalProperties": false, "required": ["type", "message"], "properties": { "type": { "const": "error" }, "message": { "type": "string" } } }
+      ]
+    }
+  }
+}

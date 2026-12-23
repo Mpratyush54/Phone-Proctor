@@ -16,7 +16,7 @@ test("appeal reviewer cannot be original and freezes evidence", () => {
     connectivity: "offline", attention: "unknown",
   });
   s.manifests.set("m", { id: "m", sessionId: "sess", frozen: false, body: {} });
-  s.findings.set("f", { id: "f", sessionId: "sess", orgId: seeded.orgId, label: "phone", status: "verified" });
+  s.findings.set("f", { id: "f", sessionId: "sess", orgId: seeded.orgId, label: "phone", status: "confirmed", actorId: "rev1" });
   s.appeal("f", "rev1", "rev2");
   assert.equal(s.manifests.get("m")?.frozen, true);
   assert.throws(() => s.appeal("f", "rev1", "rev1"));

@@ -1,0 +1,110 @@
+{
+ "exam": "9e1e34cc-9778-4630-8b4c-fd9558417b4e",
+ "at": 1795945479437,
+ "sessions": 60,
+ "attempts": 60,
+ "submitted": 60,
+ "credited": {
+  "sessions": 60,
+  "total_ms": 91329,
+  "by_reason": {
+   "device_offline": {
+    "n": 60,
+    "total_ms": 86420,
+    "max_ms": 4244,
+    "sessions": 60
+   },
+   "device_interrupted": {
+    "n": 60,
+    "total_ms": 4909,
+    "max_ms": 267,
+    "sessions": 60
+   }
+  }
+ },
+ "pending": {
+  "device_interrupted": {
+   "n": 27,
+   "total_ms": 12769,
+   "max_ms": 2074,
+   "sessions": 27
+  }
+ },
+ "open_holds": {},
+ "gates": {},
+ "observed": {
+  "ENDED": 60
+ },
+ "queue": {
+  "by_kind_status": {
+   "alert:open": 60,
+   "system:open": 2
+  },
+  "types": {
+   "STREAM_STALLED": 60,
+   "SCREEN_CODE_MISSING": 60,
+   "HINTS_UNAVAILABLE": 60,
+   "FACE_ABSENT": 52,
+   "STREAM_LOST": 29,
+   "SCREEN_CODE_MISMATCH": 1
+  },
+  "system": [
+   {
+    "id": "711bc267-4e2e-47f9-95c8-e09761619999",
+    "types": [],
+    "severity": "high",
+    "status": "open",
+    "reason": "Automatic checks have stopped. Watch candidates directly until this clears.",
+    "alarm": {
+     "kind": "worker_silent",
+     "since": 1795945400755
+    },
+    "created_at": 1795944542750,
+    "updated_at": 1795945431480
+   },
+   {
+    "id": "ee5881c2-6111-4558-a72a-44cdbe285a4f",
+    "types": [],
+    "severity": "high",
+    "status": "open",
+    "reason": "Live video is back. Review what happened meanwhile, then acknowledge.",
+    "alarm": {
+     "kind": "media_outage",
+     "since": 1795944985254,
+     "recoveredAt": 1795945010400,
+     "ended": "recovered"
+    },
+    "created_at": 1795944985332,
+    "updated_at": 1795945010400
+   }
+  ],
+  "clock_reviews": []
+ },
+ "findings": {
+  "by_type": {
+   "STREAM_STALLED": 603,
+   "HINTS_UNAVAILABLE": 60,
+   "SCREEN_CODE_MISSING": 145,
+   "SCREEN_CODE_MISMATCH": 1,
+   "FACE_ABSENT": 53,
+   "STREAM_LOST": 52
+  }
+ },
+ "timeline": {
+  "by_type": {
+   "EXAM_CLOCK_STOPPED:device_offline": 60,
+   "EXAM_OUTAGE_CONFIRMED:device_offline": 60,
+   "RECONNECTED": 60,
+   "EXAM_CLOCK_ADJUSTED:device_offline": 60,
+   "EXAM_CLOCK_STOPPED:device_interrupted": 60,
+   "LAPTOP_AUTO_RESUMED": 60,
+   "EXAM_CLOCK_ADJUSTED:device_interrupted": 60,
+   "STREAM_LOST:participant_left": 192,
+   "STREAM_RESTORED:camera": 120,
+   "STREAM_RESTORED:screen_share": 60,
+   "EXAM_OUTAGE_CONFIRMED:device_interrupted": 33,
+   "STREAM_RESTORED:microphone": 12,
+   "STREAM_LOST:track_unpublished": 7
+  }
+ }
+}

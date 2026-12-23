@@ -3,6 +3,8 @@
 These runbooks are required before remote launch. Live exams continue on degraded observation; media unavailability must be explicit.
 
 ## Postgres outage / restore
+0. The active instance reconnects on its own for `DATABASE_RECONNECT_MS` (30 s), then exits for a
+   supervised restart; a hot standby takes over. See [high-availability.md](high-availability.md).
 1. API `/health/ready` reports postgres down.
 2. Restore from PITR (RPO ≤ 5 min target). See `infra/terraform`.
 3. Replay WAL from agents (cumulative ACK). Do not rebuild Redis first.

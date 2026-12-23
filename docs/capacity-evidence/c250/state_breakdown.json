@@ -1,0 +1,107 @@
+{
+ "at": 1795941393494,
+ "rows": 5848,
+ "sealed_chars": 14103528,
+ "json_bytes": 10313112,
+ "table_bytes": 26501120,
+ "live_tuples": 5838,
+ "dead_tuples": 130,
+ "fields": [
+  {
+   "field": "events",
+   "rows": 111,
+   "sealed": 6693585,
+   "json": 5015172
+  },
+  {
+   "field": "examStream",
+   "rows": 71,
+   "sealed": 1833501,
+   "json": 1371889
+  },
+  {
+   "field": "sessions",
+   "rows": 250,
+   "sealed": 1265378,
+   "json": 937739
+  },
+  {
+   "field": "consents",
+   "rows": 1500,
+   "sealed": 1162500,
+   "json": 803500
+  },
+  {
+   "field": "audit",
+   "rows": 14,
+   "sealed": 754466,
+   "json": 565213
+  },
+  {
+   "field": "examAttempts",
+   "rows": 250,
+   "sealed": 497210,
+   "json": 361584
+  },
+  {
+   "field": "rawOutbox",
+   "rows": 10,
+   "sealed": 303962,
+   "json": 227515
+  },
+  {
+   "field": "shadows",
+   "rows": 18,
+   "sealed": 293486,
+   "json": 219300
+  },
+  {
+   "field": "commands",
+   "rows": 500,
+   "sealed": 283500,
+   "json": 189500
+  },
+  {
+   "field": "triageItems",
+   "rows": 95,
+   "sealed": 123325,
+   "json": 88134
+  },
+  {
+   "field": "devices",
+   "rows": 500,
+   "sealed": 139500,
+   "json": 82250
+  },
+  {
+   "field": "candidateAccess",
+   "rows": 250,
+   "sealed": 119750,
+   "json": 78750
+  },
+  {
+   "field": "mediaTombstones",
+   "rows": 200,
+   "sealed": 101400,
+   "json": 67100
+  },
+  {
+   "field": "refreshTokens",
+   "rows": 500,
+   "sealed": 113500,
+   "json": 62500
+  },
+  {
+   "field": "tokens",
+   "rows": 250,
+   "sealed": 85750,
+   "json": 53250
+  },
+  {
+   "field": "enrollments",
+   "rows": 250,
+   "sealed": 81710,
+   "json": 50030
+  }
+ ]
+}

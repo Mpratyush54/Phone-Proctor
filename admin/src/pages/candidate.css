@@ -1,0 +1,132 @@
+/* Candidate exam page: calm, high-contrast and very readable. */
+
+.candidate-shell { min-height: 100dvh; background: var(--surface-subtle); color: var(--text); font-size: 16px;
+  /* Space kept free for the screen-code badge (ScreenCode.tsx, screen-code-layout.ts): it never covers a control. */
+  padding-right: var(--screen-code-right, 0px); padding-bottom: var(--screen-code-bottom, 0px); }
+.candidate-header {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  min-height: 56px;
+  padding: var(--space-2) clamp(16px, 5vw, 48px);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  /* The header still spans the whole window; only the exam column moves clear of the badge. */
+  margin-right: calc(-1 * var(--screen-code-right, 0px));
+}
+.candidate-header > span:first-child { display: flex; align-items: center; gap: 10px; font-size: var(--text-md); }
+.candidate-clock { font-size: var(--text-md); font-weight: var(--weight-semibold); font-variant-numeric: tabular-nums; }
+.candidate-main { width: min(100%, 760px); margin: 0 auto; padding: var(--space-6) var(--space-5) var(--space-7); }
+.candidate-intro { margin-bottom: var(--space-5); }
+.candidate-intro h1 { margin: 0 0 var(--space-2); font-size: clamp(24px, 4vw, 30px); letter-spacing: -0.02em; }
+.candidate-intro p, .candidate-card p { color: var(--text-muted); line-height: 1.6; }
+.candidate-instructions, .candidate-card h2, .candidate-options label { white-space: pre-wrap; overflow-wrap: anywhere; }
+.candidate-instructions { color: var(--text); font-size: 16px; }
+.candidate-status { color: var(--text-muted); }
+.candidate-card {
+  margin: var(--space-4) 0;
+  padding: clamp(20px, 4vw, 32px);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+.candidate-card > * + * { margin-top: var(--space-3); }
+.candidate-card label { display: grid; gap: var(--space-2); font-size: var(--text-base); }
+.candidate-card h2 { margin: var(--space-3) 0; font-size: 20px; font-weight: var(--weight-semibold); line-height: 1.45; }
+.candidate-card input[type="password"], .candidate-card textarea { width: 100%; font-size: 16px; }
+.candidate-card textarea { line-height: 1.7; }
+.candidate-card > input[type="password"] { margin: var(--space-2) 0 var(--space-4); min-height: 44px; letter-spacing: 0.08em; }
+.candidate-card > .button-primary { min-height: 44px; width: 100%; font-size: var(--text-md); }
+.candidate-meter, .candidate-question-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  color: var(--text-muted);
+  font-size: var(--text-base);
+}
+.candidate-meter { flex-wrap: wrap; padding: var(--space-3) 0; font-variant-numeric: tabular-nums; }
+.candidate-meter strong { color: var(--text); font-weight: var(--weight-semibold); }
+.candidate-observation { display: inline-flex; align-items: center; gap: 6px; }
+.candidate-save-state { display: inline-flex; align-items: center; gap: 4px; }
+.candidate-options { display: grid; gap: var(--space-2); margin: var(--space-4) 0; padding: 0; border: 0; }
+.candidate-options label {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: var(--space-3);
+  min-height: 52px;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  font-size: 16px;
+  font-weight: var(--weight-regular);
+  cursor: pointer;
+}
+.candidate-options label:hover { background: var(--surface-subtle); }
+.candidate-options label:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); box-shadow: 0 0 0 1px var(--accent); }
+.candidate-options label:has(input:focus-visible) { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.candidate-options input[type="radio"], .assessment-check input[type="checkbox"] {
+  flex: 0 0 18px;
+  width: 18px;
+  height: 18px;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--accent);
+}
+.candidate-buttons { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-4); }
+.candidate-card .candidate-buttons button { min-height: 40px; }
+.candidate-submit { justify-content: flex-end; }
+.candidate-submit button { min-height: 40px; }
+.candidate-card code { overflow-wrap: anywhere; font-size: var(--text-base); }
+.candidate-reference { font-size: var(--text-sm); }
+.candidate-done { text-align: center; }
+.candidate-done-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: var(--radius-full);
+  background: var(--success-soft);
+  color: var(--success);
+}
+/* Signed submission receipt */
+.candidate-receipt { max-width: 420px; margin: var(--space-4) auto 0; padding: var(--space-4); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-subtle); }
+.candidate-receipt-title { color: var(--text-muted); font-size: var(--text-sm); font-weight: var(--weight-medium); }
+.receipt-digest { display: flex; align-items: center; justify-content: center; gap: var(--space-3); flex-wrap: wrap; margin: var(--space-2) 0; }
+.candidate-card .receipt-digest code { font-family: var(--font-mono); font-size: var(--text-lg); letter-spacing: 0.06em; }
+.candidate-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.candidate-shell .notice { font-size: var(--text-base); }
+
+/* Question-paper editor (staff) shares these form primitives. */
+.assessment-editor { display: grid; gap: var(--space-4); margin: 0; padding: 0; border: 0; }
+.assessment-editor label { display: grid; gap: 6px; }
+.assessment-editor textarea { width: 100%; }
+.assessment-check, .assessment-editor .assessment-check { display: flex; flex-direction: row; align-items: center; gap: var(--space-2); font-weight: var(--weight-regular); }
+.assessment-question {
+  display: grid;
+  gap: var(--space-3);
+  margin: var(--space-3) 0;
+  padding: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  overflow-wrap: anywhere;
+}
+.assessment-question h3 { font-size: var(--text-sm); color: var(--text-muted); }
+details.assessment-question > summary { cursor: pointer; font-weight: var(--weight-medium); }
+.capability-summary { margin: 0; padding-left: 18px; color: var(--text-muted); font-size: var(--text-sm); line-height: 1.7; }
+.capability-summary strong { color: var(--text); font-weight: var(--weight-medium); }
+
+@media (max-width: 650px) {
+  .candidate-main { padding: var(--space-5) var(--space-4) var(--space-6); }
+  .candidate-buttons button { flex: 1 1 auto; }
+}
+/* Signed in through the app: the candidate code is only another way in (candidate sign-in). */
+.candidate-code-other summary { cursor: pointer; font-weight: 600; }
+.candidate-code-other form { display: grid; gap: var(--space-3); margin-top: var(--space-3); }
+.candidate-code-other form label { display: grid; gap: var(--space-2); }

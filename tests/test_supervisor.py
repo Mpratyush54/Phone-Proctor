@@ -9,7 +9,9 @@ from agent.wal import EventWal
 
 def _sup(tmp_path) -> AgentSupervisor:
     wal = EventWal(tmp_path / "wal.sqlite")
-    return AgentSupervisor(wal=wal, consent=ConsentRecord(camera=True, microphone=True))
+    supervisor = AgentSupervisor(wal=wal, consent=ConsentRecord(camera=True, microphone=True))
+    supervisor.apply_consent()
+    return supervisor
 
 
 def test_ai_does_not_start_before_command(tmp_path):
@@ -65,3 +67,84 @@ def test_metrics_pass_through_wal(tmp_path):
     types = [r["event_type"] for r in pending]
     assert "METRICS" in types
     sup.wal.close()
+
+
+def test_controller_start_cannot_bypass_consent_or_precheck(tmp_path):
+    wal = EventWal(tmp_path / "unconsented.sqlite")
+    sup = AgentSupervisor(wal)
+    try:
+        result = sup.handle_command({"type": "EXAM_START", "idempotency_key": "no-consent"})
+        assert result["ok"] is False
+        assert sup.may_start_ai() is False
+        sup.apply_consent()
+        assert sup.observed_lifecycle_state is LifecycleState.BLOCKED
+        assert sup.handle_command({"type": "EXAM_START", "idempotency_key": "blocked"})["ok"] is False
+    finally:
+        sup.shutdown.shutdown()
+        wal.close()
+
+
+def test_restart_preserves_receipts_but_never_restores_scoring_authority(tmp_path):
+    sup = _sup(tmp_path)
+    first = sup.handle_command({"type": "EXAM_START", "idempotency_key": "durable-start", "control_generation": 10})
+    assert first["ok"] is True
+    assert sup.control_generation == 10
+    sup.shutdown.shutdown()
+    sup.wal.close()
+    wal = EventWal(tmp_path / "wal.sqlite")
+    recovered = AgentSupervisor(wal, consent=ConsentRecord(camera=True))
+    try:
+        assert recovered.desired_lifecycle_state is LifecycleState.IN_EXAM
+        assert recovered.may_start_ai() is False
+        with pytest.raises(DuplicateCommand) as replay:
+            recovered.handle_command({"type": "EXAM_START", "idempotency_key": "durable-start", "control_generation": 10})
+        assert replay.value.prior == first
+        recovered.apply_consent()
+        assert recovered.may_start_ai() is False
+        denied = recovered.handle_command({"type": "RESUME", "idempotency_key": "stale-resume", "control_generation": 9})
+        assert denied["ok"] is False
+        result = recovered.handle_command({"type": "RESUME", "idempotency_key": "new-resume", "control_generation": 11})
+        assert result["ok"] is True
+        assert recovered.may_start_ai() is True
+    finally:
+        recovered.shutdown.shutdown()
+        wal.close()
+
+
+def test_restore_cannot_trust_scoring_flag_and_ended_is_terminal(tmp_path):
+    sup = _sup(tmp_path)
+    try:
+        snap = {"desired_lifecycle_state": "READY", "observed_lifecycle_state": "ENDED", "control_generation": 4, "scoring_enabled": "true"}
+        sup.restore(snap)
+        assert sup.may_start_ai() is False
+        assert sup.desired_lifecycle_state is LifecycleState.ENDED
+        sup.apply_consent()
+        assert sup.observed_lifecycle_state is LifecycleState.ENDED
+        assert sup.handle_command({"type": "EXAM_START", "idempotency_key": "terminal-restart"})["ok"] is False
+    finally:
+        sup.shutdown.shutdown()
+        sup.wal.close()
+
+
+def test_interrupted_command_receipt_is_not_executed_after_restart(tmp_path):
+    import json
+    import sqlite3
+
+    sup = _sup(tmp_path)
+    sup.shutdown.shutdown()
+    sup.wal.close()
+    command = {"type": "EXAM_START", "idempotency_key": "interrupted"}
+    with sqlite3.connect(tmp_path / "wal.sqlite") as connection:
+        connection.execute("INSERT INTO supervisor_receipt(idempotency_key,command,result) VALUES(?,?,NULL)", ("interrupted", json.dumps(command)))
+    wal = EventWal(tmp_path / "wal.sqlite")
+    recovered = AgentSupervisor(wal, consent=ConsentRecord(camera=True))
+    try:
+        recovered.apply_consent()
+        with pytest.raises(DuplicateCommand) as replay:
+            recovered.handle_command(command)
+        assert replay.value.prior["ok"] is False
+        assert "outcome unknown" in replay.value.prior["error"]
+        assert recovered.may_start_ai() is False
+    finally:
+        recovered.shutdown.shutdown()
+        wal.close()

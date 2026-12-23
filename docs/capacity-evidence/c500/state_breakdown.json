@@ -1,0 +1,107 @@
+{
+ "at": 1795942140992,
+ "rows": 11220,
+ "sealed_chars": 21400248,
+ "json_bytes": 15543476,
+ "table_bytes": 46637056,
+ "live_tuples": 10596,
+ "dead_tuples": 196,
+ "fields": [
+  {
+   "field": "events",
+   "rows": 147,
+   "sealed": 8827601,
+   "json": 6614063
+  },
+  {
+   "field": "examStream",
+   "rows": 149,
+   "sealed": 3871959,
+   "json": 2897225
+  },
+  {
+   "field": "consents",
+   "rows": 3000,
+   "sealed": 2325000,
+   "json": 1607000
+  },
+  {
+   "field": "sessions",
+   "rows": 500,
+   "sealed": 1818412,
+   "json": 1341351
+  },
+  {
+   "field": "examAttempts",
+   "rows": 500,
+   "sealed": 957460,
+   "json": 695492
+  },
+  {
+   "field": "audit",
+   "rows": 16,
+   "sealed": 697512,
+   "json": 522400
+  },
+  {
+   "field": "commands",
+   "rows": 923,
+   "sealed": 509113,
+   "json": 339634
+  },
+  {
+   "field": "rawOutbox",
+   "rows": 9,
+   "sealed": 289615,
+   "json": 216805
+  },
+  {
+   "field": "shadows",
+   "rows": 18,
+   "sealed": 289814,
+   "json": 216546
+  },
+  {
+   "field": "devices",
+   "rows": 1000,
+   "sealed": 279000,
+   "json": 164500
+  },
+  {
+   "field": "candidateAccess",
+   "rows": 500,
+   "sealed": 239500,
+   "json": 157500
+  },
+  {
+   "field": "refreshTokens",
+   "rows": 1000,
+   "sealed": 227000,
+   "json": 125000
+  },
+  {
+   "field": "tokens",
+   "rows": 500,
+   "sealed": 171500,
+   "json": 106500
+  },
+  {
+   "field": "enrollments",
+   "rows": 500,
+   "sealed": 163460,
+   "json": 100280
+  },
+  {
+   "field": "pairingTokens",
+   "rows": 500,
+   "sealed": 157500,
+   "json": 95500
+  },
+  {
+   "field": "triageItems",
+   "rows": 119,
+   "sealed": 128869,
+   "json": 91194
+  }
+ ]
+}

@@ -49,6 +49,7 @@ class ConnectionManager:
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "payload": {
                 "device_credential_id": self.credential["device_credential_id"],
+                "refresh_token": self.credential.get("refresh_token"),
                 "session_id": self.credential["session_id"],
                 "last_acked_seq": last_acked,
                 "connection_generation": self.connection_generation,

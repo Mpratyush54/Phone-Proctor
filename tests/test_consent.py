@@ -57,3 +57,13 @@ def test_timeout_retry_from_dict_defaults_fail_closed():
     rec = ConsentRecord.from_dict({})
     assert rec.camera is False
     assert ConsentGate().evaluate(rec).readiness is Readiness.BLOCKED
+
+
+@pytest.mark.parametrize("value", ["false", "true", "1", 1, 0, [], {}, None])
+def test_only_literal_boolean_true_grants_consent(value):
+    assert ConsentRecord.from_dict({"camera": value}).camera is False
+    assert ConsentRecord(camera=value).granted(Capability.CAMERA) is False
+
+
+def test_policy_cannot_omit_required_camera_gate():
+    assert ConsentGate().evaluate(ConsentRecord(), policy_enabled=[]).readiness is Readiness.BLOCKED

@@ -41,17 +41,17 @@ class ConsentRecord:
     network_monitor: bool = False
 
     def granted(self, cap: Capability) -> bool:
-        return bool(getattr(self, cap.value))
+        return getattr(self, cap.value) is True
 
     @classmethod
     def from_dict(cls, data: dict | None) -> "ConsentRecord":
-        data = data or {}
+        data = data if isinstance(data, dict) else {}
         return cls(
-            microphone=bool(data.get("microphone", False)),
-            screen=bool(data.get("screen", False)),
-            keystrokes=bool(data.get("keystrokes", False)),
-            camera=bool(data.get("camera", False)),
-            network_monitor=bool(data.get("network_monitor", False)),
+            microphone=data.get("microphone") is True,
+            screen=data.get("screen") is True,
+            keystrokes=data.get("keystrokes") is True,
+            camera=data.get("camera") is True,
+            network_monitor=data.get("network_monitor") is True,
         )
 
 
@@ -76,6 +76,8 @@ class ConsentGate:
         policy_enabled: Iterable[Capability] | None = None,
     ) -> ConsentDecision:
         wanted = set(policy_enabled) if policy_enabled is not None else set(Capability)
+        if not REQUIRED_CAPABILITIES.issubset(wanted):
+            return ConsentDecision(Readiness.BLOCKED, blocked_reason="required camera capability is disabled by exam policy")
         allowed: set[Capability] = set()
         declined: set[Capability] = set()
         degraded: list[str] = []

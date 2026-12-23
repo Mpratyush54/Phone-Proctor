@@ -41,12 +41,14 @@ class AgentRuntime:
     policy: Policy
 
     def close(self) -> None:
+        self.supervisor.shutdown.shutdown()
         self.wal.close()
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="agent.bootstrap")
     parser.add_argument("--enroll-token", default=os.environ.get("PHONE_PROCTOR_ENROLL_TOKEN"))
+    parser.add_argument("--api", default=os.environ.get("PHONE_PROCTOR_API_URL"), help="control-plane HTTPS origin")
     parser.add_argument(
         "--gateway",
         default=os.environ.get("PHONE_PROCTOR_GATEWAY", DEFAULT_GATEWAY),
@@ -80,11 +82,11 @@ def build_runtime(args: argparse.Namespace, *, wal_path: str | Path | None = Non
     wal = EventWal(wal_path or default_wal_path())
     consent = ConsentRecord.from_dict(
         {
-            "camera": os.environ.get("PHONE_PROCTOR_CONSENT_CAMERA", "1") == "1",
-            "microphone": os.environ.get("PHONE_PROCTOR_CONSENT_MIC", "1") == "1",
+            "camera": os.environ.get("PHONE_PROCTOR_CONSENT_CAMERA", "0") == "1",
+            "microphone": os.environ.get("PHONE_PROCTOR_CONSENT_MIC", "0") == "1",
             "screen": os.environ.get("PHONE_PROCTOR_CONSENT_SCREEN", "0") == "1",
             "keystrokes": os.environ.get("PHONE_PROCTOR_CONSENT_KEYS", "0") == "1",
-            "network_monitor": os.environ.get("PHONE_PROCTOR_CONSENT_NET", "1") == "1",
+            "network_monitor": os.environ.get("PHONE_PROCTOR_CONSENT_NET", "0") == "1",
         }
     )
     gate = ConsentGate()
@@ -158,5 +160,21 @@ def main(
     return runtime
 
 
+def cli(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    apply_mode(args)
+    if args.api or current_mode() is ProductMode.PRODUCT:
+        if not args.api:
+            raise ValueError("Set --api or PHONE_PROCTOR_API_URL to the institution's HTTPS origin")
+        from agent.remote import run_remote
+        run_remote(build_runtime(args), args.api)
+        return 0
+    from main import main as local_main
+    return local_main()
+
+
 if __name__ == "__main__":
-    main()
+    try:
+        raise SystemExit(cli())
+    except (PermissionError, ValueError, RuntimeError) as error:
+        raise SystemExit(str(error)) from None

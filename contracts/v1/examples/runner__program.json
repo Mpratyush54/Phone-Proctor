@@ -1,0 +1,1 @@
+{ "kind": "program", "language": "cpp", "entry": "main.cpp", "files": [{ "path": "main.cpp", "content": "int main(){}" }], "tests": [{ "id": "s1", "stdin": "3\n" }], "limits": { "timeMs": 2000, "memoryMb": 256, "outputBytes": 64000 } }

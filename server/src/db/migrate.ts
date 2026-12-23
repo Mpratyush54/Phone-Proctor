@@ -2,6 +2,7 @@ import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
+import { createHash } from "node:crypto";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const MIGRATIONS_DIR = path.resolve(here, "../../migrations");
@@ -123,19 +124,36 @@ export async function listMigrationFiles(dir = MIGRATIONS_DIR): Promise<string[]
 }
 
 /** Apply `*.sql` files in lexical order. No-op when `databaseUrl` is unset. */
-export async function runMigrations(databaseUrl?: string): Promise<void> {
+export async function runMigrations(databaseUrl?: string, writerLockHeld = false): Promise<void> {
   if (!databaseUrl) return;
   const files = await listMigrationFiles();
   const client = new pg.Client({ connectionString: databaseUrl, connectionTimeoutMillis: 5000 });
   await client.connect();
   try {
+    if (!writerLockHeld) {
+      const writer = await client.query("SELECT pg_try_advisory_lock(190749, 1) AS acquired");
+      if (!writer.rows[0].acquired) throw new Error("Stop the active control plane before applying migrations.");
+    }
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(190749, 2)");
+    await client.query(`CREATE TABLE IF NOT EXISTS schema_migration (
+      name TEXT PRIMARY KEY, sha256 TEXT NOT NULL, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
     for (const file of files) {
       const sql = await readFile(file, "utf8");
-      const statements = splitSqlStatements(sql);
-      for (const stmt of statements) {
-        await client.query(stmt);
+      const hash = createHash("sha256").update(sql).digest("hex");
+      const name = path.basename(file);
+      const applied = await client.query("SELECT sha256 FROM schema_migration WHERE name = $1", [name]);
+      if (applied.rows.length) {
+        if (applied.rows[0].sha256 !== hash) throw new Error(`Applied migration was changed: ${name}. Add a new migration instead.`);
+        continue;
       }
+      await client.query(sql);
+      await client.query("INSERT INTO schema_migration (name, sha256) VALUES ($1, $2)", [name, hash]);
     }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
   } finally {
     await client.end();
   }

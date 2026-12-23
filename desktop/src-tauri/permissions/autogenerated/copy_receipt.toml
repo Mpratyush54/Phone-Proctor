@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-copy-receipt"
+description = "Enables the copy_receipt command without any pre-configured scope."
+commands.allow = ["copy_receipt"]
+
+[[permission]]
+identifier = "deny-copy-receipt"
+description = "Denies the copy_receipt command without any pre-configured scope."
+commands.deny = ["copy_receipt"]

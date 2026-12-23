@@ -1,0 +1,8 @@
+{
+  "diagram": {
+    "nodes": [{ "id": "c", "type": "client", "label": "Browser" }, { "id": "s", "type": "service", "label": "Shortener" }, { "id": "d", "type": "db", "label": "Links" }],
+    "edges": [{ "from": "c", "to": "s", "protocol": "HTTPS" }, { "from": "s", "to": "d", "label": "read/write" }]
+  },
+  "sections": { "apis": "POST /links, GET /{code}", "scaling": "Cache hot codes." },
+  "estimates": "100M a month is about 40 writes a second"
+}

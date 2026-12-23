@@ -1,0 +1,178 @@
+name: Candidate desktop app (Tauri)
+# Builds and tests desktop/ (Rust + Tauri 2): Windows (.msi + NSIS .exe), macOS (universal .dmg),
+# Linux (AppImage + .deb). Signing steps run only when their secrets exist (docs/releasing.md).
+on:
+  push:
+    branches: [master, "feat/desktop-*", "phase0/**"]
+    paths: ["desktop/**", "admin/src/**", "server/consent/**", ".github/workflows/desktop.yml"]
+  pull_request:
+    paths: ["desktop/**", "admin/src/**", "server/consent/**", ".github/workflows/desktop.yml"]
+  workflow_dispatch:
+    inputs:
+      api: { description: "Institution HTTPS origin baked into desktop-deployment.json (empty: none)", type: string, default: "" }
+      gateway: { description: "Institution WSS /agent endpoint", type: string, default: "" }
+      version: { description: "Version stamped into the installers (X.Y.Z)", type: string, default: "" }
+  workflow_call:
+    inputs:
+      api: { type: string, default: "" }
+      gateway: { type: string, default: "" }
+      version: { type: string, default: "" }
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  LINUX_DEPS: >-
+    libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+    libdbus-1-dev libxcb1-dev libxcb-randr0-dev libxrandr-dev libxdo-dev libpipewire-0.3-dev
+    libwayland-dev libegl-dev libgbm-dev libv4l-dev libasound2-dev clang libclang-dev pkg-config
+
+jobs:
+  test:
+    name: Unit tests
+    runs-on: ubuntu-22.04
+    defaults: { run: { working-directory: desktop } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: desktop/package-lock.json }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: desktop }
+      - run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS
+      - run: npm ci
+      - run: npx vitest run
+      - run: npx tsc --noEmit
+      - run: cargo test -p pp-core -p pp-lockdown -p pp-sysaudit --locked
+
+  build:
+    name: Build ${{ matrix.name }}
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows, os: windows-latest, args: "--bundles msi,nsis", target: "" }
+          - { name: macos-universal, os: macos-latest, args: "--target universal-apple-darwin --bundles dmg,app", target: "aarch64-apple-darwin,x86_64-apple-darwin" }
+          - { name: linux, os: ubuntu-22.04, args: "--bundles appimage,deb", target: "" }
+    runs-on: ${{ matrix.os }}
+    env:
+      # Job-level so step conditions can test them; empty when the secret is absent.
+      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+    defaults: { run: { working-directory: desktop, shell: bash } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: desktop/package-lock.json }
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: "${{ matrix.target }}" }
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: desktop, key: "${{ matrix.name }}" }
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS
+      - name: Require MSVC 14.44+ (prebuilt libwebrtc links against its STL)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $v = Get-ChildItem "$vs\VC\Tools\MSVC" | ForEach-Object { [version]$_.Name } | Sort-Object | Select-Object -Last 1
+          Write-Output "MSVC toolset $v at $vs"
+          if ($v -lt [version]'14.44') { Write-Output "::error::MSVC $v is older than 14.44; the live-video library (libwebrtc) will not link."; exit 1 }
+      - run: npm ci
+      - name: Stamp version
+        if: inputs.version != ''
+        run: |
+          node -e "const f='src-tauri/tauri.conf.json';const j=require('./'+f);j.version='${{ inputs.version }}';require('fs').writeFileSync(f,JSON.stringify(j,null,2))"
+      - name: Bake deployment settings
+        if: inputs.api != '' && inputs.gateway != ''
+        env: { API: "${{ inputs.api }}", GATEWAY: "${{ inputs.gateway }}" }
+        run: |
+          node -e "require('fs').writeFileSync('src-tauri/desktop-deployment.json', JSON.stringify({api: process.env.API, gateway: process.env.GATEWAY, development: false}, null, 2))"
+          echo 'EXTRA_CONFIG={"bundle":{"resources":{"desktop-deployment.json":"desktop-deployment.json"}}}' >> "$GITHUB_ENV"
+      - name: Import macOS signing certificate
+        if: runner.os == 'macOS' && env.APPLE_CERTIFICATE != ''
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          echo "$APPLE_CERTIFICATE" | base64 --decode > cert.p12
+          security create-keychain -p ci build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p ci build.keychain
+          security import cert.p12 -k build.keychain -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k ci build.keychain
+          rm cert.p12
+      - name: Build installers
+        env:
+          # Tauri signs and notarizes on macOS when these are set; empty values skip signing.
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "${EXTRA_CONFIG:-}" ]; then npx tauri build ${{ matrix.args }} --config "$EXTRA_CONFIG"; else npx tauri build ${{ matrix.args }}; fi
+      - name: Sign Windows installers
+        if: runner.os == 'Windows' && env.WINDOWS_CERTIFICATE != ''
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP cert.pfx
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1
+          Get-ChildItem target\release\bundle -Recurse -Include *.msi,*.exe | ForEach-Object {
+            & $signtool.FullName sign /f $pfx /p $env:WINDOWS_CERTIFICATE_PASSWORD /fd sha256 /tr http://timestamp.digicert.com /td sha256 $_.FullName
+          }
+          Remove-Item $pfx
+      - name: Sizes and checksums
+        run: |
+          find target -path '*/bundle/*' -type f \( -name '*.msi' -o -name '*.exe' -o -name '*.dmg' -o -name '*.AppImage' -o -name '*.deb' \) -exec ls -l {} \; -exec sha256sum {} \; 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phone-proctor-exam-${{ matrix.name }}
+          path: |
+            desktop/target/release/bundle/msi/*.msi
+            desktop/target/release/bundle/nsis/*.exe
+            desktop/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+            desktop/target/release/bundle/appimage/*.AppImage
+            desktop/target/release/bundle/deb/*.deb
+          if-no-files-found: error
+
+  windows-dev:
+    # Test build for hands-on runs against a local server (loopback http deployment allowed, live
+    # video on). Never released: release.yml publishes only the signed installers above.
+    name: Build windows-dev (test only)
+    needs: test
+    runs-on: windows-latest
+    defaults: { run: { working-directory: desktop, shell: bash } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: desktop/package-lock.json }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: desktop, key: windows-dev }
+      - run: npm ci
+      - run: npm run build
+      - name: Build (live video + development deployments)
+        working-directory: desktop/src-tauri
+        run: cargo build --release --features e2e
+      - name: Package
+        run: |
+          mkdir -p dev-out
+          cp target/release/phone-proctor-exam.exe dev-out/
+          echo '{"api":"http://127.0.0.1:8080","gateway":"ws://127.0.0.1:8081/agent","development":true}' > dev-out/desktop-deployment.json
+          echo 'TEST BUILD - not for real exams. Keep desktop-deployment.json beside the exe and edit api/gateway to point at your local server.' > dev-out/README.txt
+          sha256sum dev-out/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phone-proctor-exam-windows-dev
+          path: desktop/dev-out/*
+          if-no-files-found: error

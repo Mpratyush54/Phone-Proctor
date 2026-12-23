@@ -1,0 +1,25 @@
+# captured 2026-11-29T08:29:10Z
+## aws pricing get-products --region us-east-1 --service-code AmazonEC2 instanceType=c7i.large location='Asia Pacific (Mumbai)' operatingSystem=Linux tenancy=Shared preInstalledSw=NA capacitystatus=Used
+{"instanceType": "c7i.large", "usd_per_hour": "0.0892500000", "description": "$0.08925 per On Demand Linux c7i.large Instance Hour", "effectiveDate": "2026-11-01T00:00:00Z", "sku": "CU8BWZDRHXRNSD9Y"}
+## aws pricing get-products --region us-east-1 --service-code AmazonEC2 instanceType=c7i.xlarge location='Asia Pacific (Mumbai)' operatingSystem=Linux tenancy=Shared preInstalledSw=NA capacitystatus=Used
+{"instanceType": "c7i.xlarge", "usd_per_hour": "0.1785000000", "description": "$0.1785 per On Demand Linux c7i.xlarge Instance Hour", "effectiveDate": "2026-11-01T00:00:00Z", "sku": "SMKC8Z3MF4HJNNCA"}
+## aws pricing get-products --region us-east-1 --service-code AmazonEC2 instanceType=c7i.2xlarge location='Asia Pacific (Mumbai)' operatingSystem=Linux tenancy=Shared preInstalledSw=NA capacitystatus=Used
+{"instanceType": "c7i.2xlarge", "usd_per_hour": "0.3570000000", "description": "$0.357 per On Demand Linux c7i.2xlarge Instance Hour", "effectiveDate": "2026-11-01T00:00:00Z", "sku": "AKQDZ544ZV5R8ZGE"}
+## aws pricing get-products --region us-east-1 --service-code AmazonEC2 instanceType=c7i.4xlarge location='Asia Pacific (Mumbai)' operatingSystem=Linux tenancy=Shared preInstalledSw=NA capacitystatus=Used
+{"instanceType": "c7i.4xlarge", "usd_per_hour": "0.7140000000", "description": "$0.714 per On Demand Linux c7i.4xlarge Instance Hour", "effectiveDate": "2026-11-01T00:00:00Z", "sku": "XHGKBB8PEU9FB79C"}
+## aws ec2 describe-spot-price-history --region ap-south-1 --instance-types c7i.large --product-descriptions Linux/UNIX --start-time now (all AZs)
+ap-south-1c	0.039600	2026-11-29T08:00:00+00:00
+ap-south-1b	0.046900	2026-11-29T06:00:00+00:00
+ap-south-1a	0.047100	2026-11-29T00:00:00+00:00
+## aws ec2 describe-spot-price-history --region ap-south-1 --instance-types c7i.xlarge --product-descriptions Linux/UNIX --start-time now (all AZs)
+ap-south-1c	0.067400	2026-11-29T08:00:00+00:00
+ap-south-1a	0.079200	2026-11-29T06:00:00+00:00
+ap-south-1b	0.064000	2026-11-29T02:00:00+00:00
+## aws ec2 describe-spot-price-history --region ap-south-1 --instance-types c7i.2xlarge --product-descriptions Linux/UNIX --start-time now (all AZs)
+ap-south-1b	0.138200	2026-11-29T06:00:00+00:00
+ap-south-1c	0.134600	2026-11-29T04:00:00+00:00
+ap-south-1a	0.140500	2026-11-29T03:00:00+00:00
+## aws ec2 describe-spot-price-history --region ap-south-1 --instance-types c7i.4xlarge --product-descriptions Linux/UNIX --start-time now (all AZs)
+ap-south-1c	0.247600	2026-11-29T08:00:00+00:00
+ap-south-1a	0.280800	2026-11-29T08:00:00+00:00
+ap-south-1b	0.276500	2026-11-29T06:00:00+00:00

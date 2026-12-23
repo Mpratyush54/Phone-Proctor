@@ -1,71 +1,197 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { BrowserRouter, Link, Navigate, Route, Routes } from "react-router-dom";
-import { api, setCsrf } from "./api/client";
+import "@fontsource-variable/inter";
+import { createBrowserRouter, RouterProvider, Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import { api } from "./api/client";
+import { AuthProvider, useAuth } from "./auth";
 import { Login } from "./pages/Login";
 import { Exams } from "./pages/Exams";
-import { ExamSetup } from "./pages/ExamSetup";
-import { CommandCenter } from "./pages/CommandCenter";
-import { Review } from "./pages/Review";
-import { Appeals } from "./pages/Appeals";
-import { PlatformHealth } from "./pages/PlatformHealth";
-import { StudentDrawer } from "./components/StudentDrawer";
-
-const qc = new QueryClient();
-
-function useMe() {
-  const [me, setMe] = React.useState<Record<string, unknown> | null>(null);
-  React.useEffect(() => {
-    api("/api/v1/me")
-      .then((m) => {
-        setCsrf(m.csrf);
-        setMe(m);
-      })
-      .catch(() => setMe(null));
-  }, []);
-  return me;
-}
+import { safeLogoutUrl } from "./logout";
+import { ReviewHub } from "./pages/ReviewHub";
+import { Settings } from "./pages/Settings";
+import { ExamWorkspace, LegacyRedirect, SessionRedirect } from "./pages/ExamWorkspace";
+import { Candidate } from "./pages/Candidate";
+import { ProductHome } from "./pages/ProductHome";
+import { ObservationDemo } from "./pages/ObservationDemo";
+import { FindReference } from "./pages/FindReference";
+import { CommandPalette, type PaletteItem } from "./components/CommandPalette";
+import { EmptyState, ErrorNotice, Icon, Loading, ShellContext, useMediaQuery, useResource } from "./components/ui";
+import { initials, roleLabel } from "./labels";
+import { ExamsContext, isOpen, loadAllExams, type Exam } from "./exams";
+import "./styles.css";
+import { UnsavedGuard, UnsavedProvider } from "./unsaved";
+import { navSection, visibleNavigation, workspaceOf } from "./navigation";
 
 function Guard({ children, perm }: { children: React.ReactNode; perm?: string }) {
-  const me = useMe();
-  if (me === null) return <Navigate to="/login" replace />;
-  if (perm && Array.isArray(me.permissions) && !me.permissions.includes(perm) && !me.permissions.includes("platform.ops")) {
-    return <main>Missing permission {perm}</main>;
-  }
+  const auth = useAuth(); const location = useLocation();
+  if (auth.status === "loading") return <Loading label="Checking your access…"/>;
+  if (auth.status === "error") return <main><ErrorNotice error={auth.error} retry={() => void auth.refresh()}/></main>;
+  if (auth.status === "anonymous") return <Navigate to="/login" state={{ from: location.pathname }} replace/>;
+  if (perm && !auth.can(perm)) return <main><EmptyState large icon="lock" title="Access restricted" description="Your role doesn't include this page. Ask an exam administrator to review your access."/></main>;
   return <>{children}</>;
 }
 
-function Shell() {
-  return (
-    <>
-      <header>
-        <b>Phone-Proctor</b>
-        <Link to="/exams">Exams</Link>
-        <Link to="/review">Review</Link>
-        <Link to="/appeals">Appeals</Link>
-        <Link to="/platform">Platform</Link>
-        <Link to="/login">Login</Link>
-      </header>
-      <Routes>
-        <Route path="/login" element={<Login />} />
-        <Route path="/exams" element={<Guard perm="exam.read"><Exams /></Guard>} />
-        <Route path="/exams/:id/setup" element={<Guard perm="exam.read"><ExamSetup /></Guard>} />
-        <Route path="/exams/:id" element={<Guard perm="exam.read"><CommandCenter /></Guard>} />
-        <Route path="/sessions/:id" element={<Guard perm="session.read"><StudentDrawer /></Guard>} />
-        <Route path="/review" element={<Guard perm="review.annotate"><Review /></Guard>} />
-        <Route path="/appeals" element={<Guard perm="appeal.decide"><Appeals /></Guard>} />
-        <Route path="/platform" element={<Guard perm="platform.ops"><PlatformHealth /></Guard>} />
-        <Route path="/" element={<Navigate to="/exams" replace />} />
-      </Routes>
-    </>
-  );
+function HelpDialog({ onClose }: { onClose: () => void }) {
+  const ref = React.useRef<HTMLDialogElement>(null);
+  React.useEffect(() => { const dialog = ref.current; if (dialog && !dialog.open) dialog.showModal(); return () => dialog?.close(); }, []);
+  const mac = /Mac|iPhone|iPad/.test(navigator.platform);
+  return <dialog ref={ref} className="confirm-dialog" aria-labelledby="help-title" onCancel={(e) => { e.preventDefault(); onClose(); }}>
+    <h2 id="help-title">Help</h2>
+    <p>Phone-Proctor helps invigilators run online exams: prepare an exam, watch candidates on the live desk, and review findings afterwards. Signals are reasons to look closer, never verdicts.</p>
+    <ul className="row-list" style={{ marginTop: 16 }}>
+      <li><div><strong>Search and go to</strong><small>Jump to any page or open exam</small></div><span className="kbd">{mac ? "⌘" : "Ctrl"}</span><span className="kbd">K</span></li>
+      <li><div><strong>Need access?</strong><small>Ask your exam administrator to change your role.</small></div></li>
+    </ul>
+    <div className="dialog-actions"><button className="button-primary" onClick={onClose}>Done</button></div>
+  </dialog>;
 }
 
-createRoot(document.getElementById("root")!).render(
-  <QueryClientProvider client={qc}>
-    <BrowserRouter>
-      <Shell />
-    </BrowserRouter>
-  </QueryClientProvider>,
-);
+function Shell() {
+  const auth = useAuth(); const location = useLocation(); const navigate = useNavigate();
+  const [menuOpen, setMenuOpen] = React.useState(false);
+  const mobile = useMediaQuery("(max-width: 650px)");
+  const sidebarRef = React.useRef<HTMLElement>(null);
+  const [online, setOnline] = React.useState(navigator.onLine);
+  const [logoutError, setLogoutError] = React.useState<unknown>(null);
+  const [loggingOut, setLoggingOut] = React.useState(false);
+  const [palette, setPalette] = React.useState(false);
+  const [help, setHelp] = React.useState(false);
+  const [popover, setPopover] = React.useState<"workspace" | "user" | null>(null);
+  const [actionsSlot, setActionsSlot] = React.useState<HTMLElement | null>(null);
+  const [crumbSlot, setCrumbSlot] = React.useState<HTMLElement | null>(null);
+  const [pageTitle, setPageTitle] = React.useState<string | null>(null);
+  const authenticated = auth.status === "authenticated";
+  const exams = useResource<Exam[]>(() => authenticated && auth.can("exam.read") ? loadAllExams() : Promise.resolve([]), [authenticated]);
+  const visibleNav = visibleNavigation(auth.can);
+  const section = navSection(location.pathname);
+  const active = visibleNav.find((n) => n.path === section);
+  const inWorkspace = !!workspaceOf(location.pathname) && location.pathname !== "/exams";
+  const workspaceName = auth.staff?.org_name || "Phone-Proctor";
+  const person = auth.staff?.name || auth.staff?.email || "Signed-in staff";
+  const shell = React.useMemo(() => ({ actions: mobile ? null : actionsSlot, setTitle: setPageTitle, crumb: crumbSlot }), [mobile, actionsSlot, crumbSlot]);
+  const mac = /Mac|iPhone|iPad/.test(navigator.platform);
+
+  React.useEffect(() => { setMenuOpen(false); setPopover(null); document.querySelector(".workspace-content")?.scrollTo(0, 0); }, [location.pathname]);
+  React.useEffect(() => { if (menuOpen && mobile) sidebarRef.current?.querySelector<HTMLButtonElement>(".sidebar-close")?.focus(); }, [menuOpen, mobile]);
+  React.useEffect(() => { const update = () => setOnline(navigator.onLine); window.addEventListener("online", update); window.addEventListener("offline", update); return () => { window.removeEventListener("online", update); window.removeEventListener("offline", update); }; }, []);
+  React.useEffect(() => {
+    const onKey = (event: KeyboardEvent) => { if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") { event.preventDefault(); setPalette(true); } };
+    window.addEventListener("keydown", onKey); return () => window.removeEventListener("keydown", onKey);
+  }, []);
+  React.useEffect(() => {
+    if (!popover) return;
+    const close = (event: MouseEvent | KeyboardEvent) => {
+      if (event instanceof KeyboardEvent ? event.key === "Escape" : !(event.target as Element).closest?.(".menu, [data-popover-trigger]")) setPopover(null);
+    };
+    window.addEventListener("mousedown", close); window.addEventListener("keydown", close);
+    return () => { window.removeEventListener("mousedown", close); window.removeEventListener("keydown", close); };
+  }, [popover]);
+
+  async function logout() {
+    setLoggingOut(true); setLogoutError(null);
+    try {
+      const result = await api("/api/v1/auth/logout", { method: "POST", body: "{}" });
+      if (result.logout_url) {
+        // RP-initiated logout ends the identity provider session too, but only at the provider itself.
+        const config = await api("/api/v1/auth/config").catch(() => ({}));
+        const target = safeLogoutUrl(result.logout_url, config.idpOrigin);
+        if (target) { window.location.assign(target); return; }
+      }
+      await auth.refresh(); navigate("/login");
+    }
+    catch (e) { setLogoutError(e); } finally { setLoggingOut(false); }
+  }
+  function closeDrawer() { setMenuOpen(false); document.querySelector<HTMLButtonElement>(".mobile-menu")?.focus(); }
+
+  const paletteItems: PaletteItem[] = [
+    ...visibleNav.map((n) => ({ id: n.path, label: n.label, to: n.path, group: "Go to", icon: n.icon })),
+    ...(exams.data || []).filter(isOpen).map((e) => ({ id: "open-" + e.id, label: e.title, to: `/exams/${e.id}`, group: "Open exams", hint: e.code, seed: e.id })),
+    ...(exams.data || []).filter((e) => !isOpen(e)).map((e) => ({ id: "exam-" + e.id, label: e.title, to: `/exams/${e.id}`, group: "Other exams", hint: e.code, seed: e.id })),
+  ];
+
+  if (location.pathname === "/login") return <><UnsavedGuard/><Login/></>;
+  // In an exam workspace the exam itself is the crumb (its header portals into the slot); page titles are not shown.
+  const showTitle = !inWorkspace && pageTitle && pageTitle !== active?.label;
+  const linkSection = showTitle || inWorkspace;
+  return <ExamsContext.Provider value={{ exams: exams.data || [], reload: exams.refresh }}><ShellContext.Provider value={shell}>
+    <UnsavedGuard/><a className="skip-link" href="#main-content">Skip to content</a>
+    <div className="workspace">
+      {menuOpen && mobile && <button className="sidebar-scrim" tabIndex={-1} aria-label="Close navigation" onClick={closeDrawer}/>}
+      <aside ref={sidebarRef} id="workspace-sidebar" className={`sidebar ${menuOpen ? "sidebar-open" : ""}`} aria-label="Workspace navigation" aria-hidden={mobile && !menuOpen} {...(mobile && !menuOpen ? { inert: "" } : {})} role={mobile && menuOpen ? "dialog" : undefined} aria-modal={mobile && menuOpen ? true : undefined} onKeyDown={(event) => {
+        if (!mobile || !menuOpen) return;
+        if (event.key === "Escape" && !popover) closeDrawer();
+        if (event.key === "Tab") { const items = sidebarRef.current?.querySelectorAll<HTMLElement>('a[href],button:not([disabled])'); if (!items?.length) return; const first = items[0]; const last = items[items.length - 1]; if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); } else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); } }
+      }}>
+        <button className="icon-button sidebar-close" aria-label="Close navigation" onClick={closeDrawer}><Icon name="close"/></button>
+        <div style={{ position: "relative" }}>
+          <button className="workspace-switcher" data-popover-trigger aria-haspopup="menu" aria-expanded={popover === "workspace"} onClick={() => setPopover(popover === "workspace" ? null : "workspace")}>
+            <span className="brand-mark"><Icon name="shield" size={16}/></span><span className="workspace-name">{workspaceName}</span><Icon name="chevron" size={15}/>
+          </button>
+          {popover === "workspace" && <div className="menu workspace-menu" role="menu" aria-label="Workspace">
+            <p>{authenticated ? `Signed in as ${person}` : "Not signed in"}</p>
+            {auth.staff && <p>{auth.staff.roles.map(roleLabel).join(" · ")}</p>}
+            <hr/>
+            <Link role="menuitem" to="/">Product overview</Link>
+            {authenticated && <button role="menuitem" disabled={loggingOut} onClick={() => void logout()}><Icon name="logout" size={16}/>{loggingOut ? "Signing out…" : "Sign out"}</button>}
+          </div>}
+        </div>
+        <button className="sidebar-search" onClick={() => setPalette(true)} aria-keyshortcuts={mac ? "Meta+K" : "Control+K"}><Icon name="search" size={16}/><span>Search</span><span className="kbd" aria-hidden="true">{mac ? "⌘K" : "Ctrl K"}</span></button>
+        <nav aria-label="Main">{visibleNav.map((n) => <NavLink key={n.path} to={n.path} className={() => `nav-link ${n.path === section ? "active" : ""}`} aria-current={n.path === section ? "page" : undefined}><Icon name={n.icon} size={17}/><span className="nav-label">{n.label}</span></NavLink>)}</nav>
+        <div className="sidebar-bottom" style={{ position: "relative" }}>
+          <button onClick={() => setHelp(true)}><Icon name="help" size={17}/>Help</button>
+          {authenticated && <button className="user-row" data-popover-trigger aria-haspopup="menu" aria-expanded={popover === "user"} onClick={() => setPopover(popover === "user" ? null : "user")}>
+            <span className="avatar" aria-hidden="true">{initials(auth.staff?.name, auth.staff?.email)}</span>
+            <span><strong>{person}</strong><small>{auth.staff?.email && auth.staff.name ? auth.staff.email : roleLabel(auth.staff?.roles[0] || "")}</small></span>
+          </button>}
+          {popover === "user" && <div className="menu user-menu" role="menu" aria-label="Account">
+            <button role="menuitem" disabled={loggingOut} onClick={() => void logout()}><Icon name="logout" size={16}/>{loggingOut ? "Signing out…" : "Sign out"}</button>
+          </div>}
+        </div>
+      </aside>
+      <div className="workspace-body">
+        <header className="topbar">
+          <button className="icon-button mobile-menu" aria-label="Open navigation" aria-controls="workspace-sidebar" aria-expanded={menuOpen} onClick={() => setMenuOpen(true)}><Icon name="menu"/></button>
+          <nav aria-label="Breadcrumb" style={{ minWidth: 0, flex: 1 }}><ol className="breadcrumb">
+            {/* "⌂ Home": the section's icon and name first, no workspace crumb (the sidebar names the workspace). */}
+            {active && (linkSection ? <li><Link className="crumb-section" to={active.path}><Icon name={active.icon} size={16}/>{active.label}</Link></li> : <li><span aria-current="page"><Icon name={active.icon} size={16}/>{active.label}</span></li>)}
+            {inWorkspace && <li className="crumb-exam crumb-workspace" ref={setCrumbSlot}/>}
+            {showTitle && <li><span aria-current="page" className="crumb-page" title={pageTitle!}>{pageTitle}</span></li>}
+          </ol></nav>
+          <div className="topbar-actions">
+            {!online && <span className="connection-label" role="status"><span/>Offline</span>}
+            <div className="topbar-actions" ref={setActionsSlot}/>
+          </div>
+        </header>
+        <div className={`workspace-content ${inWorkspace ? "is-exam-workspace" : ""}`} id="main-content" tabIndex={-1}>
+          {!online && <div className="notice notice-warning" role="status"><Icon name="alert"/><span>You're offline. Updates and actions resume when your connection returns.</span></div>}
+          <ErrorNotice error={logoutError}/>
+          <Routes>
+            {["/home", "/live", "/appeals", "/platform"].map((path) => <Route key={path} path={path} element={<LegacyRedirect/>}/>)}
+            <Route path="/exams" element={<Guard perm="exam.read"><Exams/></Guard>}/>
+            <Route path="/exams/:id/*" element={<Guard perm="exam.read"><ExamWorkspace/></Guard>}/>
+            <Route path="/sessions/:id" element={<Guard perm="session.read"><SessionRedirect/></Guard>}/>
+            <Route path="/find/:ref" element={<Guard perm="session.read"><FindReference/></Guard>}/>
+            <Route path="/review/*" element={<Guard perm="review.annotate"><ReviewHub/></Guard>}/>
+            <Route path="/settings/*" element={<Guard><Settings/></Guard>}/>
+            <Route path="*" element={<main><EmptyState large title="Page not found" description="This address doesn't match a page in your workspace." action={<Link className="button" to="/exams">Go to Exams</Link>}/></main>}/>
+          </Routes>
+        </div>
+      </div>
+    </div>
+    {palette && <CommandPalette items={paletteItems} onClose={() => setPalette(false)}/>}
+    {help && <HelpDialog onClose={() => setHelp(false)}/>}
+  </ShellContext.Provider></ExamsContext.Provider>;
+}
+
+class AppBoundary extends React.Component<{ children: React.ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  render() { return this.state.failed ? <main><EmptyState large icon="alert" title="Something went wrong displaying this page" description="Reload the page to reconnect. Actions you already confirmed are recorded by the server." action={<button onClick={() => window.location.reload()}>Reload</button>}/></main> : this.props.children; }
+}
+const router = createBrowserRouter([
+  { path: "/", element: <ProductHome/> },
+  { path: "/demo/observation", element: <ObservationDemo/> },
+  { path: "/candidate", element: <Candidate/> },
+  { path: "*", element: <AuthProvider><UnsavedProvider><Shell/></UnsavedProvider></AuthProvider> },
+]);
+createRoot(document.getElementById("root")!).render(<React.StrictMode><AppBoundary><RouterProvider router={router}/></AppBoundary></React.StrictMode>);

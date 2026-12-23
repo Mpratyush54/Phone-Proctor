@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-check-preview"
+description = "Enables the check_preview command without any pre-configured scope."
+commands.allow = ["check_preview"]
+
+[[permission]]
+identifier = "deny-check-preview"
+description = "Denies the check_preview command without any pre-configured scope."
+commands.deny = ["check_preview"]

@@ -1,0 +1,11 @@
+# LiveKit egress configuration (copy to egress.yaml). https://docs.livekit.io/home/self-hosting/egress/
+log_level: info
+# The same key pair as the LiveKit server and the control plane (LIVEKIT_API_KEY / LIVEKIT_API_SECRET).
+api_key: CHANGE_ME
+api_secret: CHANGE_ME
+# The LiveKit server, as egress reaches it.
+ws_url: ws://livekit:7880
+redis:
+  address: redis:6379
+health_port: 8080
+# Track Egress writes plain files to the path the control plane asks for (EGRESS_FILE_PREFIX, default /out).

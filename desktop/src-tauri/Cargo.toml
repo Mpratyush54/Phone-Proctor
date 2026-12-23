@@ -1,0 +1,58 @@
+[package]
+name = "phone-proctor-exam"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Phone-Proctor Exam: the candidate desktop app"
+
+[lib]
+name = "phone_proctor_exam"
+path = "src/lib.rs"
+
+[[bin]]
+name = "phone-proctor-exam"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+pp-core = { path = "../crates/pp-core" }
+pp-lockdown = { path = "../crates/pp-lockdown" }
+pp-media = { path = "../crates/pp-media" }
+pp-netlock = { path = "../crates/pp-netlock" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+log.workspace = true
+# No "devtools" feature: release builds have no web inspector at all.
+tauri = { version = "2", features = [] }
+tauri-plugin-single-instance = "2"
+tauri-plugin-dialog = "2"
+uuid = { version = "1", features = ["v4"] }
+zeroize = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+arboard = { version = "3", default-features = false }
+xcap = "0.9"
+nokhwa = { version = "0.10", features = ["input-native"] }
+rand = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
+
+[features]
+# Used by `tauri dev` only; never in release builds.
+custom-protocol = ["tauri/custom-protocol"]
+# Test binary only (never shipped): loopback development deployments, synthetic camera, WebDriver.
+e2e = []
+# Live media over LiveKit (libwebrtc) and the microphone. On in shipped builds; a build without it
+# keeps the legacy preview path only (used for quick local checks).
+livekit = ["pp-media/livekit", "pp-media/microphone"]
+# Explicit opt-out for a release build without live media (it cannot start an exam: the server
+# refuses EXAM_START without the laptop's video). Without it, a release build lacking `livekit`
+# fails to compile, so no shipped or CI build can lose live video silently.
+no-media = []
+default = ["custom-protocol", "livekit"]

@@ -1,0 +1,126 @@
+{
+  "label": "c500",
+  "offset": 0,
+  "count": 500,
+  "duration_s": 609.329,
+  "counters": {
+    "command.EXAM_START": 500,
+    "events.sent": 26669,
+    "events.acked": 26669,
+    "save.ok": 13167,
+    "save.400.VALIDATION": 10,
+    "audit.checked": 3461,
+    "audit.lost": 0,
+    "command.EXAM_END": 423,
+    "submit.ok": 423,
+    "nack.OVERLOADED": 244,
+    "submit.503.OVERLOADED": 77,
+    "poll.503.OVERLOADED": 1,
+    "poll.403.DESKTOP_REQUIRED": 1,
+    "proof.closed": 1
+  },
+  "histograms": {
+    "ack": {
+      "n": 26669,
+      "mean": 72.4,
+      "p50": 68.8,
+      "p95": 137.2,
+      "p99": 205.4,
+      "max": 778
+    },
+    "heartbeat": {
+      "n": 53845,
+      "mean": 7.7,
+      "p50": 1,
+      "p95": 38.7,
+      "p99": 102.9,
+      "max": 473
+    },
+    "save": {
+      "n": 13167,
+      "mean": 73.2,
+      "p50": 68.8,
+      "p95": 145.4,
+      "p99": 217.5,
+      "max": 899.7
+    },
+    "poll": {
+      "n": 51452,
+      "mean": 16.1,
+      "p50": 1,
+      "p95": 86.6,
+      "p99": 205.4,
+      "max": 1404.8
+    },
+    "join": {
+      "n": 500,
+      "mean": 106.7,
+      "p50": 122.3,
+      "p95": 230.4,
+      "p99": 273.8,
+      "max": 304
+    },
+    "start": {
+      "n": 500,
+      "mean": 59.4,
+      "p50": 102.9,
+      "p95": 109,
+      "p99": 109,
+      "max": 146
+    },
+    "downtime": {
+      "n": 0,
+      "mean": null,
+      "p50": null,
+      "p95": null,
+      "p99": null,
+      "max": 0
+    },
+    "recovery": {
+      "n": 0,
+      "mean": null,
+      "p50": null,
+      "p95": null,
+      "p99": null,
+      "max": 0
+    },
+    "command": {
+      "n": 0,
+      "mean": null,
+      "p50": null,
+      "p95": null,
+      "p99": null,
+      "max": 0
+    }
+  },
+  "consoles": [
+    {
+      "messages": 2687,
+      "bytes": 909347,
+      "deltas": 2425,
+      "queue": 218,
+      "reconnects": 0
+    },
+    {
+      "messages": 2687,
+      "bytes": 909347,
+      "deltas": 2425,
+      "queue": 218,
+      "reconnects": 0
+    },
+    {
+      "messages": 2687,
+      "bytes": 909347,
+      "deltas": 2425,
+      "queue": 218,
+      "reconnects": 0
+    },
+    {
+      "messages": 2687,
+      "bytes": 909347,
+      "deltas": 2425,
+      "queue": 218,
+      "reconnects": 0
+    }
+  ]
+}

@@ -1,16 +1,17 @@
 import React from "react";
 import { api } from "../api/client";
-
+import { ErrorNotice, Icon, Loading, PageHeader, Status, useResource } from "../components/ui";
+import { plural } from "../labels";
+type View = { exams: number; sessions: number; agents_online: number; checks: Record<string, unknown>; event_partitioning?: boolean; kafka?: boolean };
+import { serviceRows } from "../platform";
 export function PlatformHealth() {
-  const [view, setView] = React.useState<Record<string, unknown> | null>(null);
-  React.useEffect(() => {
-    api("/api/v1/platform/view").then(setView).catch(() => setView({ error: "unavailable" }));
-  }, []);
-  return (
-    <main>
-      <h1>Platform view</h1>
-      <p>Tenant-blind. Redis failure is still visible on `/api/v1/health/aggregate`.</p>
-      <pre>{JSON.stringify(view, null, 2)}</pre>
-    </main>
-  );
+  const view = useResource<View>(() => api("/api/v1/platform/view"));
+  const [lastUpdated, setLastUpdated] = React.useState("");
+  React.useEffect(() => { if (view.data && !view.loading) setLastUpdated(new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })); }, [view.data, view.loading]);
+  return <main><PageHeader title="Platform health" description="Whether each service is ready for a live exam. No candidate details are shown here." actions={<button disabled={view.loading} onClick={view.retry}><Icon name="refresh" size={16}/>{view.loading ? "Checking…" : "Check again"}</button>}/>
+    <ErrorNotice error={view.error} retry={view.retry}/>{view.loading && !view.data ? <Loading label="Checking service status…"/> : view.data && <>
+    <div className="overview-strip"><div><span className="overview-label">Exams</span><strong>{view.data.exams}</strong></div><div><span className="overview-label">Candidate sessions</span><strong>{view.data.sessions}</strong></div><div><span className="overview-label">Laptops online</span><strong>{view.data.agents_online}</strong></div><div><span className="overview-label">Last checked</span><strong style={{ fontSize: 15 }}>{lastUpdated || "Checking…"}</strong></div></div>
+    <section className="panel"><div className="panel-heading"><h2>Services</h2><span className="muted">{view.loading ? "Checking…" : "Latest report from the server"}</span></div><div className="service-list">{serviceRows(view.data.checks || {}).map(({ key, label, icon, value }) => <div className="service-row" key={key}><span className="record-icon"><Icon name={icon}/></span><div><strong>{label}</strong>{key === "redis" && value === "disabled" && <p className="field-help">Turned off. The database tracks which laptops are online.</p>}{value === "memory" && <p className="field-help">Using temporary storage. Set up the database before running a real exam.</p>}{value === "unconfigured" && <p className="field-help">This service isn't set up yet.</p>}</div>{typeof value === "number" ? <span className="muted">{plural(value, "second")}</span> : <Status value={value}/>}</div>)}</div></section><p className="workspace-footnote">Any service that is not set up or not healthy needs attention before a live exam.</p>
+    </>}
+  </main>;
 }

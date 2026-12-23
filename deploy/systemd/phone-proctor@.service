@@ -1,0 +1,44 @@
+# Phone-Proctor control plane, one unit per instance: phone-proctor@a and phone-proctor@b,
+# one per host (or both on one host with different ports in /etc/phone-proctor/<instance>.env).
+#
+# Both instances run in STANDBY mode: whichever takes the PostgreSQL advisory lock first is
+# active, the other waits (retrying every second) and takes over within about a second when the
+# active one exits or loses PostgreSQL for longer than DATABASE_RECONNECT_MS. A process that
+# loses the database exits non-zero, and Restart=always brings it back as the new standby.
+# See docs/runbooks/high-availability.md.
+#
+#   sudo cp deploy/systemd/phone-proctor@.service /etc/systemd/system/
+#   sudo systemctl enable --now phone-proctor@a phone-proctor@b
+
+[Unit]
+Description=Phone-Proctor control plane (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=phone-proctor
+Group=phone-proctor
+WorkingDirectory=/opt/phone-proctor/server
+# DATABASE_URL, keys, ports, EVIDENCE_DIR (shared storage), ORIGIN_ALLOWLIST, ...
+EnvironmentFile=/etc/phone-proctor/common.env
+EnvironmentFile=-/etc/phone-proctor/%i.env
+Environment=NODE_ENV=production
+Environment=CONTROL_PLANE_STANDBY=true
+# How long a lost PostgreSQL connection is retried before the process exits for a restart.
+Environment=DATABASE_RECONNECT_MS=30000
+ExecStart=/usr/bin/node dist/runtime.js
+Restart=always
+RestartSec=2
+# Never give up restarting during an exam.
+StartLimitIntervalSec=0
+# Graceful stop: finish queued writes and release the database lock for the standby.
+KillSignal=SIGTERM
+TimeoutStopSec=20
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/phone-proctor
+
+[Install]
+WantedBy=multi-user.target

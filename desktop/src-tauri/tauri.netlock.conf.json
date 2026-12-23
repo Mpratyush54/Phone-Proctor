@@ -1,0 +1,19 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "externalBin": ["binaries/netlock-service"],
+    "windows": {
+      "nsis": {
+        "installMode": "perMachine",
+        "installerHooks": "./installer/netlock-hooks.nsh"
+      }
+    },
+    "linux": {
+      "deb": {
+        "depends": ["libwebkit2gtk-4.1-0", "libgtk-3-0", "nftables"],
+        "postInstallScript": "./installer/netlock-postinst.sh",
+        "preRemoveScript": "./installer/netlock-prerm.sh"
+      }
+    }
+  }
+}

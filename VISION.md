@@ -1,5 +1,7 @@
 # 🧠 AI-Based Multi-Modal Proctoring System
 
+> **Status (Nov 2026):** This page describes the original local prototype (`main.py`). The installed candidate app does not include the gaze, YOLO, rule-engine or virtual-camera detectors listed below; it runs only a basic face counter. The product is moving to a zero-trust design: devices stream raw video and audio, and all detection runs on the server, with a person making every decision. "Implemented" below refers to the prototype only.
+
 ## 1️⃣ CORE IDEA
 Online exams should be monitored using **multiple cameras**, **controlled internet access**, and **time-based AI rules**.
 The system enforces:

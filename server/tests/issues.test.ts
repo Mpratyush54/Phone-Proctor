@@ -12,6 +12,7 @@ test("B6b pairing cannot register agent; replay denied", () => {
   const ctx = staff(store);
   const exam = store.createExam(ctx, "P", "p", {});
   store.importRoster(ctx, exam.id, [{ student_external_id: "1", display_name: "A" }]);
+  store.openExam(ctx, exam.id); // enrollment can only be redeemed while the exam is OPEN
   const en = [...store.enrollments.values()][0];
   const tok = store.issueToken(ctx, en.id);
   const cred = store.redeemEnrollment(tok.token, "fp");
@@ -31,6 +32,7 @@ test("B1b console deltas share stream_seq and use contract ops", () => {
   const ctx = staff(store);
   const exam = store.createExam(ctx, "D", "d", {});
   store.importRoster(ctx, exam.id, [{ student_external_id: "1", display_name: "A" }]);
+  store.openExam(ctx, exam.id); // enrollment can only be redeemed while the exam is OPEN
   const en = [...store.enrollments.values()][0];
   const sid = store.redeemEnrollment(store.issueToken(ctx, en.id).token, "fp").session_id;
   store.acceptCommand(ctx, sid, "WARN", "d1", {});
@@ -48,6 +50,7 @@ test("D4b bulk commands partial failure; G2 redis down degrades fanout", () => {
   const ctx = staff(store);
   const exam = store.createExam(ctx, "B", "b", {});
   store.importRoster(ctx, exam.id, [{ student_external_id: "1", display_name: "A" }, { student_external_id: "2", display_name: "B" }]);
+  store.openExam(ctx, exam.id); // enrollment can only be redeemed while the exam is OPEN
   const ids = [];
   for (const en of store.enrollments.values()) {
     const t = store.issueToken(ctx, en.id);
@@ -69,6 +72,7 @@ test("E10 legal hold and STOP_LIVE; F9 shadow does not throw", () => {
   const ctx = staff(store);
   const exam = store.createExam(ctx, "M", "m", {});
   store.importRoster(ctx, exam.id, [{ student_external_id: "1", display_name: "A" }]);
+  store.openExam(ctx, exam.id); // enrollment can only be redeemed while the exam is OPEN
   const en = [...store.enrollments.values()][0];
   const sid = store.redeemEnrollment(store.issueToken(ctx, en.id).token, "fp").session_id;
   store.freezeLegalHold(sid);

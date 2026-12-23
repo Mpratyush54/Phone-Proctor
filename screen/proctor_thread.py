@@ -145,8 +145,11 @@ class ProctorThread(QThread):
         decision = getattr(self, "consent_decision", None)
         def allowed(cap: Capability) -> bool:
             if decision is None:
-                return True  # local development: capabilities start unless gated
+                return False
             return decision.may_start(cap)
+        if not allowed(Capability.CAMERA):
+            print("[THREAD] Explicit camera consent required; monitoring components were not initialized")
+            return
         try:
             print("[THREAD] Initializing AI Components...")
             # 1. Audio
@@ -174,9 +177,10 @@ class ProctorThread(QThread):
             self.thresholds = Thresholds()
             
             # 4. System
-            self.focus_monitor = FocusMonitor()
-            self.monitor_check = MonitorCheck()
-            self.hw_monitor = HardwareMonitor()
+            if allowed(Capability.SCREEN):
+                self.focus_monitor = FocusMonitor()
+                self.monitor_check = MonitorCheck()
+                self.hw_monitor = HardwareMonitor()
             if allowed(Capability.NETWORK_MONITOR):
                 self.net_monitor = AdvancedNetworkMonitor()
                 self.net_monitor.start_monitoring()
@@ -196,7 +200,8 @@ class ProctorThread(QThread):
 
             # 6. Network integrity (VISION.md Section 5)
             try:
-                self.net_integrity = NetworkIntegrityMonitor(thresholds=self.thresholds)
+                if allowed(Capability.NETWORK_MONITOR):
+                    self.net_integrity = NetworkIntegrityMonitor(thresholds=self.thresholds)
             except Exception as e:
                 print(f"[WARN] NetIntegrity Init: {e}")
                 self.net_integrity = None
@@ -239,7 +244,7 @@ class ProctorThread(QThread):
         if not self.dev_mode and AI_AVAILABLE:
              from agent.consent import Capability
              decision = getattr(self, "consent_decision", None)
-             camera_ok = decision is None or decision.may_start(Capability.CAMERA)
+             camera_ok = decision is not None and decision.may_start(Capability.CAMERA)
              if camera_ok:
                  try:
                      self.webcam = Webcam() # Use custom wrapper

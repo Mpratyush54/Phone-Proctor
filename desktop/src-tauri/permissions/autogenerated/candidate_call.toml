@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-candidate-call"
+description = "Enables the candidate_call command without any pre-configured scope."
+commands.allow = ["candidate_call"]
+
+[[permission]]
+identifier = "deny-candidate-call"
+description = "Denies the candidate_call command without any pre-configured scope."
+commands.deny = ["candidate_call"]
