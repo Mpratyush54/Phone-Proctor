@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en-IN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>AI Proctoring: What It Flags and What It Can’t | Invigil</title>
+<meta name="description" content="How Invigil’s AI proctoring works: automatic checks on servers in India, the published thresholds, what they can’t detect, and why a person decides every flag.">
+<link rel="canonical" href="https://invigil.tech/ai-proctoring.html">
+<meta name="theme-color" content="#ffffff">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Invigil">
+<meta property="og:title" content="AI Proctoring: What It Flags and What It Can’t | Invigil">
+<meta property="og:description" content="Invigil’s automatic checks, their thresholds and their limits. The checks raise flags; a person reviews every one and decides.">
+<meta property="og:url" content="https://invigil.tech/ai-proctoring.html">
+<meta property="og:image" content="https://invigil.tech/static/og-image.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="icon" href="favicon.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="static/apple-touch-icon.png">
+<link rel="preload" href="static/fonts/inter-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="static/site.css">
+<script>document.documentElement.classList.add("js")</script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="site-header">
+  <div class="wrap header-inner">
+    <a class="brand" href="./" aria-label="Invigil home">
+      <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="6.2" r="3.1"/><circle cx="12" cy="6.2" r=".6" fill="currentColor"/><rect x="9" y="11.6" width="6" height="9.4" rx="1.8"/></svg></span>
+      <span>Invigil</span>
+    </a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="./#how-it-works">How it works</a>
+      <a href="./#product">Product</a>
+      <a href="./#checks">What it flags</a>
+      <a href="privacy.html">Privacy</a>
+      <a href="./#faq">Limits</a>
+    </nav>
+    <div class="header-actions">
+      <a class="btn btn-primary btn-sm" href="./#contact">Request a demo</a>
+      <button class="menu-btn" type="button" aria-expanded="false" aria-controls="mobile-nav"><span class="sr-only">Menu</span><i></i><i></i></button>
+    </div>
+  </div>
+  <nav class="mobile-nav" id="mobile-nav" aria-label="Main menu" hidden>
+    <div class="wrap">
+      <a href="./#how-it-works">How it works</a>
+      <a href="./#product">Product</a>
+      <a href="./#checks">What it flags</a>
+      <a href="privacy.html">Privacy</a>
+      <a href="terms.html">Terms</a>
+      <a class="btn btn-primary btn-lg" href="./#contact">Request a demo</a>
+    </div>
+  </nav>
+</header>
+
+<main id="main" class="doc">
+  <div class="wrap">
+    <article class="doc-inner">
+      <h1>AI proctoring: what it flags, and what it can’t</h1>
+      <p class="lede">AI proctoring means software watches an online exam and points out moments worth a second look. In Invigil, automatic checks run on our servers in India and raise flags. They never decide on their own: a person reviews every flag and decides.</p>
+      <p class="meta">This page explains Invigil’s automatic checks: where they run, the thresholds in use today, what a flag comes with, and the things the checks can’t detect. Invigil is in pre-release (2026).</p>
+
+      <nav class="toc" aria-label="On this page">
+        <strong>On this page</strong>
+        <ul>
+          <li><a href="#where">Where the checks run</a></li>
+          <li><a href="#flags">What the checks flag</a></li>
+          <li><a href="#review">What happens to a flag</a></li>
+          <li><a href="#limits">What AI proctoring can’t detect</a></li>
+          <li><a href="#recording">What is kept, and for how long</a></li>
+          <li><a href="#high-stakes">For high-stakes exams</a></li>
+        </ul>
+      </nav>
+
+      <h2 id="where">Where the checks run</h2>
+      <p>The candidate sits the exam on a Windows or macOS laptop, in a locked, full-screen window that only loads your institution’s exam. A paired Android phone gives an independent second view: the back camera on the desk and laptop screen, the front camera on the room.</p>
+      <p>Laptops and phones belong to the people being supervised, so what they send is a claim to check. That is why detection runs on the server, not on the candidate’s devices. The database, the encrypted evidence store, backups and the live video server all run in India.</p>
+      <p>Each exam chooses whether to use the screen, the microphone and the phone.</p>
+
+      <h2 id="flags">What the checks flag</h2>
+      <p>Each flag names what was seen and on which camera. These are the rules in use today.</p>
+      <div class="table-wrap"><table>
+        <thead><tr><th scope="col">Check</th><th scope="col">Raises a flag when</th></tr></thead>
+        <tbody>
+          <tr><td>Page hidden, out of full screen or not in focus</td><td>over 5 s</td></tr>
+          <tr><td>Leaving the page often</td><td>5 leaves in 5 min</td></tr>
+          <tr><td>Time away over the whole exam</td><td>over 60 s or 10 leaves</td></tr>
+          <tr><td>Second display, remote access, virtual machine or camera</td><td>reported by the laptop</td></tr>
+          <tr><td>Laptop offline</td><td>after 30 s</td></tr>
+          <tr><td>Face compared with the ID card photo</td><td>at check-in</td></tr>
+          <tr><td>Live face matched again</td><td>every 10–20 min</td></tr>
+          <tr><td>No face, or more than one face</td><td>webcam and room view</td></tr>
+          <tr><td>Speech, when the exam uses the microphone</td><td>laptop microphone</td></tr>
+          <tr><td>Room scan turns far enough and returns to its start</td><td>300° and back</td></tr>
+          <tr><td>Desk view moved from the accepted view</td><td>10 s, or 30% of 2 min</td></tr>
+          <tr><td>Phone lost or unpaired</td><td>paper locks until it’s back</td></tr>
+          <tr><td>Webcam, screen share or desk view stops</td><td>after 15 s</td></tr>
+          <tr><td>Picture frozen, or dark</td><td>20 s frozen, 10 s dark</td></tr>
+          <tr><td>Camera or microphone muted</td><td>2 s (phone 12 s)</td></tr>
+          <tr><td>Live video lost for most of an exam</td><td>one exam-wide alarm</td></tr>
+        </tbody>
+      </table></div>
+      <p>The screen share is shown to invigilators but not analysed, so staff sample it. Voice templates are never collected.</p>
+
+      <h2 id="review">What happens to a flag</h2>
+      <p>A flag is a signal, not proof. A hand reaching past the phone or a change of light can raise one.</p>
+      <ul>
+        <li>Each flag arrives with the frame and a short clip that starts at the flag, never before it.</li>
+        <li>Reviewers open the frame and the clip before anything is recorded, and a person can always overrule the automatic checks.</li>
+        <li>Findings are reviewed by two people, and are open to appeal.</li>
+        <li>Random spot checks include candidates with no flags.</li>
+      </ul>
+
+      <h2 id="limits">What AI proctoring can’t detect</h2>
+      <p>The laptop and phone apps run on the candidate’s hardware, so someone able to modify them can send plausible but false signals. A renamed virtual camera, an overlay that never takes the focus, or a display hidden by special hardware may not be reported.</p>
+      <p>The room scan proves the phone turned roughly a full circle and came back to where it started. It can’t see under the desk, behind the phone, or a person who stays out of frame, and an honest scan over a blank wall may go to a person for review.</p>
+      <p>No flag is not proof that nothing happened.</p>
+
+      <h2 id="recording">What is kept, and for how long</h2>
+      <p>Live views are watched, not recorded. We keep the frame that raised a flag, a clip that starts at the flag (usually 30 seconds, at most 2 minutes, never from before it) and video of the pre-exam checks. The screen share is never recorded.</p>
+      <p>Evidence is deleted 90 days after the exam closes, or 365 days if a flag wasn’t cleared. Face templates go when the session ends. Each device shows a consent notice first, and without a stored yes the server refuses to capture. Read the <a href="privacy.html">privacy summary</a> for the details.</p>
+
+      <h2 id="high-stakes">For high-stakes exams</h2>
+      <p>A laptop someone else controls can’t be made fully trustworthy. For high-stakes exams, use institution-managed laptops with a device certificate, a non-administrator exam account and an app allowlist, together with live spot checks.</p>
+      <p>See <a href="./#how-it-works">how Invigil works</a>, or <a href="./#contact">request a demo</a> to walk through the checks and the limits that matter for your exams.</p>
+    </article>
+  </div>
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <div class="footer-inner">
+      <a class="brand" href="./" aria-label="Invigil home">
+        <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="6.2" r="3.1"/><circle cx="12" cy="6.2" r=".6" fill="currentColor"/><rect x="9" y="11.6" width="6" height="9.4" rx="1.8"/></svg></span>
+        <span>Invigil</span>
+      </a>
+      <nav aria-label="Footer">
+        <a href="./#how-it-works">How it works</a>
+        <a href="./#product">Product</a>
+        <a href="./#faq">Limits</a>
+        <a href="ai-proctoring.html">AI proctoring</a>
+        <a href="privacy.html">Privacy</a>
+        <a href="terms.html">Terms</a>
+        <a href="./#contact">Contact</a>
+      </nav>
+    </div>
+    <p class="footer-small">© 2026 Neural Nexus. Invigil is a product of Neural Nexus. Online exam proctoring for institutions, hosted in India.</p>
+  </div>
+</footer>
+<script src="static/site.js" defer></script>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "Article",
+      "@id": "https://invigil.tech/ai-proctoring.html#article",
+      "headline": "AI proctoring: what it flags, and what it can’t",
+      "description": "How Invigil’s AI proctoring works: automatic checks on servers in India, the published thresholds, what they can’t detect, and why a person decides every flag.",
+      "url": "https://invigil.tech/ai-proctoring.html",
+      "mainEntityOfPage": "https://invigil.tech/ai-proctoring.html",
+      "image": "https://invigil.tech/static/og-image.png",
+      "datePublished": "2026-12-22",
+      "dateModified": "2026-12-22",
+      "inLanguage": "en-IN",
+      "author": {"@type": "Organization", "@id": "https://invigil.tech/#org", "name": "Invigil"},
+      "publisher": {"@type": "Organization", "@id": "https://invigil.tech/#org", "name": "Invigil"}
+    },
+    {
+      "@type": "BreadcrumbList",
+      "itemListElement": [
+        {"@type": "ListItem", "position": 1, "name": "Invigil", "item": "https://invigil.tech/"},
+        {"@type": "ListItem", "position": 2, "name": "AI proctoring", "item": "https://invigil.tech/ai-proctoring.html"}
+      ]
+    }
+  ]
+}
+</script>
+</body>
+</html>

@@ -5,6 +5,7 @@ The marketing page for Invigil (the product built in this repository, formerly P
 | File | What it is |
 | --- | --- |
 | `index.html` | Landing page |
+| `ai-proctoring.html` | AI proctoring explainer: where the automatic checks run, the thresholds, what they can’t detect (copy kept in step with the homepage) |
 | `privacy.html` | Privacy Policy (DPDP Act 2023): website and exam service |
 | `terms.html` | Terms of Service |
 | `404.html` | Not-found page (sets its own base path, so it works at any depth) |
