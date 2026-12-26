@@ -33,7 +33,7 @@ warnings.filterwarnings('ignore')
 # ============================================================================
 #   CONFIGURATION
 # ============================================================================
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 DATA_DIRS = [
     os.path.join(BASE_DIR, 'data', 'dataset'),
     os.path.join(BASE_DIR, 'data', 'dataset.old'),
