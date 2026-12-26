@@ -180,7 +180,10 @@ Phone-Proctor/
 │   ├── cheat_model.pkl        #   Supervised model
 │   └── cheat_model_unsupervised.pkl  # Unsupervised model
 │
-├── train_model_concept.py     # Presentation training pipeline
+├── tools/
+│   ├── diagnostics/           # Environment and model checks
+│   └── training/
+│       └── train_model_concept.py  # Presentation training pipeline
 │
 └── docs/                      # Documentation
     ├── Isolation_Forest_Documentation.md
@@ -795,7 +798,7 @@ significantly from the learned baseline:
 
 ### 10.1 Complete Pipeline
 
-See `train_model_concept.py` for the full implementation with 9 steps:
+See [the training script](../tools/training/train_model_concept.py) for the full implementation with 9 steps:
 
 ```
 Step 1: DATA LOADING
